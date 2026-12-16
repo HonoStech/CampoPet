@@ -1,0 +1,564 @@
+{
+  "entities": {
+    "StoreTenant": {
+      "title": "StoreTenant",
+      "description": "Cadastro operacional de loja assinante gerenciado pelo Administrador Geral (sem nenhum dado fiscal).",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "cityUf": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["active", "trial", "suspended"] },
+        "plan": { "type": "string", "enum": ["starter", "pro", "enterprise"] },
+        "ownerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "contactPhone": { "type": "string", "maxLength": 30 },
+        "maxUsers": { "type": "number" },
+        "isDemo": { "type": "boolean" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "cityUf",
+        "status",
+        "plan",
+        "ownerName",
+        "ownerEmail",
+        "contactPhone",
+        "maxUsers",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreInvite": {
+      "title": "StoreInvite",
+      "description": "Convite nominal por e-mail Google vinculando um usuario a uma unidade especifica e seu perfil.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "cashier", "customer"] },
+        "active": { "type": "boolean" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "email",
+        "storeId",
+        "storeName",
+        "role",
+        "active",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Usuario autenticado (Administrador Geral ou equipe vinculada a uma loja especifica).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "manager", "cashier", "customer"] },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "inviteId": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "storeId", "inviteId", "active", "createdAt", "updatedAt"]
+    },
+    "StoreMainSettings": {
+      "title": "StoreMainSettings",
+      "description": "Dados cadastrais e fiscais da loja (CNPJ, IE, regime tributario e IBS/CBS), isolados por unidade.",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "cityUf": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "cnpj": { "type": "string", "maxLength": 20 },
+        "stateRegistration": { "type": "string", "maxLength": 30 },
+        "taxRegime": { "type": "string", "enum": ["simples_nacional", "regime_regular"] },
+        "inactivityActiveDays": { "type": "number" },
+        "inactivityAttentionDays": { "type": "number" },
+        "inactivityInactiveDays": { "type": "number" },
+        "feedAlertDaysBefore": { "type": "number" },
+        "marketingCooldownDays": { "type": "number" },
+        "ibsCbsRegularStart": { "type": "string", "maxLength": 10 },
+        "ibsCbsSimplesStart": { "type": "string", "maxLength": 10 },
+        "ibsRatePercent": { "type": "number" },
+        "cbsRatePercent": { "type": "number" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "storeName",
+        "cityUf",
+        "cnpj",
+        "stateRegistration",
+        "taxRegime",
+        "inactivityActiveDays",
+        "inactivityAttentionDays",
+        "inactivityInactiveDays",
+        "feedAlertDaysBefore",
+        "marketingCooldownDays",
+        "ibsCbsRegularStart",
+        "ibsCbsSimplesStart",
+        "ibsRatePercent",
+        "cbsRatePercent",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "IntegrationSettings": {
+      "title": "IntegrationSettings",
+      "description": "Configuracoes restritas de integracoes da unidade (somente Administrador da Loja).",
+      "type": "object",
+      "properties": {
+        "paymentProvider": { "type": "string", "enum": ["pagarme", "mercadopago", "asaas"] },
+        "paymentEnvironment": { "type": "string", "enum": ["simulator", "sandbox", "production"] },
+        "paymentKeyHint": { "type": "string", "maxLength": 40 },
+        "fiscalProvider": { "type": "string", "enum": ["focus_nfe", "nfe_io", "plugnotas"] },
+        "fiscalEnvironment": { "type": "string", "enum": ["simulator", "homologation", "production"] },
+        "fiscalTokenHint": { "type": "string", "maxLength": 40 },
+        "nfceSerie": { "type": "string", "maxLength": 10 },
+        "nfceNextNumber": { "type": "number" },
+        "whatsappEnvironment": { "type": "string", "enum": ["simulator", "production"] },
+        "whatsappPhoneId": { "type": "string", "maxLength": 60 },
+        "whatsappWabaId": { "type": "string", "maxLength": 60 },
+        "whatsappMonthlyLimitBrl": { "type": "number" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "paymentProvider",
+        "paymentEnvironment",
+        "paymentKeyHint",
+        "fiscalProvider",
+        "fiscalEnvironment",
+        "fiscalTokenHint",
+        "nfceSerie",
+        "nfceNextNumber",
+        "whatsappEnvironment",
+        "whatsappPhoneId",
+        "whatsappWabaId",
+        "whatsappMonthlyLimitBrl",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogCategory": {
+      "title": "CatalogCategory",
+      "description": "Categoria principal do catalogo da unidade.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 60, "pattern": "^[a-z0-9\\-]+$" },
+        "subdivisionLabel": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "subdivisions": { "type": "array" },
+        "productTypes": { "type": "array" },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "subdivisionLabel", "subdivisions", "productTypes", "sortOrder", "active", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Produto do catalogo com dados fiscais isolados por unidade.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "subdivision": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "productType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "brand": { "type": "string", "maxLength": 80 },
+        "supplier": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "indication": { "type": "string", "maxLength": 400 },
+        "imageUrl": { "type": "string", "maxLength": 300 },
+        "restrictionType": {
+          "type": "string",
+          "enum": ["livre", "prescricao_veterinaria", "controle_especial", "agrotoxico", "somente_retirada"]
+        },
+        "ncm": { "type": "string", "maxLength": 12 },
+        "cest": { "type": "string", "maxLength": 12 },
+        "cfop": { "type": "string", "maxLength": 8 },
+        "csosn": { "type": "string", "maxLength": 8 },
+        "origin": { "type": "string", "maxLength": 4 },
+        "unit": { "type": "string", "maxLength": 10 },
+        "gtin": { "type": "string", "maxLength": 20 },
+        "ibsCbsClass": { "type": "string", "maxLength": 40 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name", "sku", "categoryId", "categoryName", "subdivision", "productType",
+        "brand", "supplier", "description", "indication", "imageUrl", "restrictionType",
+        "ncm", "cest", "cfop", "csosn", "origin", "unit", "gtin", "ibsCbsClass",
+        "active", "createdAt", "updatedAt"
+      ]
+    },
+    "ProductVariant": {
+      "title": "ProductVariant",
+      "description": "Variacao e saldo independente de estoque da unidade.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "barcode": { "type": "string", "maxLength": 30 },
+        "packWeightKg": { "type": "number" },
+        "isBulk": { "type": "boolean" },
+        "bulkSourceVariantId": { "type": "string", "maxLength": 128 },
+        "costPrice": { "type": "number" },
+        "salePrice": { "type": "number" },
+        "marginPercent": { "type": "number" },
+        "stockQty": { "type": "number" },
+        "minStock": { "type": "number" },
+        "reservedQty": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "productId", "productName", "label", "sku", "barcode", "packWeightKg",
+        "isBulk", "bulkSourceVariantId", "costPrice", "salePrice", "marginPercent",
+        "stockQty", "minStock", "reservedQty", "active", "createdAt", "updatedAt"
+      ]
+    },
+    "ProductBatch": {
+      "title": "ProductBatch",
+      "description": "Lote e validade FEFO independente da unidade.",
+      "type": "object",
+      "properties": {
+        "variantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "variantLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "batchCode": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "expiresAt": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "quantity": { "type": "number" },
+        "initialQty": { "type": "number" },
+        "costPrice": { "type": "number" },
+        "supplierName": { "type": "string", "maxLength": 120 },
+        "nfeNumber": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["ativo", "esgotado", "vencido"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "variantId", "productId", "productName", "variantLabel", "batchCode",
+        "expiresAt", "quantity", "initialQty", "costPrice", "supplierName",
+        "nfeNumber", "status", "createdAt", "updatedAt"
+      ]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Historico imutavel de movimentacoes de estoque da unidade.",
+      "type": "object",
+      "properties": {
+        "variantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "variantLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "batchCode": { "type": "string", "maxLength": 60 },
+        "movementType": {
+          "type": "string",
+          "enum": ["entrada_xml", "entrada_manual", "conversao_granel_saida", "conversao_granel_entrada", "ajuste_inventario", "perda_vencimento", "venda_pdv"]
+        },
+        "quantityDelta": { "type": "number" },
+        "previousQty": { "type": "number" },
+        "newQty": { "type": "number" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 240 },
+        "nfeKey": { "type": "string", "maxLength": 60 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "variantId", "productId", "productName", "variantLabel", "batchId",
+        "batchCode", "movementType", "quantityDelta", "previousQty", "newQty",
+        "reason", "nfeKey", "actorUid", "actorName", "createdAt"
+      ]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Cliente da unidade com endereco via CEP, IE rural e consentimento LGPD.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "personType": { "type": "string", "enum": ["PF", "PJ", "PRODUTOR_RURAL"] },
+        "document": { "type": "string", "maxLength": 20 },
+        "stateRegistration": { "type": "string", "maxLength": 30 },
+        "whatsapp": { "type": "string", "minLength": 8, "maxLength": 25 },
+        "email": { "type": "string", "maxLength": 160 },
+        "cep": { "type": "string", "maxLength": 12 },
+        "street": { "type": "string", "maxLength": 160 },
+        "number": { "type": "string", "maxLength": 20 },
+        "complement": { "type": "string", "maxLength": 80 },
+        "neighborhood": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 4 },
+        "ruralReference": { "type": "string", "maxLength": 240 },
+        "marketingConsent": { "type": "boolean" },
+        "consentDate": { "type": "string", "maxLength": 40 },
+        "consentOrigin": { "type": "string", "maxLength": 60 },
+        "totalSpent": { "type": "number" },
+        "orderCount": { "type": "number" },
+        "avgTicket": { "type": "number" },
+        "lastPurchaseAt": { "type": "string", "maxLength": 40 },
+        "creditLimit": { "type": "number" },
+        "creditBalance": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "anonymized": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name", "personType", "document", "stateRegistration", "whatsapp", "email",
+        "cep", "street", "number", "complement", "neighborhood", "city", "state",
+        "ruralReference", "marketingConsent", "consentDate", "consentOrigin",
+        "totalSpent", "orderCount", "avgTicket", "lastPurchaseAt", "creditLimit",
+        "creditBalance", "notes", "anonymized", "createdAt", "updatedAt"
+      ]
+    },
+    "CustomerAnimal": {
+      "title": "CustomerAnimal",
+      "description": "Pet do cliente da unidade.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "species": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "breed": { "type": "string", "maxLength": 60 },
+        "size": { "type": "string", "enum": ["pequeno", "medio", "grande", "gigante"] },
+        "weightKg": { "type": "number" },
+        "ageText": { "type": "string", "maxLength": 40 },
+        "dailyFeedGrams": { "type": "number" },
+        "lastVaccineName": { "type": "string", "maxLength": 80 },
+        "nextVaccineDate": { "type": "string", "maxLength": 10 },
+        "lastDewormerName": { "type": "string", "maxLength": 80 },
+        "nextDewormerDate": { "type": "string", "maxLength": 10 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "customerId", "name", "species", "breed", "size", "weightKg", "ageText",
+        "dailyFeedGrams", "lastVaccineName", "nextVaccineDate", "lastDewormerName",
+        "nextDewormerDate", "notes", "createdAt", "updatedAt"
+      ]
+    },
+    "RuralProperty": {
+      "title": "RuralProperty",
+      "description": "Propriedade e criacao rural do cliente da unidade.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "propertyName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "city": { "type": "string", "maxLength": 80 },
+        "reference": { "type": "string", "maxLength": 200 },
+        "species": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "headCount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerId", "propertyName", "city", "reference", "species", "headCount", "notes", "createdAt", "updatedAt"]
+    },
+    "ControlledDispensing": {
+      "title": "ControlledDispensing",
+      "description": "Escrituracao regulatoria imutavel da unidade (Portaria SDA/MAPA 837/2025 - SIPEAGRO).",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "batchCode": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "quantity": { "type": "number" },
+        "restrictionType": { "type": "string", "enum": ["controle_especial", "prescricao_veterinaria", "agrotoxico"] },
+        "sipeagroNumber": { "type": "string", "maxLength": 60 },
+        "recipeNumber": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "continuousUse": { "type": "boolean" },
+        "recipeIssuedAt": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "recipeExpiresAt": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "professionalName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "professionalRegistry": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "customerDocument": { "type": "string", "maxLength": 20 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "productId", "productName", "batchCode", "quantity", "restrictionType",
+        "sipeagroNumber", "recipeNumber", "continuousUse", "recipeIssuedAt",
+        "recipeExpiresAt", "professionalName", "professionalRegistry", "customerId",
+        "customerName", "customerDocument", "actorUid", "createdAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Trilha de auditoria isolada da unidade.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "entityType": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "maxLength": 30 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "entityType", "entityId", "summary", "actorUid", "actorEmail", "actorRole", "createdAt"]
+    },
+    "StoreOrder": {
+      "title": "StoreOrder",
+      "description": "Pedido online realizado pelo cliente ou demonstracao da loja.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "minLength": 2, "maxLength": 30 },
+        "customerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "customerPhone": { "type": "string", "maxLength": 30 },
+        "fulfillmentType": { "type": "string", "enum": ["entrega", "retirada"] },
+        "deliveryAddress": { "type": "string", "maxLength": 240 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "cartao", "boleto", "a_prazo"] },
+        "status": { "type": "string", "enum": ["aguardando_pagamento", "em_preparo", "pronto_retirada", "saiu_entrega", "entregue", "cancelado"] },
+        "itemsSummary": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "itemsPayload": { "type": "string", "maxLength": 2000 },
+        "itemCount": { "type": "number" },
+        "subtotalBrl": { "type": "number" },
+        "discountBrl": { "type": "number" },
+        "totalBrl": { "type": "number" },
+        "isRecurring": { "type": "boolean" },
+        "frequencyDays": { "type": "number" },
+        "isDemoShowcase": { "type": "boolean" },
+        "orderDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderNumber", "customerUid", "customerName", "customerPhone", "fulfillmentType",
+        "deliveryAddress", "paymentMethod", "status", "itemsSummary", "itemsPayload",
+        "itemCount", "subtotalBrl", "discountBrl", "totalBrl", "isRecurring",
+        "frequencyDays", "isDemoShowcase", "orderDate", "createdAt", "updatedAt"
+      ]
+    },
+    "RecurringSubscription": {
+      "title": "RecurringSubscription",
+      "description": "Assinatura de compra recorrente do cliente.",
+      "type": "object",
+      "properties": {
+        "customerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "petName": { "type": "string", "maxLength": 80 },
+        "variantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "variantLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "quantity": { "type": "number" },
+        "unitPriceBrl": { "type": "number" },
+        "discountPercent": { "type": "number" },
+        "frequencyDays": { "type": "number" },
+        "status": { "type": "string", "enum": ["ativa", "pausada", "cancelada"] },
+        "paymentMethod": { "type": "string", "enum": ["pix_automatico", "cartao"] },
+        "nextDeliveryDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "isDemoShowcase": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "customerUid", "customerName", "petName", "variantId", "productName",
+        "variantLabel", "quantity", "unitPriceBrl", "discountPercent",
+        "frequencyDays", "status", "paymentMethod", "nextDeliveryDate",
+        "isDemoShowcase", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/StoreTenant" },
+      "description": "Registro operacional das lojas que utilizam o CampoPet (sem campos fiscais)."
+    },
+    "/storeInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/StoreInvite" },
+      "description": "Convites de acesso por e-mail vinculando usuarios a uma unidade."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfis de usuarios (super_admin global ou equipe vinculada a um storeId)."
+    },
+    "/stores/{storeId}/settings/main": {
+      "schema": { "$ref": "#/entities/StoreMainSettings" },
+      "description": "Configuracoes operacionais e tributarias isoladas da loja."
+    },
+    "/stores/{storeId}/settings/integrations": {
+      "schema": { "$ref": "#/entities/IntegrationSettings" },
+      "description": "Configuracoes restritas de APIs externas (somente Administrador da Loja)."
+    },
+    "/stores/{storeId}/catalogCategories/{categoryId}": {
+      "schema": { "$ref": "#/entities/CatalogCategory" },
+      "description": "Categorias do catalogo independentes da loja."
+    },
+    "/stores/{storeId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Produtos e classificacoes fiscais independentes da loja."
+    },
+    "/stores/{storeId}/productVariants/{variantId}": {
+      "schema": { "$ref": "#/entities/ProductVariant" },
+      "description": "Saldos de estoque e precificacao independentes da loja."
+    },
+    "/stores/{storeId}/batches/{batchId}": {
+      "schema": { "$ref": "#/entities/ProductBatch" },
+      "description": "Lotes FEFO independentes da loja."
+    },
+    "/stores/{storeId}/stockMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Movimentacoes imutaveis de estoque independentes da loja."
+    },
+    "/stores/{storeId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Cadastro de clientes isolado da loja."
+    },
+    "/stores/{storeId}/customers/{customerId}/animals/{animalId}": {
+      "schema": { "$ref": "#/entities/CustomerAnimal" },
+      "description": "Animais de estimacao do cliente da loja."
+    },
+    "/stores/{storeId}/customers/{customerId}/ruralProperties/{propertyId}": {
+      "schema": { "$ref": "#/entities/RuralProperty" },
+      "description": "Propriedades rurais do cliente da loja."
+    },
+    "/stores/{storeId}/controlledDispensing/{recordId}": {
+      "schema": { "$ref": "#/entities/ControlledDispensing" },
+      "description": "Escrituracao SIPEAGRO / receituarios isolados da loja."
+    },
+    "/stores/{storeId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Trilha de auditoria isolada da loja."
+    },
+    "/stores/{storeId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/StoreOrder" },
+      "description": "Pedidos online da unidade (e demonstracao do cliente em demo_campopet)."
+    },
+    "/stores/{storeId}/subscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/RecurringSubscription" },
+      "description": "Assinaturas de compra recorrente dos clientes da unidade."
+    }
+  }
+}

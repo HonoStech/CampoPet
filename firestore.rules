@@ -1,0 +1,968 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Rede de Seguranca Global (Negar tudo por padrao)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Primitivas Globais de Identidade e Isolamento Multi-Loja
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email is string;
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isBootstrapSuperAdmin() {
+      return isVerifiedUser() && authEmailLower() == 'aourui098@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Administrador Geral: gerencia apenas lojas e acessos da plataforma, SEM acesso fiscal ou de estoque das lojas
+    function isSuperAdmin() {
+      return isBootstrapSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'super_admin');
+    }
+
+    function storeExistsAndActive(storeId) {
+      return exists(/databases/$(database)/documents/stores/$(storeId))
+        && get(/databases/$(database)/documents/stores/$(storeId)).data.status != 'suspended';
+    }
+
+    function isDemoStore(storeId) {
+      return storeId == 'demo_campopet'
+        && exists(/databases/$(database)/documents/stores/demo_campopet)
+        && get(/databases/$(database)/documents/stores/demo_campopet).data.get('isDemo', false) == true
+        && get(/databases/$(database)/documents/stores/demo_campopet).data.status != 'suspended';
+    }
+
+    // Perfis operacionais estritamente vinculados a um unico storeId (super_admin NAO herda acesso em lojas reais; permitido apenas na loja demonstracao ficticia)
+    function isStoreAdmin(storeId) {
+      return (isSuperAdmin() && isDemoStore(storeId)) || (
+        isVerifiedUser()
+        && hasUserDoc()
+        && userDoc().active == true
+        && userDoc().role == 'admin'
+        && userDoc().storeId == storeId
+        && storeExistsAndActive(storeId)
+      );
+    }
+
+    function isStoreManagerOrAdmin(storeId) {
+      return (isSuperAdmin() && isDemoStore(storeId)) || (
+        isVerifiedUser()
+        && hasUserDoc()
+        && userDoc().active == true
+        && userDoc().role in ['admin', 'manager']
+        && userDoc().storeId == storeId
+        && storeExistsAndActive(storeId)
+      );
+    }
+
+    function isStoreStaff(storeId) {
+      return (isSuperAdmin() && isDemoStore(storeId)) || (
+        isVerifiedUser()
+        && hasUserDoc()
+        && userDoc().active == true
+        && userDoc().role in ['admin', 'manager', 'cashier']
+        && userDoc().storeId == storeId
+        && storeExistsAndActive(storeId)
+      );
+    }
+
+    function isDemoPreviewReader(storeId) {
+      return isVerifiedUser() && isDemoStore(storeId);
+    }
+
+    function hasValidInviteForAuth(d) {
+      return isValidId(d.inviteId)
+        && exists(/databases/$(database)/documents/storeInvites/$(d.inviteId))
+        && get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.active == true
+        && get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.email == authEmailLower()
+        && d.role == get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.role
+        && d.storeId == get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.storeId
+        && d.active == true;
+    }
+
+    function strRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function numNonNeg(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    // 3. Validadores de Entidade (Blueprints)
+    function isValidStoreTenant(d) {
+      return d.keys().hasAll([
+          'name', 'cityUf', 'status', 'plan', 'ownerName', 'ownerEmail',
+          'contactPhone', 'maxUsers', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'name', 'cityUf', 'status', 'plan', 'ownerName', 'ownerEmail',
+          'contactPhone', 'maxUsers', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.name, 2, 120)
+        && strRange(d.cityUf, 2, 80)
+        && d.status in ['active', 'trial', 'suspended']
+        && d.plan in ['starter', 'pro', 'enterprise']
+        && strRange(d.ownerName, 2, 120)
+        && strRange(d.ownerEmail, 3, 160)
+        && strRange(d.contactPhone, 0, 30)
+        && (d.maxUsers is int || d.maxUsers is float) && d.maxUsers >= 1 && d.maxUsers <= 500
+        && (!('isDemo' in d) || d.isDemo is bool)
+        && strRange(d.createdByUid, 1, 128)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStoreInvite(d) {
+      return d.keys().hasAll([
+          'email', 'storeId', 'storeName', 'role', 'active', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'email', 'storeId', 'storeName', 'role', 'active', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.email, 3, 160)
+        && d.email == d.email.lower()
+        && isValidId(d.storeId)
+        && strRange(d.storeName, 2, 120)
+        && d.role in ['admin', 'manager', 'cashier', 'customer']
+        && d.active is bool
+        && strRange(d.createdByUid, 1, 128)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['uid', 'email', 'displayName', 'role', 'storeId', 'inviteId', 'active', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'storeId', 'inviteId', 'active', 'createdAt', 'updatedAt'])
+        && strRange(d.uid, 1, 128)
+        && strRange(d.email, 3, 160)
+        && strRange(d.displayName, 1, 120)
+        && d.role in ['super_admin', 'admin', 'manager', 'cashier', 'customer']
+        && strRange(d.storeId, 0, 128)
+        && strRange(d.inviteId, 0, 128)
+        && d.active is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStoreMainSettings(d) {
+      return d.keys().hasAll([
+          'storeName', 'cityUf', 'cnpj', 'stateRegistration', 'taxRegime',
+          'inactivityActiveDays', 'inactivityAttentionDays', 'inactivityInactiveDays',
+          'feedAlertDaysBefore', 'marketingCooldownDays', 'ibsCbsRegularStart',
+          'ibsCbsSimplesStart', 'ibsRatePercent', 'cbsRatePercent', 'updatedByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'storeName', 'cityUf', 'cnpj', 'stateRegistration', 'taxRegime',
+          'inactivityActiveDays', 'inactivityAttentionDays', 'inactivityInactiveDays',
+          'feedAlertDaysBefore', 'marketingCooldownDays', 'ibsCbsRegularStart',
+          'ibsCbsSimplesStart', 'ibsRatePercent', 'cbsRatePercent', 'updatedByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && strRange(d.storeName, 2, 120)
+        && strRange(d.cityUf, 2, 80)
+        && strRange(d.cnpj, 0, 20)
+        && strRange(d.stateRegistration, 0, 30)
+        && d.taxRegime in ['simples_nacional', 'regime_regular']
+        && numNonNeg(d.inactivityActiveDays)
+        && numNonNeg(d.inactivityAttentionDays)
+        && numNonNeg(d.inactivityInactiveDays)
+        && numNonNeg(d.feedAlertDaysBefore)
+        && numNonNeg(d.marketingCooldownDays)
+        && strRange(d.ibsCbsRegularStart, 0, 10)
+        && strRange(d.ibsCbsSimplesStart, 0, 10)
+        && numNonNeg(d.ibsRatePercent)
+        && numNonNeg(d.cbsRatePercent)
+        && strRange(d.updatedByUid, 1, 128)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidIntegrationSettings(d) {
+      return d.keys().hasAll([
+          'paymentProvider', 'paymentEnvironment', 'paymentKeyHint',
+          'fiscalProvider', 'fiscalEnvironment', 'fiscalTokenHint',
+          'nfceSerie', 'nfceNextNumber', 'whatsappEnvironment',
+          'whatsappPhoneId', 'whatsappWabaId', 'whatsappMonthlyLimitBrl',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'paymentProvider', 'paymentEnvironment', 'paymentKeyHint',
+          'fiscalProvider', 'fiscalEnvironment', 'fiscalTokenHint',
+          'nfceSerie', 'nfceNextNumber', 'whatsappEnvironment',
+          'whatsappPhoneId', 'whatsappWabaId', 'whatsappMonthlyLimitBrl',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ])
+        && d.paymentProvider in ['pagarme', 'mercadopago', 'asaas']
+        && d.paymentEnvironment in ['simulator', 'sandbox', 'production']
+        && strRange(d.paymentKeyHint, 0, 40)
+        && d.fiscalProvider in ['focus_nfe', 'nfe_io', 'plugnotas']
+        && d.fiscalEnvironment in ['simulator', 'homologation', 'production']
+        && strRange(d.fiscalTokenHint, 0, 40)
+        && strRange(d.nfceSerie, 0, 10)
+        && numNonNeg(d.nfceNextNumber)
+        && d.whatsappEnvironment in ['simulator', 'production']
+        && strRange(d.whatsappPhoneId, 0, 60)
+        && strRange(d.whatsappWabaId, 0, 60)
+        && numNonNeg(d.whatsappMonthlyLimitBrl)
+        && strRange(d.updatedByUid, 1, 128)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidCatalogCategory(d) {
+      return d.keys().hasAll(['name', 'slug', 'subdivisionLabel', 'subdivisions', 'productTypes', 'sortOrder', 'active', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['name', 'slug', 'subdivisionLabel', 'subdivisions', 'productTypes', 'sortOrder', 'active', 'createdAt', 'updatedAt'])
+        && strRange(d.name, 2, 60)
+        && strRange(d.slug, 2, 60)
+        && d.slug.matches('^[a-z0-9\\-]+$')
+        && strRange(d.subdivisionLabel, 2, 40)
+        && d.subdivisions is list && d.subdivisions.size() >= 1 && d.subdivisions.size() <= 30
+        && d.subdivisions[0] is string && strRange(d.subdivisions[0], 1, 60)
+        && d.productTypes is list && d.productTypes.size() >= 1 && d.productTypes.size() <= 30
+        && d.productTypes[0] is string && strRange(d.productTypes[0], 1, 60)
+        && numNonNeg(d.sortOrder)
+        && d.active is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidProduct(d) {
+      return d.keys().hasAll([
+          'name', 'sku', 'categoryId', 'categoryName', 'subdivision', 'productType',
+          'brand', 'supplier', 'description', 'indication', 'imageUrl', 'restrictionType',
+          'ncm', 'cest', 'cfop', 'csosn', 'origin', 'unit', 'gtin', 'ibsCbsClass',
+          'active', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'name', 'sku', 'categoryId', 'categoryName', 'subdivision', 'productType',
+          'brand', 'supplier', 'description', 'indication', 'imageUrl', 'restrictionType',
+          'ncm', 'cest', 'cfop', 'csosn', 'origin', 'unit', 'gtin', 'ibsCbsClass',
+          'active', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.name, 2, 140)
+        && strRange(d.sku, 1, 40)
+        && strRange(d.categoryId, 1, 128)
+        && strRange(d.categoryName, 2, 60)
+        && strRange(d.subdivision, 1, 60)
+        && strRange(d.productType, 1, 60)
+        && strRange(d.brand, 0, 80)
+        && strRange(d.supplier, 0, 120)
+        && strRange(d.description, 0, 1000)
+        && strRange(d.indication, 0, 400)
+        && strRange(d.imageUrl, 0, 300)
+        && d.restrictionType in ['livre', 'prescricao_veterinaria', 'controle_especial', 'agrotoxico', 'somente_retirada']
+        && strRange(d.ncm, 0, 12)
+        && strRange(d.cest, 0, 12)
+        && strRange(d.cfop, 0, 8)
+        && strRange(d.csosn, 0, 8)
+        && strRange(d.origin, 0, 4)
+        && strRange(d.unit, 0, 10)
+        && strRange(d.gtin, 0, 20)
+        && strRange(d.ibsCbsClass, 0, 40)
+        && d.active is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidProductVariant(d) {
+      return d.keys().hasAll([
+          'productId', 'productName', 'label', 'sku', 'barcode', 'packWeightKg',
+          'isBulk', 'bulkSourceVariantId', 'costPrice', 'salePrice', 'marginPercent',
+          'stockQty', 'minStock', 'reservedQty', 'active', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'productId', 'productName', 'label', 'sku', 'barcode', 'packWeightKg',
+          'isBulk', 'bulkSourceVariantId', 'costPrice', 'salePrice', 'marginPercent',
+          'stockQty', 'minStock', 'reservedQty', 'active', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.productId, 1, 128)
+        && strRange(d.productName, 2, 140)
+        && strRange(d.label, 1, 60)
+        && strRange(d.sku, 1, 50)
+        && strRange(d.barcode, 0, 30)
+        && numNonNeg(d.packWeightKg)
+        && d.isBulk is bool
+        && strRange(d.bulkSourceVariantId, 0, 128)
+        && numNonNeg(d.costPrice)
+        && numNonNeg(d.salePrice)
+        && (d.marginPercent is int || d.marginPercent is float)
+        && numNonNeg(d.stockQty)
+        && numNonNeg(d.minStock)
+        && numNonNeg(d.reservedQty)
+        && d.active is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidBatch(d) {
+      return d.keys().hasAll([
+          'variantId', 'productId', 'productName', 'variantLabel', 'batchCode',
+          'expiresAt', 'quantity', 'initialQty', 'costPrice', 'supplierName',
+          'nfeNumber', 'status', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'variantId', 'productId', 'productName', 'variantLabel', 'batchCode',
+          'expiresAt', 'quantity', 'initialQty', 'costPrice', 'supplierName',
+          'nfeNumber', 'status', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.variantId, 1, 128)
+        && strRange(d.productId, 1, 128)
+        && strRange(d.productName, 2, 140)
+        && strRange(d.variantLabel, 1, 60)
+        && strRange(d.batchCode, 1, 60)
+        && strRange(d.expiresAt, 10, 10)
+        && numNonNeg(d.quantity)
+        && numNonNeg(d.initialQty)
+        && numNonNeg(d.costPrice)
+        && strRange(d.supplierName, 0, 120)
+        && strRange(d.nfeNumber, 0, 30)
+        && d.status in ['ativo', 'esgotado', 'vencido']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStockMovement(d) {
+      return d.keys().hasAll([
+          'variantId', 'productId', 'productName', 'variantLabel', 'batchId',
+          'batchCode', 'movementType', 'quantityDelta', 'previousQty', 'newQty',
+          'reason', 'nfeKey', 'actorUid', 'actorName', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'variantId', 'productId', 'productName', 'variantLabel', 'batchId',
+          'batchCode', 'movementType', 'quantityDelta', 'previousQty', 'newQty',
+          'reason', 'nfeKey', 'actorUid', 'actorName', 'createdAt'
+        ])
+        && strRange(d.variantId, 1, 128)
+        && strRange(d.productId, 1, 128)
+        && strRange(d.productName, 2, 140)
+        && strRange(d.variantLabel, 1, 60)
+        && strRange(d.batchId, 0, 128)
+        && strRange(d.batchCode, 0, 60)
+        && d.movementType in ['entrada_xml', 'entrada_manual', 'conversao_granel_saida', 'conversao_granel_entrada', 'ajuste_inventario', 'perda_vencimento', 'venda_pdv']
+        && (d.quantityDelta is int || d.quantityDelta is float)
+        && numNonNeg(d.previousQty)
+        && numNonNeg(d.newQty)
+        && strRange(d.reason, 2, 240)
+        && strRange(d.nfeKey, 0, 60)
+        && d.actorUid == request.auth.uid
+        && strRange(d.actorName, 1, 120)
+        && d.createdAt is timestamp;
+    }
+
+    function isValidCustomer(d) {
+      return d.keys().hasAll([
+          'name', 'personType', 'document', 'stateRegistration', 'whatsapp', 'email',
+          'cep', 'street', 'number', 'complement', 'neighborhood', 'city', 'state',
+          'ruralReference', 'marketingConsent', 'consentDate', 'consentOrigin',
+          'totalSpent', 'orderCount', 'avgTicket', 'lastPurchaseAt', 'creditLimit',
+          'creditBalance', 'notes', 'anonymized', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'name', 'personType', 'document', 'stateRegistration', 'whatsapp', 'email',
+          'cep', 'street', 'number', 'complement', 'neighborhood', 'city', 'state',
+          'ruralReference', 'marketingConsent', 'consentDate', 'consentOrigin',
+          'totalSpent', 'orderCount', 'avgTicket', 'lastPurchaseAt', 'creditLimit',
+          'creditBalance', 'notes', 'anonymized', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.name, 2, 140)
+        && d.personType in ['PF', 'PJ', 'PRODUTOR_RURAL']
+        && strRange(d.document, 0, 20)
+        && strRange(d.stateRegistration, 0, 30)
+        && strRange(d.whatsapp, 8, 25)
+        && strRange(d.email, 0, 160)
+        && strRange(d.cep, 0, 12)
+        && strRange(d.street, 0, 160)
+        && strRange(d.number, 0, 20)
+        && strRange(d.complement, 0, 80)
+        && strRange(d.neighborhood, 0, 80)
+        && strRange(d.city, 0, 80)
+        && strRange(d.state, 0, 4)
+        && strRange(d.ruralReference, 0, 240)
+        && d.marketingConsent is bool
+        && strRange(d.consentDate, 0, 40)
+        && strRange(d.consentOrigin, 0, 60)
+        && numNonNeg(d.totalSpent)
+        && numNonNeg(d.orderCount)
+        && numNonNeg(d.avgTicket)
+        && strRange(d.lastPurchaseAt, 0, 40)
+        && numNonNeg(d.creditLimit)
+        && numNonNeg(d.creditBalance)
+        && strRange(d.notes, 0, 500)
+        && d.anonymized is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAnimal(d) {
+      return d.keys().hasAll([
+          'customerId', 'name', 'species', 'breed', 'size', 'weightKg', 'ageText',
+          'dailyFeedGrams', 'lastVaccineName', 'nextVaccineDate', 'lastDewormerName',
+          'nextDewormerDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'customerId', 'name', 'species', 'breed', 'size', 'weightKg', 'ageText',
+          'dailyFeedGrams', 'lastVaccineName', 'nextVaccineDate', 'lastDewormerName',
+          'nextDewormerDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.customerId, 1, 128)
+        && strRange(d.name, 1, 80)
+        && strRange(d.species, 2, 40)
+        && strRange(d.breed, 0, 60)
+        && d.size in ['pequeno', 'medio', 'grande', 'gigante']
+        && numNonNeg(d.weightKg)
+        && strRange(d.ageText, 0, 40)
+        && numNonNeg(d.dailyFeedGrams)
+        && strRange(d.lastVaccineName, 0, 80)
+        && strRange(d.nextVaccineDate, 0, 10)
+        && strRange(d.lastDewormerName, 0, 80)
+        && strRange(d.nextDewormerDate, 0, 10)
+        && strRange(d.notes, 0, 300)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidRuralProperty(d) {
+      return d.keys().hasAll([
+          'customerId', 'propertyName', 'city', 'reference', 'species',
+          'headCount', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'customerId', 'propertyName', 'city', 'reference', 'species',
+          'headCount', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.customerId, 1, 128)
+        && strRange(d.propertyName, 2, 120)
+        && strRange(d.city, 0, 80)
+        && strRange(d.reference, 0, 200)
+        && strRange(d.species, 2, 60)
+        && numNonNeg(d.headCount)
+        && strRange(d.notes, 0, 300)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidControlledDispensing(d) {
+      return d.keys().hasAll([
+          'productId', 'productName', 'batchCode', 'quantity', 'restrictionType',
+          'sipeagroNumber', 'recipeNumber', 'continuousUse', 'recipeIssuedAt',
+          'recipeExpiresAt', 'professionalName', 'professionalRegistry', 'customerId',
+          'customerName', 'customerDocument', 'actorUid', 'createdAt'
+        ])
+        && d.keys().hasOnly([
+          'productId', 'productName', 'batchCode', 'quantity', 'restrictionType',
+          'sipeagroNumber', 'recipeNumber', 'continuousUse', 'recipeIssuedAt',
+          'recipeExpiresAt', 'professionalName', 'professionalRegistry', 'customerId',
+          'customerName', 'customerDocument', 'actorUid', 'createdAt'
+        ])
+        && strRange(d.productId, 1, 128)
+        && strRange(d.productName, 2, 140)
+        && strRange(d.batchCode, 1, 60)
+        && numNonNeg(d.quantity)
+        && d.restrictionType in ['controle_especial', 'prescricao_veterinaria', 'agrotoxico']
+        && strRange(d.sipeagroNumber, 0, 60)
+        && strRange(d.recipeNumber, 1, 60)
+        && d.continuousUse is bool
+        && strRange(d.recipeIssuedAt, 10, 10)
+        && strRange(d.recipeExpiresAt, 10, 10)
+        && strRange(d.professionalName, 2, 120)
+        && strRange(d.professionalRegistry, 2, 40)
+        && strRange(d.customerId, 1, 128)
+        && strRange(d.customerName, 2, 140)
+        && strRange(d.customerDocument, 0, 20)
+        && d.actorUid == request.auth.uid
+        && d.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorEmail', 'actorRole', 'createdAt'])
+        && d.keys().hasOnly(['action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorEmail', 'actorRole', 'createdAt'])
+        && strRange(d.action, 2, 60)
+        && strRange(d.entityType, 2, 60)
+        && strRange(d.entityId, 1, 128)
+        && strRange(d.summary, 2, 300)
+        && d.actorUid == request.auth.uid
+        && strRange(d.actorEmail, 0, 160)
+        && strRange(d.actorRole, 1, 30)
+        && d.createdAt is timestamp;
+    }
+
+    function isValidStoreOrder(d) {
+      return d.keys().hasAll([
+          'orderNumber', 'customerUid', 'customerName', 'customerPhone', 'fulfillmentType',
+          'deliveryAddress', 'paymentMethod', 'status', 'itemsSummary', 'itemsPayload',
+          'itemCount', 'subtotalBrl', 'discountBrl', 'totalBrl', 'isRecurring',
+          'frequencyDays', 'isDemoShowcase', 'orderDate', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'orderNumber', 'customerUid', 'customerName', 'customerPhone', 'fulfillmentType',
+          'deliveryAddress', 'paymentMethod', 'status', 'itemsSummary', 'itemsPayload',
+          'itemCount', 'subtotalBrl', 'discountBrl', 'totalBrl', 'isRecurring',
+          'frequencyDays', 'isDemoShowcase', 'orderDate', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.orderNumber, 2, 30)
+        && strRange(d.customerUid, 1, 128)
+        && strRange(d.customerName, 2, 140)
+        && strRange(d.customerPhone, 0, 30)
+        && d.fulfillmentType in ['entrega', 'retirada']
+        && strRange(d.deliveryAddress, 0, 240)
+        && d.paymentMethod in ['pix', 'cartao', 'boleto', 'a_prazo']
+        && d.status in ['aguardando_pagamento', 'em_preparo', 'pronto_retirada', 'saiu_entrega', 'entregue', 'cancelado']
+        && strRange(d.itemsSummary, 2, 500)
+        && strRange(d.itemsPayload, 0, 2000)
+        && numNonNeg(d.itemCount) && d.itemCount >= 1
+        && numNonNeg(d.subtotalBrl)
+        && numNonNeg(d.discountBrl)
+        && numNonNeg(d.totalBrl)
+        && d.isRecurring is bool
+        && numNonNeg(d.frequencyDays)
+        && d.isDemoShowcase is bool
+        && strRange(d.orderDate, 10, 10)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidRecurringSubscription(d) {
+      return d.keys().hasAll([
+          'customerUid', 'customerName', 'petName', 'variantId', 'productName',
+          'variantLabel', 'quantity', 'unitPriceBrl', 'discountPercent',
+          'frequencyDays', 'status', 'paymentMethod', 'nextDeliveryDate',
+          'isDemoShowcase', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'customerUid', 'customerName', 'petName', 'variantId', 'productName',
+          'variantLabel', 'quantity', 'unitPriceBrl', 'discountPercent',
+          'frequencyDays', 'status', 'paymentMethod', 'nextDeliveryDate',
+          'isDemoShowcase', 'createdAt', 'updatedAt'
+        ])
+        && strRange(d.customerUid, 1, 128)
+        && strRange(d.customerName, 2, 140)
+        && strRange(d.petName, 0, 80)
+        && strRange(d.variantId, 1, 128)
+        && strRange(d.productName, 2, 140)
+        && strRange(d.variantLabel, 1, 60)
+        && numNonNeg(d.quantity) && d.quantity > 0
+        && numNonNeg(d.unitPriceBrl)
+        && numNonNeg(d.discountPercent)
+        && (d.frequencyDays is int || d.frequencyDays is float) && d.frequencyDays >= 7 && d.frequencyDays <= 180
+        && d.status in ['ativa', 'pausada', 'cancelada']
+        && d.paymentMethod in ['pix_automatico', 'cartao']
+        && strRange(d.nextDeliveryDate, 10, 10)
+        && d.isDemoShowcase is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    // 4. Regras de Nivel de Plataforma
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /storeInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isSuperAdmin() ||
+        (isVerifiedUser() && resource.data.email == authEmailLower()) ||
+        (isVerifiedUser() && resource.data.storeId is string && isStoreAdmin(resource.data.storeId))
+      );
+      allow list: if isSuperAdmin() ||
+        (isVerifiedUser() && resource.data.email == authEmailLower()) ||
+        (isVerifiedUser() && resource.data.storeId is string && isStoreAdmin(resource.data.storeId));
+      allow create: if isValidId(inviteId)
+        && isValidStoreInvite(incoming())
+        && exists(/databases/$(database)/documents/stores/$(incoming().storeId))
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isStoreAdmin(incoming().storeId));
+      allow update: if isValidId(inviteId)
+        && isValidStoreInvite(incoming())
+        && incoming().storeId == existing().storeId
+        && incoming().email == existing().email
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isStoreAdmin(existing().storeId));
+      allow delete: if isValidId(inviteId) && (isSuperAdmin() || isStoreAdmin(existing().storeId));
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        isOwner(userId) ||
+        isSuperAdmin() ||
+        (resource.data.storeId != '' && resource.data.role != 'super_admin' && isStoreManagerOrAdmin(resource.data.storeId))
+      );
+      allow list: if isSuperAdmin() ||
+        (isVerifiedUser() && resource.data.storeId != '' && resource.data.role != 'super_admin' && isStoreManagerOrAdmin(resource.data.storeId));
+      allow create: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrapSuperAdmin() && isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
+          (isOwner(userId) && incoming().uid == request.auth.uid && hasValidInviteForAuth(incoming())) ||
+          (isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'customer' && incoming().storeId == '' && incoming().inviteId == '' && incoming().active == true)
+        );
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrapSuperAdmin() && isOwner(userId) && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
+          (isSuperAdmin() && existing().role != 'super_admin' && incoming().role in ['admin', 'manager', 'cashier', 'customer']) ||
+          (existing().storeId != '' && existing().role != 'super_admin' && isStoreAdmin(existing().storeId) && incoming().storeId == existing().storeId && incoming().role in ['admin', 'manager', 'cashier', 'customer']) ||
+          (isOwner(userId) && existing().role == 'customer' && hasValidInviteForAuth(incoming())) ||
+          (isOwner(userId) && incoming().role == existing().role && incoming().storeId == existing().storeId && incoming().inviteId == existing().inviteId && incoming().active == existing().active && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // 5. Registro de Lojas + Subcolecoes Isoladas por Loja
+    // O Administrador Geral (super_admin) gerencia apenas /stores/{storeId} e NAO tem acesso a nenhuma subcolecao fiscal, de estoque ou de clientes abaixo.
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId) && (
+        isSuperAdmin() ||
+        (isVerifiedUser() && storeId == 'demo_campopet' && resource.data.get('isDemo', false) == true) ||
+        (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && userDoc().role in ['admin', 'manager', 'cashier', 'customer'])
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(storeId)
+        && isSuperAdmin()
+        && isValidStoreTenant(incoming())
+        && (incoming().get('isDemo', false) == false || storeId == 'demo_campopet')
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(storeId)
+        && isSuperAdmin()
+        && isValidStoreTenant(incoming())
+        && (incoming().get('isDemo', false) == false || storeId == 'demo_campopet')
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /settings/main {
+        allow get: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidStoreMainSettings(incoming())
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidStoreMainSettings(incoming())
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+      }
+
+      match /settings/integrations {
+        allow get: if isValidId(storeId) && isStoreAdmin(storeId);
+        allow create: if isValidId(storeId)
+          && isStoreAdmin(storeId)
+          && isValidIntegrationSettings(incoming())
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId)
+          && isStoreAdmin(storeId)
+          && isValidIntegrationSettings(incoming())
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+      }
+
+      match /catalogCategories/{categoryId} {
+        allow get: if isValidId(storeId) && isValidId(categoryId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(categoryId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidCatalogCategory(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId) && isValidId(categoryId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidCatalogCategory(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(storeId) && isValidId(categoryId) && isStoreAdmin(storeId);
+      }
+
+      match /products/{productId} {
+        allow get: if isValidId(storeId) && isValidId(productId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(productId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidProduct(incoming())
+          && (
+            exists(/databases/$(database)/documents/stores/$(storeId)/catalogCategories/$(incoming().categoryId)) ||
+            existsAfter(/databases/$(database)/documents/stores/$(storeId)/catalogCategories/$(incoming().categoryId))
+          )
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId) && isValidId(productId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidProduct(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(storeId) && isValidId(productId) && isStoreAdmin(storeId);
+      }
+
+      match /productVariants/{variantId} {
+        allow get: if isValidId(storeId) && isValidId(variantId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(variantId)
+          && isStoreManagerOrAdmin(storeId)
+          && isValidProductVariant(incoming())
+          && (
+            exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId)) ||
+            existsAfter(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId))
+          )
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId) && isValidId(variantId)
+          && isValidProductVariant(incoming())
+          && incoming().productId == existing().productId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isStoreManagerOrAdmin(storeId) ||
+            (isStoreStaff(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'updatedAt']))
+          );
+        allow delete: if isValidId(storeId) && isValidId(variantId) && isStoreAdmin(storeId);
+      }
+
+      match /batches/{batchId} {
+        allow get: if isValidId(storeId) && isValidId(batchId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(batchId)
+          && isStoreStaff(storeId)
+          && isValidBatch(incoming())
+          && (
+            exists(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId)) ||
+            existsAfter(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId))
+          )
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId) && isValidId(batchId)
+          && isValidBatch(incoming())
+          && incoming().variantId == existing().variantId
+          && incoming().productId == existing().productId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isStoreManagerOrAdmin(storeId) ||
+            (isStoreStaff(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'status', 'updatedAt']))
+          );
+        allow delete: if isValidId(storeId) && isValidId(batchId) && isStoreAdmin(storeId);
+      }
+
+      match /stockMovements/{movementId} {
+        allow get: if isValidId(storeId) && isValidId(movementId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(movementId)
+          && isStoreStaff(storeId)
+          && isValidStockMovement(incoming())
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /customers/{customerId} {
+        allow get: if isValidId(storeId) && isValidId(customerId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(customerId)
+          && isStoreStaff(storeId)
+          && isValidCustomer(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(storeId) && isValidId(customerId)
+          && isValidCustomer(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isStoreManagerOrAdmin(storeId) ||
+            (isStoreStaff(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'whatsapp', 'email', 'cep', 'street', 'number', 'complement',
+              'neighborhood', 'city', 'state', 'ruralReference', 'marketingConsent',
+              'consentDate', 'consentOrigin', 'notes', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(storeId) && isValidId(customerId) && isStoreAdmin(storeId);
+
+        match /animals/{animalId} {
+          allow get: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+          allow list: if isValidId(storeId) && isValidId(customerId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+          allow create: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId)
+            && isStoreStaff(storeId)
+            && (
+              exists(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId)) ||
+              existsAfter(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId))
+            )
+            && isValidAnimal(incoming())
+            && incoming().customerId == customerId
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time;
+          allow update: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId)
+            && isStoreStaff(storeId)
+            && isValidAnimal(incoming())
+            && incoming().customerId == existing().customerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time;
+          allow delete: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId) && isStoreManagerOrAdmin(storeId);
+        }
+
+        match /ruralProperties/{propertyId} {
+          allow get: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+          allow list: if isValidId(storeId) && isValidId(customerId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+          allow create: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId)
+            && isStoreStaff(storeId)
+            && (
+              exists(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId)) ||
+              existsAfter(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId))
+            )
+            && isValidRuralProperty(incoming())
+            && incoming().customerId == customerId
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time;
+          allow update: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId)
+            && isStoreStaff(storeId)
+            && isValidRuralProperty(incoming())
+            && incoming().customerId == existing().customerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time;
+          allow delete: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId) && isStoreManagerOrAdmin(storeId);
+        }
+      }
+
+      match /controlledDispensing/{recordId} {
+        allow get: if isValidId(storeId) && isValidId(recordId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow create: if isValidId(storeId) && isValidId(recordId)
+          && isStoreStaff(storeId)
+          && isValidControlledDispensing(incoming())
+          && exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId))
+          && exists(/databases/$(database)/documents/stores/$(storeId)/customers/$(incoming().customerId))
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(storeId) && isValidId(logId) && isStoreAdmin(storeId);
+        allow list: if isValidId(storeId) && isStoreAdmin(storeId);
+        allow create: if isValidId(storeId) && isValidId(logId)
+          && isStoreStaff(storeId)
+          && isValidAuditLog(incoming())
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /orders/{orderId} {
+        allow get: if isValidId(storeId) && isValidId(orderId) && (
+          isStoreStaff(storeId) ||
+          (isVerifiedUser() && isDemoStore(storeId) && (existing().customerUid == request.auth.uid || existing().isDemoShowcase == true)) ||
+          (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId) && existing().customerUid == request.auth.uid)
+        );
+        allow list: if isStoreStaff(storeId) ||
+          (isVerifiedUser() && isDemoStore(storeId) && (resource.data.customerUid == request.auth.uid || resource.data.isDemoShowcase == true)) ||
+          (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId) && resource.data.customerUid == request.auth.uid);
+        allow create: if isValidId(storeId) && isValidId(orderId)
+          && isValidStoreOrder(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            isStoreStaff(storeId) ||
+            (isVerifiedUser() && isDemoStore(storeId) && incoming().customerUid == request.auth.uid && incoming().isDemoShowcase == false) ||
+            (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId) && incoming().customerUid == request.auth.uid && incoming().isDemoShowcase == false)
+          );
+        allow update: if isValidId(storeId) && isValidId(orderId)
+          && isValidStoreOrder(incoming())
+          && incoming().customerUid == existing().customerUid
+          && incoming().isDemoShowcase == existing().isDemoShowcase
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isStoreStaff(storeId) ||
+            (
+              isVerifiedUser()
+              && (isDemoStore(storeId) || (hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId)))
+              && existing().customerUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          );
+        allow delete: if false;
+      }
+
+      match /subscriptions/{subId} {
+        allow get: if isValidId(storeId) && isValidId(subId) && (
+          isStoreStaff(storeId) ||
+          (isVerifiedUser() && isDemoStore(storeId) && (existing().customerUid == request.auth.uid || existing().isDemoShowcase == true)) ||
+          (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId) && existing().customerUid == request.auth.uid)
+        );
+        allow list: if isStoreStaff(storeId) ||
+          (isVerifiedUser() && isDemoStore(storeId) && (resource.data.customerUid == request.auth.uid || resource.data.isDemoShowcase == true)) ||
+          (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId) && resource.data.customerUid == request.auth.uid);
+        allow create: if isValidId(storeId) && isValidId(subId)
+          && isValidRecurringSubscription(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            isStoreStaff(storeId) ||
+            (isVerifiedUser() && isDemoStore(storeId) && incoming().customerUid == request.auth.uid && incoming().isDemoShowcase == false) ||
+            (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId) && incoming().customerUid == request.auth.uid && incoming().isDemoShowcase == false)
+          );
+        allow update: if isValidId(storeId) && isValidId(subId)
+          && isValidRecurringSubscription(incoming())
+          && incoming().customerUid == existing().customerUid
+          && incoming().isDemoShowcase == existing().isDemoShowcase
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isStoreStaff(storeId) ||
+            (
+              isVerifiedUser()
+              && (isDemoStore(storeId) || (hasUserDoc() && userDoc().active == true && userDoc().storeId == storeId && storeExistsAndActive(storeId)))
+              && existing().customerUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'frequencyDays', 'nextDeliveryDate', 'updatedAt'])
+            )
+          );
+        allow delete: if false;
+      }
+    }
+  }
+}
