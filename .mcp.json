@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "notaas": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@notaas/mcp"
+      ],
+      "env": {
+        "NOTAAS_API_KEY": "ntaas_sua_chave_aqui"
+      }
+    }
+  }
+}
