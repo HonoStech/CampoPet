@@ -1,8 +1,29 @@
-export type UserRole = 'super_admin' | 'admin' | 'manager' | 'cashier' | 'customer';
+export type UserRole =
+  | 'super_admin'
+  | 'admin'
+  | 'manager'
+  | 'cashier'
+  | 'stockist'
+  | 'customer';
 
 export type StoreStatus = 'active' | 'trial' | 'suspended';
 
-export type StorePlan = 'starter' | 'pro' | 'enterprise';
+export type PlanId = 'starter' | 'essential' | 'pro';
+export type StorePlan = PlanId;
+
+export type BillingCycle = 'monthly' | 'annual';
+
+export type SubscriptionBillingStatus =
+  | 'trialing'
+  | 'active'
+  | 'past_due'
+  | 'canceled'
+  | 'expired';
+
+export type AddonId =
+  | 'addon_fiscal'
+  | 'addon_extra_register'
+  | 'addon_extra_store';
 
 export type TaxRegime = 'simples_nacional' | 'regime_regular';
 
@@ -26,12 +47,149 @@ export type MovementType =
   | 'conversao_granel_entrada'
   | 'ajuste_inventario'
   | 'perda_vencimento'
-  | 'venda_pdv';
+  | 'venda_pdv'
+  | 'estorno_cancelamento'
+  | 'transferencia_saida'
+  | 'transferencia_entrada';
 
 export const DEMO_STORE_ID = 'demo_campopet';
+export const DEMO_ORG_ID = 'org_demo_campopet';
+export const ALL_STORES_ID = 'ALL_STORES';
+
+export type FeatureKey =
+  | 'pdv_offline'
+  | 'bulk_fractioning'
+  | 'fefo_batches'
+  | 'customers_pets'
+  | 'register_cash_control'
+  | 'basic_reports'
+  | 'rbac_granular'
+  | 'fiscal_nfce_nfe'
+  | 'supplier_xml_auto_import'
+  | 'peripherals_scale_thermal'
+  | 'crediario_caderneta'
+  | 'financial_module'
+  | 'predictive_repurchase'
+  | 'multi_store'
+  | 'tax_audit_intelligence'
+  | 'advanced_reports'
+  | 'api_webhooks'
+  | 'priority_support';
+
+export type QuotaKey =
+  | 'activeRegisters'
+  | 'activeUsers'
+  | 'activeStores'
+  | 'fiscalDocuments';
+
+export interface PlanDefinition {
+  id: PlanId;
+  name: string;
+  tagline: string;
+  badge?: string;
+  monthlyPriceBrl: number;
+  annualMonthlyPriceBrl: number;
+  annualTotalBrl: number;
+  annualDiscountPercent: number;
+  limits: {
+    maxRegisters: number; // -1 = ilimitado
+    maxUsers: number; // -1 = ilimitado
+    maxStores: number; // -1 = ilimitado
+    fiscalMonthlyQuota: number;
+  };
+  features: FeatureKey[];
+  highlights: string[];
+}
+
+export interface AddonDefinition {
+  id: AddonId;
+  name: string;
+  description: string;
+  monthlyPriceBrl: number;
+  eligiblePlans: PlanId[];
+  unlocksFeatures?: FeatureKey[];
+  addsQuota?: Partial<Record<QuotaKey, number>>;
+  repeatable: boolean;
+}
+
+export interface Organization {
+  id: string;
+  name: string;
+  slug: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerEmail: string;
+  primaryCnpj: string;
+  isDemo?: boolean;
+  pricingMode?: 'centralized' | 'per_store';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface OrganizationSubscription {
+  id: string;
+  organizationId: string;
+  planId: PlanId;
+  effectivePlanId: PlanId;
+  billingCycle: BillingCycle;
+  status: SubscriptionBillingStatus;
+  trialStartsAt: string;
+  trialEndsAt: string;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  paymentProvider?: 'mercadopago';
+  mpPreapprovalId?: string;
+  mpLastPaymentId?: string;
+  addons: Partial<Record<AddonId, number>>;
+  monthlyRecurringBrl: number;
+  updatedAt?: unknown;
+}
+
+export interface UsageMeters {
+  id: string;
+  organizationId: string;
+  periodKey: string; // YYYY-MM
+  fiscalDocumentsCount: number;
+  activeRegistersCount: number;
+  activeUsersCount: number;
+  activeStoresCount: number;
+  whatsappMessagesCount: number;
+  updatedAt?: unknown;
+}
+
+export interface BillingInvoice {
+  id: string;
+  organizationId: string;
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  description: string;
+  amountBrl: number;
+  status: 'pending' | 'paid' | 'failed' | 'canceled';
+  paymentMethod: 'pix' | 'cartao_recorrente';
+  mpPaymentId?: string;
+  mpPreapprovalId?: string;
+  qrCode?: string;
+  qrCodeBase64?: string;
+  checkoutUrl?: string;
+  issuedAt: string;
+  paidAt?: string;
+}
+
+export interface OrganizationApiKey {
+  id: string;
+  organizationId: string;
+  label: string;
+  prefix: string;
+  scopes: string[];
+  webhookUrl: string;
+  active: boolean;
+  createdByUid: string;
+  createdAt?: unknown;
+}
 
 export interface StoreTenant {
   id: string;
+  organizationId?: string;
   name: string;
   cityUf: string;
   status: StoreStatus;
@@ -40,6 +198,17 @@ export interface StoreTenant {
   ownerEmail: string;
   contactPhone: string;
   maxUsers: number;
+  cnpj?: string;
+  stateRegistration?: string;
+  taxRegime?: TaxRegime;
+  hasA1Certificate?: boolean;
+  a1CertSubject?: string;
+  a1CertExpiresAt?: string;
+  notaasCompanyId?: string;
+  nfceSerie?: string;
+  nfceNextNumber?: number;
+  nfeSerie?: string;
+  nfeNextNumber?: number;
   isDemo?: boolean;
   createdByUid: string;
   createdAt?: unknown;
@@ -49,9 +218,10 @@ export interface StoreTenant {
 export interface StoreInvite {
   id: string;
   email: string;
+  organizationId?: string;
   storeId: string;
   storeName: string;
-  role: 'admin' | 'manager' | 'cashier' | 'customer';
+  role: 'admin' | 'manager' | 'cashier' | 'stockist' | 'customer';
   active: boolean;
   createdByUid: string;
   createdAt?: unknown;
@@ -64,10 +234,30 @@ export interface UserProfile {
   email: string;
   displayName: string;
   role: UserRole;
+  organizationId?: string;
   storeId: string;
   inviteId: string;
   active: boolean;
   createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StoreMember {
+  id: string;
+  uid: string;
+  organizationId: string;
+  storeId: string;
+  displayName: string;
+  email: string;
+  role: 'admin' | 'manager' | 'cashier' | 'stockist';
+  permissions: {
+    pos: boolean;
+    stock: boolean;
+    fiscal: boolean;
+    financial: boolean;
+    settings: boolean;
+  };
+  active: boolean;
   updatedAt?: unknown;
 }
 
@@ -91,22 +281,293 @@ export interface StoreMainSettings {
   updatedAt?: unknown;
 }
 
+export type FiscalProviderKey = 'notaas' | 'nnotas';
+export type FiscalEnvironment = 'homologacao' | 'producao';
+
 export interface IntegrationSettings {
-  paymentProvider: 'pagarme' | 'mercadopago' | 'asaas';
-  paymentEnvironment: 'simulator' | 'sandbox' | 'production';
-  paymentKeyHint: string;
-  fiscalProvider: 'focus_nfe' | 'nfe_io' | 'plugnotas';
+  fiscalProvider: 'none' | 'notaas' | 'nnotas';
   fiscalEnvironment: 'simulator' | 'homologation' | 'production';
   fiscalTokenHint: string;
   nfceSerie: string;
   nfceNextNumber: number;
+  nfeSerie?: string;
+  nfeNextNumber?: number;
+  cscId?: string;
   whatsappEnvironment: 'simulator' | 'production';
   whatsappPhoneId: string;
   whatsappWabaId: string;
   whatsappMonthlyLimitBrl: number;
+  mpConnected?: boolean;
+  mpEnvironment?: 'sandbox' | 'production';
+  mpPublicKey?: string;
+  mpMaskedAccessToken?: string;
   updatedByUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface RegisterCashMovement {
+  id: string;
+  type: 'abertura' | 'sangria' | 'suprimento' | 'venda' | 'fechamento';
+  amountBrl: number;
+  paymentMethod?: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
+  note: string;
+  actorUid: string;
+  actorName: string;
+  createdAtIso: string;
+}
+
+export interface RegisterSession {
+  id: string;
+  organizationId: string;
+  storeId: string;
+  registerName: string;
+  operatorUid: string;
+  operatorName: string;
+  status: 'open' | 'closed';
+  openingFloatBrl: number;
+  expectedCashBrl: number;
+  closingCountedBrl?: number;
+  differenceBrl?: number;
+  totalSalesBrl: number;
+  salesCount: number;
+  movements: RegisterCashMovement[];
+  openedAt: string;
+  closedAt?: string;
+  updatedAt?: unknown;
+}
+
+export type FiscalDocumentStatus =
+  | 'pending_contingency'
+  | 'processing'
+  | 'authorized'
+  | 'canceled'
+  | 'rejected'
+  | 'inutilized';
+
+export interface FiscalDocument {
+  id: string;
+  organizationId: string;
+  storeId: string;
+  model: '65' | '55'; // 65 = NFC-e, 55 = NF-e
+  serie: string;
+  number: number;
+  accessKey: string;
+  protocol: string;
+  status: FiscalDocumentStatus;
+  environment: 'homologation' | 'production' | 'simulator';
+  provider: FiscalProviderKey;
+  externalId: string;
+  externalRef?: string;
+  orderOrSaleId: string;
+  customerName: string;
+  customerDocument: string;
+  totalBrl: number;
+  xmlContent: string;
+  danfeSummary: string;
+  sefazCode?: string;
+  sefazMessage?: string;
+  friendlyError?: string;
+  cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string }>;
+  cancellationReason?: string;
+  issuedAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SanitizedFiscalConfigDTO {
+  storeId: string;
+  provider: FiscalProviderKey;
+  environment: FiscalEnvironment;
+  companyId: string;
+  cnpjMasked: string;
+  hasCnpj: boolean;
+  razaoSocial: string;
+  nomeFantasia: string;
+  stateRegistration: string;
+  uf: string;
+  taxRegime: TaxRegime;
+  crt: '1' | '3';
+  nfceSerie: string;
+  nfceNextNumber: number;
+  nfeSerie: string;
+  nfeNextNumber: number;
+  cscId: string;
+  hasCscToken: boolean;
+  cscTokenMasked: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  hasApiSecret: boolean;
+  apiSecretMasked: string;
+  certificate: {
+    installed: boolean;
+    subject: string;
+    validUntil: string;
+    thumbprint: string;
+    status: 'missing' | 'valid' | 'expiring_soon' | 'expired';
+  };
+  isDemo: boolean;
+  webhookUrl: string;
+  updatedAt?: string;
+}
+
+export interface InboundDfeDocument {
+  id: string;
+  accessKey: string;
+  nsu: string;
+  issuerName: string;
+  issuerCnpjMasked: string;
+  number: string;
+  serie: string;
+  issuedAt: string;
+  totalBrl: number;
+  manifestStatus: 'pendente' | 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
+  xmlAvailable: boolean;
+  xmlContent?: string;
+  importedToStock?: boolean;
+  provider: FiscalProviderKey;
+}
+
+export type PaymentProviderId =
+  | 'stone'
+  | 'infinitepay'
+  | 'pagbank'
+  | 'mercadopago'
+  | 'asaas'
+  | 'efi'
+  | 'banco_inter'
+  | 'c6_bank'
+  | 'sicoob'
+  | 'sicredi'
+  | 'banco_do_brasil'
+  | 'itau'
+  | 'bradesco'
+  | 'santander'
+  | 'custom_pix_manual';
+
+export type PaymentProviderCategory = 'gateway' | 'acquirer' | 'bank' | 'manual';
+
+export type PaymentMethodKey =
+  | 'pix'
+  | 'credit_card'
+  | 'debit_card'
+  | 'boleto'
+  | 'pay_on_delivery';
+
+export type PaymentCheckoutMode = 'transparent' | 'redirect' | 'hybrid' | 'manual';
+
+export interface SanitizedPaymentConfigDTO {
+  storeId: string;
+  activeProvider: PaymentProviderId;
+  environment: 'sandbox' | 'production';
+  enabledMethods: PaymentMethodKey[];
+  maxInstallments: number;
+  pixDiscountPercent: number;
+  pixExpirationMinutes: number;
+  boletoDaysToExpire: number;
+  allowPayOnDelivery: boolean;
+  publicKey: string;
+  pixKey: string;
+  pixBeneficiaryName: string;
+  pixCity: string;
+  accountMetadata: Record<string, string>;
+  configuredSecrets: Record<string, { configured: boolean; masked: string }>;
+  connected: boolean;
+  lastTestedAt?: string;
+  lastTestStatus?: 'ok' | 'error';
+  lastTestMessage?: string;
+  webhookUrl: string;
+  isDemo: boolean;
+}
+
+export interface StoreCheckoutOptionsDTO {
+  storeId: string;
+  storeName: string;
+  activeProvider: PaymentProviderId;
+  providerName: string;
+  checkoutMode: PaymentCheckoutMode;
+  environment: 'sandbox' | 'production';
+  enabledMethods: PaymentMethodKey[];
+  maxInstallments: number;
+  pixDiscountPercent: number;
+  pixExpirationMinutes: number;
+  boletoDaysToExpire: number;
+  allowPayOnDelivery: boolean;
+  publicKey?: string;
+  isDemo: boolean;
+}
+
+export interface UnifiedCheckoutIntentResponse {
+  intentId: string;
+  orderId: string;
+  orderNumber?: string;
+  provider: PaymentProviderId;
+  providerName: string;
+  method: PaymentMethodKey;
+  mode: PaymentCheckoutMode;
+  status: 'pending' | 'paid' | 'failed' | 'expired' | 'canceled';
+  amountBrl: number;
+  originalAmountBrl: number;
+  discountBrl: number;
+  externalChargeId: string;
+  pix?: {
+    qrCodeText: string;
+    qrCodeBase64?: string;
+    expiresAt: string;
+    isManual?: boolean;
+  };
+  boleto?: {
+    digitableLine: string;
+    barcode?: string;
+    pdfUrl?: string;
+    dueDate: string;
+  };
+  redirectUrl?: string;
+  card?: {
+    statusDetail?: string;
+    installments?: number;
+    requiresRedirect?: boolean;
+  };
+  canSimulateSandbox?: boolean;
+  message?: string;
+}
+
+export interface FinancialEntry {
+  id: string;
+  organizationId: string;
+  storeId: string;
+  type: 'pagar' | 'receber' | 'crediario';
+  category: string;
+  description: string;
+  counterpartyName: string;
+  customerId?: string;
+  saleId?: string;
+  paymentMethod: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'boleto' | 'crediario';
+  amountBrl: number;
+  dueDate: string;
+  paidAt?: string;
+  status: 'pendente' | 'pago' | 'atrasado';
+  createdByUid: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StockTransfer {
+  id: string;
+  organizationId: string;
+  sourceStoreId: string;
+  sourceStoreName: string;
+  targetStoreId: string;
+  targetStoreName: string;
+  variantId: string;
+  productName: string;
+  variantLabel: string;
+  batchCode: string;
+  quantity: number;
+  status: 'completed';
+  actorUid: string;
+  actorName: string;
+  createdAtIso: string;
 }
 
 export interface CatalogCategory {
@@ -144,6 +605,7 @@ export interface Product {
   unit: string;
   gtin: string;
   ibsCbsClass: string;
+  monofasicoPisCofins?: boolean;
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -321,6 +783,13 @@ export interface OrderLineItem {
   isBulk: boolean;
 }
 
+export type PaymentStatus =
+  | 'pending'
+  | 'paid'
+  | 'failed'
+  | 'canceled'
+  | 'refunded';
+
 export interface StoreOrder {
   id: string;
   orderNumber: string;
@@ -329,7 +798,17 @@ export interface StoreOrder {
   customerPhone: string;
   fulfillmentType: 'entrega' | 'retirada';
   deliveryAddress: string;
-  paymentMethod: 'pix' | 'cartao' | 'boleto' | 'a_prazo';
+  paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto' | 'a_prazo';
+  paymentStatus?: PaymentStatus;
+  mpPaymentId?: string;
+  mpPreferenceId?: string;
+  mpCheckoutUrl?: string;
+  mpQrCode?: string;
+  mpQrCodeBase64?: string;
+  mpPaymentStatusDetail?: string;
+  idempotencyKey?: string;
+  stockRestored?: boolean;
+  paidAt?: unknown;
   status: OrderStatus;
   itemsSummary: string;
   itemsPayload: string;
@@ -340,9 +819,24 @@ export interface StoreOrder {
   isRecurring: boolean;
   frequencyDays: number;
   isDemoShowcase: boolean;
+  fiscalDocId?: string;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface PdvSalePayload {
+  clientTransactionId: string;
+  storeId: string;
+  registerSessionId: string;
+  customerId?: string;
+  customerName?: string;
+  customerDocument?: string;
+  paymentMethod: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
+  discountPercent?: number;
+  issueFiscalDoc?: 'none' | '65' | '55';
+  items: Array<{ variantId: string; qty: number }>;
+  createdOfflineAt?: string;
 }
 
 export type SubscriptionStatus = 'ativa' | 'pausada' | 'cancelada';
@@ -368,7 +862,7 @@ export interface RecurringSubscription {
 }
 
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
-  aguardando_pagamento: 'Aguardando pagamento',
+  aguardando_pagamento: 'Aguardando confirmação',
   em_preparo: 'Em preparo',
   pronto_retirada: 'Pronto para retirada',
   saiu_entrega: 'Saiu para entrega',
@@ -378,22 +872,23 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Administrador Geral',
-  admin: 'Administrador da Loja',
+  admin: 'Proprietário / Admin',
   manager: 'Gerente',
-  cashier: 'Vendedor / Caixa',
+  cashier: 'Operador de Caixa',
+  stockist: 'Estoquista',
   customer: 'Cliente',
 };
 
 export const STORE_STATUS_LABELS: Record<StoreStatus, string> = {
   active: 'Ativa',
-  trial: 'Em teste',
+  trial: 'Em teste (20 dias)',
   suspended: 'Suspensa',
 };
 
 export const STORE_PLAN_LABELS: Record<StorePlan, string> = {
-  starter: 'Essencial',
-  pro: 'Profissional',
-  enterprise: 'Multiunidade',
+  starter: 'Starter',
+  essential: 'Essential',
+  pro: 'Pro',
 };
 
 export const RESTRICTION_LABELS: Record<RestrictionType, string> = {
@@ -401,15 +896,5 @@ export const RESTRICTION_LABELS: Record<RestrictionType, string> = {
   prescricao_veterinaria: 'Sob prescrição veterinária (Consultar na loja)',
   controle_especial: 'Controle especial SIPEAGRO (Portaria MAPA 837/2025)',
   agrotoxico: 'Agrotóxico — Receituário agronômico (Consultar na loja)',
-  somente_retirada: 'Somente retirada na loja (ex.: refrigerado)',
+  somente_retirada: 'Somente retirada presencial na loja',
 };
-
-export const FIELD_LIMITS = {
-  NAME_MAX: 140,
-  SKU_MAX: 40,
-  SHORT_MAX: 60,
-  NOTES_MAX: 500,
-  DESC_MAX: 1000,
-  SLUG_REGEX: /^[a-z0-9-]+$/,
-  ID_REGEX: /^[a-zA-Z0-9_-]+$/,
-} as const;

@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { AppOperationalError, classifyError } from '../lib/errorHandling.ts';
 
 interface State {
   hasError: boolean;
@@ -16,16 +17,20 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): State {
-    let readable = error.message || 'Ocorreu um erro inesperado.';
-    try {
-      const parsed = JSON.parse(error.message) as { error?: string; path?: string };
-      if (parsed?.error) {
-        readable = `Permissão ou consulta recusada${parsed.path ? ` (${parsed.path})` : ''}: ${parsed.error}`;
-      }
-    } catch {
-      // keep raw message
+    // Privacidade: nunca exibir JSON bruto, caminhos Firestore, UIDs ou e-mails na tela.
+    if (error instanceof AppOperationalError) {
+      return { hasError: true, message: error.userMessage };
     }
-    return { hasError: true, message: readable };
+    const classified = classifyError(error);
+    return { hasError: true, message: classified.userMessage };
+  }
+
+  componentDidCatch(error: Error): void {
+    const classified = classifyError(error);
+    console.error('CampoPet UI ErrorBoundary:', {
+      category: classified.category,
+      safeCode: classified.safeCode,
+    });
   }
 
   render() {

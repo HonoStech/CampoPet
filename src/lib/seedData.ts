@@ -1,8 +1,6 @@
 import {
   collection,
   doc,
-  getDoc,
-  getDocs,
   limit,
   query,
   serverTimestamp,
@@ -11,14 +9,23 @@ import {
   writeBatch,
   type DocumentReference,
 } from 'firebase/firestore';
+import { invalidateStoreCatalogCache } from './catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { trackedGetDoc, trackedGetDocs } from './queryMetrics.ts';
 import { addDaysIsoDate, computeMarginPercent, todayIsoDate } from './utils.ts';
+import imgRacao from '../assets/images/prod_racao_caes_1797277354456.webp';
+import imgVet from '../assets/images/prod_suplemento_vet_1797277354959.webp';
+import imgAcessorio from '../assets/images/prod_acessorios_pet_1797277355578.webp';
+import imgPesca from '../assets/images/prod_pesca_equip_1797277355353.webp';
+import imgJardinagem from '../assets/images/prod_jardinagem_agro_1797277355890.webp';
 import {
+  DEMO_ORG_ID,
   DEMO_STORE_ID,
   type CatalogCategory,
   type ControlledDispensing,
   type Customer,
   type CustomerAnimal,
+  type IntegrationSettings,
   type Product,
   type ProductBatch,
   type ProductVariant,
@@ -169,18 +176,22 @@ export const INITIAL_CATEGORIES: Omit<CatalogCategory, 'createdAt' | 'updatedAt'
 ];
 
 export const PRODUCT_IMAGES = {
-  racao: '/src/assets/images/prod_racao_caes_1797277354456.jpg',
-  vet: '/src/assets/images/prod_suplemento_vet_1797277354959.jpg',
-  acessorio: '/src/assets/images/prod_acessorios_pet_1797277355578.jpg',
-  pesca: '/src/assets/images/prod_pesca_equip_1797277355353.jpg',
-  jardinagem: '/src/assets/images/prod_jardinagem_agro_1797277355890.jpg',
+  racao: imgRacao,
+  vet: imgVet,
+  acessorio: imgAcessorio,
+  pesca: imgPesca,
+  jardinagem: imgJardinagem,
 } as const;
 
 export async function isDatabaseSeeded(storeId: string): Promise<boolean> {
   if (!storeId) return false;
   try {
-    const snap = await getDocs(
+    const snap = await trackedGetDocs(
       query(collection(db, 'stores', storeId, 'catalogCategories'), limit(1)),
+      {
+        module: 'seedData',
+        logicalPath: 'stores/{storeId}/catalogCategories',
+      },
     );
     return !snap.empty;
   } catch {
@@ -192,7 +203,10 @@ async function upsertDocPreserveCreatedAt(
   ref: DocumentReference,
   payload: Record<string, unknown>,
 ): Promise<void> {
-  const snap = await getDoc(ref);
+  const snap = await trackedGetDoc(ref, {
+    module: 'seedData',
+    logicalPath: ref.path,
+  });
   if (snap.exists()) {
     await updateDoc(ref, {
       ...payload,
@@ -209,7 +223,10 @@ async function upsertDocPreserveCreatedAt(
 
 async function getExistingIdsSet(pathSegments: [string, ...string[]]): Promise<Set<string>> {
   const colRef = collection(db, ...pathSegments);
-  const snap = await getDocs(query(colRef, limit(500)));
+  const snap = await trackedGetDocs(query(colRef, limit(500)), {
+    module: 'seedData',
+    logicalPath: pathSegments.join('/'),
+  });
   return new Set(snap.docs.map((d) => d.id));
 }
 
@@ -220,17 +237,19 @@ export async function seedStoreDatabase(
   actorUid: string,
   actorName: string,
   isDemo = false,
+  actorEmail = '',
 ): Promise<void> {
   const today = todayIsoDate();
   const safeActorName = (actorName || 'Administrador CampoPet').trim().slice(0, 120);
+  const safeActorEmail = actorEmail.trim().toLowerCase().slice(0, 160);
 
   try {
     // 1. Configuracoes principais da loja e integracoes padrao (isoladas por unidade)
     const mainSettings: StoreMainSettings = {
       storeName: storeName || 'CampoPet — Agropecuária e Pet Shop',
       cityUf: cityUf || 'Ribeirão Preto / SP',
-      cnpj: isDemo ? '00.000.000/0001-00' : '',
-      stateRegistration: isDemo ? 'ISENTO-DEMO' : '',
+      cnpj: isDemo ? '12.345.678/0001-90' : '',
+      stateRegistration: isDemo ? '582.110.442.119' : '',
       taxRegime: 'simples_nacional',
       inactivityActiveDays: 30,
       inactivityAttentionDays: 60,
@@ -248,20 +267,48 @@ export async function seedStoreDatabase(
       ...mainSettings,
     });
 
-    await upsertDocPreserveCreatedAt(doc(db, 'stores', storeId, 'settings', 'integrations'), {
-      paymentProvider: 'pagarme',
-      paymentEnvironment: 'simulator',
-      paymentKeyHint: 'Modo Simulador Ativo',
-      fiscalProvider: 'focus_nfe',
+    const integRef = doc(db, 'stores', storeId, 'settings', 'integrations');
+    const existingIntegSnap = await trackedGetDoc(integRef, {
+      module: 'seedData',
+      logicalPath: 'stores/{storeId}/settings/integrations',
+    });
+    const existingIntegData = existingIntegSnap.exists()
+      ? (existingIntegSnap.data() as Record<string, unknown>)
+      : null;
+
+    const integPayload: Omit<IntegrationSettings, 'createdAt' | 'updatedAt'> = {
+      fiscalProvider: 'notaas',
       fiscalEnvironment: 'simulator',
-      fiscalTokenHint: 'Homologação Simulada',
+      fiscalTokenHint: 'Multi-CNPJ gerenciada pelo Notaas',
       nfceSerie: '001',
-      nfceNextNumber: 1,
+      nfceNextNumber: isDemo ? 12 : 1,
+      nfeSerie: '001',
+      nfeNextNumber: isDemo ? 4 : 1,
+      cscId: '000001',
       whatsappEnvironment: 'simulator',
       whatsappPhoneId: '',
       whatsappWabaId: '',
       whatsappMonthlyLimitBrl: 350,
       updatedByUid: actorUid,
+      ...(typeof existingIntegData?.mpConnected === 'boolean'
+        ? { mpConnected: existingIntegData.mpConnected }
+        : {}),
+      ...(existingIntegData?.mpEnvironment === 'sandbox' ||
+      existingIntegData?.mpEnvironment === 'production'
+        ? { mpEnvironment: existingIntegData.mpEnvironment }
+        : {}),
+      ...(typeof existingIntegData?.mpPublicKey === 'string'
+        ? { mpPublicKey: existingIntegData.mpPublicKey.slice(0, 140) }
+        : {}),
+      ...(typeof existingIntegData?.mpMaskedAccessToken === 'string'
+        ? { mpMaskedAccessToken: existingIntegData.mpMaskedAccessToken.slice(0, 80) }
+        : {}),
+    };
+
+    await setDoc(integRef, {
+      ...integPayload,
+      createdAt: existingIntegData?.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
 
     const [
@@ -326,6 +373,7 @@ export async function seedStoreDatabase(
         unit: 'SC',
         gtin: '7898123450011',
         ibsCbsClass: 'CST 01 · CClass 2001',
+        monofasicoPisCofins: true,
         active: true,
       },
       {
@@ -350,6 +398,7 @@ export async function seedStoreDatabase(
         unit: 'FR',
         gtin: '7898123450042',
         ibsCbsClass: 'CST 01 · CClass 3010',
+        monofasicoPisCofins: true,
         active: true,
       },
       {
@@ -374,6 +423,7 @@ export async function seedStoreDatabase(
         unit: 'FR',
         gtin: '7898123450088',
         ibsCbsClass: 'CST 01 · CClass 3010',
+        monofasicoPisCofins: false,
         active: true,
       },
       {
@@ -961,24 +1011,27 @@ export async function seedStoreDatabase(
       }
     }
 
-    // 8. Pedidos on-line e assinaturas recorrentes ficticias para o Cliente Demonstracao
+    // 8. Pedidos on-line e assinaturas recorrentes ficticias para demonstracao (SaaS financeiro/fiscal/caixa é populado via servidor)
     if (isDemo) {
       await seedDemoOrdersAndSubscriptions(storeId);
     }
 
     // 9. Registro de auditoria da carga inicial / restauracao
-    await setDoc(doc(db, 'stores', storeId, 'auditLogs', `audit_seed_${Date.now()}`), {
-      action: isDemo ? 'SEED_DEMO' : 'SEED_INICIAL',
-      entityType: 'store',
-      entityId: storeId,
-      summary: isDemo
-        ? `Dados fictícios da Loja Demonstração carregados/restaurados por ${safeActorName}.`
-        : `Carga inicial da unidade (6 categorias, produtos, lotes FEFO e clientes) executada por ${safeActorName}.`,
-      actorUid,
-      actorEmail: '',
-      actorRole: 'admin',
-      createdAt: serverTimestamp(),
-    });
+    if (safeActorEmail) {
+      await setDoc(doc(db, 'stores', storeId, 'auditLogs', `audit_seed_${Date.now()}`), {
+        action: isDemo ? 'SEED_DEMO' : 'SEED_INICIAL',
+        entityType: 'store',
+        entityId: storeId,
+        summary: isDemo
+          ? `Dados fictícios da Loja Demonstração carregados/restaurados por ${safeActorName}.`
+          : `Carga inicial da unidade (6 categorias, produtos, lotes FEFO e clientes) executada por ${safeActorName}.`,
+        actorUid,
+        actorEmail: safeActorEmail,
+        actorRole: 'admin',
+        createdAt: serverTimestamp(),
+      });
+    }
+    invalidateStoreCatalogCache(storeId);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/seedStoreDatabase`);
   }
@@ -1072,7 +1125,18 @@ export async function seedDemoOrdersAndSubscriptions(storeId: string): Promise<v
 
   for (const ord of demoOrders) {
     const { id: ordId, ...ordData } = ord;
-    await upsertDocPreserveCreatedAt(doc(db, 'stores', storeId, 'orders', ordId), ordData);
+    const ordRef = doc(db, 'stores', storeId, 'orders', ordId);
+    const ordSnap = await trackedGetDoc(ordRef, {
+      module: 'seedData',
+      logicalPath: 'stores/{storeId}/orders/{id}',
+    });
+    if (!ordSnap.exists()) {
+      await setDoc(ordRef, {
+        ...ordData,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   }
 
   const demoSubs: Omit<RecurringSubscription, 'createdAt' | 'updatedAt'>[] = [
@@ -1114,8 +1178,24 @@ export async function seedDemoOrdersAndSubscriptions(storeId: string): Promise<v
 
   for (const sub of demoSubs) {
     const { id: subId, ...subData } = sub;
-    await upsertDocPreserveCreatedAt(doc(db, 'stores', storeId, 'subscriptions', subId), subData);
+    const subRef = doc(db, 'stores', storeId, 'subscriptions', subId);
+    const subSnap = await trackedGetDoc(subRef, {
+      module: 'seedData',
+      logicalPath: 'stores/{storeId}/subscriptions/{id}',
+    });
+    if (!subSnap.exists()) {
+      await setDoc(subRef, {
+        ...subData,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   }
+}
+
+export async function seedDemoSaasData(): Promise<void> {
+  // Registros SaaS (financialEntries, registerSessions, fiscalDocuments, stockTransfers)
+  // são populados com segurança pelo servidor via /api/demo/bootstrap-saas (adminDb).
 }
 
 export async function ensureAndSeedDemoStore(
@@ -1129,28 +1209,52 @@ export async function ensureAndSeedDemoStore(
   const demoCityUf = 'Ribeirão Preto / SP';
 
   try {
-    const snap = await getDoc(demoStoreRef);
+    const snap = await trackedGetDoc(demoStoreRef, {
+      module: 'seedData',
+      logicalPath: 'stores/{storeId}',
+    });
     if (!snap.exists()) {
       await setDoc(demoStoreRef, {
+        organizationId: DEMO_ORG_ID,
         name: demoStoreName,
         cityUf: demoCityUf,
         status: 'active',
-        plan: 'enterprise',
+        plan: 'pro',
         ownerName: actorName || 'Apresentação CampoPet',
         ownerEmail: actorEmail || 'demo@campopet.com.br',
         contactPhone: '(16) 99000-0000',
         maxUsers: 50,
+        cnpj: '12.345.678/0001-90',
+        stateRegistration: '582.110.442.119',
+        taxRegime: 'simples_nacional',
+        hasA1Certificate: false,
+        nfceSerie: '001',
+        nfceNextNumber: 12,
+        nfeSerie: '001',
+        nfeNextNumber: 4,
         isDemo: true,
         createdByUid: actorUid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
-      const existing = snap.data() as { status?: string; isDemo?: boolean };
-      if (existing.status === 'suspended' || existing.isDemo !== true) {
+      const existing = snap.data() as {
+        status?: string;
+        isDemo?: boolean;
+        plan?: string;
+        organizationId?: string;
+      };
+      if (
+        existing.status === 'suspended' ||
+        existing.isDemo !== true ||
+        existing.plan === 'enterprise' ||
+        !existing.organizationId
+      ) {
         await updateDoc(demoStoreRef, {
+          organizationId: existing.organizationId || DEMO_ORG_ID,
           status: 'active',
           isDemo: true,
+          plan: existing.plan && ['starter', 'essential', 'pro'].includes(existing.plan) ? existing.plan : 'pro',
           updatedAt: serverTimestamp(),
         });
       }
@@ -1165,10 +1269,15 @@ export async function ensureAndSeedDemoStore(
         actorUid,
         actorName || 'Apresentação CampoPet',
         true,
+        actorEmail,
       );
     } else {
-      const ordersSnap = await getDocs(
+      const ordersSnap = await trackedGetDocs(
         query(collection(db, 'stores', DEMO_STORE_ID, 'orders'), limit(1)),
+        {
+          module: 'seedData',
+          logicalPath: 'stores/{storeId}/orders',
+        },
       );
       if (ordersSnap.empty) {
         await seedDemoOrdersAndSubscriptions(DEMO_STORE_ID);

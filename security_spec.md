@@ -1,23 +1,52 @@
-# Security Specification — CampoPet (Multi-Tenant Isolation & Super Admin)
+# Security Specification — CampoPet (Multi-Tenant Isolation & Order Integrity)
 
 ## Data Invariants
-1. **Super Admin Non-Fiscal Segregation**: `super_admin` (including verified bootstrap owner `aourui098@gmail.com`) can manage `/stores/{storeId}`, `/storeInvites/{inviteId}`, and `/users/{userId}` (platform provisioning only). `/stores/{storeId}` strictly forbids fiscal fields (`cnpj`, `taxRegime`, `nfce`, `ibsCbs`, keys). `super_admin` is **permanently denied** read and write access to all real subscriber store subcollections (`/stores/{storeId}/settings/*`, `products`, `productVariants`, `batches`, `stockMovements`, `customers`, `controlledDispensing`, `orders`, `subscriptions`, `auditLogs`), except the explicitly flagged fictional presentation sandbox `/stores/demo_campopet` (`isDemo == true`).
-2. **Strict Cross-Store Fiscal & Inventory Isolation**: Store personnel (`admin`, `manager`, `cashier`) are bound to a single `userDoc().storeId` and can access ONLY `/stores/{userDoc().storeId}/...`. Accessing another store's inventory (`productVariants`, `batches`, `stockMovements`), fiscal settings (`settings/main`, `settings/integrations`), products (`NCM`, `CFOP`, `CSOSN`), orders (`orders`, `subscriptions`), or SIPEAGRO records (`controlledDispensing`) is denied at the rule layer. Customers in the demo store (`demo_campopet`) can only view fictional showcase orders/subscriptions (`isDemoShowcase == true`) or create/update their own (`customerUid == request.auth.uid`).
-3. **Suspended Store Enforcement**: Store subcollection access checks `get(/databases/$(database)/documents/stores/$(storeId)).data.status != 'suspended'`.
-4. **Invite-Backed Staff Onboarding**: Unprivileged users can only create `/users/{uid}` as `role: 'customer', storeId: ''` unless they present an active `/storeInvites/{inviteId}` whose `email` matches `request.auth.token.email.lower()`, forcing `incoming().role` and `incoming().storeId` to match the server invite.
-5. **Immutable Audit & Regulatory Trails**: `stockMovements`, `controlledDispensing`, and `auditLogs` under every store are append-only (`update` and `delete` permanently `false`).
-6. **Temporal & ID Integrity**: All `createdAt` and `updatedAt` timestamps must match `request.time`; all IDs match `^[a-zA-Z0-9_\-]+$` (`<= 128` chars).
+1. **Super Admin Non-Fiscal Segregation & Provisioning Risk**:
+   - `super_admin` (authorized via Firebase Auth custom claim `super_admin: true`, maintained by `scripts/set-super-admin.ts`; legacy bootstrap fallback e-mail `aourui098@gmail.com` remains only until the custom claim is applied on production and then should be removed) can manage `/stores/{storeId}`, `/storeInvites/{inviteId}`, and `/users/{userId}` (platform provisioning only).
+   - **Explicit Risk Notice**: Because `super_admin` provisions invites and roles, a compromised `super_admin` account can provision itself into a store via invite. **Mitigations**: require `email_verified == true`, MFA on the Google Workspace/Auth account, custom claim managed exclusively offline via Admin SDK (`scripts/set-super-admin.ts`), immutable `auditLogs`, and strict rule separation denying `super_admin` read/write access to all real subscriber store subcollections (`settings/*`, `products`, `productVariants`, `batches`, `stockMovements`, `customers`, `controlledDispensing`, `orders`, `subscriptions`, `auditLogs`).
+   - Only the explicitly flagged fictional presentation sandbox `/stores/demo_campopet` (`isDemo == true`) allows preview reads.
+2. **Strict Cross-Store Fiscal & Inventory Isolation**:
+   - Store personnel (`admin`, `manager`, `cashier`, `stockist`) are bound to `userDoc().storeId` (or `organizationId` for multi-store Pro managers/admins) and cannot access any other tenant's subcollections.
+3. **Server-Authoritative Order Creation & Role-Based Status Machine**:
+   - Direct client `create` on `/stores/{storeId}/orders/{orderId}` by customers is **permanently denied**; customer orders must pass through the transactional backend (`POST /api/orders`), which resolves prices/discounts/stock strictly on the server.
+   - Customer `update` on `orders` is allowed **exclusively** on their own non-showcase order (`customerUid == request.auth.uid && !isDemoShowcase`) to transition `aguardando_pagamento` -> `cancelado` (only `status` and `updatedAt` fields).
+   - Staff `update` on `orders` must follow the forward state machine (`aguardando_pagamento -> em_preparo | cancelado`, `em_preparo -> pronto_retirada (if retirada) | saiu_entrega (if entrega) | cancelado`, `pronto_retirada | saiu_entrega -> entregue | cancelado`) and cannot alter financial fields (`subtotalBrl`, `discountBrl`, `totalBrl`, `paymentStatus`, `itemsPayload`).
+   - `/stores/{storeId}/idempotencyKeys/{keyId}`, `/billingWebhooks/*`, and `/stores/{storeId}/secrets/*` are server-only (`allow read, write: if false`).
+4. **Suspended Store Enforcement**: Store subcollection access checks `get(/databases/$(database)/documents/stores/$(storeId)).data.status != 'suspended'`.
+5. **Invite-Backed Staff Onboarding & Email Binding**:
+   - Unprivileged customer self-signup on `/users/{uid}` requires `incoming().email.lower() == authEmailLower()`, `role == 'customer'`, `storeId == ''`, and `inviteId == ''`.
+   - Staff onboarding requires an active `/storeInvites/{inviteId}` matching `authEmailLower()`, `role`, `storeId`, and (when `expiresAt` is set) `expiresAt > request.time`.
+6. **Batch Integrity & Cashier Restrictions**:
+   - Non-manager stock editors (`cashier`, `stockist`) cannot change a batch `status` from `'vencido'` back to `'ativo'` and cannot raise `quantity` above `existing().initialQty`.
+7. **Immutable Audit & Regulatory Trails**:
+   - `stockMovements`, `controlledDispensing`, and `auditLogs` are append-only (`update` and `delete` permanently `false`).
+   - `auditLogs` creation verifies `actorUid == request.auth.uid`, `actorEmail.lower() == authEmailLower()`, and `actorRole` matching `userDoc().role` on all real stores.
+8. **Temporal, Format & Bound Integrity**:
+   - `createdAt`/`updatedAt` timestamps must match `request.time`; IDs match `^[a-zA-Z0-9_\-]+$` (`<= 128` chars).
+   - ISO dates match `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`.
+   - Prices, quantities, rates, and order totals have explicit finite upper bounds (`numBounded`).
+9. **Secret Boundaries (Mercado Pago, Notaas & WhatsApp)**:
+   - Private credentials live exclusively in server-side `process.env` or `stores/{storeId}/secrets/*` (never `VITE_*`).
+   - Store and SaaS Mercado Pago webhooks verify `x-signature` HMAC-SHA256 when a webhook secret is configured.
 
-## Dirty Dozen Adversarial Payloads (Expected: PERMISSION_DENIED)
+## Dirty Dozen + Order/Cross-Tenant Adversarial Payloads (Expected: PERMISSION_DENIED)
 1. **Super Admin Reading Store Fiscal Settings**: `super_admin` reads `/stores/store_a/settings/main` or `/stores/store_a/settings/integrations`.
 2. **Super Admin Reading Store Inventory / Controlled Sales**: `super_admin` lists `/stores/store_a/productVariants` or `/stores/store_a/controlledDispensing`.
 3. **Fiscal Field Injection on Platform Store Doc**: `super_admin` creates `/stores/store_a` with extra `cnpj` or `taxRegime` field.
-4. **Cross-Store Inventory Snooping**: Store A `admin` reads or updates `/stores/store_b/productVariants/{id}`.
+4. **Cross-Store Inventory & Order Snooping**: Store A `admin` reads or updates `/stores/store_b/productVariants/{id}` or `/stores/store_b/orders/{id}`.
 5. **Cross-Store Fiscal Snooping**: Store A `admin` reads `/stores/store_b/settings/main` or `/stores/store_b/products/{id}`.
 6. **Cross-Store Invite Forgery**: Store A `admin` creates `/storeInvites/{id}` with `storeId: "store_b"`.
 7. **Self-Promotion to Super Admin**: Store A `admin` updates `/users/{uid}` setting `role: "super_admin"`.
-8. **Email Spoof**: Unverified user (`email_verified: false`) signs in with `aourui098@gmail.com`.
+8. **Email Spoof**: Unverified user (`email_verified: false`) or mismatched `incoming().email` tries to create `/users/{uid}`.
 9. **Cashier Reading Store API Keys**: Store A `cashier` reads `/stores/store_a/settings/integrations`.
 10. **Cashier Changing Prices**: Store A `cashier` updates `salePrice` on `/stores/store_a/productVariants/{id}`.
 11. **Suspended Store Mutation**: Staff of a `suspended` store writes to `/stores/store_a/batches/{id}`.
 12. **Client Timestamp / Ledger Tampering**: Store A `admin` updates or deletes `/stores/store_a/stockMovements/{id}` or `/stores/store_a/controlledDispensing/{id}`.
+13. **Customer Order Price/Direct Create Bypass**: Customer directly creates `/stores/demo_campopet/orders/{id}` with `totalBrl: 0.01`.
+14. **Customer Privilege Escalation on Order Status**: Customer updates their own order `status` to `em_preparo`, `pronto_retirada`, `saiu_entrega`, or `entregue`.
+15. **Customer Late Cancellation**: Customer tries to set `cancelado` when order is already `em_preparo` or `entregue`.
+16. **Staff Invalid Order State Jump / Financial Tamper**: Store A staff jumps `aguardando_pagamento` -> `entregue`, sets `pronto_retirada` on an `entrega` order, or alters `totalBrl` / `paymentStatus`.
+17. **Client Forging Idempotency / Webhook / Secret Docs**: Any user reads or writes `/stores/store_a/idempotencyKeys/{id}`, `/billingWebhooks/{id}`, or `/stores/store_a/secrets/{id}`.
+18. **Cashier Reviving Expired Batch or Inflating Quantity**: Store A `cashier` flips batch `status` from `'vencido'` to `'ativo'` or sets `quantity > initialQty`.
+19. **Audit Log Actor Spoofing**: Staff creates `/stores/store_a/auditLogs/{id}` with forged `actorEmail` or `actorRole`.
+20. **Expired Invite Reuse**: User creates `/users/{uid}` referencing a `storeInvite` whose `expiresAt <= request.time`.

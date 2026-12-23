@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   doc,
   serverTimestamp,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   AlertTriangle,
@@ -18,7 +17,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import {
   parseNfeSupplierXml,
   SAMPLE_SUPPLIER_NFE_XML,
@@ -164,73 +165,135 @@ export const StockView: React.FC<StockViewProps> = ({
     setErrorMsg(null);
 
     try {
-      const batch = writeBatch(db);
-      const newSourceQty = Number((sourceVar.stockQty - qtyBags).toFixed(3));
-      const newBulkQty = Number((bulkModalVariant.stockQty + kgAdded).toFixed(3));
+      await trackedRunTransaction(
+        db,
+        async (tx) => {
+          const sourceRef = doc(db, 'stores', storeId, 'productVariants', sourceVar.id);
+          const bulkRef = doc(db, 'stores', storeId, 'productVariants', bulkModalVariant.id);
+          const batchRef = selectedSourceBatchId
+            ? doc(db, 'stores', storeId, 'batches', selectedSourceBatchId)
+            : null;
 
-      batch.update(doc(db, 'stores', storeId, 'productVariants', sourceVar.id), {
-        stockQty: newSourceQty,
-        updatedAt: serverTimestamp(),
-      });
+          const [freshSourceSnap, freshBulkSnap, freshBatchSnap] = await Promise.all([
+            tx.get(sourceRef),
+            tx.get(bulkRef),
+            batchRef ? tx.get(batchRef) : Promise.resolve(null),
+          ]);
 
-      batch.update(doc(db, 'stores', storeId, 'productVariants', bulkModalVariant.id), {
-        stockQty: newBulkQty,
-        updatedAt: serverTimestamp(),
-      });
+          if (!freshSourceSnap.exists()) {
+            throw new Error('Saco fechado de origem não encontrado.');
+          }
+          if (!freshBulkSnap.exists()) {
+            throw new Error('Variação a granel não encontrada.');
+          }
 
-      if (batchDoc) {
-        const nextBatchQty = Number((batchDoc.quantity - qtyBags).toFixed(3));
-        batch.update(doc(db, 'stores', storeId, 'batches', batchDoc.id), {
-          quantity: nextBatchQty,
-          status: nextBatchQty <= 0 ? 'esgotado' : 'ativo',
-          updatedAt: serverTimestamp(),
-        });
-      }
+          const freshSource = freshSourceSnap.data() as ProductVariant;
+          const freshBulk = freshBulkSnap.data() as ProductVariant;
+          const prevSourceQty = Number(freshSource.stockQty) || 0;
+          const prevBulkQty = Number(freshBulk.stockQty) || 0;
 
-      batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-        variantId: sourceVar.id,
-        productId: sourceVar.productId,
-        productName: sourceVar.productName,
-        variantLabel: sourceVar.label,
-        batchId: batchDoc?.id || '',
-        batchCode: batchDoc?.batchCode || '',
-        movementType: 'conversao_granel_saida',
-        quantityDelta: -qtyBags,
-        previousQty: sourceVar.stockQty,
-        newQty: newSourceQty,
-        reason: `Abertura de ${qtyBags}x ${sourceVar.label} para granel (+${kgAdded} kg)`,
-        nfeKey: '',
-        actorUid,
-        actorName,
-        createdAt: serverTimestamp(),
-      });
+          if (prevSourceQty < qtyBags) {
+            throw new Error(
+              `Saldo insuficiente de ${freshSource.label}. Disponível: ${prevSourceQty}.`,
+            );
+          }
 
-      batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-        variantId: bulkModalVariant.id,
-        productId: bulkModalVariant.productId,
-        productName: bulkModalVariant.productName,
-        variantLabel: bulkModalVariant.label,
-        batchId: batchDoc?.id || '',
-        batchCode: batchDoc?.batchCode || '',
-        movementType: 'conversao_granel_entrada',
-        quantityDelta: kgAdded,
-        previousQty: bulkModalVariant.stockQty,
-        newQty: newBulkQty,
-        reason: `Entrada a granel via conversão de ${qtyBags}x ${sourceVar.label}`,
-        nfeKey: '',
-        actorUid,
-        actorName,
-        createdAt: serverTimestamp(),
-      });
+          let freshBatch: ProductBatch | null = null;
+          if (batchRef && freshBatchSnap) {
+            if (!freshBatchSnap.exists()) {
+              throw new Error('O lote selecionado não existe mais.');
+            }
+            freshBatch = freshBatchSnap.data() as ProductBatch;
+            if (isBatchExpired(freshBatch.expiresAt)) {
+              throw new Error('Bloqueado: o lote selecionado já está vencido.');
+            }
+            if ((Number(freshBatch.quantity) || 0) < qtyBags) {
+              throw new Error(
+                `O lote ${freshBatch.batchCode} possui apenas ${freshBatch.quantity} unidades.`,
+              );
+            }
+          }
 
-      await batch.commit();
+          const newSourceQty = Number((prevSourceQty - qtyBags).toFixed(3));
+          const newBulkQty = Number((prevBulkQty + kgAdded).toFixed(3));
+
+          tx.update(sourceRef, {
+            stockQty: newSourceQty,
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.update(bulkRef, {
+            stockQty: newBulkQty,
+            updatedAt: serverTimestamp(),
+          });
+
+          if (batchRef && freshBatch) {
+            const nextBatchQty = Number(((Number(freshBatch.quantity) || 0) - qtyBags).toFixed(3));
+            tx.update(batchRef, {
+              quantity: nextBatchQty,
+              status: nextBatchQty <= 0 ? 'esgotado' : 'ativo',
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+            variantId: sourceVar.id,
+            productId: freshSource.productId,
+            productName: freshSource.productName,
+            variantLabel: freshSource.label,
+            batchId: batchRef ? selectedSourceBatchId : '',
+            batchCode: freshBatch?.batchCode || '',
+            movementType: 'conversao_granel_saida',
+            quantityDelta: -qtyBags,
+            previousQty: prevSourceQty,
+            newQty: newSourceQty,
+            reason: `Abertura de ${qtyBags}x ${freshSource.label} para granel (+${kgAdded} kg)`,
+            nfeKey: '',
+            actorUid,
+            actorName,
+            createdAt: serverTimestamp(),
+          });
+
+          tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+            variantId: bulkModalVariant.id,
+            productId: freshBulk.productId,
+            productName: freshBulk.productName,
+            variantLabel: freshBulk.label,
+            batchId: batchRef ? selectedSourceBatchId : '',
+            batchCode: freshBatch?.batchCode || '',
+            movementType: 'conversao_granel_entrada',
+            quantityDelta: kgAdded,
+            previousQty: prevBulkQty,
+            newQty: newBulkQty,
+            reason: `Entrada a granel via conversão de ${qtyBags}x ${freshSource.label}`,
+            nfeKey: '',
+            actorUid,
+            actorName,
+            createdAt: serverTimestamp(),
+          });
+        },
+        {
+          module: 'StockView',
+          logicalPath: 'stores/{storeId}/bulkConversion',
+          docsEstimate: selectedSourceBatchId ? 3 : 2,
+        },
+      );
+
+      invalidateStoreCatalogCache(storeId);
       setBulkModalVariant(null);
       setFeedback(
         `Conversão concluída: -${qtyBags}x ${sourceVar.label} e +${formatKg(kgAdded)} no granel.`,
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'bulkConversion');
+      if (
+        err instanceof Error &&
+        /(insuficiente|vencido|apenas|não encontrad|não existe)/i.test(err.message)
+      ) {
+        setErrorMsg(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'bulkConversion');
+      }
     } finally {
       setSaving(false);
     }
@@ -244,37 +307,59 @@ export const StockView: React.FC<StockViewProps> = ({
     }
 
     const nextQty = Math.max(0, Number(adjustNewQty) || 0);
-    const delta = Number((nextQty - adjustVariant.stockQty).toFixed(3));
     setSaving(true);
+    setErrorMsg(null);
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'stores', storeId, 'productVariants', adjustVariant.id), {
-        stockQty: nextQty,
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-        variantId: adjustVariant.id,
-        productId: adjustVariant.productId,
-        productName: adjustVariant.productName,
-        variantLabel: adjustVariant.label,
-        batchId: '',
-        batchCode: '',
-        movementType: 'ajuste_inventario',
-        quantityDelta: delta,
-        previousQty: adjustVariant.stockQty,
-        newQty: nextQty,
-        reason: adjustReason.trim().slice(0, 240),
-        nfeKey: '',
-        actorUid,
-        actorName,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
+      await trackedRunTransaction(
+        db,
+        async (tx) => {
+          const variantRef = doc(db, 'stores', storeId, 'productVariants', adjustVariant.id);
+          const freshSnap = await tx.get(variantRef);
+          if (!freshSnap.exists()) {
+            throw new Error('Variação não encontrada para ajuste.');
+          }
+          const freshVar = freshSnap.data() as ProductVariant;
+          const prevQty = Number(freshVar.stockQty) || 0;
+          const delta = Number((nextQty - prevQty).toFixed(3));
+
+          tx.update(variantRef, {
+            stockQty: nextQty,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+            variantId: adjustVariant.id,
+            productId: freshVar.productId,
+            productName: freshVar.productName,
+            variantLabel: freshVar.label,
+            batchId: '',
+            batchCode: '',
+            movementType: 'ajuste_inventario',
+            quantityDelta: delta,
+            previousQty: prevQty,
+            newQty: nextQty,
+            reason: adjustReason.trim().slice(0, 240),
+            nfeKey: '',
+            actorUid,
+            actorName,
+            createdAt: serverTimestamp(),
+          });
+        },
+        {
+          module: 'StockView',
+          logicalPath: 'stores/{storeId}/stockAdjustment',
+          docsEstimate: 1,
+        },
+      );
+      invalidateStoreCatalogCache(storeId);
       setAdjustVariant(null);
       setFeedback('Inventário ajustado e registrado no histórico.');
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'stockAdjustment');
+      if (err instanceof Error && /não encontrada/i.test(err.message)) {
+        setErrorMsg(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'stockAdjustment');
+      }
     } finally {
       setSaving(false);
     }
@@ -287,58 +372,78 @@ export const StockView: React.FC<StockViewProps> = ({
     const qty = Math.max(0.1, Number(newBatchForm.quantity) || 0);
 
     setSaving(true);
+    setErrorMsg(null);
     try {
-      const batch = writeBatch(db);
-      const batchId = makeSafeId('lot');
-      const expired = isBatchExpired(newBatchForm.expiresAt);
-      const newQty = Number((variant.stockQty + qty).toFixed(3));
+      await trackedRunTransaction(
+        db,
+        async (tx) => {
+          const variantRef = doc(db, 'stores', storeId, 'productVariants', variant.id);
+          const freshSnap = await tx.get(variantRef);
+          if (!freshSnap.exists()) {
+            throw new Error('Variação não encontrada.');
+          }
+          const freshVar = freshSnap.data() as ProductVariant;
+          const prevQty = Number(freshVar.stockQty) || 0;
+          const newQty = Number((prevQty + qty).toFixed(3));
+          const batchId = makeSafeId('lot');
+          const expired = isBatchExpired(newBatchForm.expiresAt);
 
-      batch.set(doc(db, 'stores', storeId, 'batches', batchId), {
-        variantId: variant.id,
-        productId: variant.productId,
-        productName: variant.productName,
-        variantLabel: variant.label,
-        batchCode: newBatchForm.batchCode.trim().slice(0, 60),
-        expiresAt: newBatchForm.expiresAt,
-        quantity: qty,
-        initialQty: qty,
-        costPrice: variant.costPrice,
-        supplierName: newBatchForm.supplierName.trim().slice(0, 120),
-        nfeNumber: newBatchForm.nfeNumber.trim().slice(0, 30),
-        status: expired ? 'vencido' : 'ativo',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+          tx.set(doc(db, 'stores', storeId, 'batches', batchId), {
+            variantId: variant.id,
+            productId: freshVar.productId,
+            productName: freshVar.productName,
+            variantLabel: freshVar.label,
+            batchCode: newBatchForm.batchCode.trim().slice(0, 60),
+            expiresAt: newBatchForm.expiresAt,
+            quantity: qty,
+            initialQty: qty,
+            costPrice: freshVar.costPrice,
+            supplierName: newBatchForm.supplierName.trim().slice(0, 120),
+            nfeNumber: newBatchForm.nfeNumber.trim().slice(0, 30),
+            status: expired ? 'vencido' : 'ativo',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
 
-      batch.update(doc(db, 'stores', storeId, 'productVariants', variant.id), {
-        stockQty: newQty,
-        updatedAt: serverTimestamp(),
-      });
+          tx.update(variantRef, {
+            stockQty: newQty,
+            updatedAt: serverTimestamp(),
+          });
 
-      batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-        variantId: variant.id,
-        productId: variant.productId,
-        productName: variant.productName,
-        variantLabel: variant.label,
-        batchId,
-        batchCode: newBatchForm.batchCode.trim().slice(0, 60),
-        movementType: 'entrada_manual',
-        quantityDelta: qty,
-        previousQty: variant.stockQty,
-        newQty,
-        reason: `Entrada manual do lote ${newBatchForm.batchCode.trim()}`,
-        nfeKey: '',
-        actorUid,
-        actorName,
-        createdAt: serverTimestamp(),
-      });
-
-      await batch.commit();
+          tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+            variantId: variant.id,
+            productId: freshVar.productId,
+            productName: freshVar.productName,
+            variantLabel: freshVar.label,
+            batchId,
+            batchCode: newBatchForm.batchCode.trim().slice(0, 60),
+            movementType: 'entrada_manual',
+            quantityDelta: qty,
+            previousQty: prevQty,
+            newQty,
+            reason: `Entrada manual do lote ${newBatchForm.batchCode.trim()}`,
+            nfeKey: '',
+            actorUid,
+            actorName,
+            createdAt: serverTimestamp(),
+          });
+        },
+        {
+          module: 'StockView',
+          logicalPath: 'stores/{storeId}/batches',
+          docsEstimate: 1,
+        },
+      );
+      invalidateStoreCatalogCache(storeId);
       setShowNewBatchModal(false);
       setFeedback(`Lote ${newBatchForm.batchCode} cadastrado com sucesso.`);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'batches');
+      if (err instanceof Error && /não encontrada/i.test(err.message)) {
+        setErrorMsg(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'batches');
+      }
     } finally {
       setSaving(false);
     }
@@ -349,47 +454,82 @@ export const StockView: React.FC<StockViewProps> = ({
     if (!variant || b.quantity <= 0) return;
 
     setSaving(true);
+    setErrorMsg(null);
     try {
-      const batch = writeBatch(db);
-      const newVariantQty = Math.max(
-        0,
-        Number((variant.stockQty - b.quantity).toFixed(3)),
+      await trackedRunTransaction(
+        db,
+        async (tx) => {
+          const batchRef = doc(db, 'stores', storeId, 'batches', b.id);
+          const variantRef = doc(db, 'stores', storeId, 'productVariants', variant.id);
+          const [freshBatchSnap, freshVarSnap] = await Promise.all([
+            tx.get(batchRef),
+            tx.get(variantRef),
+          ]);
+          if (!freshBatchSnap.exists()) {
+            throw new Error(`Lote ${b.batchCode} não encontrado.`);
+          }
+          const freshBatch = freshBatchSnap.data() as ProductBatch;
+          const writeOffQty = Number(freshBatch.quantity) || 0;
+          if (writeOffQty <= 0) {
+            throw new Error(`O lote ${b.batchCode} já foi baixado.`);
+          }
+          if (!freshVarSnap.exists()) {
+            throw new Error('Variação associada ao lote não encontrada.');
+          }
+          const freshVar = freshVarSnap.data() as ProductVariant;
+          const prevVarQty = Number(freshVar.stockQty) || 0;
+          const newVariantQty = Math.max(
+            0,
+            Number((prevVarQty - writeOffQty).toFixed(3)),
+          );
+
+          tx.update(batchRef, {
+            quantity: 0,
+            status: 'vencido',
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.update(variantRef, {
+            stockQty: newVariantQty,
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+            variantId: variant.id,
+            productId: freshVar.productId,
+            productName: freshVar.productName,
+            variantLabel: freshVar.label,
+            batchId: b.id,
+            batchCode: freshBatch.batchCode,
+            movementType: 'perda_vencimento',
+            quantityDelta: -writeOffQty,
+            previousQty: prevVarQty,
+            newQty: newVariantQty,
+            reason: `Baixa de lote vencido (${freshBatch.batchCode} · venc. ${formatDateBR(freshBatch.expiresAt)})`,
+            nfeKey: '',
+            actorUid,
+            actorName,
+            createdAt: serverTimestamp(),
+          });
+        },
+        {
+          module: 'StockView',
+          logicalPath: 'stores/{storeId}/writeOffBatch',
+          docsEstimate: 2,
+        },
       );
-
-      batch.update(doc(db, 'stores', storeId, 'batches', b.id), {
-        quantity: 0,
-        status: 'vencido',
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.update(doc(db, 'stores', storeId, 'productVariants', variant.id), {
-        stockQty: newVariantQty,
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-        variantId: variant.id,
-        productId: variant.productId,
-        productName: variant.productName,
-        variantLabel: variant.label,
-        batchId: b.id,
-        batchCode: b.batchCode,
-        movementType: 'perda_vencimento',
-        quantityDelta: -b.quantity,
-        previousQty: variant.stockQty,
-        newQty: newVariantQty,
-        reason: `Baixa de lote vencido (${b.batchCode} · venc. ${formatDateBR(b.expiresAt)})`,
-        nfeKey: '',
-        actorUid,
-        actorName,
-        createdAt: serverTimestamp(),
-      });
-
-      await batch.commit();
+      invalidateStoreCatalogCache(storeId);
       setFeedback(`Lote vencido ${b.batchCode} baixado do estoque.`);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'writeOffBatch');
+      if (
+        err instanceof Error &&
+        /(já foi baixado|não encontrad)/i.test(err.message)
+      ) {
+        setErrorMsg(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'writeOffBatch');
+      }
     } finally {
       setSaving(false);
     }
@@ -446,64 +586,104 @@ export const StockView: React.FC<StockViewProps> = ({
       return;
     }
 
+    const uniqueVariantIds = Array.from(
+      new Set(mappedEntries.map((entry) => entry.variant.id)),
+    );
+
     setSaving(true);
+    setErrorMsg(null);
     try {
-      const batch = writeBatch(db);
-      for (const { item, variant } of mappedEntries) {
-        const nextQty = Number((variant.stockQty + item.quantity).toFixed(3));
-        const batchId = makeSafeId('lot');
-        const expiresAt =
-          item.expiresAt || addDaysIsoDate(todayIsoDate(), 365);
+      await trackedRunTransaction(
+        db,
+        async (tx) => {
+          // Read every unique mapped variant fresh inside the transaction so multiple
+          // XML lines pointing to the same variant accumulate cleanly instead of overwriting.
+          const freshVariants = new Map<string, ProductVariant>();
+          const runningQty = new Map<string, number>();
 
-        batch.set(doc(db, 'stores', storeId, 'batches', batchId), {
-          variantId: variant.id,
-          productId: variant.productId,
-          productName: variant.productName,
-          variantLabel: variant.label,
-          batchCode: item.batchCode || `NF-${parsedXml.nfeNumber}`,
-          expiresAt,
-          quantity: item.quantity,
-          initialQty: item.quantity,
-          costPrice: item.unitCost || variant.costPrice,
-          supplierName: parsedXml.supplierName.slice(0, 120),
-          nfeNumber: parsedXml.nfeNumber.slice(0, 30),
-          status: isBatchExpired(expiresAt) ? 'vencido' : 'ativo',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+          for (const vid of uniqueVariantIds) {
+            const vRef = doc(db, 'stores', storeId, 'productVariants', vid);
+            const snap = await tx.get(vRef);
+            if (!snap.exists()) {
+              throw new Error(`Variação vinculada (${vid}) não encontrada.`);
+            }
+            const data = snap.data() as ProductVariant;
+            freshVariants.set(vid, data);
+            runningQty.set(vid, Number(data.stockQty) || 0);
+          }
 
-        batch.update(doc(db, 'stores', storeId, 'productVariants', variant.id), {
-          stockQty: nextQty,
-          updatedAt: serverTimestamp(),
-        });
+          for (const { item, variant } of mappedEntries) {
+            const freshVar = freshVariants.get(variant.id)!;
+            const prevQty = runningQty.get(variant.id) ?? 0;
+            const nextQty = Number((prevQty + item.quantity).toFixed(3));
+            runningQty.set(variant.id, nextQty);
 
-        batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-          variantId: variant.id,
-          productId: variant.productId,
-          productName: variant.productName,
-          variantLabel: variant.label,
-          batchId,
-          batchCode: item.batchCode || `NF-${parsedXml.nfeNumber}`,
-          movementType: 'entrada_xml',
-          quantityDelta: item.quantity,
-          previousQty: variant.stockQty,
-          newQty: nextQty,
-          reason: `Importação NF-e #${parsedXml.nfeNumber} (${parsedXml.supplierName.slice(0, 40)})`,
-          nfeKey: parsedXml.nfeKey.slice(0, 60),
-          actorUid,
-          actorName,
-          createdAt: serverTimestamp(),
-        });
-      }
+            const batchId = makeSafeId('lot');
+            const expiresAt =
+              item.expiresAt || addDaysIsoDate(todayIsoDate(), 365);
 
-      await batch.commit();
+            tx.set(doc(db, 'stores', storeId, 'batches', batchId), {
+              variantId: variant.id,
+              productId: freshVar.productId,
+              productName: freshVar.productName,
+              variantLabel: freshVar.label,
+              batchCode: item.batchCode || `NF-${parsedXml.nfeNumber}`,
+              expiresAt,
+              quantity: item.quantity,
+              initialQty: item.quantity,
+              costPrice: item.unitCost || freshVar.costPrice,
+              supplierName: parsedXml.supplierName.slice(0, 120),
+              nfeNumber: parsedXml.nfeNumber.slice(0, 30),
+              status: isBatchExpired(expiresAt) ? 'vencido' : 'ativo',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+              variantId: variant.id,
+              productId: freshVar.productId,
+              productName: freshVar.productName,
+              variantLabel: freshVar.label,
+              batchId,
+              batchCode: item.batchCode || `NF-${parsedXml.nfeNumber}`,
+              movementType: 'entrada_xml',
+              quantityDelta: item.quantity,
+              previousQty: prevQty,
+              newQty: nextQty,
+              reason: `Importação NF-e #${parsedXml.nfeNumber} (${parsedXml.supplierName.slice(0, 40)})`,
+              nfeKey: parsedXml.nfeKey.slice(0, 60),
+              actorUid,
+              actorName,
+              createdAt: serverTimestamp(),
+            });
+          }
+
+          for (const vid of uniqueVariantIds) {
+            tx.update(doc(db, 'stores', storeId, 'productVariants', vid), {
+              stockQty: runningQty.get(vid) ?? 0,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        },
+        {
+          module: 'StockView',
+          logicalPath: 'stores/{storeId}/xmlImport',
+          docsEstimate: uniqueVariantIds.length,
+        },
+      );
+
+      invalidateStoreCatalogCache(storeId);
       setParsedXml(null);
       setFeedback(
         `NF-e #${parsedXml.nfeNumber} importada: ${mappedEntries.length} item(ns) lançados em estoque e lote.`,
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'xmlImport');
+      if (err instanceof Error && /não encontrada/i.test(err.message)) {
+        setErrorMsg(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'xmlImport');
+      }
     } finally {
       setSaving(false);
     }

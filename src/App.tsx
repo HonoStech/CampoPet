@@ -3,10 +3,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   collection,
   doc,
-  getDoc,
-  getDocs,
   limit,
-  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -19,37 +16,53 @@ import {
   BellRing,
   Boxes,
   Building2,
+  Calculator,
   CheckCircle2,
+  CreditCard,
+  DollarSign,
   Eye,
   FileCheck2,
+  FileSpreadsheet,
   LayoutDashboard,
+  Lock,
   LogOut,
   Menu,
+  Moon,
   Package,
-  Presentation,
-  RotateCcw,
+  Scale,
   Settings,
   ShoppingBag,
   Sparkles,
+  Sun,
+  TrendingUp,
   Users,
   X,
 } from 'lucide-react';
+import { BrandLogo } from './components/BrandLogo.tsx';
 import type { AdminSection } from './components/DashboardHome.tsx';
+import { EntryModeSwitcher } from './components/EntryModeSwitcher.tsx';
 import type { StockTab } from './components/StockView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
-import {
-  getCachedStoreCatalog,
-  invalidateStoreCatalogCache,
-  setCachedStoreCatalog,
-} from './lib/catalogCache.ts';
+import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
+import { useOrdersListener } from './hooks/useOrdersListener.ts';
+import { useStoreCatalogLoader } from './hooks/useStoreCatalogLoader.ts';
+import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
+import { getTrialDaysRemaining } from './lib/entitlements.ts';
+import { PLAN_CATALOG } from './lib/plans.ts';
+import { parseStoreIdFromUrl } from './lib/storeLink.ts';
 import {
   formatBRL,
   normalizeEmail,
 } from './lib/utils.ts';
 
+const BillingPlanView = lazy(() =>
+  import('./components/BillingPlanView.tsx').then((m) => ({
+    default: m.BillingPlanView,
+  })),
+);
 const CatalogView = lazy(() =>
   import('./components/CatalogView.tsx').then((m) => ({ default: m.CatalogView })),
 );
@@ -63,14 +76,47 @@ const CustomerStorefrontView = lazy(() =>
     default: m.CustomerStorefrontView,
   })),
 );
+const DemoPresenterStudio = lazy(() =>
+  import('./components/DemoPresenterStudio.tsx').then((m) => ({
+    default: m.DemoPresenterStudio,
+  })),
+);
+const PublicStorefrontShell = lazy(() =>
+  import('./components/PublicStorefrontShell.tsx').then((m) => ({
+    default: m.PublicStorefrontShell,
+  })),
+);
 const CustomersView = lazy(() =>
   import('./components/CustomersView.tsx').then((m) => ({ default: m.CustomersView })),
 );
 const DashboardHome = lazy(() =>
   import('./components/DashboardHome.tsx').then((m) => ({ default: m.DashboardHome })),
 );
+const FinancialView = lazy(() =>
+  import('./components/FinancialView.tsx').then((m) => ({
+    default: m.FinancialView,
+  })),
+);
+const FiscalHubView = lazy(() =>
+  import('./components/FiscalHubView.tsx').then((m) => ({
+    default: m.FiscalHubView,
+  })),
+);
 const OrdersView = lazy(() =>
   import('./components/OrdersView.tsx').then((m) => ({ default: m.OrdersView })),
+);
+const PdvPosView = lazy(() =>
+  import('./components/PdvPosView.tsx').then((m) => ({ default: m.PdvPosView })),
+);
+const PlansShowcasePage = lazy(() =>
+  import('./components/PlansShowcasePage.tsx').then((m) => ({
+    default: m.PlansShowcasePage,
+  })),
+);
+const ProAnalyticsView = lazy(() =>
+  import('./components/ProAnalyticsView.tsx').then((m) => ({
+    default: m.ProAnalyticsView,
+  })),
 );
 const SettingsAccessView = lazy(() =>
   import('./components/SettingsAccessView.tsx').then((m) => ({
@@ -86,32 +132,38 @@ const SuperAdminView = lazy(() =>
   })),
 );
 import {
+  ApiEntitlementError,
+  bootstrapDemoSaasViaServer,
+  fetchOrgBillingOverview,
+  issueFiscalDocViaServer,
+  simulateDemoPlanViaServer,
+  toggleAddonViaServer,
+  updateOrderStatusViaServer,
+  type OrgBillingOverviewResponse,
+} from './lib/apiClient.ts';
+import { classifyError } from './lib/errorHandling.ts';
+import {
   auth,
   db,
   handleFirestoreError,
   logOut,
   OperationType,
+  signInWithGoogle,
 } from './lib/firebase.ts';
+import type * as PublicDemoDataModule from './lib/publicDemoData.ts';
 import {
-  ensureAndSeedDemoStore,
-  isDatabaseSeeded,
-  seedStoreDatabase,
-} from './lib/seedData.ts';
+  trackedGetDoc,
+  trackedGetDocs,
+} from './lib/queryMetrics.ts';
 import {
   DEMO_STORE_ID,
   ROLE_LABELS,
-  type AuditLog,
-  type CatalogCategory,
-  type ControlledDispensing,
-  type Customer,
-  type CustomerAnimal,
-  type Product,
-  type ProductBatch,
-  type ProductVariant,
-  type RecurringSubscription,
-  type StockMovement,
+  type AddonId,
+  type BillingCycle,
+  type FeatureKey,
+  type OrderLineItem,
+  type PlanId,
   type StoreInvite,
-  type StoreMainSettings,
   type StoreOrder,
   type StoreTenant,
   type UserProfile,
@@ -130,9 +182,8 @@ export default function App() {
   const [stockTab, setStockTab] = useState<StockTab>('balances');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [loadingData, setLoadingData] = useState(false);
+  const [loadingSuperAdmin, setLoadingSuperAdmin] = useState(false);
   const [seeding, setSeeding] = useState(false);
-  const [needsSeed, setNeedsSeed] = useState(false);
 
   // Estado exclusivo do Administrador Geral (sem acesso fiscal)
   const [storesList, setStoresList] = useState<StoreTenant[]>([]);
@@ -145,39 +196,66 @@ export default function App() {
   const [demoAvailable, setDemoAvailable] = useState(false);
   const [openingDemo, setOpeningDemo] = useState(false);
   const [resettingDemo, setResettingDemo] = useState(false);
+  const [switchingDemoPlan, setSwitchingDemoPlan] = useState(false);
   const [demoNotice, setDemoNotice] = useState<string | null>(null);
 
-  // Estado isolado da loja vinculada ao usuario da equipe
-  const [currentStore, setCurrentStore] = useState<StoreTenant | null>(null);
-  const [mainSettings, setMainSettings] = useState<StoreMainSettings | null>(
-    null,
-  );
-  const [categories, setCategories] = useState<CatalogCategory[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
-  const [variants, setVariants] = useState<ProductVariant[]>([]);
-  const [batches, setBatches] = useState<ProductBatch[]>([]);
-  const [movements, setMovements] = useState<StockMovement[]>([]);
-  const [customers, setCustomers] = useState<Customer[]>([]);
-  const [controlledRecords, setControlledRecords] = useState<
-    ControlledDispensing[]
-  >([]);
-  const [usersList, setUsersList] = useState<UserProfile[]>([]);
-  const [storeInvites, setStoreInvites] = useState<StoreInvite[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-
-  // Estado do Cliente Demonstracao (Loja On-line, Pedidos e Recorrencia)
+  // Pedidos do cliente (compartilhados entre loader de demo e listener em tempo real)
   const [customerOrders, setCustomerOrders] = useState<StoreOrder[]>([]);
-  const [customerSubscriptions, setCustomerSubscriptions] = useState<
-    RecurringSubscription[]
-  >([]);
-  const [demoAnimals, setDemoAnimals] = useState<CustomerAnimal[]>([]);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  // Pedidos recebidos em tempo real no painel do lojista + fila de pop-ups
-  const [storeOrders, setStoreOrders] = useState<StoreOrder[]>([]);
-  const [orderPopupQueue, setOrderPopupQueue] = useState<StoreOrder[]>([]);
-  const seenOrderIdsRef = useRef<Set<string>>(new Set());
-  const dismissedPopupIdsRef = useRef<Set<string>>(new Set());
-  const ordersInitialLoadedRef = useRef(false);
+  const [showPlansInfo, setShowPlansInfo] = useState(false);
+  const [publicDemoMode, setPublicDemoMode] = useState<'none' | 'customer' | 'pdv'>('none');
+  const [publicDemoBundle, setPublicDemoBundle] = useState<typeof PublicDemoDataModule | null>(null);
+  const [publicStorefrontId, setPublicStorefrontId] = useState<string | null>(() =>
+    typeof window !== 'undefined'
+      ? parseStoreIdFromUrl(window.location.search, window.location.pathname)
+      : null,
+  );
+  const [storefrontAuthLoading, setStorefrontAuthLoading] = useState(false);
+
+  // Carrega o dataset de demonstração pública apenas quando o visitante abre uma demo
+  useEffect(() => {
+    if (publicDemoMode === 'none' || publicDemoBundle) return;
+    let cancelled = false;
+    void import('./lib/publicDemoData.ts').then((mod) => {
+      if (!cancelled) setPublicDemoBundle(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [publicDemoMode, publicDemoBundle]);
+
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('campopet_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+    }
+    try {
+      localStorage.setItem('campopet_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  const [orgBilling, setOrgBilling] = useState<OrgBillingOverviewResponse | null>(null);
+  const [loadingBilling, setLoadingBilling] = useState(false);
+  const [selectedBranchStoreId, setSelectedBranchStoreId] = useState<string>('');
+  const [entitlementModal, setEntitlementModal] = useState<{
+    open: boolean;
+    title?: string;
+    reason: string;
+    upgradePlanId?: PlanId;
+    addonId?: AddonId;
+    current?: number;
+    limit?: number;
+  } | null>(null);
 
   const realRole: UserRole = userProfile?.role || 'customer';
   const isSuperAdmin = realRole === 'super_admin';
@@ -199,15 +277,121 @@ export default function App() {
   const isStoreStaff =
     effectiveRole === 'admin' ||
     effectiveRole === 'manager' ||
-    effectiveRole === 'cashier';
+    effectiveRole === 'cashier' ||
+    effectiveRole === 'stockist';
+
+  const handleEntitlementError = useCallback((err: ApiEntitlementError) => {
+    setEntitlementModal({
+      open: true,
+      title: 'Recurso ou cota do plano',
+      reason: err.userMessage || err.message,
+      upgradePlanId: err.upgradePlanId,
+      addonId: err.addonId,
+      current: err.current,
+      limit: err.limit,
+    });
+  }, []);
+
+  const refreshOrgBilling = useCallback(async (storeId: string) => {
+    if (!storeId) return;
+    setLoadingBilling(true);
+    try {
+      const overview = await fetchOrgBillingOverview(storeId);
+      setOrgBilling(overview);
+    } catch {
+      // Silencioso em modo offline/somente leitura
+    } finally {
+      setLoadingBilling(false);
+    }
+  }, []);
+
+  const activeStoreId = isDemoReadonly
+    ? DEMO_STORE_ID
+    : isDemoPresenter
+      ? selectedBranchStoreId || DEMO_STORE_ID
+      : selectedBranchStoreId || userProfile?.storeId || '';
+
+  const {
+    loadingData: loadingWorkspaceData,
+    needsSeed,
+    setNeedsSeed,
+    currentStore,
+    setCurrentStore,
+    mainSettings,
+    categories,
+    products,
+    variants,
+    batches,
+    movements,
+    customers,
+    controlledRecords,
+    usersList,
+    setUsersList,
+    storeInvites,
+    auditLogs,
+    customerSubscriptions,
+    demoAnimals,
+    registerSessions,
+    fiscalDocuments,
+    financialEntries,
+    stockTransfers,
+    hasMoreCatalog,
+    loadingMoreCatalog,
+    loadCustomerDemoData,
+    loadSectionOnDemand,
+    loadStoreWorkspaceData,
+    handleLoadMoreCatalog,
+    resetLoadedSections,
+    clearWorkspaceState,
+  } = useStoreCatalogLoader({
+    demoMode,
+    activeStoreId,
+    orgIdFallback: orgBilling?.organization?.id || '',
+    refreshOrgBilling,
+    setCustomerOrders,
+    onActionError: setActionError,
+  });
+
+  const loadingData = loadingSuperAdmin || loadingWorkspaceData;
+
+  const {
+    storeOrders,
+    extraStoreOrders,
+    hasMoreOrders,
+    loadingMoreOrders,
+    orderPopupQueue,
+    dismissOrderPopup,
+    handleLoadMoreOrders,
+    clearOrdersState,
+  } = useOrdersListener({
+    authReady,
+    firebaseUid: firebaseUser?.uid ?? null,
+    activeStoreId,
+    isStoreStaff,
+    isDemoReadonly,
+    demoMode,
+    currentStoreId: currentStore?.id ?? null,
+    currentStoreStatus: currentStore?.status ?? null,
+    setCustomerOrders,
+    onActionError: setActionError,
+  });
 
   const loadSuperAdminData = useCallback(async () => {
-    setLoadingData(true);
+    setLoadingSuperAdmin(true);
     try {
       const [storesSnap, invitesSnap, usersSnap] = await Promise.all([
-        getDocs(query(collection(db, 'stores'), orderBy('name'), limit(100))),
-        getDocs(query(collection(db, 'storeInvites'), limit(200))),
-        getDocs(query(collection(db, 'users'), orderBy('displayName'), limit(200))),
+        trackedGetDocs(query(collection(db, 'stores'), orderBy('name'), limit(50)), {
+          module: 'superAdmin',
+          logicalPath: 'stores',
+        }),
+        trackedGetDocs(query(collection(db, 'storeInvites'), limit(100)), {
+          module: 'superAdmin',
+          logicalPath: 'storeInvites',
+        }),
+        trackedGetDocs(query(collection(db, 'users'), orderBy('displayName'), limit(100)), {
+          module: 'superAdmin',
+          logicalPath: 'users',
+        }),
       ]);
 
       setStoresList(
@@ -224,357 +408,27 @@ export default function App() {
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'superAdminWorkspace');
     } finally {
-      setLoadingData(false);
+      setLoadingSuperAdmin(false);
     }
-  }, []);
-
-  const loadCustomerDemoData = useCallback(
-    async (storeId: string, uid: string, forceRefresh = false) => {
-      if (!storeId || !uid) return;
-      setLoadingData(true);
-      try {
-        const cached = !forceRefresh ? getCachedStoreCatalog(storeId) : null;
-
-        let resolvedStore = cached?.store ?? null;
-        let resolvedMainSettings = cached?.mainSettings ?? null;
-        let resolvedCategories = cached?.categories ?? [];
-        let resolvedProducts = cached?.products ?? [];
-        let resolvedVariants = cached?.variants ?? [];
-
-        if (!cached) {
-          const [storeSnap, mainSnap, catSnap, prodSnap, varSnap] =
-            await Promise.all([
-              getDoc(doc(db, 'stores', storeId)),
-              getDoc(doc(db, 'stores', storeId, 'settings', 'main')),
-              getDocs(
-                query(
-                  collection(db, 'stores', storeId, 'catalogCategories'),
-                  orderBy('sortOrder'),
-                  limit(30),
-                ),
-              ),
-              getDocs(
-                query(
-                  collection(db, 'stores', storeId, 'products'),
-                  orderBy('name'),
-                  limit(100),
-                ),
-              ),
-              getDocs(
-                query(
-                  collection(db, 'stores', storeId, 'productVariants'),
-                  orderBy('productName'),
-                  limit(200),
-                ),
-              ),
-            ]);
-
-          resolvedStore = storeSnap.exists()
-            ? ({ id: storeSnap.id, ...storeSnap.data() } as StoreTenant)
-            : null;
-          resolvedMainSettings = mainSnap.exists()
-            ? (mainSnap.data() as StoreMainSettings)
-            : null;
-          resolvedCategories = catSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as CatalogCategory,
-          );
-          resolvedProducts = prodSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as Product,
-          );
-          resolvedVariants = varSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as ProductVariant,
-          );
-
-          setCachedStoreCatalog(storeId, {
-            store: resolvedStore,
-            mainSettings: resolvedMainSettings,
-            categories: resolvedCategories,
-            products: resolvedProducts,
-            variants: resolvedVariants,
-          });
-        }
-
-        const [
-          animalSnap,
-          showcaseOrdersSnap,
-          ownOrdersSnap,
-          showcaseSubsSnap,
-          ownSubsSnap,
-        ] = await Promise.all([
-          getDocs(
-            query(
-              collection(
-                db,
-                'stores',
-                storeId,
-                'customers',
-                'cust_mariana_silva',
-                'animals',
-              ),
-              limit(10),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'orders'),
-              where('isDemoShowcase', '==', true),
-              limit(20),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'orders'),
-              where('customerUid', '==', uid),
-              limit(30),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'subscriptions'),
-              where('isDemoShowcase', '==', true),
-              limit(20),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'subscriptions'),
-              where('customerUid', '==', uid),
-              limit(30),
-            ),
-          ),
-        ]);
-
-        setCurrentStore(resolvedStore);
-        setMainSettings(resolvedMainSettings);
-        setCategories(resolvedCategories);
-        setProducts(resolvedProducts);
-        setVariants(resolvedVariants);
-        setDemoAnimals(
-          animalSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as CustomerAnimal),
-        );
-
-        const orderMap = new Map<string, StoreOrder>();
-        for (const d of [...showcaseOrdersSnap.docs, ...ownOrdersSnap.docs]) {
-          orderMap.set(d.id, { id: d.id, ...d.data() } as StoreOrder);
-        }
-        setCustomerOrders(
-          Array.from(orderMap.values()).sort(
-            (a, b) =>
-              b.orderDate.localeCompare(a.orderDate) ||
-              b.orderNumber.localeCompare(a.orderNumber),
-          ),
-        );
-
-        const subMap = new Map<string, RecurringSubscription>();
-        for (const d of [...showcaseSubsSnap.docs, ...ownSubsSnap.docs]) {
-          subMap.set(d.id, { id: d.id, ...d.data() } as RecurringSubscription);
-        }
-        setCustomerSubscriptions(
-          Array.from(subMap.values()).sort((a, b) =>
-            a.nextDeliveryDate.localeCompare(b.nextDeliveryDate),
-          ),
-        );
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, `stores/${storeId}/customerDemo`);
-      } finally {
-        setLoadingData(false);
-      }
-    },
-    [],
-  );
-
-  const loadStoreWorkspaceData = useCallback(
-    async (
-      storeId: string,
-      role: UserRole,
-      options?: { allowSuperAdminDemo?: boolean; readOnlyPreview?: boolean },
-    ) => {
-      if (!storeId) return;
-      if (role === 'customer' && !options?.readOnlyPreview) return;
-      if (
-        role === 'super_admin' &&
-        !(options?.allowSuperAdminDemo && storeId === DEMO_STORE_ID)
-      ) {
-        return;
-      }
-
-      setLoadingData(true);
-      try {
-        const storeSnap = await getDoc(doc(db, 'stores', storeId));
-        if (!storeSnap.exists()) {
-          setCurrentStore(null);
-          return;
-        }
-        const storeData = { id: storeSnap.id, ...storeSnap.data() } as StoreTenant;
-        setCurrentStore(storeData);
-
-        if (storeData.status === 'suspended') {
-          return;
-        }
-
-        const seeded = await isDatabaseSeeded(storeId);
-        setNeedsSeed(!seeded);
-
-        const [
-          mainSnap,
-          catSnap,
-          prodSnap,
-          varSnap,
-          batchSnap,
-          movSnap,
-          custSnap,
-          ctrlSnap,
-        ] = await Promise.all([
-          getDoc(doc(db, 'stores', storeId, 'settings', 'main')),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'catalogCategories'),
-              orderBy('sortOrder'),
-              limit(30),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'products'),
-              orderBy('name'),
-              limit(100),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'productVariants'),
-              orderBy('productName'),
-              limit(200),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'batches'),
-              orderBy('expiresAt'),
-              limit(200),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'stockMovements'),
-              orderBy('createdAt', 'desc'),
-              limit(60),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'customers'),
-              orderBy('name'),
-              limit(100),
-            ),
-          ),
-          getDocs(
-            query(
-              collection(db, 'stores', storeId, 'controlledDispensing'),
-              orderBy('createdAt', 'desc'),
-              limit(60),
-            ),
-          ),
-        ]);
-
-        setMainSettings(
-          mainSnap.exists() ? (mainSnap.data() as StoreMainSettings) : null,
-        );
-        setCategories(
-          catSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as CatalogCategory,
-          ),
-        );
-        setProducts(
-          prodSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as Product),
-        );
-        setVariants(
-          varSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as ProductVariant,
-          ),
-        );
-        setBatches(
-          batchSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as ProductBatch),
-        );
-        setMovements(
-          movSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as StockMovement,
-          ),
-        );
-        setCustomers(
-          custSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as Customer),
-        );
-        setControlledRecords(
-          ctrlSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as ControlledDispensing,
-          ),
-        );
-
-        if (!options?.readOnlyPreview && (role === 'admin' || role === 'manager')) {
-          const usersSnap = await getDocs(
-            query(
-              collection(db, 'users'),
-              where('storeId', '==', storeId),
-              limit(50),
-            ),
-          );
-          setUsersList(
-            usersSnap.docs
-              .map((d) => ({ id: d.id, ...d.data() }) as UserProfile)
-              .filter((u) => u.role !== 'super_admin')
-              .sort((a, b) => a.displayName.localeCompare(b.displayName)),
-          );
-        } else {
-          setUsersList([]);
-        }
-
-        if (!options?.readOnlyPreview && role === 'admin') {
-          const [auditSnap, invitesSnap] = await Promise.all([
-            getDocs(
-              query(
-                collection(db, 'stores', storeId, 'auditLogs'),
-                orderBy('createdAt', 'desc'),
-                limit(40),
-              ),
-            ),
-            getDocs(
-              query(
-                collection(db, 'storeInvites'),
-                where('storeId', '==', storeId),
-                limit(50),
-              ),
-            ),
-          ]);
-          setAuditLogs(
-            auditSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog),
-          );
-          setStoreInvites(
-            invitesSnap.docs
-              .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
-              .sort((a, b) => a.email.localeCompare(b.email)),
-          );
-        } else {
-          setAuditLogs([]);
-          setStoreInvites([]);
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, `stores/${storeId}`);
-      } finally {
-        setLoadingData(false);
-      }
-    },
-    [],
-  );
+  }, [setUsersList]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (!user) {
+        // Clear all tenant state and caches on logout to prevent cross-user/cross-store flashes.
         setUserProfile(null);
-        setCurrentStore(null);
+        setSimulatedRole(null);
+        setSelectedBranchStoreId('');
+        setStoresList([]);
+        setPlatformInvites([]);
+        setOrgBilling(null);
         setDemoMode('none');
         setDemoAvailable(false);
         setDemoNotice(null);
+        setActionError(null);
+        clearOrdersState();
+        clearWorkspaceState();
         setAuthReady(true);
         return;
       }
@@ -585,17 +439,18 @@ export default function App() {
           emailLower === BOOTSTRAP_SUPER_ADMIN_EMAIL && user.emailVerified;
 
         const userRef = doc(db, 'users', user.uid);
-        const snap = await getDoc(userRef);
+        const snap = await trackedGetDoc(userRef, 'authProfile');
         let profile: UserProfile;
 
         const findActiveInvite = async (): Promise<StoreInvite | null> => {
           if (!emailLower || !user.emailVerified) return null;
-          const invSnap = await getDocs(
+          const invSnap = await trackedGetDocs(
             query(
               collection(db, 'storeInvites'),
               where('email', '==', emailLower),
               limit(10),
             ),
+            'authProfile',
           );
           const match = invSnap.docs
             .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
@@ -704,6 +559,8 @@ export default function App() {
         }
 
         setUserProfile(profile);
+        setPublicDemoMode('none');
+        setShowPlansInfo(false);
         setAuthReady(true);
 
         if (profile.role === 'super_admin') {
@@ -713,7 +570,7 @@ export default function App() {
         } else {
           let isDemoOpen = false;
           try {
-            const demoSnap = await getDoc(doc(db, 'stores', DEMO_STORE_ID));
+            const demoSnap = await trackedGetDoc(doc(db, 'stores', DEMO_STORE_ID), 'authProfile');
             if (demoSnap.exists()) {
               const demoData = demoSnap.data() as Partial<StoreTenant>;
               isDemoOpen =
@@ -726,9 +583,9 @@ export default function App() {
 
           if (
             isDemoOpen &&
+            profile.active &&
             profile.role === 'customer' &&
-            profile.storeId === DEMO_STORE_ID &&
-            profile.active
+            profile.storeId === DEMO_STORE_ID
           ) {
             setDemoMode('customer_demo');
             await loadCustomerDemoData(DEMO_STORE_ID, user.uid);
@@ -741,157 +598,7 @@ export default function App() {
     });
 
     return unsub;
-  }, [loadCustomerDemoData, loadStoreWorkspaceData, loadSuperAdminData]);
-
-  const activeStoreId =
-    isDemoPresenter || isDemoReadonly ? DEMO_STORE_ID : userProfile?.storeId || '';
-
-  // Listener em tempo real de pedidos no painel do lojista (gera pop-up imediato ao receber novo pedido)
-  useEffect(() => {
-    seenOrderIdsRef.current.clear();
-    ordersInitialLoadedRef.current = false;
-    setOrderPopupQueue([]);
-
-    if (
-      !authReady ||
-      !firebaseUser ||
-      !activeStoreId ||
-      !isStoreStaff ||
-      demoMode === 'customer_demo' ||
-      !currentStore ||
-      currentStore.status === 'suspended'
-    ) {
-      setStoreOrders([]);
-      return;
-    }
-
-    const ordersPath = `stores/${activeStoreId}/orders`;
-    const ordersQuery = isDemoReadonly
-      ? query(
-          collection(db, 'stores', activeStoreId, 'orders'),
-          where('isDemoShowcase', '==', true),
-          limit(20),
-        )
-      : query(
-          collection(db, 'stores', activeStoreId, 'orders'),
-          orderBy('createdAt', 'desc'),
-          limit(40),
-        );
-
-    const unsubscribe = onSnapshot(
-      ordersQuery,
-      (snapshot) => {
-        const list = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() }) as StoreOrder)
-          .sort(
-            (a, b) =>
-              b.orderDate.localeCompare(a.orderDate) ||
-              b.orderNumber.localeCompare(a.orderNumber),
-          );
-        setStoreOrders(list);
-
-        if (!ordersInitialLoadedRef.current) {
-          for (const item of list) {
-            seenOrderIdsRef.current.add(item.id);
-          }
-          ordersInitialLoadedRef.current = true;
-          if (!isDemoReadonly) {
-            const unacknowledgedNew = list.filter(
-              (o) =>
-                !o.isDemoShowcase &&
-                o.status === 'aguardando_pagamento' &&
-                !dismissedPopupIdsRef.current.has(o.id),
-            );
-            if (unacknowledgedNew.length > 0) {
-              setOrderPopupQueue(unacknowledgedNew.slice(0, 3));
-            }
-          }
-          return;
-        }
-
-        if (!isDemoReadonly) {
-          for (const change of snapshot.docChanges()) {
-            if (
-              change.type === 'added' &&
-              !seenOrderIdsRef.current.has(change.doc.id)
-            ) {
-              seenOrderIdsRef.current.add(change.doc.id);
-              const incomingOrder = {
-                id: change.doc.id,
-                ...change.doc.data(),
-              } as StoreOrder;
-              if (
-                incomingOrder.status === 'aguardando_pagamento' &&
-                !dismissedPopupIdsRef.current.has(incomingOrder.id)
-              ) {
-                setOrderPopupQueue((prev) =>
-                  prev.some((p) => p.id === incomingOrder.id)
-                    ? prev
-                    : [incomingOrder, ...prev],
-                );
-              }
-            }
-          }
-        }
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, ordersPath);
-      },
-    );
-
-    return unsubscribe;
-  }, [
-    authReady,
-    firebaseUser,
-    activeStoreId,
-    isStoreStaff,
-    isDemoReadonly,
-    demoMode,
-    currentStore,
-  ]);
-
-  // Listener em tempo real para pedidos do proprio cliente no modo Cliente Demonstracao
-  useEffect(() => {
-    if (!authReady || !firebaseUser || demoMode !== 'customer_demo') return;
-    const uid = firebaseUser.uid;
-    const ownOrdersQuery = query(
-      collection(db, 'stores', DEMO_STORE_ID, 'orders'),
-      where('customerUid', '==', uid),
-      limit(30),
-    );
-    const unsubscribe = onSnapshot(
-      ownOrdersQuery,
-      (snapshot) => {
-        const ownOrders = snapshot.docs.map(
-          (d) => ({ id: d.id, ...d.data() }) as StoreOrder,
-        );
-        setCustomerOrders((prev) => {
-          const map = new Map<string, StoreOrder>();
-          for (const item of prev) {
-            if (item.isDemoShowcase) {
-              map.set(item.id, item);
-            }
-          }
-          for (const item of ownOrders) {
-            map.set(item.id, item);
-          }
-          return Array.from(map.values()).sort(
-            (a, b) =>
-              b.orderDate.localeCompare(a.orderDate) ||
-              b.orderNumber.localeCompare(a.orderNumber),
-          );
-        });
-      },
-      (err) => {
-        handleFirestoreError(
-          err,
-          OperationType.LIST,
-          `stores/${DEMO_STORE_ID}/orders`,
-        );
-      },
-    );
-    return unsubscribe;
-  }, [authReady, firebaseUser, demoMode]);
+  }, [clearOrdersState, clearWorkspaceState, loadCustomerDemoData, loadStoreWorkspaceData, loadSuperAdminData]);
 
   const refreshActiveWorkspace = useCallback(async () => {
     if (!activeStoreId) return;
@@ -899,6 +606,8 @@ export default function App() {
     await loadStoreWorkspaceData(activeStoreId, effectiveRole, {
       allowSuperAdminDemo: isDemoPresenter,
       readOnlyPreview: isDemoReadonly,
+      forceRefresh: true,
+      initialSection: section,
     });
   }, [
     activeStoreId,
@@ -906,6 +615,7 @@ export default function App() {
     isDemoPresenter,
     isDemoReadonly,
     loadStoreWorkspaceData,
+    section,
   ]);
 
   const handleSeedDatabase = async () => {
@@ -914,6 +624,7 @@ export default function App() {
     }
     setSeeding(true);
     try {
+      const { seedStoreDatabase } = await import('./lib/seedData.ts');
       await seedStoreDatabase(
         activeStoreId,
         currentStore.name,
@@ -921,10 +632,13 @@ export default function App() {
         firebaseUser.uid,
         userProfile.displayName,
         Boolean(currentStore.isDemo),
+        userProfile.email,
       );
       invalidateStoreCatalogCache(activeStoreId);
       setNeedsSeed(false);
       await refreshActiveWorkspace();
+    } catch (err) {
+      setActionError(classifyError(err).userMessage);
     } finally {
       setSeeding(false);
     }
@@ -934,13 +648,20 @@ export default function App() {
     if (!firebaseUser || !userProfile || !isSuperAdmin) return;
     setOpeningDemo(true);
     setDemoNotice(null);
+    setSelectedBranchStoreId('');
     try {
+      const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
       await ensureAndSeedDemoStore(
         firebaseUser.uid,
         userProfile.email,
         userProfile.displayName,
         false,
       );
+      try {
+        await bootstrapDemoSaasViaServer(DEMO_STORE_ID, false);
+      } catch {
+        // Nao bloqueia abertura caso servidor ainda esteja aquecendo
+      }
       setSimulatedRole(null);
       setDemoMode('presenter');
       setSection('dashboard');
@@ -963,13 +684,16 @@ export default function App() {
     }
     setResettingDemo(true);
     setDemoNotice(null);
+    setSelectedBranchStoreId('');
     try {
+      const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
       await ensureAndSeedDemoStore(
         firebaseUser.uid,
         userProfile.email,
         userProfile.displayName,
         true,
       );
+      await bootstrapDemoSaasViaServer(DEMO_STORE_ID, true);
       invalidateStoreCatalogCache(DEMO_STORE_ID);
       setDemoNotice(
         'Dados fictícios da Loja Demonstração restaurados com sucesso.',
@@ -979,16 +703,64 @@ export default function App() {
       } else {
         await loadStoreWorkspaceData(DEMO_STORE_ID, effectiveRole, {
           allowSuperAdminDemo: true,
+          forceRefresh: true,
+          initialSection: section,
         });
       }
+    } catch (err) {
+      setActionError(classifyError(err).userMessage);
     } finally {
       setResettingDemo(false);
+    }
+  };
+
+  const handleSimulateDemoScenario = async (
+    planId: PlanId,
+    status: 'active' | 'trialing',
+    cycle: BillingCycle,
+    addons?: Partial<Record<AddonId, number>>,
+  ) => {
+    if (!isDemoPresenter) return;
+    setSwitchingDemoPlan(true);
+    setActionError(null);
+    try {
+      await simulateDemoPlanViaServer(DEMO_STORE_ID, planId, status, cycle, addons);
+      const wantsMultiStore =
+        planId === 'pro' || Number(addons?.addon_extra_store || 0) > 0;
+      const targetStoreId =
+        wantsMultiStore && selectedBranchStoreId ? selectedBranchStoreId : DEMO_STORE_ID;
+      if (!wantsMultiStore && selectedBranchStoreId) {
+        setSelectedBranchStoreId('');
+      }
+      resetLoadedSections();
+      await refreshOrgBilling(targetStoreId);
+      await loadStoreWorkspaceData(targetStoreId, effectiveRole, {
+        allowSuperAdminDemo: true,
+        forceRefresh: true,
+        initialSection: section,
+      });
+
+      const activeAddonNames = Object.entries(addons || {})
+        .filter(([, q]) => Number(q) > 0)
+        .map(([id]) => id.replace('addon_', '+'));
+      const addonSuffix =
+        activeAddonNames.length > 0 ? ` (${activeAddonNames.join(', ')})` : '';
+      setDemoNotice(
+        status === 'trialing'
+          ? `Modo Trial de 20 dias ativado (recursos do plano Essential liberados sem cartão).`
+          : `Cenário ativo: Plano ${PLAN_CATALOG[planId].name}${addonSuffix} · Ciclo ${cycle === 'annual' ? 'Anual' : 'Mensal'}.`,
+      );
+    } catch (err) {
+      setActionError(classifyError(err).userMessage);
+    } finally {
+      setSwitchingDemoPlan(false);
     }
   };
 
   const handleExitDemoPresenter = async () => {
     setDemoMode('none');
     setSimulatedRole(null);
+    setSelectedBranchStoreId('');
     setCurrentStore(null);
     setDemoNotice(null);
     await loadSuperAdminData();
@@ -1015,6 +787,7 @@ export default function App() {
       setOpeningDemo(true);
       setDemoNotice(null);
       try {
+        const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
         await ensureAndSeedDemoStore(
           firebaseUser.uid,
           userProfile.email,
@@ -1068,22 +841,264 @@ export default function App() {
       setStockTab(subTab as StockTab);
     }
     setMobileMenuOpen(false);
+    if (
+      activeStoreId &&
+      (target === 'stock' ||
+        target === 'controlled' ||
+        target === 'settings' ||
+        target === 'pdv' ||
+        target === 'fiscal' ||
+        target === 'financial' ||
+        target === 'pro' ||
+        target === 'billing')
+    ) {
+      void loadSectionOnDemand(
+        target,
+        activeStoreId,
+        effectiveRole,
+        isDemoReadonly,
+        false,
+        currentStore?.organizationId,
+      );
+    }
   };
+
+  const handleSelectBranchStore = async (targetStoreId: string) => {
+    if (!targetStoreId || targetStoreId === activeStoreId) return;
+    setSelectedBranchStoreId(targetStoreId);
+    setSection('dashboard');
+    await loadStoreWorkspaceData(targetStoreId, effectiveRole, {
+      allowSuperAdminDemo: isDemoPresenter,
+      readOnlyPreview: isDemoReadonly,
+      forceRefresh: true,
+    });
+  };
+
+  const combinedStoreOrders = React.useMemo(() => {
+    if (extraStoreOrders.length === 0) return storeOrders;
+    const map = new Map<string, StoreOrder>();
+    for (const o of [...storeOrders, ...extraStoreOrders]) map.set(o.id, o);
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        b.orderDate.localeCompare(a.orderDate) ||
+        b.orderNumber.localeCompare(a.orderNumber),
+    );
+  }, [storeOrders, extraStoreOrders]);
 
   if (!authReady) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#FAF6EC]">
+        <BrandLogo size="lg" />
         <p className="text-sm font-medium text-[#4E5C2E]">
-          Carregando CampoPet...
+          Carregando...
         </p>
       </div>
+    );
+  }
+
+  // Vitrine pública de um lojista específico (/?loja=<storeId> ou /loja/<storeId>)
+  if (publicStorefrontId) {
+    const handleRequestStorefrontGoogleSignIn = async (): Promise<boolean> => {
+      setStorefrontAuthLoading(true);
+      try {
+        await signInWithGoogle();
+        return true;
+      } catch {
+        return false;
+      } finally {
+        setStorefrontAuthLoading(false);
+      }
+    };
+
+    const handleExitPublicStorefront = () => {
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, document.title, '/');
+      }
+      setPublicStorefrontId(null);
+    };
+
+    return (
+      <ErrorBoundary>
+        <Suspense
+          fallback={
+            <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#FAF6EC]">
+              <BrandLogo size="lg" />
+              <p className="text-sm font-medium text-[#4E5C2E]">
+                Carregando catálogo da loja...
+              </p>
+            </div>
+          }
+        >
+          <PublicStorefrontShell
+            storeId={publicStorefrontId}
+            firebaseUser={firebaseUser}
+            userProfile={userProfile}
+            authLoading={storefrontAuthLoading}
+            onRequestGoogleSignIn={handleRequestStorefrontGoogleSignIn}
+            onExitToApp={handleExitPublicStorefront}
+          />
+        </Suspense>
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
+  // Modo Demonstração público aberto para TODOS (sem exigir cadastro ou login)
+  if (publicDemoMode !== 'none') {
+    if (!publicDemoBundle) {
+      return (
+        <ErrorBoundary>
+          <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
+            <p className="text-sm font-medium text-[#4E5C2E]">
+              Carregando demonstração...
+            </p>
+          </div>
+          <OfflineIndicator />
+        </ErrorBoundary>
+      );
+    }
+
+    if (publicDemoMode === 'customer') {
+      return (
+        <ErrorBoundary>
+          <Suspense
+            fallback={
+              <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
+                <p className="text-sm font-medium text-[#4E5C2E]">
+                  Abrindo vitrine de demonstração...
+                </p>
+              </div>
+            }
+          >
+            <CustomerStorefrontView
+              storeId={publicDemoBundle.PUBLIC_DEMO_STORE.id}
+              storeTitle={publicDemoBundle.PUBLIC_DEMO_STORE.name}
+              cityUf={publicDemoBundle.PUBLIC_DEMO_STORE.cityUf}
+              storePhone={publicDemoBundle.PUBLIC_DEMO_STORE.contactPhone}
+              categories={publicDemoBundle.PUBLIC_DEMO_CATEGORIES}
+              products={publicDemoBundle.PUBLIC_DEMO_PRODUCTS}
+              variants={publicDemoBundle.PUBLIC_DEMO_VARIANTS}
+              orders={publicDemoBundle.PUBLIC_DEMO_ORDERS}
+              subscriptions={publicDemoBundle.PUBLIC_DEMO_SUBSCRIPTIONS}
+              demoAnimals={publicDemoBundle.PUBLIC_DEMO_ANIMALS}
+              actorUid="public_demo"
+              actorName="Visitante Demonstração"
+              actorEmail="demo@campopet.app"
+              isPresenter={false}
+              publicDemo
+              resettingDemo={false}
+              onRefresh={async () => {}}
+              onExit={() => {
+                setPublicDemoMode('none');
+                setShowPlansInfo(true);
+              }}
+            />
+          </Suspense>
+          <OfflineIndicator />
+        </ErrorBoundary>
+      );
+    }
+
+    return (
+      <ErrorBoundary>
+        <div className="min-h-screen bg-[#FAF6EC] flex flex-col">
+          <header className="sticky top-0 z-20 border-b border-[#DFD6BE] bg-[#FFFDF7]/95 backdrop-blur px-4 py-3.5 sm:px-6">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <BrandLogo size="md" />
+                <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold text-[#3D4C20]">
+                  <Scale className="h-3.5 w-3.5" />
+                  PDV Balança Demonstração
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <EntryModeSwitcher
+                  active="plans"
+                  onChange={(mode) => {
+                    setPublicDemoMode('none');
+                    setShowPlansInfo(mode === 'plans');
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setPublicDemoMode('customer')}
+                  className="rounded-xl border border-[#3D4C20]/30 bg-[#EBF0DB] px-3 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#DFE8C6] cursor-pointer whitespace-nowrap"
+                >
+                  Vitrine Cliente
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+            <Suspense
+              fallback={
+                <div className="flex min-h-[300px] items-center justify-center">
+                  <p className="text-sm font-medium text-[#4E5C2E]">
+                    Carregando PDV com balança...
+                  </p>
+                </div>
+              }
+            >
+              <PdvPosView
+                storeId={publicDemoBundle.PUBLIC_DEMO_STORE.id}
+                storeTitle={publicDemoBundle.PUBLIC_DEMO_STORE.name}
+                storeCnpj={publicDemoBundle.PUBLIC_DEMO_STORE.cnpj}
+                storeCityUf={publicDemoBundle.PUBLIC_DEMO_STORE.cityUf}
+                variants={publicDemoBundle.PUBLIC_DEMO_VARIANTS}
+                products={publicDemoBundle.PUBLIC_DEMO_PRODUCTS}
+                batches={publicDemoBundle.PUBLIC_DEMO_BATCHES}
+                customers={publicDemoBundle.PUBLIC_DEMO_CUSTOMERS}
+                registerSessions={publicDemoBundle.PUBLIC_DEMO_REGISTER_SESSIONS}
+                effectiveFeatures={[
+                  'pdv_offline',
+                  'bulk_fractioning',
+                  'fefo_batches',
+                  'peripherals_scale_thermal',
+                  'fiscal_nfce_nfe',
+                  'financial_module',
+                  'crediario_caderneta',
+                ]}
+                actorUid="public_demo"
+                actorName="Visitante Demonstração"
+                publicDemo
+                onEntitlementError={(err) => handleEntitlementError(err)}
+                onNavigateToBilling={() => {
+                  setPublicDemoMode('none');
+                  setShowPlansInfo(true);
+                }}
+                onRefresh={async () => {}}
+              />
+            </Suspense>
+          </main>
+        </div>
+        <OfflineIndicator />
+      </ErrorBoundary>
     );
   }
 
   if (!firebaseUser || !userProfile) {
     return (
       <ErrorBoundary>
-        <LoginScreen />
+        {showPlansInfo ? (
+          <Suspense
+            fallback={
+              <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
+                <p className="text-sm font-medium text-[#4E5C2E]">
+                  Carregando planos...
+                </p>
+              </div>
+            }
+          >
+            <PlansShowcasePage
+              onBack={() => setShowPlansInfo(false)}
+              onOpenPublicCustomerDemo={() => setPublicDemoMode('customer')}
+              onOpenPublicPdvDemo={() => setPublicDemoMode('pdv')}
+            />
+          </Suspense>
+        ) : (
+          <LoginScreen onOpenPlansInfo={() => setShowPlansInfo(true)} />
+        )}
         <OfflineIndicator />
       </ErrorBoundary>
     );
@@ -1118,6 +1133,7 @@ export default function App() {
               storeId={DEMO_STORE_ID}
               storeTitle={customerStoreTitle}
               cityUf={customerCityUf}
+              storePhone={currentStore?.contactPhone}
               categories={categories}
               products={products}
               variants={variants}
@@ -1129,6 +1145,9 @@ export default function App() {
               actorEmail={userProfile.email}
               isPresenter={isSuperAdmin}
               resettingDemo={resettingDemo}
+              hasMoreCatalog={hasMoreCatalog}
+              loadingMoreCatalog={loadingMoreCatalog}
+              onLoadMoreCatalog={handleLoadMoreCatalog}
               onRefresh={() =>
                 loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid, true)
               }
@@ -1152,10 +1171,8 @@ export default function App() {
         <div className="min-h-screen bg-[#FAF6EC] flex flex-col lg:flex-row">
           <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7]">
             <div className="border-b border-[#DFD6BE] px-5 py-5">
-              <p className="text-lg font-bold tracking-tight text-[#3D4C20] whitespace-nowrap">
-                CampoPet
-              </p>
-              <p className="mt-0.5 truncate text-xs text-[#4E5C2E]">
+              <BrandLogo size="lg" />
+              <p className="mt-2 truncate text-xs text-[#4E5C2E]">
                 Administração Geral
               </p>
             </div>
@@ -1192,10 +1209,21 @@ export default function App() {
           <div className="flex-1 flex flex-col min-w-0">
             <header className="border-b border-[#DFD6BE] bg-[#FFFDF7] px-4 py-3.5 sm:px-6">
               <div className="flex items-center justify-between gap-4">
-                <span className="truncate text-sm font-semibold text-[#2C3618]">
-                  CampoPet · Painel do Administrador Geral
-                </span>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <BrandLogo size="sm" className="lg:hidden" />
+                  <span className="truncate text-sm font-semibold text-[#2C3618]">
+                    Painel do Administrador Geral
+                  </span>
+                </div>
                 <div className="flex items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                    aria-label={theme === 'dark' ? 'Ativar tema claro' : 'Ativar tema escuro'}
+                    className="rounded-lg border border-[#DFD6BE] p-2 text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer"
+                  >
+                    {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                  </button>
                   <PWAInstallButton />
                   <button
                     type="button"
@@ -1321,68 +1349,176 @@ export default function App() {
     );
   }
 
-  const pendingOrdersCount = storeOrders.filter(
+  const pendingOrdersCount = combinedStoreOrders.filter(
     (o) => o.status === 'aguardando_pagamento',
   ).length;
 
-  const dismissOrderPopup = (orderId: string) => {
-    dismissedPopupIdsRef.current.add(orderId);
-    setOrderPopupQueue((prev) => prev.filter((o) => o.id !== orderId));
-  };
-
   const handleAcceptPopupOrder = async (ord: StoreOrder) => {
     if (!activeStoreId || isDemoReadonly) return;
+    setActionError(null);
     try {
-      await updateDoc(doc(db, 'stores', activeStoreId, 'orders', ord.id), {
-        status: 'em_preparo',
-        updatedAt: serverTimestamp(),
-      });
+      await updateOrderStatusViaServer(
+        ord.id,
+        activeStoreId,
+        'em_preparo',
+        isDemoPresenter,
+      );
       dismissOrderPopup(ord.id);
       setSection('orders');
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.UPDATE,
-        `stores/${activeStoreId}/orders/${ord.id}`,
-      );
+      const classified = classifyError(err);
+      setActionError(classified.userMessage);
     }
   };
 
-  const navItems: { id: AdminSection; label: string; icon: React.FC<{ className?: string }> }[] = [
+  const effectiveFeatures: FeatureKey[] = orgBilling?.quotas.features || [
+    'pdv_offline',
+    'bulk_fractioning',
+    'fefo_batches',
+    'customers_pets',
+    'register_cash_control',
+    'basic_reports',
+    'crediario_caderneta',
+  ];
+  const hasFiscalFeature = effectiveFeatures.includes('fiscal_nfce_nfe');
+  const hasCrediarioFeature =
+    effectiveFeatures.includes('crediario_caderneta') ||
+    effectiveFeatures.includes('financial_module');
+  const hasFinancialFeature = effectiveFeatures.includes('financial_module');
+  const hasProMultiStore = effectiveFeatures.includes('multi_store');
+  const hasTaxAudit = effectiveFeatures.includes('tax_audit_intelligence');
+  const hasAdvancedReports = effectiveFeatures.includes('advanced_reports');
+  const hasApiWebhooks = effectiveFeatures.includes('api_webhooks');
+
+  const navItems: {
+    id: AdminSection;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    locked?: boolean;
+  }[] = [
     { id: 'dashboard', label: 'Painel Inicial', icon: LayoutDashboard },
+    { id: 'pdv', label: 'PDV Balcão', icon: Calculator },
     {
       id: 'orders',
       label: pendingOrdersCount > 0 ? `Pedidos (${pendingOrdersCount})` : 'Pedidos',
       icon: ShoppingBag,
     },
     { id: 'customers', label: 'Clientes & Animais', icon: Users },
-    { id: 'catalog', label: 'Catálogo & Fiscais', icon: Package },
+    { id: 'catalog', label: 'Catálogo & NCM', icon: Package },
     { id: 'stock', label: 'Estoque & Lotes', icon: Boxes },
     { id: 'controlled', label: 'Controle Especial', icon: FileCheck2 },
+    {
+      id: 'fiscal',
+      label: 'Fiscal (NFC-e/NF-e)',
+      icon: FileSpreadsheet,
+      locked: !hasFiscalFeature,
+    },
+    {
+      id: 'financial',
+      label: 'Caderneta & Financeiro',
+      icon: DollarSign,
+      locked: !hasCrediarioFeature && !hasFinancialFeature,
+    },
+    {
+      id: 'pro',
+      label: 'Multi-Loja & Pro',
+      icon: TrendingUp,
+      locked: !hasProMultiStore && !hasTaxAudit,
+    },
+    { id: 'billing', label: 'Meu Plano & Uso', icon: CreditCard },
     { id: 'settings', label: 'Configurações', icon: Settings },
   ];
 
+  const handleIssueFiscalForOrder = async (ord: StoreOrder) => {
+    if (!activeStoreId || isDemoReadonly) return;
+    if (!hasFiscalFeature) {
+      handleEntitlementError(
+        new ApiEntitlementError({
+          code: 'FEATURE_NOT_INCLUDED',
+          message:
+            'Emissão de NFC-e para pedidos online requer plano Essential (ou Add-on Fiscal no Starter).',
+          correlationId: 'orders_fiscal',
+          upgradePlanId: 'essential',
+          addonId: 'addon_fiscal',
+        }),
+      );
+      return;
+    }
+    let parsedItems: OrderLineItem[] = [];
+    try {
+      parsedItems = JSON.parse(ord.itemsPayload || '[]') as OrderLineItem[];
+    } catch {
+      parsedItems = [];
+    }
+    try {
+      const res = await issueFiscalDocViaServer({
+        storeId: activeStoreId,
+        model: '65',
+        orderOrSaleId: ord.id,
+        customerName: ord.customerName || 'Consumidor Final',
+        items:
+          parsedItems.length > 0
+            ? parsedItems
+            : [
+                {
+                  variantId: 'pedido',
+                  productId: 'pedido',
+                  productName: ord.itemsSummary || 'Pedido Loja',
+                  label: 'Un',
+                  qty: 1,
+                  unitPrice: ord.totalBrl,
+                  isBulk: false,
+                },
+              ],
+        totalBrl: ord.totalBrl,
+        paymentMethod: ord.paymentMethod,
+      });
+      setDemoNotice(
+        `NFC-e nº ${res.document.number} emitida para o pedido ${ord.orderNumber}.`,
+      );
+      await loadSectionOnDemand(
+        'fiscal',
+        activeStoreId,
+        effectiveRole,
+        isDemoReadonly,
+        true,
+        currentStore?.organizationId,
+      );
+      await refreshActiveWorkspace();
+    } catch (err) {
+      if (err instanceof ApiEntitlementError) {
+        handleEntitlementError(err);
+      } else {
+        setActionError(classifyError(err).userMessage);
+      }
+    }
+  };
+
   const storeTitle = mainSettings?.storeName || currentStore?.name || 'CampoPet';
   const storeLocation = mainSettings?.cityUf || currentStore?.cityUf || 'Agropecuária e Pet Shop';
+  const activePlanLabel = orgBilling
+    ? PLAN_CATALOG[orgBilling.quotas.effectivePlanId].name
+    : PLAN_CATALOG[currentStore?.plan || 'starter'].name;
+  const trialDaysLeft = orgBilling?.subscription
+    ? getTrialDaysRemaining(orgBilling.subscription)
+    : 0;
 
   return (
     <ErrorBoundary>
-      <div className="min-h-screen bg-[#FAF6EC] flex flex-col lg:flex-row">
+      <div className="min-h-screen bg-[#FAF6EC] text-[#2C3618] flex flex-col lg:flex-row dark:bg-[#141710] dark:text-[#F4F1E6]">
         {/* Barra lateral desktop */}
-        <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7]">
-          <div className="border-b border-[#DFD6BE] px-5 py-5">
-            <p className="text-lg font-bold tracking-tight text-[#3D4C20] whitespace-nowrap">
-              CampoPet
-            </p>
-            <p className="mt-0.5 truncate text-xs font-medium text-[#2C3618]">
+        <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7] dark:lg:border-[#323A27] dark:lg:bg-[#1D2218]">
+          <div className="border-b border-[#DFD6BE] px-5 py-5 dark:border-[#323A27]">
+            <BrandLogo size="lg" />
+            <p className="mt-2 truncate text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
               {storeTitle}
             </p>
-            <p className="truncate text-[11px] text-[#4E5C2E]">
+            <p className="truncate text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
               {storeLocation}
             </p>
           </div>
 
-          <nav className="flex-1 space-y-1 p-3">
+          <nav className="flex-1 space-y-1 overflow-y-auto p-3">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = section === item.id;
@@ -1391,23 +1527,53 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => handleNavigate(item.id)}
-                  className={`flex w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-[#3D4C20] text-[#FFFDF7]'
-                      : 'text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#2C3618]'
+                      : 'text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#2C3618] dark:text-[#B4BEA3] dark:hover:bg-[#242C1B] dark:hover:text-[#F4F1E6]'
                   }`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {item.label}
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.locked && <Lock className="h-3 w-3 shrink-0 opacity-60" />}
                 </button>
               );
             })}
           </nav>
 
-          <div className="border-t border-[#DFD6BE] p-4 space-y-3">
+          <div className="border-t border-[#DFD6BE] p-4 space-y-3 dark:border-[#323A27]">
+            <button
+              type="button"
+              onClick={() => handleNavigate('billing')}
+              className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-left text-xs hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:hover:bg-[#242C1B] cursor-pointer"
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                  Plano {activePlanLabel}
+                </span>
+                {orgBilling?.subscription.status === 'trialing' && (
+                  <span className="tabular-nums text-[10px] font-semibold text-[#964427] dark:text-[#F0997B]">
+                    Trial {trialDaysLeft}d
+                  </span>
+                )}
+              </div>
+              {orgBilling && (
+                <p className="mt-0.5 tabular-nums text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  PDVs: {orgBilling.usage.activeRegistersCount}/
+                  {orgBilling.quotas.maxRegisters === -1
+                    ? '∞'
+                    : orgBilling.quotas.maxRegisters}{' '}
+                  · Notas: {orgBilling.usage.fiscalDocumentsCount}/
+                  {orgBilling.quotas.fiscalMonthlyQuota}
+                </p>
+              )}
+            </button>
+
             {workspaceBaseRole === 'admin' && (
               <div>
-                <label className="block text-[11px] font-medium text-[#4E5C2E]">
+                <label className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
                   Testar visão por perfil
                 </label>
                 <select
@@ -1416,21 +1582,22 @@ export default function App() {
                     const val = e.target.value as UserRole;
                     setSimulatedRole(val === 'admin' ? null : val);
                   }}
-                  className="mt-1 w-full rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618]"
+                  className="mt-1 w-full rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 >
                   <option value="admin">Administrador da Loja (real)</option>
                   <option value="manager">Gerente (simular)</option>
-                  <option value="cashier">Vendedor / Caixa (simular)</option>
+                  <option value="cashier">Operador de Caixa (simular)</option>
+                  <option value="stockist">Estoquista (simular)</option>
                 </select>
               </div>
             )}
 
             <div className="flex items-center justify-between gap-2 text-xs">
               <div className="min-w-0">
-                <p className="truncate font-semibold text-[#2C3618]">
+                <p className="truncate font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
                   {userProfile.displayName}
                 </p>
-                <p className="truncate text-[#4E5C2E]">
+                <p className="truncate text-[#4E5C2E] dark:text-[#B4BEA3]">
                   {isDemoReadonly
                     ? 'Visitante · Somente leitura'
                     : ROLE_LABELS[effectiveRole]}
@@ -1440,7 +1607,7 @@ export default function App() {
                 type="button"
                 onClick={() => logOut()}
                 title="Sair"
-                className="rounded-lg p-2 text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#964427] cursor-pointer"
+                className="rounded-lg p-2 text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#964427] dark:text-[#B4BEA3] dark:hover:bg-[#242C1B] cursor-pointer"
               >
                 <LogOut className="h-4 w-4" />
               </button>
@@ -1450,25 +1617,47 @@ export default function App() {
 
         {/* Conteudo principal */}
         <div className="flex-1 flex flex-col min-w-0">
-          <header className="border-b border-[#DFD6BE] bg-[#FFFDF7] px-4 py-3.5 sm:px-6">
+          <header className="border-b border-[#DFD6BE] bg-[#FFFDF7] px-4 py-3.5 sm:px-6 dark:border-[#323A27] dark:bg-[#1D2218]">
             <div className="flex items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-0">
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(true)}
                   aria-label="Abrir menu"
-                  className="rounded-lg border border-[#DFD6BE] p-2 text-[#2C3618] lg:hidden cursor-pointer"
+                  className="rounded-lg border border-[#DFD6BE] p-2 text-[#2C3618] lg:hidden dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
                 >
                   <Menu className="h-4 w-4" />
                 </button>
-                <span className="truncate text-sm font-semibold text-[#2C3618]">
-                  {storeTitle} · {currentStore?.isDemo ? 'Ambiente de Demonstração' : 'Estoque & Fiscal Independente'}
+                <span className="truncate text-sm font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
+                  {storeTitle} · {currentStore?.isDemo ? 'Ambiente de Demonstração' : 'Operação & Estoque Independente'}
                 </span>
+                {orgBilling && orgBilling.stores.length > 1 && !isDemoReadonly && (
+                  <select
+                    value={activeStoreId}
+                    onChange={(e) => void handleSelectBranchStore(e.target.value)}
+                    aria-label="Selecionar unidade ou filial"
+                    className="hidden sm:block rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1 text-xs font-medium text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                  >
+                    {orgBilling.stores.map((st) => (
+                      <option key={st.id} value={st.id}>
+                        Filial: {st.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
 
               <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                  aria-label={theme === 'dark' ? 'Ativar tema claro' : 'Ativar tema escuro'}
+                  className="rounded-lg border border-[#DFD6BE] p-2 text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer"
+                >
+                  {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                </button>
                 <PWAInstallButton />
-                <span className="hidden sm:inline text-xs text-[#4E5C2E] whitespace-nowrap">
+                <span className="hidden sm:inline text-xs text-[#4E5C2E] whitespace-nowrap dark:text-[#B4BEA3]">
                   {isDemoReadonly ? 'Demonstração (Leitura)' : ROLE_LABELS[effectiveRole]}
                 </span>
               </div>
@@ -1482,18 +1671,25 @@ export default function App() {
                 className="fixed inset-0 bg-black/40"
                 onClick={() => setMobileMenuOpen(false)}
               />
-              <div className="relative z-10 flex w-72 flex-col bg-[#FFFDF7] p-4">
-                <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-3">
-                  <span className="font-bold text-[#3D4C20]">{storeTitle}</span>
+              <div className="relative z-10 flex w-72 flex-col bg-[#FFFDF7] p-4 dark:bg-[#1D2218]">
+                <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-3 dark:border-[#323A27]">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <BrandLogo size="sm" />
+                    {storeTitle !== 'CampoPet' && (
+                      <span className="truncate font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                        {storeTitle}
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => setMobileMenuOpen(false)}
-                    className="p-1 text-[#4E5C2E]"
+                    className="p-1 text-[#4E5C2E] dark:text-[#B4BEA3]"
                   >
                     <X className="h-4 w-4" />
                   </button>
                 </div>
-                <nav className="mt-3 flex-1 space-y-1">
+                <nav className="mt-3 flex-1 space-y-1 overflow-y-auto">
                   {navItems.map((item) => {
                     const Icon = item.icon;
                     return (
@@ -1501,14 +1697,17 @@ export default function App() {
                         key={item.id}
                         type="button"
                         onClick={() => handleNavigate(item.id)}
-                        className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium ${
                           section === item.id
                             ? 'bg-[#3D4C20] text-[#FFFDF7]'
-                            : 'text-[#4E5C2E]'
+                            : 'text-[#4E5C2E] dark:text-[#B4BEA3]'
                         }`}
                       >
-                        <Icon className="h-4 w-4" />
-                        {item.label}
+                        <span className="flex items-center gap-3">
+                          <Icon className="h-4 w-4" />
+                          {item.label}
+                        </span>
+                        {item.locked && <Lock className="h-3 w-3 opacity-60" />}
                       </button>
                     );
                   })}
@@ -1516,7 +1715,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => logOut()}
-                  className="mt-4 flex items-center gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs font-medium text-[#964427]"
+                  className="mt-4 flex items-center gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs font-medium text-[#964427] dark:border-[#323A27] dark:text-[#F0997B]"
                 >
                   <LogOut className="h-4 w-4" />
                   Sair da conta
@@ -1526,63 +1725,47 @@ export default function App() {
           )}
 
           <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 space-y-6">
-            {isDemoPresenter && (
-              <div className="flex flex-col gap-3 rounded-xl border border-[#964427]/30 bg-[#F8E9DF] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-start gap-2.5">
-                  <Presentation className="mt-0.5 h-4 w-4 shrink-0 text-[#964427]" />
-                  <div>
-                    <p className="text-xs font-bold text-[#964427]">
-                      Modo Apresentação · Loja Demonstração (dados fictícios isolados)
-                    </p>
-                    <p className="text-xs text-[#2C3618]">
-                      Você pode simular vendas, ajustes de estoque, cadastros e perfis sem tocar nos dados fiscais das lojas assinantes.
-                    </p>
-                    {demoNotice && (
-                      <p className="mt-1 text-xs font-semibold text-[#3D4C20]">
-                        {demoNotice}
-                      </p>
-                    )}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleSwitchToCustomerFromMerchant}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#3D4C20] hover:bg-[#FAF6EC] cursor-pointer whitespace-nowrap"
-                  >
-                    <ShoppingBag className="h-3.5 w-3.5" />
-                    Ver tela do Cliente
-                  </button>
-                  <button
-                    type="button"
-                    disabled={resettingDemo}
-                    onClick={handleResetDemoData}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#964427]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#964427] hover:bg-[#FAF6EC] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {resettingDemo ? 'Restaurando...' : 'Restaurar dados demo'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleExitDemoPresenter}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
-                  >
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                    Voltar ao Administrador Geral
-                  </button>
-                </div>
+            {actionError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+              >
+                <span>{actionError}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  aria-label="Fechar aviso"
+                  className="rounded p-1 hover:bg-[#964427]/10 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
+            )}
+            {isDemoPresenter && (
+              <Suspense fallback={null}>
+                <DemoPresenterStudio
+                  overview={orgBilling}
+                  demoNotice={demoNotice}
+                  resettingDemo={resettingDemo}
+                  switchingPlan={switchingDemoPlan}
+                  onSimulateScenario={handleSimulateDemoScenario}
+                  onNavigate={handleNavigate}
+                  onSwitchToCustomer={handleSwitchToCustomerFromMerchant}
+                  onResetDemo={handleResetDemoData}
+                  onExitDemo={handleExitDemoPresenter}
+                />
+              </Suspense>
             )}
 
             {isDemoReadonly && (
-              <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-[#6A8339]/45 dark:bg-[#242C1B]">
                 <div className="flex items-start gap-2.5">
-                  <Eye className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
+                  <Eye className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20] dark:text-[#A9BD78]" />
                   <div>
-                    <p className="text-xs font-bold text-[#3D4C20]">
-                      Demonstração CampoPet (Somente leitura)
+                    <p className="text-xs font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                      Demonstração (Somente leitura)
                     </p>
-                    <p className="text-xs text-[#2C3618]">
+                    <p className="text-xs text-[#2C3618] dark:text-[#F4F1E6]">
                       Os registros exibidos são fictícios para apresentação. Para testar gravações ou acessar sua unidade, solicite convite ao Administrador Geral.
                     </p>
                   </div>
@@ -1599,14 +1782,14 @@ export default function App() {
             )}
 
             {needsSeed && effectiveRole === 'admin' && (
-              <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/30 bg-[#EBF0DB] p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/30 bg-[#EBF0DB] p-5 sm:flex-row sm:items-center sm:justify-between dark:border-[#6A8339]/40 dark:bg-[#242C1B]">
                 <div>
-                  <h2 className="flex items-center gap-2 text-base font-semibold text-[#3D4C20]">
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
                     <Sparkles className="h-4 w-4" />
                     Unidade pronta! Carregue o catálogo inicial desta loja
                   </h2>
-                  <p className="mt-1 text-xs text-[#2C3618]">
-                    Inicializa as 6 categorias, produtos, lotes FEFO e clientes apenas dentro do estoque e ambiente fiscal independente desta unidade.
+                  <p className="mt-1 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
+                    Inicializa as 6 categorias, produtos, lotes FEFO e clientes apenas dentro do estoque e ambiente isolado desta unidade.
                   </p>
                 </div>
                 <button
@@ -1623,19 +1806,21 @@ export default function App() {
             )}
 
             {loadingData ? (
-              <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
+              <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
                 Sincronizando dados isolados da unidade...
               </div>
             ) : (
               <Suspense
                 fallback={
-                  <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
+                  <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
                     Carregando seção...
                   </div>
                 }
               >
                 {section === 'dashboard' && (
                   <DashboardHome
+                    storeId={activeStoreId}
+                    storeName={storeTitle}
                     customers={customers}
                     products={products}
                     variants={variants}
@@ -1646,11 +1831,50 @@ export default function App() {
                   />
                 )}
 
+                {section === 'pdv' && (
+                  <PdvPosView
+                    storeId={activeStoreId}
+                    storeTitle={storeTitle}
+                    storeCnpj={mainSettings?.cnpj || currentStore?.cnpj}
+                    storeCityUf={storeLocation}
+                    variants={variants}
+                    products={products}
+                    batches={batches}
+                    customers={customers}
+                    registerSessions={registerSessions}
+                    effectiveFeatures={effectiveFeatures}
+                    billingStatus={orgBilling?.subscription.status}
+                    actorUid={firebaseUser.uid}
+                    actorName={userProfile.displayName}
+                    readOnly={isDemoReadonly}
+                    isDemoPresenter={isDemoPresenter}
+                    onEntitlementError={handleEntitlementError}
+                    onNavigateToBilling={() => handleNavigate('billing')}
+                    onRefresh={async () => {
+                      await loadSectionOnDemand(
+                        'pdv',
+                        activeStoreId,
+                        effectiveRole,
+                        isDemoReadonly,
+                        true,
+                        currentStore?.organizationId,
+                      );
+                      await refreshActiveWorkspace();
+                    }}
+                  />
+                )}
+
                 {section === 'orders' && (
                   <OrdersView
                     storeId={activeStoreId}
-                    orders={storeOrders}
+                    orders={combinedStoreOrders}
+                    canIssueFiscal={hasFiscalFeature}
                     readOnly={isDemoReadonly}
+                    isDemoPresenter={isDemoPresenter}
+                    hasMoreOrders={hasMoreOrders}
+                    loadingMoreOrders={loadingMoreOrders}
+                    onLoadMoreOrders={handleLoadMoreOrders}
+                    onIssueFiscalForOrder={handleIssueFiscalForOrder}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
@@ -1706,17 +1930,108 @@ export default function App() {
                   />
                 )}
 
+                {section === 'fiscal' && (
+                  <FiscalHubView
+                    storeId={activeStoreId}
+                    currentStore={currentStore}
+                    mainSettings={mainSettings}
+                    fiscalDocuments={fiscalDocuments}
+                    usageMeters={orgBilling?.usage}
+                    fiscalQuota={orgBilling?.quotas.fiscalMonthlyQuota ?? 0}
+                    hasFiscalFeature={hasFiscalFeature}
+                    onUpgradeClick={() => handleNavigate('billing')}
+                    onEntitlementError={handleEntitlementError}
+                    onRefresh={async () => {
+                      await loadSectionOnDemand(
+                        'fiscal',
+                        activeStoreId,
+                        effectiveRole,
+                        isDemoReadonly,
+                        true,
+                        currentStore?.organizationId,
+                      );
+                      await refreshOrgBilling(activeStoreId);
+                    }}
+                  />
+                )}
+
+                {section === 'financial' && (
+                  <FinancialView
+                    storeId={activeStoreId}
+                    entries={financialEntries}
+                    customers={customers}
+                    feedAlertDaysBefore={mainSettings?.feedAlertDaysBefore ?? 7}
+                    hasCrediarioFeature={hasCrediarioFeature}
+                    hasFinancialFeature={hasFinancialFeature}
+                    onUpgradeClick={() => handleNavigate('billing')}
+                    onEntitlementError={handleEntitlementError}
+                    onRefresh={async () => {
+                      await loadSectionOnDemand(
+                        'financial',
+                        activeStoreId,
+                        effectiveRole,
+                        isDemoReadonly,
+                        true,
+                        currentStore?.organizationId,
+                      );
+                    }}
+                  />
+                )}
+
+                {section === 'pro' && (
+                  <ProAnalyticsView
+                    storeId={activeStoreId}
+                    overview={orgBilling}
+                    products={products}
+                    variants={variants}
+                    batches={batches}
+                    stockTransfers={stockTransfers}
+                    hasProMultiStore={hasProMultiStore}
+                    hasTaxAudit={hasTaxAudit}
+                    hasAdvancedReports={hasAdvancedReports}
+                    hasApiWebhooks={hasApiWebhooks}
+                    onUpgradeClick={() => handleNavigate('billing')}
+                    onEntitlementError={handleEntitlementError}
+                    onSelectStore={(id) => void handleSelectBranchStore(id)}
+                    onRefresh={async () => {
+                      await loadSectionOnDemand(
+                        'pro',
+                        activeStoreId,
+                        effectiveRole,
+                        isDemoReadonly,
+                        true,
+                        currentStore?.organizationId,
+                      );
+                      await refreshActiveWorkspace();
+                    }}
+                  />
+                )}
+
+                {section === 'billing' && (
+                  <BillingPlanView
+                    storeId={activeStoreId}
+                    overview={orgBilling}
+                    loading={loadingBilling}
+                    isDemo={Boolean(currentStore?.isDemo)}
+                    onRefresh={() => refreshOrgBilling(activeStoreId)}
+                    onUpdated={refreshActiveWorkspace}
+                  />
+                )}
+
                 {section === 'settings' && (
                   <SettingsAccessView
                     storeId={activeStoreId}
                     storeName={storeTitle}
+                    currentStore={currentStore}
                     mainSettings={mainSettings}
                     usersList={usersList}
                     storeInvites={storeInvites}
                     auditLogs={auditLogs}
                     effectiveRole={effectiveRole}
+                    maxUsersQuota={orgBilling?.quotas.maxUsers}
                     actorUid={firebaseUser.uid}
                     actorEmail={userProfile.email}
+                    onNavigate={(target) => handleNavigate(target)}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
@@ -1725,6 +2040,35 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      {entitlementModal && (
+        <UpgradePromptModal
+          open={entitlementModal.open}
+          onClose={() => setEntitlementModal(null)}
+          title={entitlementModal.title}
+          reason={entitlementModal.reason}
+          current={entitlementModal.current}
+          limit={entitlementModal.limit}
+          upgradePlanId={entitlementModal.upgradePlanId}
+          addonId={entitlementModal.addonId}
+          isDemo={Boolean(currentStore?.isDemo)}
+          onGoToBilling={() => handleNavigate('billing')}
+          onActivateAddon={async (addonId) => {
+            await toggleAddonViaServer(activeStoreId, addonId, 1);
+            await refreshOrgBilling(activeStoreId);
+            await refreshActiveWorkspace();
+          }}
+          onSimulatePlan={
+            currentStore?.isDemo
+              ? async (pid) => {
+                  await simulateDemoPlanViaServer(DEMO_STORE_ID, pid, 'active');
+                  await refreshOrgBilling(activeStoreId);
+                  await refreshActiveWorkspace();
+                }
+              : undefined
+          }
+        />
+      )}
 
       {/* Pop-up de notificacao em tempo real ao receber novo pedido no sistema */}
       {orderPopupQueue.length > 0 && !isDemoReadonly && (

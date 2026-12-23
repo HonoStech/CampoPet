@@ -1,15 +1,20 @@
-import React, { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import heroCampoPetImg from '../assets/images/hero_campo_pet_1797277354149.jpg';
+import heroCampoPetWebp from '../assets/images/hero_campo_pet_1797277354149.webp';
+import heroCampoPet480Webp from '../assets/images/hero_campo_pet_1797277354149_480.webp';
 import {
   doc,
   serverTimestamp,
-  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import {
   ArrowLeft,
   CalendarClock,
   CheckCircle2,
+  Copy,
   CreditCard,
+  ExternalLink,
+  LogIn,
   MapPin,
   Minus,
   Package,
@@ -18,26 +23,47 @@ import {
   PlayCircle,
   Plus,
   Presentation,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
   ShoppingBag,
+  Store,
   Trash2,
   Truck,
   User,
   X,
+  XCircle,
 } from 'lucide-react';
+import {
+  createOrderViaServer,
+  updateOrderStatusViaServer,
+} from '../lib/apiClient.ts';
+import { useDynamicCheckout } from '../hooks/useDynamicCheckout.ts';
+import { DynamicCheckoutModal } from './DynamicCheckoutModal.tsx';
+import { PAYMENT_METHOD_LABELS } from '../lib/paymentProvidersCatalog.ts';
+import { maskEmail } from '../lib/masking.ts';
+import {
+  clearGuestCartSnapshots,
+  loadGuestCartSnapshots,
+  saveGuestCartSnapshots,
+} from '../lib/storeLink.ts';
+import { BrandLogo } from './BrandLogo.tsx';
+import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import {
   addDaysIsoDate,
   formatBRL,
   formatDateBR,
   formatKg,
+  isSafeMercadoPagoCheckoutUrl,
   makeSafeId,
+  redirectToMercadoPagoCheckout,
   todayIsoDate,
 } from '../lib/utils.ts';
 import {
+  DEMO_STORE_ID,
   ORDER_STATUS_LABELS,
   type CatalogCategory,
   type CustomerAnimal,
@@ -60,6 +86,7 @@ interface CustomerStorefrontViewProps {
   storeId: string;
   storeTitle: string;
   cityUf: string;
+  storePhone?: string;
   categories: CatalogCategory[];
   products: Product[];
   variants: ProductVariant[];
@@ -70,7 +97,16 @@ interface CustomerStorefrontViewProps {
   actorName: string;
   actorEmail: string;
   isPresenter: boolean;
+  publicDemo?: boolean;
+  livePublicStore?: boolean;
+  requireAuthOnCheckout?: boolean;
+  persistGuestCart?: boolean;
+  authLoading?: boolean;
+  onRequestAuthForCheckout?: () => Promise<boolean>;
   resettingDemo: boolean;
+  hasMoreCatalog?: boolean;
+  loadingMoreCatalog?: boolean;
+  onLoadMoreCatalog?: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onResetDemo?: () => Promise<void>;
   onSwitchToMerchant?: () => Promise<void>;
@@ -81,6 +117,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   storeId,
   storeTitle,
   cityUf,
+  storePhone = '',
   categories,
   products,
   variants,
@@ -91,7 +128,16 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   actorName,
   actorEmail,
   isPresenter,
+  publicDemo = false,
+  livePublicStore = false,
+  requireAuthOnCheckout = false,
+  persistGuestCart = false,
+  authLoading = false,
+  onRequestAuthForCheckout,
   resettingDemo,
+  hasMoreCatalog = false,
+  loadingMoreCatalog = false,
+  onLoadMoreCatalog,
   onRefresh,
   onResetDemo,
   onSwitchToMerchant,
@@ -102,32 +148,160 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
   const [selectedSpecies, setSelectedSpecies] = useState<string>('ALL');
 
-  // Selecao de variacao e quantidade por produto no catalogo
   const [selectedVariantByProduct, setSelectedVariantByProduct] = useState<
     Record<string, string>
   >({});
   const [qtyByProduct, setQtyByProduct] = useState<Record<string, number>>({});
 
-  // Sacola e checkout
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [fulfillmentType, setFulfillmentType] = useState<'entrega' | 'retirada'>('entrega');
-  const [deliveryAddress, setDeliveryAddress] = useState(
-    'Av. Professor João Fiúsa, 840 · Alto da Boa Vista · Ribeirão Preto/SP',
+  const [deliveryAddress, setDeliveryAddress] = useState(() =>
+    livePublicStore
+      ? ''
+      : 'Av. Professor João Fiúsa, 840 · Alto da Boa Vista · Ribeirão Preto/SP',
   );
-  const [customerPhone, setCustomerPhone] = useState('(16) 99182-4410');
-  const [paymentMethod, setPaymentMethod] = useState<'pix' | 'cartao' | 'boleto'>('pix');
+  const [customerPhone, setCustomerPhone] = useState(() =>
+    livePublicStore ? '' : '(16) 99182-4410',
+  );
+  const restoredCartStoreRef = useRef<string | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<'pix' | 'cartao' | 'dinheiro'>('pix');
+  const dynamicCheckout = useDynamicCheckout(storeId);
+  const {
+    options: checkoutOptions,
+    selectedMethod: dynamicMethod,
+    setSelectedMethod: setDynamicMethod,
+    installments: dynamicInstallments,
+    setInstallments: setDynamicInstallments,
+    activeIntent: dynamicIntent,
+    creatingIntent: dynamicBusy,
+    pollingStatus: dynamicPolling,
+    checkoutError: dynamicError,
+    createIntent: createDynamicIntent,
+    simulateSandboxPaid: simulateDynamicPaid,
+    closeIntent: closeDynamicIntent,
+  } = dynamicCheckout;
+
+  // Mantém paymentMethod legado sincronizado com o método dinâmico da agência da loja
+  useEffect(() => {
+    if (dynamicMethod === 'pix') setPaymentMethod('pix');
+    else if (dynamicMethod === 'pay_on_delivery') setPaymentMethod('dinheiro');
+    else setPaymentMethod('cartao');
+  }, [dynamicMethod]);
   const [makeRecurring, setMakeRecurring] = useState(false);
   const [recurringDays, setRecurringDays] = useState(30);
 
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [consultationProduct, setConsultationProduct] = useState<Product | null>(null);
   const [lgpdConsent, setLgpdConsent] = useState(true);
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(null);
+  const [localDemoOrders, setLocalDemoOrders] = useState<StoreOrder[]>([]);
+  const displayedOrders = useMemo(
+    () => (publicDemo ? [...localDemoOrders, ...orders] : orders),
+    [localDemoOrders, orders, publicDemo],
+  );
   const [localSubOverrides, setLocalSubOverrides] = useState<
     Record<string, Partial<RecurringSubscription>>
   >({});
+  const [mpOrderPayloads, setMpOrderPayloads] = useState<
+    Record<
+      string,
+      {
+        checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
+        paymentId?: string;
+        preferenceId?: string;
+        qrCode?: string;
+        qrCodeBase64?: string;
+        checkoutUrl?: string;
+      }
+    >
+  >({});
+  const [copiedOrderPixId, setCopiedOrderPixId] = useState<string | null>(null);
+  const checkoutIdempKeyRef = useRef<string>(makeSafeId('idemp'));
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const pathname = window.location.pathname.toLowerCase();
+    const pathStatus = pathname.endsWith('/pagamento/sucesso')
+      ? 'approved'
+      : pathname.endsWith('/pagamento/pendente')
+        ? 'pending'
+        : pathname.endsWith('/pagamento/falha')
+          ? 'failure'
+          : '';
+    const mpStatus =
+      pathStatus ||
+      params.get('mp_status') ||
+      params.get('collection_status') ||
+      params.get('status');
+    const extRef = params.get('external_reference') || '';
+    const extOrderId = extRef.includes('--')
+      ? extRef.split('--').pop() || ''
+      : extRef.includes('::')
+        ? extRef.split('::').pop() || ''
+        : '';
+    const returnedOrderId = params.get('order_id') || extOrderId;
+    if (mpStatus) {
+      setSection('orders');
+      if (returnedOrderId) setTrackedOrderId(returnedOrderId);
+      setFeedback(
+        mpStatus === 'approved'
+          ? 'Pagamento aprovado pelo Mercado Pago! Acompanhe o andamento abaixo.'
+          : mpStatus === 'pending' || mpStatus === 'in_process'
+            ? 'Pagamento em processamento no Mercado Pago. Assim que compensar, o pedido avançará automaticamente.'
+            : 'Pagamento não concluído no Mercado Pago. Você pode tentar novamente abaixo.',
+      );
+      const storeParam = params.get('loja') || params.get('store');
+      const cleanUrl = storeParam
+        ? `/?loja=${encodeURIComponent(storeParam)}`
+        : '/';
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!persistGuestCart || !storeId) return;
+    if (restoredCartStoreRef.current === storeId) return;
+    if (products.length === 0 || variants.length === 0) return;
+
+    const saved = loadGuestCartSnapshots(storeId);
+    if (saved.length > 0) {
+      const rebuilt: CartItem[] = [];
+      for (const snap of saved) {
+        const product = products.find((p) => p.id === snap.productId && p.active);
+        const variant = variants.find(
+          (v) => v.id === snap.variantId && v.productId === snap.productId && v.active,
+        );
+        if (product && variant && variant.stockQty > 0) {
+          rebuilt.push({
+            product,
+            variant,
+            qty: Math.min(snap.qty, Math.max(variant.isBulk ? 0.5 : 1, variant.stockQty)),
+          });
+        }
+      }
+      if (rebuilt.length > 0) {
+        setCart(rebuilt);
+      }
+    }
+    restoredCartStoreRef.current = storeId;
+  }, [persistGuestCart, storeId, products, variants]);
+
+  useEffect(() => {
+    if (!persistGuestCart || !storeId) return;
+    if (restoredCartStoreRef.current !== storeId) return;
+    saveGuestCartSnapshots(
+      storeId,
+      cart.map((item) => ({
+        variantId: item.variant.id,
+        productId: item.product.id,
+        qty: item.qty,
+      })),
+    );
+  }, [persistGuestCart, storeId, cart]);
 
   const activeCategories = useMemo(
     () => categories.filter((c) => c.active).sort((a, b) => a.sortOrder - b.sortOrder),
@@ -179,6 +353,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
   const addToCart = (product: Product, variant: ProductVariant, qty: number) => {
     const safeQty = Math.max(variant.isBulk ? 0.5 : 1, qty);
+    checkoutIdempKeyRef.current = makeSafeId('idemp');
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.variant.id === variant.id);
       if (idx >= 0) {
@@ -192,6 +367,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   };
 
   const updateCartQty = (variantId: string, delta: number) => {
+    checkoutIdempKeyRef.current = makeSafeId('idemp');
     setCart((prev) =>
       prev
         .map((item) => {
@@ -214,98 +390,250 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       : 0;
   const cartTotal = Math.max(0, Number((cartSubtotal - pixOrRecurringDiscount).toFixed(2)));
 
+  const handleTriggerCheckoutAuth = async () => {
+    if (!onRequestAuthForCheckout) return;
+    setErrorBanner(null);
+    setFeedback(null);
+    const ok = await onRequestAuthForCheckout();
+    if (ok) {
+      setFeedback(
+        'Conta Google conectada! Sua sacola foi mantida — confira os dados de entrega e confirme o pedido.',
+      );
+    } else {
+      setErrorBanner(
+        'Não foi possível concluir o login com Google agora. Sua sacola continua salva.',
+      );
+    }
+  };
+
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (cart.length === 0) return;
 
+    if (requireAuthOnCheckout) {
+      await handleTriggerCheckoutAuth();
+      return;
+    }
+
     setSaving(true);
     setFeedback(null);
-    const today = todayIsoDate();
-    const orderNumber = `PED-${Math.floor(1100 + Math.random() * 8800)}`;
-    const customerLabel = actorName
-      ? `${actorName} (Cliente Demo)`
-      : 'Mariana Almeida Silva (Cliente Demo)';
+    setErrorBanner(null);
 
-    const lineItems: OrderLineItem[] = cart.map((item) => ({
-      variantId: item.variant.id,
-      productId: item.product.id,
-      productName: item.product.name,
-      label: item.variant.label,
-      qty: item.qty,
-      unitPrice: item.variant.salePrice,
-      isBulk: item.variant.isBulk,
-    }));
-
-    const itemsSummary = lineItems
-      .map((l) =>
-        l.isBulk
-          ? `${formatKg(l.qty)} ${l.productName}`
-          : `${l.qty}x ${l.productName} (${l.label})`,
-      )
-      .join(' · ')
-      .slice(0, 490);
-
-    try {
-      const orderId = makeSafeId('ord');
-      await setDoc(doc(db, 'stores', storeId, 'orders', orderId), {
-        orderNumber,
+    if (publicDemo) {
+      const orderNum = `DEMO-${Math.floor(1000 + Math.random() * 9000)}`;
+      const lineItems: OrderLineItem[] = cart.map((item) => ({
+        variantId: item.variant.id,
+        productId: item.product.id,
+        productName: item.product.name,
+        label: item.variant.label,
+        qty: item.qty,
+        unitPrice: item.variant.salePrice,
+        isBulk: item.variant.isBulk,
+      }));
+      const demoOrder: StoreOrder = {
+        id: makeSafeId('demo_ord'),
+        orderNumber: orderNum,
         customerUid: actorUid,
-        customerName: customerLabel.slice(0, 140),
-        customerPhone: customerPhone.trim().slice(0, 30),
+        customerName: actorName,
+        customerPhone: customerPhone.trim() || '(16) 99182-4410',
         fulfillmentType,
-        deliveryAddress:
-          fulfillmentType === 'retirada'
-            ? `Retirada na loja · ${cityUf}`.slice(0, 240)
-            : deliveryAddress.trim().slice(0, 240),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
         paymentMethod,
+        paymentStatus: 'pending',
         status: 'aguardando_pagamento',
-        itemsSummary,
-        itemsPayload: JSON.stringify(lineItems).slice(0, 1950),
+        itemsSummary: lineItems
+          .map((l) => `${l.isBulk ? formatKg(l.qty) : `${l.qty}x`} ${l.label} ${l.productName}`)
+          .join(', '),
+        itemsPayload: JSON.stringify(lineItems),
         itemCount: lineItems.length,
-        subtotalBrl: Number(cartSubtotal.toFixed(2)),
+        subtotalBrl: cartSubtotal,
         discountBrl: pixOrRecurringDiscount,
         totalBrl: cartTotal,
         isRecurring: makeRecurring,
         frequencyDays: makeRecurring ? recurringDays : 0,
-        isDemoShowcase: false,
-        orderDate: today,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      if (makeRecurring && lineItems[0]) {
-        const first = lineItems[0];
-        const subId = makeSafeId('sub');
-        await setDoc(doc(db, 'stores', storeId, 'subscriptions', subId), {
-          customerUid: actorUid,
-          customerName: customerLabel.slice(0, 140),
-          petName: demoAnimals[0]?.name || 'Thor',
-          variantId: first.variantId,
-          productName: first.productName.slice(0, 140),
-          variantLabel: first.label.slice(0, 60),
-          quantity: first.qty,
-          unitPriceBrl: first.unitPrice,
-          discountPercent: 5,
-          frequencyDays: recurringDays,
-          status: 'ativa',
-          paymentMethod: paymentMethod === 'pix' ? 'pix_automatico' : 'cartao',
-          nextDeliveryDate: addDaysIsoDate(today, recurringDays),
-          isDemoShowcase: false,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
+        isDemoShowcase: true,
+        orderDate: todayIsoDate(),
+      };
+      setLocalDemoOrders((prev) => [demoOrder, ...prev]);
       setCart([]);
       setCartOpen(false);
-      setTrackedOrderId(orderId);
+      setTrackedOrderId(demoOrder.id);
       setSection('orders');
       setFeedback(
-        `Pedido ${orderNumber} confirmado em ambiente de demonstração (${formatBRL(cartTotal)}).`,
+        `Pedido demonstrativo ${orderNum} simulado localmente (${formatBRL(cartTotal)}). Crie uma conta para registrar pedidos reais.`,
+      );
+      setSaving(false);
+      return;
+    }
+
+    try {
+      const result = await createOrderViaServer({
+        storeId,
+        items: cart.map((item) => ({
+          variantId: item.variant.id,
+          qty: item.qty,
+        })),
+        fulfillmentType,
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        customerPhone: customerPhone.trim(),
+        paymentMethod,
+        isRecurring: makeRecurring,
+        frequencyDays: makeRecurring ? recurringDays : 0,
+        idempotencyKey: checkoutIdempKeyRef.current,
+      });
+
+      let paySuffix = '';
+      try {
+        const intent = await createDynamicIntent(
+          {
+            orderId: result.order.id,
+            method: dynamicMethod,
+            installments: dynamicInstallments,
+            payerName: actorName,
+          },
+          () => {
+            void onRefresh();
+          },
+        );
+        paySuffix =
+          intent.method === 'pay_on_delivery'
+            ? ' Pagamento na entrega/retirada confirmado.'
+            : ` Cobrança gerada via ${intent.providerName}.`;
+      } catch (payErr) {
+        const payMsg =
+          payErr instanceof Error && payErr.message
+            ? payErr.message
+            : classifyError(payErr).userMessage;
+        setErrorBanner(payMsg);
+        paySuffix = ' Não foi possível iniciar o pagamento automaticamente — tente novamente em Meus Pedidos.';
+      }
+
+      checkoutIdempKeyRef.current = makeSafeId('idemp');
+      if (persistGuestCart) clearGuestCartSnapshots(storeId);
+      setCart([]);
+      setCartOpen(false);
+      setTrackedOrderId(result.order.id);
+      setSection('orders');
+      setFeedback(
+        result.idempotentReplay
+          ? `Pedido ${result.order.orderNumber} recuperado sem duplicidade (${formatBRL(result.order.totalBrl)}).${paySuffix}`
+          : `Pedido ${result.order.orderNumber} registrado com sucesso (${formatBRL(result.order.totalBrl)}).${paySuffix}`,
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `stores/${storeId}/orders`);
+      const classified = classifyError(err);
+      setErrorBanner(
+        err instanceof Error && err.message && classified.category === 'validation'
+          ? err.message
+          : classified.userMessage,
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleGenerateOrderPayment = async (
+    ord: StoreOrder,
+    method: 'pix' | 'checkout_pro',
+  ) => {
+    if (publicDemo) {
+      setFeedback(
+        `Simulação demonstrativa (${method === 'pix' ? 'Pix' : 'Cartão'}) para o pedido ${ord.orderNumber}. Crie uma conta para pagamentos reais.`,
+      );
+      return;
+    }
+    setSaving(true);
+    setErrorBanner(null);
+    setFeedback(null);
+    try {
+      const targetMethod =
+        method === 'pix'
+          ? 'pix'
+          : checkoutOptions?.enabledMethods.includes('credit_card')
+            ? 'credit_card'
+            : checkoutOptions?.enabledMethods[0] || 'pix';
+      const intent = await createDynamicIntent(
+        {
+          orderId: ord.id,
+          method: targetMethod,
+          installments: dynamicInstallments,
+          payerName: actorName,
+        },
+        () => {
+          void onRefresh();
+        },
+      );
+      setFeedback(`Cobrança gerada via ${intent.providerName} para o pedido ${ord.orderNumber}.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error && err.message
+          ? err.message
+          : classifyError(err).userMessage,
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSimulateOrderPaid = async (ord: StoreOrder) => {
+    if (publicDemo) {
+      setLocalDemoOrders((prev) =>
+        prev.map((o) =>
+          o.id === ord.id ? { ...o, paymentStatus: 'paid', status: 'em_preparo' } : o,
+        ),
+      );
+      setFeedback(`Pagamento simulado localmente para o pedido ${ord.orderNumber}!`);
+      return;
+    }
+    setSaving(true);
+    setErrorBanner(null);
+    setFeedback(null);
+    try {
+      const intent = await createDynamicIntent({
+        orderId: ord.id,
+        method: checkoutOptions?.enabledMethods.includes('pix') ? 'pix' : checkoutOptions?.enabledMethods[0] || 'pix',
+        payerName: actorName,
+      });
+      await simulateDynamicPaid(() => {
+        void onRefresh();
+      });
+      setFeedback(`Pagamento Sandbox confirmado via ${intent.providerName} para o pedido ${ord.orderNumber}!`);
+      await onRefresh();
+    } catch (err) {
+      setErrorBanner(classifyError(err).userMessage);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyOrderPix = async (orderId: string, code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedOrderPixId(orderId);
+      setTimeout(() => setCopiedOrderPixId(null), 2200);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleCustomerCancelOrder = async (ord: StoreOrder) => {
+    if (publicDemo) {
+      setLocalDemoOrders((prev) =>
+        prev.map((o) => (o.id === ord.id ? { ...o, status: 'cancelado' } : o)),
+      );
+      setFeedback(`Pedido demonstrativo ${ord.orderNumber} cancelado na simulação.`);
+      return;
+    }
+    setSaving(true);
+    setFeedback(null);
+    setErrorBanner(null);
+    try {
+      await updateOrderStatusViaServer(ord.id, storeId, 'cancelado');
+      setFeedback(`Pedido ${ord.orderNumber} cancelado e estoque estornado no servidor.`);
+    } catch (err) {
+      const classified = classifyError(err);
+      setErrorBanner(classified.userMessage);
     } finally {
       setSaving(false);
     }
@@ -346,7 +674,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     sub: RecurringSubscription,
     updates: Partial<Pick<RecurringSubscription, 'status' | 'frequencyDays' | 'nextDeliveryDate'>>,
   ) => {
-    const canWriteFirestore = isPresenter || sub.customerUid === actorUid;
+    const canWriteFirestore = !publicDemo && (isPresenter || sub.customerUid === actorUid);
     if (!canWriteFirestore) {
       setLocalSubOverrides((prev) => ({
         ...prev,
@@ -356,12 +684,29 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       return;
     }
 
+    const nextStatus = updates.status ?? sub.status;
+    if (!['ativa', 'pausada', 'cancelada'].includes(nextStatus)) {
+      setErrorBanner('Status de assinatura inválido.');
+      return;
+    }
+    const nextFrequency = Number(updates.frequencyDays ?? sub.frequencyDays);
+    if (!Number.isFinite(nextFrequency) || nextFrequency < 7 || nextFrequency > 180) {
+      setErrorBanner('Frequência da assinatura deve ficar entre 7 e 180 dias.');
+      return;
+    }
+    const nextDate = String(updates.nextDeliveryDate ?? sub.nextDeliveryDate ?? '').trim();
+    if (nextDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+      setErrorBanner('Data da próxima entrega inválida (use AAAA-MM-DD).');
+      return;
+    }
+
     setSaving(true);
+    setErrorBanner(null);
     try {
       await updateDoc(doc(db, 'stores', storeId, 'subscriptions', sub.id), {
-        status: updates.status ?? sub.status,
-        frequencyDays: updates.frequencyDays ?? sub.frequencyDays,
-        nextDeliveryDate: updates.nextDeliveryDate ?? sub.nextDeliveryDate,
+        status: nextStatus,
+        frequencyDays: Math.round(nextFrequency),
+        nextDeliveryDate: nextDate,
         updatedAt: serverTimestamp(),
       });
       setFeedback(`Assinatura de "${sub.productName}" atualizada.`);
@@ -403,9 +748,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           <button
             type="button"
             onClick={() => setSection('catalog')}
-            className="text-lg font-bold tracking-tight text-[#3D4C20] whitespace-nowrap shrink-0 cursor-pointer"
+            aria-label="CampoPet — Início da loja"
+            className="shrink-0 cursor-pointer"
           >
-            CampoPet
+            <BrandLogo size="md" />
           </button>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#4E5C2E]">
@@ -467,52 +813,94 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       </header>
 
       <main className="mx-auto w-full max-w-7xl flex-1 space-y-8 px-4 py-6 sm:px-8">
-        {/* Barra contextual do Cliente Demonstracao */}
-        <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-start gap-2.5">
-            <Presentation className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
-            <div>
-              <p className="text-xs font-bold text-[#3D4C20]">
-                Cliente Demonstração · Loja On-line ({storeTitle})
-              </p>
-              <p className="text-xs text-[#2C3618]">
-                Navegue como cliente final: compre por embalagem ou a granel (kg), acompanhe pedidos, gerencie a compra recorrente e consulte a carteira do pet ({cityUf}).
-              </p>
+        {/* Barra contextual: Loja pública do lojista OU Cliente Demonstração */}
+        {livePublicStore ? (
+          <div className="flex flex-col gap-3 rounded-xl border border-[#3D4C20]/25 bg-[#FFFDF7] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Store className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
+              <div className="min-w-0">
+                <p className="truncate text-sm font-bold text-[#2C3618]">
+                  {storeTitle}
+                </p>
+                <p className="text-xs text-[#4E5C2E]">
+                  {[cityUf, storePhone].filter(Boolean).join(' · ') || 'Catálogo on-line oficial do lojista'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {requireAuthOnCheckout && onRequestAuthForCheckout ? (
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={() => void handleTriggerCheckoutAuth()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                  {authLoading ? 'Conectando...' : 'Entrar / Criar conta Google'}
+                </button>
+              ) : actorEmail ? (
+                <span className="text-xs font-medium text-[#3D4C20] truncate max-w-[220px]">
+                  {actorEmail}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => onExit()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Ir para CampoPet
+              </button>
             </div>
           </div>
+        ) : (
+          <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <Presentation className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
+              <div>
+                <p className="text-xs font-bold text-[#3D4C20]">
+                  Cliente Demonstração · Loja On-line ({storeTitle})
+                </p>
+                <p className="text-xs text-[#2C3618]">
+                  Navegue como cliente final: compre por embalagem ou a granel (kg), acompanhe pedidos, gerencie a compra recorrente e consulte a carteira do pet ({cityUf}).
+                </p>
+              </div>
+            </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {isPresenter && onSwitchToMerchant && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isPresenter && onSwitchToMerchant && (
+                <button
+                  type="button"
+                  onClick={() => onSwitchToMerchant()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#3D4C20] hover:bg-[#FAF6EC] cursor-pointer whitespace-nowrap"
+                >
+                  <Package className="h-3.5 w-3.5" />
+                  Ver Painel do Lojista
+                </button>
+              )}
+              {isPresenter && onResetDemo && (
+                <button
+                  type="button"
+                  disabled={resettingDemo}
+                  onClick={() => onResetDemo()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#964427]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#964427] hover:bg-[#FAF6EC] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {resettingDemo ? 'Restaurando...' : 'Restaurar dados demo'}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => onSwitchToMerchant()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#3D4C20] hover:bg-[#FAF6EC] cursor-pointer whitespace-nowrap"
+                onClick={() => onExit()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
               >
-                <Package className="h-3.5 w-3.5" />
-                Ver Painel do Lojista
+                <ArrowLeft className="h-3.5 w-3.5" />
+                {isPresenter ? 'Voltar ao Administrador Geral' : 'Sair da demonstração'}
               </button>
-            )}
-            {isPresenter && onResetDemo && (
-              <button
-                type="button"
-                disabled={resettingDemo}
-                onClick={() => onResetDemo()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#964427]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#964427] hover:bg-[#FAF6EC] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                {resettingDemo ? 'Restaurando...' : 'Restaurar dados demo'}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onExit()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              {isPresenter ? 'Voltar ao Administrador Geral' : 'Sair da demonstração'}
-            </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {feedback && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-[#556B2F]/30 bg-[#FFFDF7] px-4 py-3 text-sm text-[#3D4C20]">
@@ -524,6 +912,22 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
               type="button"
               onClick={() => setFeedback(null)}
               className="text-xs font-medium text-[#4E5C2E] hover:text-[#2C3618] cursor-pointer"
+            >
+              Fechar
+            </button>
+          </div>
+        )}
+
+        {errorBanner && (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-sm text-[#964427]">
+            <span className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0" />
+              {errorBanner}
+            </span>
+            <button
+              type="button"
+              onClick={() => setErrorBanner(null)}
+              className="text-xs font-medium text-[#964427] cursor-pointer"
             >
               Fechar
             </button>
@@ -584,19 +988,32 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     onClick={() => setSection('subscriptions')}
                     className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-4 py-2.5 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    Ver assinatura de {primaryPet.name}
+                    {livePublicStore && demoAnimals.length === 0
+                      ? 'Compra recorrente (5% off)'
+                      : `Ver assinatura de ${primaryPet.name}`}
                   </button>
                 </div>
               </div>
 
               <div className="lg:col-span-5">
                 <div className="h-56 overflow-hidden rounded-xl border border-[#DFD6BE] bg-[#F1EBDB] lg:h-full lg:min-h-[260px]">
-                  <img
-                    src="/src/assets/images/hero_campo_pet_1797277354149.jpg"
-                    alt="Loja CampoPet com rações, acessórios e plantas"
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover"
-                  />
+                  <picture className="block h-full w-full">
+                    <source
+                      type="image/webp"
+                      srcSet={`${heroCampoPet480Webp} 480w, ${heroCampoPetWebp} 800w`}
+                      sizes="(max-width: 1023px) 100vw, 42vw"
+                    />
+                    <img
+                      src={heroCampoPetImg}
+                      alt="Loja CampoPet com rações, acessórios e plantas"
+                      width={800}
+                      height={447}
+                      decoding="async"
+                      fetchPriority="high"
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  </picture>
                 </div>
               </div>
             </section>
@@ -668,7 +1085,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                  {filteredProducts.map((product) => {
+                  {filteredProducts.map((product, idx) => {
                     const pVariants = getProductVariants(product.id);
                     const activeVariant = getActiveVariant(product.id);
                     const isRestricted =
@@ -689,7 +1106,9 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                               <img
                                 src={product.imageUrl}
                                 alt={product.name}
-                                loading="lazy"
+                                width={600}
+                                height={448}
+                                loading={idx < 2 ? 'eager' : 'lazy'}
                                 decoding="async"
                                 referrerPolicy="no-referrer"
                                 className="h-full w-full object-cover"
@@ -842,6 +1261,19 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   })}
                 </div>
               )}
+
+              {hasMoreCatalog && onLoadMoreCatalog && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={loadingMoreCatalog}
+                    onClick={() => onLoadMoreCatalog()}
+                    className="rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-5 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMoreCatalog ? 'Carregando mais itens...' : 'Carregar mais produtos'}
+                  </button>
+                </div>
+              )}
             </section>
           </div>
         )}
@@ -867,13 +1299,33 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
               </button>
             </div>
 
-            {orders.length === 0 ? (
+            {livePublicStore && requireAuthOnCheckout ? (
+              <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center space-y-3">
+                <p className="text-sm font-semibold text-[#2C3618]">
+                  Entre com sua conta Google para acompanhar seus pedidos nesta loja.
+                </p>
+                <p className="text-xs text-[#4E5C2E]">
+                  Os itens adicionados à sua sacola permanecem salvos enquanto você faz login.
+                </p>
+                {onRequestAuthForCheckout && (
+                  <button
+                    type="button"
+                    disabled={authLoading}
+                    onClick={() => void handleTriggerCheckoutAuth()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
+                  >
+                    <LogIn className="h-3.5 w-3.5" />
+                    {authLoading ? 'Conectando...' : 'Entrar com Google'}
+                  </button>
+                )}
+              </div>
+            ) : displayedOrders.length === 0 ? (
               <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
-                Nenhum pedido registrado ainda. Adicione itens na aba Loja para testar um pedido.
+                Nenhum pedido registrado ainda. Adicione itens na aba Loja para fazer um pedido.
               </div>
             ) : (
               <div className="space-y-4">
-                {orders.map((ord, idx) => {
+                {displayedOrders.map((ord, idx) => {
                   const isTrackingOpen =
                     trackedOrderId === ord.id ||
                     (trackedOrderId === null && idx === 0);
@@ -972,6 +1424,127 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                       <p className="text-sm text-[#2C3618]">{ord.itemsSummary}</p>
 
+                      {ord.status === 'aguardando_pagamento' &&
+                        (ord.paymentMethod === 'pix' || ord.paymentMethod === 'cartao') && (() => {
+                          const mpLocal = mpOrderPayloads[ord.id];
+                          const qrCode = mpLocal?.qrCode || ord.mpQrCode;
+                          const qrBase64 = mpLocal?.qrCodeBase64 || ord.mpQrCodeBase64;
+                          const checkoutUrl = mpLocal?.checkoutUrl || ord.mpCheckoutUrl;
+                          const mpPaymentId = mpLocal?.paymentId || ord.mpPaymentId;
+                          const mpPrefId = mpLocal?.preferenceId || ord.mpPreferenceId;
+                          const isSandboxPayment =
+                            mpLocal?.checkoutMode === 'sandbox_simulation' ||
+                            String(mpPaymentId || '').startsWith('mp_sim_') ||
+                            String(mpPrefId || '').startsWith('pref_sim_') ||
+                            (!mpPaymentId && !mpPrefId);
+
+                          return (
+                            <div className="rounded-xl border border-[#3D4C20]/30 bg-[#FAF6EC] p-4 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-xs font-bold text-[#2C3618]">
+                                  Pagamento via {checkoutOptions?.providerName || 'Agência da Loja'} ({ord.paymentMethod === 'pix' ? 'Pix Instantâneo' : 'Pagamento Online'})
+                                </p>
+                                <span className="text-[11px] font-medium text-[#4E5C2E]">
+                                  {ord.paymentStatus === 'paid'
+                                    ? 'Pagamento confirmado'
+                                    : isSandboxPayment
+                                      ? 'Ambiente Sandbox / Teste'
+                                      : 'Aguardando pagamento'}
+                                </span>
+                              </div>
+
+                              {qrCode && (
+                                <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+                                  {qrBase64 && (
+                                    <img
+                                      src={`data:image/png;base64,${qrBase64}`}
+                                      alt={`QR Code Pix ${ord.orderNumber}`}
+                                      width={112}
+                                      height={112}
+                                      decoding="async"
+                                      className="h-28 w-28 shrink-0 rounded-lg border border-[#DFD6BE] bg-white p-1"
+                                    />
+                                  )}
+                                  <div className="min-w-0 flex-1 space-y-1.5">
+                                    <p className="text-[11px] font-medium text-[#4E5C2E]">
+                                      Pix Copia e Cola:
+                                    </p>
+                                    <pre className="overflow-x-auto rounded border border-[#DFD6BE] bg-[#FFFDF7] p-2 text-[11px] text-[#2C3618]">
+                                      {qrCode}
+                                    </pre>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyOrderPix(ord.id, qrCode)}
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-1.5 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+                                    >
+                                      <Copy className="h-3.5 w-3.5" />
+                                      {copiedOrderPixId === ord.id ? 'Código Pix copiado' : 'Copiar código Pix'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                {!qrCode && !checkoutUrl && (
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() =>
+                                      void handleGenerateOrderPayment(
+                                        ord,
+                                        ord.paymentMethod === 'pix' ? 'pix' : 'checkout_pro',
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+                                  >
+                                    {ord.paymentMethod === 'pix' ? (
+                                      <QrCode className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <CreditCard className="h-3.5 w-3.5" />
+                                    )}
+                                    {ord.paymentMethod === 'pix'
+                                      ? 'Gerar Pix Mercado Pago'
+                                      : 'Abrir Checkout Pro Mercado Pago'}
+                                  </button>
+                                )}
+
+                                {checkoutUrl &&
+                                  ord.paymentMethod === 'cartao' &&
+                                  !String(mpPrefId || '').startsWith('pref_sim_') &&
+                                  isSafeMercadoPagoCheckoutUrl(checkoutUrl) && (
+                                    <a
+                                      href={checkoutUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={(ev) => {
+                                        const res = redirectToMercadoPagoCheckout(checkoutUrl);
+                                        if (res === 'redirected') {
+                                          ev.preventDefault();
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28]"
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5" />
+                                      Pagar no Mercado Pago (Cartão)
+                                    </a>
+                                  )}
+
+                                {isSandboxPayment && (
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => void handleSimulateOrderPaid(ord)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20] bg-[#EBF0DB] px-3.5 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#DFE7CA] cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-[#3D4C20]" />
+                                    Simular Pagamento Aprovado (Sandbox)
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
                       {isTrackingOpen && (
                         <div className="rounded-xl border border-[#DFD6BE] bg-[#FAF6EC] p-4 space-y-3">
                           <div className="flex items-center justify-between gap-2">
@@ -1064,6 +1637,20 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             <RefreshCw className="h-3.5 w-3.5" />
                             Comprar novamente
                           </button>
+
+                          {ord.status === 'aguardando_pagamento' &&
+                            !ord.isDemoShowcase &&
+                            ord.customerUid === actorUid && (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleCustomerCancelOrder(ord)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#B55835]/30 bg-[#F8E9DF] px-3.5 py-2 text-xs font-semibold text-[#964427] hover:bg-[#F3DCCE] cursor-pointer whitespace-nowrap"
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                Cancelar pedido
+                              </button>
+                            )}
                         </div>
                       </div>
                     </div>
@@ -1087,25 +1674,44 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
             </div>
 
             {/* Estimativa automatica de consumo do pet */}
-            <div className="rounded-xl border border-[#556B2F]/30 bg-[#FFFDF7] p-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="space-y-1">
-                  <p className="text-xs font-semibold text-[#3D4C20]">
-                    Previsão inteligente de término da ração · {primaryPet.name} ({primaryPet.breed})
-                  </p>
-                  <p className="text-sm text-[#2C3618] tabular-nums">
-                    Saco de 15 kg ÷ consumo de {primaryPet.dailyFeedGrams} g/dia = duração estimada de{' '}
-                    <strong>{feedDaysRemaining} dias</strong>.
-                  </p>
-                  <p className="text-xs text-[#4E5C2E]">
-                    O aviso automático via WhatsApp e o pedido recorrente são programados para 5 dias antes de acabar.
-                  </p>
+            {!(livePublicStore && demoAnimals.length === 0) && (
+              <div className="rounded-xl border border-[#556B2F]/30 bg-[#FFFDF7] p-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <p className="text-xs font-semibold text-[#3D4C20]">
+                      Previsão inteligente de término da ração · {primaryPet.name} ({primaryPet.breed})
+                    </p>
+                    <p className="text-sm text-[#2C3618] tabular-nums">
+                      Saco de 15 kg ÷ consumo de {primaryPet.dailyFeedGrams} g/dia = duração estimada de{' '}
+                      <strong>{feedDaysRemaining} dias</strong>.
+                    </p>
+                    <p className="text-xs text-[#4E5C2E]">
+                      O aviso de reposição e o pedido recorrente são programados para 5 dias antes de acabar.
+                    </p>
+                  </div>
+                  <CalendarClock className="h-8 w-8 shrink-0 text-[#556B2F]" />
                 </div>
-                <CalendarClock className="h-8 w-8 shrink-0 text-[#556B2F]" />
               </div>
-            </div>
+            )}
 
-            {mergedSubscriptions.length === 0 ? (
+            {livePublicStore && requireAuthOnCheckout ? (
+              <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center space-y-3">
+                <p className="text-sm font-semibold text-[#2C3618]">
+                  Entre com sua conta Google para gerenciar compras recorrentes.
+                </p>
+                {onRequestAuthForCheckout && (
+                  <button
+                    type="button"
+                    disabled={authLoading}
+                    onClick={() => void handleTriggerCheckoutAuth()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
+                  >
+                    <LogIn className="h-3.5 w-3.5" />
+                    {authLoading ? 'Conectando...' : 'Entrar com Google'}
+                  </button>
+                )}
+              </div>
+            ) : mergedSubscriptions.length === 0 ? (
               <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
                 Nenhuma assinatura recorrente cadastrada ainda. Marque a opção &ldquo;Compra Recorrente&rdquo; na sacola para criar uma.
               </div>
@@ -1248,22 +1854,46 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
             <div className="lg:col-span-6 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 space-y-4">
               <div className="flex items-center gap-2 text-base font-bold text-[#2C3618]">
                 <User className="h-4 w-4 text-[#3D4C20]" />
-                Meus Dados (Cliente Demonstração)
+                {storeId === DEMO_STORE_ID
+                  ? 'Meus Dados (Cliente Demonstração)'
+                  : 'Meus Dados'}
               </div>
 
               <div className="space-y-2 text-sm text-[#4E5C2E]">
-                <p>
-                  <strong className="text-[#2C3618]">Nome exibido:</strong>{' '}
-                  {actorName || 'Mariana Almeida Silva'} (Perfil Demonstração)
-                </p>
-                <p>
-                  <strong className="text-[#2C3618]">E-mail Google conectado:</strong>{' '}
-                  {actorEmail || 'cliente.demo@campopet.com.br'}
-                </p>
-                <p className="flex items-start gap-1.5">
-                  <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
-                  <span>{deliveryAddress}</span>
-                </p>
+                {livePublicStore && requireAuthOnCheckout ? (
+                  <div className="space-y-3 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-4">
+                    <p className="text-xs text-[#2C3618]">
+                      Você está navegando como visitante em <strong>{storeTitle}</strong>. Entre ou cadastre-se com sua conta Google para concluir pedidos e salvar seu histórico.
+                    </p>
+                    {onRequestAuthForCheckout && (
+                      <button
+                        type="button"
+                        disabled={authLoading}
+                        onClick={() => void handleTriggerCheckoutAuth()}
+                        className="inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
+                      >
+                        <LogIn className="h-3.5 w-3.5" />
+                        {authLoading ? 'Conectando...' : 'Entrar / Criar conta com Google'}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <p>
+                      <strong className="text-[#2C3618]">Nome exibido:</strong>{' '}
+                      {actorName || (storeId === DEMO_STORE_ID ? 'Cliente Demonstração' : 'Cliente')}
+                      {storeId === DEMO_STORE_ID ? ' (Perfil Demonstração)' : ''}
+                    </p>
+                    <p>
+                      <strong className="text-[#2C3618]">E-mail Google conectado:</strong>{' '}
+                      {actorEmail || '—'}
+                    </p>
+                    <p className="flex items-start gap-1.5">
+                      <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
+                      <span>{deliveryAddress || 'Informe no checkout'}</span>
+                    </p>
+                  </>
+                )}
               </div>
 
               <div className="border-t border-[#DFD6BE] pt-4">
@@ -1282,7 +1912,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     className="mt-0.5 rounded border-[#DFD6BE]"
                   />
                   <span>
-                    Autorizo receber avisos pelo WhatsApp oficial quando a ração estiver acabando, lembretes de vacina e ofertas (LGPD · responda SAIR para cancelar).
+                    Autorizo receber avisos da loja quando a ração estiver acabando, lembretes de vacina e ofertas (LGPD · você pode desativar quando quiser).
                   </span>
                 </label>
               </div>
@@ -1294,34 +1924,42 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 Meus Animais Cadastrados
               </div>
 
-              <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-4 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <p className="text-sm font-bold text-[#2C3618]">
-                    {primaryPet.name} · {primaryPet.species} ({primaryPet.breed})
-                  </p>
-                  <span className="font-mono text-[#4E5C2E] tabular-nums">
-                    {primaryPet.weightKg} kg
-                  </span>
+              {livePublicStore && demoAnimals.length === 0 ? (
+                <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-4 text-xs text-[#4E5C2E]">
+                  Nenhum animal vinculado ainda ao seu perfil nesta loja. Após o primeiro pedido, o lojista pode associar os pets para lembretes de ração e vacinas.
                 </div>
-                <p className="text-[#4E5C2E] tabular-nums">
-                  Consumo médio ajustado: <strong>{primaryPet.dailyFeedGrams} g/dia</strong> · Idade:{' '}
-                  {primaryPet.ageText}
-                </p>
-                <div className="grid grid-cols-1 gap-2 border-t border-[#DFD6BE] pt-2 sm:grid-cols-2 tabular-nums">
-                  <p className="text-[#3D4C20]">
-                    Próxima vacina ({primaryPet.lastVaccineName}):{' '}
-                    <strong>{formatDateBR(primaryPet.nextVaccineDate)}</strong>
-                  </p>
-                  <p className="text-[#4E5C2E]">
-                    Próximo vermífugo ({primaryPet.lastDewormerName}):{' '}
-                    <strong>{formatDateBR(primaryPet.nextDewormerDate)}</strong>
-                  </p>
-                </div>
-              </div>
+              ) : (
+                <>
+                  <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-4 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-bold text-[#2C3618]">
+                        {primaryPet.name} · {primaryPet.species} ({primaryPet.breed})
+                      </p>
+                      <span className="font-mono text-[#4E5C2E] tabular-nums">
+                        {primaryPet.weightKg} kg
+                      </span>
+                    </div>
+                    <p className="text-[#4E5C2E] tabular-nums">
+                      Consumo médio ajustado: <strong>{primaryPet.dailyFeedGrams} g/dia</strong> · Idade:{' '}
+                      {primaryPet.ageText}
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 border-t border-[#DFD6BE] pt-2 sm:grid-cols-2 tabular-nums">
+                      <p className="text-[#3D4C20]">
+                        Próxima vacina ({primaryPet.lastVaccineName}):{' '}
+                        <strong>{formatDateBR(primaryPet.nextVaccineDate)}</strong>
+                      </p>
+                      <p className="text-[#4E5C2E]">
+                        Próximo vermífugo ({primaryPet.lastDewormerName}):{' '}
+                        <strong>{formatDateBR(primaryPet.nextDewormerDate)}</strong>
+                      </p>
+                    </div>
+                  </div>
 
-              <p className="text-xs text-[#4E5C2E]">
-                A loja envia lembretes preventivos antes da data da vacina e do término do saco de ração cadastrado para {primaryPet.name}.
-              </p>
+                  <p className="text-xs text-[#4E5C2E]">
+                    A loja envia lembretes preventivos antes da data da vacina e do término do saco de ração cadastrado para {primaryPet.name}.
+                  </p>
+                </>
+              )}
             </div>
           </section>
         )}
@@ -1475,23 +2113,51 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     />
                   </div>
 
-                  {/* Pagamento */}
-                  <div className="space-y-2 border-t border-[#DFD6BE] pt-4">
-                    <p className="flex items-center gap-1.5 text-xs font-semibold text-[#2C3618]">
-                      <CreditCard className="h-3.5 w-3.5 text-[#3D4C20]" />
-                      Pagamento (Simulador Pagar.me)
-                    </p>
+                  {/* Pagamento Dinâmico conforme Agência Ativa da Loja */}
+                  <div className="space-y-2.5 border-t border-[#DFD6BE] pt-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="flex items-center gap-1.5 text-xs font-semibold text-[#2C3618]">
+                        <CreditCard className="h-3.5 w-3.5 text-[#3D4C20]" />
+                        Forma de pagamento
+                      </p>
+                      {checkoutOptions && (
+                        <span className="rounded bg-[#E6EED4] px-2 py-0.5 text-[10px] font-semibold text-[#2C3618]">
+                          via {checkoutOptions.providerName}
+                        </span>
+                      )}
+                    </div>
                     <select
-                      value={paymentMethod}
-                      onChange={(e) =>
-                        setPaymentMethod(e.target.value as 'pix' | 'cartao' | 'boleto')
-                      }
+                      value={dynamicMethod}
+                      onChange={(e) => setDynamicMethod(e.target.value as typeof dynamicMethod)}
                       className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
                     >
-                      <option value="pix">Pix (5% de desconto)</option>
-                      <option value="cartao">Cartão de crédito</option>
-                      <option value="boleto">Boleto bancário</option>
+                      {(checkoutOptions?.enabledMethods || ['pix', 'pay_on_delivery']).map((m) => (
+                        <option key={m} value={m}>
+                          {PAYMENT_METHOD_LABELS[m]}
+                          {m === 'pix' && (checkoutOptions?.pixDiscountPercent || 0) > 0
+                            ? ` (${checkoutOptions?.pixDiscountPercent}% OFF)`
+                            : ''}
+                        </option>
+                      ))}
                     </select>
+                    {dynamicMethod === 'credit_card' && (checkoutOptions?.maxInstallments || 1) > 1 && (
+                      <select
+                        value={dynamicInstallments}
+                        onChange={(e) => setDynamicInstallments(Number(e.target.value))}
+                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                      >
+                        {Array.from({ length: checkoutOptions?.maxInstallments || 1 }, (_, i) => i + 1).map((n) => (
+                          <option key={n} value={n}>
+                            {n}x de {formatBRL(cartTotal / n)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {actorEmail && (
+                      <p className="text-[10px] text-[#5B673D]">
+                        Comprovante para {maskEmail(actorEmail)}
+                      </p>
+                    )}
                   </div>
 
                   {/* Compra recorrente */}
@@ -1522,38 +2188,70 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </div>
                 </div>
 
-                {/* Resumo e botao final */}
-                <div className="border-t border-[#DFD6BE] bg-[#FAF6EC] p-5 space-y-3">
+                {/* Resumo e botoes finais */}
+                <div className="border-t border-[#DFD6BE] bg-[#FAF6EC] p-5 space-y-2.5">
                   <div className="space-y-1 text-xs tabular-nums">
                     <div className="flex justify-between text-[#4E5C2E]">
-                      <span>Subtotal</span>
+                      <span>Subtotal estimado</span>
                       <span>{formatBRL(cartSubtotal)}</span>
                     </div>
                     {pixOrRecurringDiscount > 0 && (
                       <div className="flex justify-between text-[#3D4C20]">
-                        <span>Desconto (Pix / Recorrente 5%)</span>
+                        <span>Desconto estimado (5%)</span>
                         <span>-{formatBRL(pixOrRecurringDiscount)}</span>
                       </div>
                     )}
                     <div className="flex justify-between text-sm font-bold text-[#2C3618] pt-1">
-                      <span>Total do pedido</span>
+                      <span>Total validado no servidor</span>
                       <span>{formatBRL(cartTotal)}</span>
                     </div>
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="w-full rounded-lg bg-[#3D4C20] py-3 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
-                  >
-                    {saving ? 'Confirmando pedido...' : 'Confirmar pedido de demonstração'}
-                  </button>
+                  {requireAuthOnCheckout ? (
+                    <div className="space-y-2">
+                      <p className="text-[11px] leading-relaxed text-[#4E5C2E]">
+                        Sua sacola fica salva. Faça login ou cadastre-se com sua conta Google para concluir a compra em <strong>{storeTitle}</strong>.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={authLoading}
+                        onClick={() => void handleTriggerCheckoutAuth()}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#3D4C20] py-3 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
+                      >
+                        <LogIn className="h-4 w-4" />
+                        {authLoading
+                          ? 'Conectando com Google...'
+                          : 'Entrar com Google e finalizar pedido'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={saving}
+                      className="w-full rounded-lg bg-[#3D4C20] py-3 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
+                    >
+                      {saving ? 'Validando estoque e criando pedido...' : 'Confirmar pedido no catálogo'}
+                    </button>
+                  )}
                 </div>
               </form>
             )}
           </div>
         </div>
       )}
+
+      <DynamicCheckoutModal
+        intent={dynamicIntent}
+        polling={dynamicPolling}
+        busy={dynamicBusy}
+        errorMsg={dynamicError}
+        onSimulatePaid={() => {
+          void simulateDynamicPaid(() => {
+            void onRefresh();
+          });
+        }}
+        onClose={closeDynamicIntent}
+      />
     </div>
   );
 };

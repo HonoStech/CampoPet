@@ -1,36 +1,76 @@
 {
   "entities": {
-    "StoreTenant": {
-      "title": "StoreTenant",
-      "description": "Cadastro operacional de loja assinante gerenciado pelo Administrador Geral (sem nenhum dado fiscal).",
+    "Organization": {
+      "title": "Organization",
+      "description": "Organizacao SaaS multi-loja detentora da assinatura, limites de plano e CNPJs.",
       "type": "object",
       "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "primaryCnpj": { "type": "string", "maxLength": 20 },
+        "pricingMode": { "type": "string", "enum": ["centralized", "per_store"] },
+        "isDemo": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "ownerUid", "ownerName", "ownerEmail", "primaryCnpj", "createdAt", "updatedAt"]
+    },
+    "OrganizationSubscription": {
+      "title": "OrganizationSubscription",
+      "description": "Estado da assinatura recorrente SaaS (Starter, Essential, Pro), trial de 20 dias e add-ons ativos.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planId": { "type": "string", "enum": ["starter", "essential", "pro"] },
+        "effectivePlanId": { "type": "string", "enum": ["starter", "essential", "pro"] },
+        "billingCycle": { "type": "string", "enum": ["monthly", "annual"] },
+        "status": { "type": "string", "enum": ["trialing", "active", "past_due", "canceled", "expired"] },
+        "trialStartsAt": { "type": "string", "maxLength": 20 },
+        "trialEndsAt": { "type": "string", "maxLength": 20 },
+        "currentPeriodStart": { "type": "string", "maxLength": 20 },
+        "currentPeriodEnd": { "type": "string", "maxLength": 20 },
+        "paymentProvider": { "type": "string", "enum": ["mercadopago"] },
+        "mpPreapprovalId": { "type": "string", "maxLength": 120 },
+        "mpLastPaymentId": { "type": "string", "maxLength": 120 },
+        "monthlyRecurringBrl": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "planId", "effectivePlanId", "billingCycle", "status", "monthlyRecurringBrl"]
+    },
+    "StoreTenant": {
+      "title": "StoreTenant",
+      "description": "Unidade/CNPJ vinculada a uma organizacao no SaaS CampoPet.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "minLength": 2, "maxLength": 120 },
         "cityUf": { "type": "string", "minLength": 2, "maxLength": 80 },
         "status": { "type": "string", "enum": ["active", "trial", "suspended"] },
-        "plan": { "type": "string", "enum": ["starter", "pro", "enterprise"] },
+        "plan": { "type": "string", "enum": ["starter", "essential", "pro"] },
         "ownerName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
         "contactPhone": { "type": "string", "maxLength": 30 },
         "maxUsers": { "type": "number" },
+        "cnpj": { "type": "string", "maxLength": 20 },
+        "stateRegistration": { "type": "string", "maxLength": 30 },
+        "taxRegime": { "type": "string", "enum": ["simples_nacional", "regime_regular"] },
+        "hasA1Certificate": { "type": "boolean" },
+        "a1CertSubject": { "type": "string", "maxLength": 160 },
+        "a1CertExpiresAt": { "type": "string", "maxLength": 20 },
+        "notaasCompanyId": { "type": "string", "maxLength": 120 },
+        "nfceSerie": { "type": "string", "maxLength": 10 },
+        "nfceNextNumber": { "type": "number" },
+        "nfeSerie": { "type": "string", "maxLength": 10 },
+        "nfeNextNumber": { "type": "number" },
         "isDemo": { "type": "boolean" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "name",
-        "cityUf",
-        "status",
-        "plan",
-        "ownerName",
-        "ownerEmail",
-        "contactPhone",
-        "maxUsers",
-        "createdByUid",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["name", "cityUf", "status", "plan", "ownerName", "ownerEmail", "contactPhone", "maxUsers", "createdByUid", "createdAt", "updatedAt"]
     },
     "StoreInvite": {
       "title": "StoreInvite",
@@ -38,34 +78,27 @@
       "type": "object",
       "properties": {
         "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "organizationId": { "type": "string", "maxLength": 128 },
         "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "storeName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "role": { "type": "string", "enum": ["admin", "manager", "cashier", "customer"] },
+        "role": { "type": "string", "enum": ["admin", "manager", "cashier", "stockist", "customer"] },
         "active": { "type": "boolean" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "email",
-        "storeId",
-        "storeName",
-        "role",
-        "active",
-        "createdByUid",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["email", "storeId", "storeName", "role", "active", "createdByUid", "createdAt", "updatedAt"]
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Usuario autenticado (Administrador Geral ou equipe vinculada a uma loja especifica).",
+      "description": "Usuario autenticado (Administrador Geral ou equipe vinculada a uma loja/organizacao).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "email": { "type": "string", "minLength": 3, "maxLength": 160 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "role": { "type": "string", "enum": ["super_admin", "admin", "manager", "cashier", "customer"] },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "manager", "cashier", "stockist", "customer"] },
+        "organizationId": { "type": "string", "maxLength": 128 },
         "storeId": { "type": "string", "maxLength": 128 },
         "inviteId": { "type": "string", "maxLength": 128 },
         "active": { "type": "boolean" },
@@ -76,7 +109,7 @@
     },
     "StoreMainSettings": {
       "title": "StoreMainSettings",
-      "description": "Dados cadastrais e fiscais da loja (CNPJ, IE, regime tributario e IBS/CBS), isolados por unidade.",
+      "description": "Dados cadastrais e tributarios isolados por unidade.",
       "type": "object",
       "properties": {
         "storeName": { "type": "string", "minLength": 2, "maxLength": 120 },
@@ -98,63 +131,99 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "storeName",
-        "cityUf",
-        "cnpj",
-        "stateRegistration",
-        "taxRegime",
-        "inactivityActiveDays",
-        "inactivityAttentionDays",
-        "inactivityInactiveDays",
-        "feedAlertDaysBefore",
-        "marketingCooldownDays",
-        "ibsCbsRegularStart",
-        "ibsCbsSimplesStart",
-        "ibsRatePercent",
-        "cbsRatePercent",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
+        "storeName", "cityUf", "cnpj", "stateRegistration", "taxRegime",
+        "inactivityActiveDays", "inactivityAttentionDays", "inactivityInactiveDays",
+        "feedAlertDaysBefore", "marketingCooldownDays", "ibsCbsRegularStart",
+        "ibsCbsSimplesStart", "ibsRatePercent", "cbsRatePercent", "updatedByUid",
+        "createdAt", "updatedAt"
       ]
     },
     "IntegrationSettings": {
       "title": "IntegrationSettings",
-      "description": "Configuracoes restritas de integracoes da unidade (somente Administrador da Loja).",
+      "description": "Parametros fiscais Notaas e WhatsApp da unidade.",
       "type": "object",
       "properties": {
-        "paymentProvider": { "type": "string", "enum": ["pagarme", "mercadopago", "asaas"] },
-        "paymentEnvironment": { "type": "string", "enum": ["simulator", "sandbox", "production"] },
-        "paymentKeyHint": { "type": "string", "maxLength": 40 },
-        "fiscalProvider": { "type": "string", "enum": ["focus_nfe", "nfe_io", "plugnotas"] },
+        "fiscalProvider": { "type": "string", "enum": ["none", "notaas", "nnotas"] },
         "fiscalEnvironment": { "type": "string", "enum": ["simulator", "homologation", "production"] },
         "fiscalTokenHint": { "type": "string", "maxLength": 40 },
         "nfceSerie": { "type": "string", "maxLength": 10 },
         "nfceNextNumber": { "type": "number" },
+        "nfeSerie": { "type": "string", "maxLength": 10 },
+        "nfeNextNumber": { "type": "number" },
+        "cscId": { "type": "string", "maxLength": 40 },
         "whatsappEnvironment": { "type": "string", "enum": ["simulator", "production"] },
         "whatsappPhoneId": { "type": "string", "maxLength": 60 },
         "whatsappWabaId": { "type": "string", "maxLength": 60 },
         "whatsappMonthlyLimitBrl": { "type": "number" },
+        "mpConnected": { "type": "boolean" },
+        "mpEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
+        "mpPublicKey": { "type": "string", "maxLength": 140 },
+        "mpMaskedAccessToken": { "type": "string", "maxLength": 80 },
         "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "paymentProvider",
-        "paymentEnvironment",
-        "paymentKeyHint",
-        "fiscalProvider",
-        "fiscalEnvironment",
-        "fiscalTokenHint",
-        "nfceSerie",
-        "nfceNextNumber",
-        "whatsappEnvironment",
-        "whatsappPhoneId",
-        "whatsappWabaId",
-        "whatsappMonthlyLimitBrl",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
+        "fiscalProvider", "fiscalEnvironment", "fiscalTokenHint",
+        "nfceSerie", "nfceNextNumber", "whatsappEnvironment",
+        "whatsappPhoneId", "whatsappWabaId", "whatsappMonthlyLimitBrl",
+        "updatedByUid", "createdAt", "updatedAt"
       ]
+    },
+    "RegisterSession": {
+      "title": "RegisterSession",
+      "description": "Sessao de caixa PDV com controle de limite simultaneo do plano e sangria/suprimento.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "registerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "operatorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "operatorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openingFloatBrl": { "type": "number" },
+        "expectedCashBrl": { "type": "number" },
+        "totalSalesBrl": { "type": "number" },
+        "salesCount": { "type": "number" },
+        "openedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["organizationId", "storeId", "registerName", "operatorUid", "status", "openingFloatBrl"]
+    },
+    "FiscalDocument": {
+      "title": "FiscalDocument",
+      "description": "NFC-e (65) ou NF-e (55) emitida via Notaas Multi-CNPJ ou fila de contingencia.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "model": { "type": "string", "enum": ["65", "55"] },
+        "serie": { "type": "string", "maxLength": 10 },
+        "number": { "type": "number" },
+        "accessKey": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["pending_contingency", "authorized", "canceled", "rejected", "inutilized"] },
+        "totalBrl": { "type": "number" },
+        "issuedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["organizationId", "storeId", "model", "serie", "number", "status", "totalBrl"]
+    },
+    "FinancialEntry": {
+      "title": "FinancialEntry",
+      "description": "Lancamento de Contas a Pagar, Contas a Receber ou Crediario (Plano Essential+).",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["pagar", "receber", "crediario"] },
+        "category": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 240 },
+        "counterpartyName": { "type": "string", "maxLength": 140 },
+        "paymentMethod": { "type": "string", "enum": ["dinheiro", "pix", "debito", "credito", "boleto", "crediario"] },
+        "amountBrl": { "type": "number" },
+        "dueDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "status": { "type": "string", "enum": ["pendente", "pago", "atrasado"] },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["organizationId", "storeId", "type", "description", "paymentMethod", "amountBrl", "dueDate", "status", "createdByUid"]
     },
     "CatalogCategory": {
       "title": "CatalogCategory",
@@ -201,6 +270,7 @@
         "unit": { "type": "string", "maxLength": 10 },
         "gtin": { "type": "string", "maxLength": 20 },
         "ibsCbsClass": { "type": "string", "maxLength": 40 },
+        "monofasicoPisCofins": { "type": "boolean" },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -280,7 +350,7 @@
         "batchCode": { "type": "string", "maxLength": 60 },
         "movementType": {
           "type": "string",
-          "enum": ["entrada_xml", "entrada_manual", "conversao_granel_saida", "conversao_granel_entrada", "ajuste_inventario", "perda_vencimento", "venda_pdv"]
+          "enum": ["entrada_xml", "entrada_manual", "conversao_granel_saida", "conversao_granel_entrada", "ajuste_inventario", "perda_vencimento", "venda_pdv", "estorno_cancelamento", "transferencia_saida", "transferencia_entrada"]
         },
         "quantityDelta": { "type": "number" },
         "previousQty": { "type": "number" },
@@ -430,7 +500,7 @@
     },
     "StoreOrder": {
       "title": "StoreOrder",
-      "description": "Pedido online realizado pelo cliente ou demonstracao da loja.",
+      "description": "Pedido online ou venda balcao registrada no sistema.",
       "type": "object",
       "properties": {
         "orderNumber": { "type": "string", "minLength": 2, "maxLength": 30 },
@@ -439,7 +509,18 @@
         "customerPhone": { "type": "string", "maxLength": 30 },
         "fulfillmentType": { "type": "string", "enum": ["entrega", "retirada"] },
         "deliveryAddress": { "type": "string", "maxLength": 240 },
-        "paymentMethod": { "type": "string", "enum": ["pix", "cartao", "boleto", "a_prazo"] },
+        "paymentMethod": { "type": "string", "enum": ["pix", "cartao", "dinheiro", "debito", "boleto", "a_prazo"] },
+        "paymentStatus": { "type": "string", "enum": ["pending", "paid", "failed", "canceled", "refunded"] },
+        "mpPaymentId": { "type": "string", "maxLength": 120 },
+        "mpPreferenceId": { "type": "string", "maxLength": 140 },
+        "mpCheckoutUrl": { "type": "string", "maxLength": 500 },
+        "mpQrCode": { "type": "string", "maxLength": 1500 },
+        "mpQrCodeBase64": { "type": "string", "maxLength": 12000 },
+        "mpPaymentStatusDetail": { "type": "string", "maxLength": 120 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "stockRestored": { "type": "boolean" },
+        "fiscalDocId": { "type": "string", "maxLength": 128 },
+        "paidAt": { "type": "string", "format": "date-time" },
         "status": { "type": "string", "enum": ["aguardando_pagamento", "em_preparo", "pronto_retirada", "saiu_entrega", "entregue", "cancelado"] },
         "itemsSummary": { "type": "string", "minLength": 2, "maxLength": 500 },
         "itemsPayload": { "type": "string", "maxLength": 2000 },
@@ -492,9 +573,17 @@
     }
   },
   "firestore": {
+    "/organizations/{orgId}": {
+      "schema": { "$ref": "#/entities/Organization" },
+      "description": "Organizacao multi-loja detentora do plano SaaS."
+    },
+    "/organizations/{orgId}/subscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/OrganizationSubscription" },
+      "description": "Assinatura vigente e add-ons da organizacao."
+    },
     "/stores/{storeId}": {
       "schema": { "$ref": "#/entities/StoreTenant" },
-      "description": "Registro operacional das lojas que utilizam o CampoPet (sem campos fiscais)."
+      "description": "Registro operacional das unidades CNPJs vinculadas."
     },
     "/storeInvites/{inviteId}": {
       "schema": { "$ref": "#/entities/StoreInvite" },
@@ -502,7 +591,7 @@
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Perfis de usuarios (super_admin global ou equipe vinculada a um storeId)."
+      "description": "Perfis de usuarios (super_admin global ou equipe vinculada)."
     },
     "/stores/{storeId}/settings/main": {
       "schema": { "$ref": "#/entities/StoreMainSettings" },
@@ -510,7 +599,19 @@
     },
     "/stores/{storeId}/settings/integrations": {
       "schema": { "$ref": "#/entities/IntegrationSettings" },
-      "description": "Configuracoes restritas de APIs externas (somente Administrador da Loja)."
+      "description": "Configuracoes fiscais Notaas e WhatsApp da loja."
+    },
+    "/stores/{storeId}/registerSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/RegisterSession" },
+      "description": "Sessoes de abertura/sangria/suprimento/fechamento de caixa PDV."
+    },
+    "/stores/{storeId}/fiscalDocuments/{docId}": {
+      "schema": { "$ref": "#/entities/FiscalDocument" },
+      "description": "Notas fiscais NFC-e (65) e NF-e (55) da unidade."
+    },
+    "/stores/{storeId}/financialEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/FinancialEntry" },
+      "description": "Contas a pagar, receber e crediario da unidade."
     },
     "/stores/{storeId}/catalogCategories/{categoryId}": {
       "schema": { "$ref": "#/entities/CatalogCategory" },
@@ -554,7 +655,7 @@
     },
     "/stores/{storeId}/orders/{orderId}": {
       "schema": { "$ref": "#/entities/StoreOrder" },
-      "description": "Pedidos online da unidade (e demonstracao do cliente em demo_campopet)."
+      "description": "Pedidos online da unidade."
     },
     "/stores/{storeId}/subscriptions/{subId}": {
       "schema": { "$ref": "#/entities/RecurringSubscription" },

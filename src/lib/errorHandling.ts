@@ -1,0 +1,149 @@
+export type ErrorCategory =
+  | 'network'
+  | 'permission'
+  | 'timeout'
+  | 'validation'
+  | 'not_found'
+  | 'conflict'
+  | 'unknown';
+
+export function createCorrelationId(prefix = 'cid'): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 12)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  return `${prefix}_${rand}`;
+}
+
+export class AppOperationalError extends Error {
+  readonly category: ErrorCategory;
+  readonly correlationId: string;
+  readonly statusCode?: number;
+  readonly operationType?: string;
+  readonly path?: string | null;
+  readonly userMessage: string;
+
+  constructor(params: {
+    message: string;
+    userMessage: string;
+    category: ErrorCategory;
+    correlationId: string;
+    statusCode?: number;
+    operationType?: string;
+    path?: string | null;
+  }) {
+    super(params.message);
+    this.name = 'AppOperationalError';
+    this.category = params.category;
+    this.correlationId = params.correlationId;
+    this.statusCode = params.statusCode;
+    this.operationType = params.operationType;
+    this.path = params.path;
+    this.userMessage = params.userMessage;
+  }
+}
+
+export function classifyError(
+  error: unknown,
+  statusCode?: number,
+): { category: ErrorCategory; userMessage: string; safeCode: string } {
+  if (error instanceof AppOperationalError) {
+    return {
+      category: error.category,
+      userMessage: error.userMessage,
+      safeCode: error.category,
+    };
+  }
+
+  const rawMsg =
+    error instanceof Error ? `${error.name} ${error.message}`.toLowerCase() : String(error).toLowerCase();
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+
+  if (
+    statusCode === 408 ||
+    statusCode === 504 ||
+    rawMsg.includes('aborterror') ||
+    rawMsg.includes('timeouterror') ||
+    rawMsg.includes('timeout') ||
+    rawMsg.includes('deadline-exceeded') ||
+    code.includes('deadline-exceeded')
+  ) {
+    return {
+      category: 'timeout',
+      userMessage:
+        'A operação excedeu o tempo limite de resposta. Verifique sua conexão e tente novamente.',
+      safeCode: code || 'timeout',
+    };
+  }
+
+  if (
+    statusCode === 401 ||
+    statusCode === 403 ||
+    rawMsg.includes('permission-denied') ||
+    rawMsg.includes('missing or insufficient permissions') ||
+    rawMsg.includes('unauthenticated') ||
+    code.includes('permission-denied') ||
+    code.includes('unauthenticated')
+  ) {
+    return {
+      category: 'permission',
+      userMessage:
+        'Você não possui permissão para executar esta operação ou sua sessão expirou.',
+      safeCode: code || 'permission_denied',
+    };
+  }
+
+  if (
+    rawMsg.includes('failed to fetch') ||
+    rawMsg.includes('networkerror') ||
+    rawMsg.includes('network') ||
+    rawMsg.includes('client is offline') ||
+    rawMsg.includes('unavailable') ||
+    code.includes('unavailable')
+  ) {
+    return {
+      category: 'network',
+      userMessage:
+        'Falha de conexão com o servidor. Confira sua internet e tente novamente.',
+      safeCode: code || 'network_unavailable',
+    };
+  }
+
+  if (statusCode === 404 || code.includes('not-found')) {
+    return {
+      category: 'not_found',
+      userMessage: 'O registro solicitado não foi encontrado nesta unidade.',
+      safeCode: code || 'not_found',
+    };
+  }
+
+  if (statusCode === 409 || code.includes('already-exists') || code.includes('aborted')) {
+    return {
+      category: 'conflict',
+      userMessage: 'Conflito de concorrência ou estoque insuficiente durante a confirmação.',
+      safeCode: code || 'conflict',
+    };
+  }
+
+  if (
+    statusCode === 400 ||
+    statusCode === 422 ||
+    code.includes('invalid-argument') ||
+    code.includes('failed-precondition')
+  ) {
+    return {
+      category: 'validation',
+      userMessage: 'Dados inválidos ou em desacordo com as regras da operação.',
+      safeCode: code || 'validation',
+    };
+  }
+
+  return {
+    category: 'unknown',
+    userMessage: 'Ocorreu uma falha inesperada ao processar a solicitação.',
+    safeCode: code || 'unknown',
+  };
+}

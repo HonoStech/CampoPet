@@ -4,9 +4,11 @@ import {
   ArrowUpRight,
   Boxes,
   CalendarClock,
+  CreditCard,
   FileSpreadsheet,
   PackagePlus,
   ShoppingBag,
+  Store,
   Users,
 } from 'lucide-react';
 import {
@@ -23,17 +25,25 @@ import type {
   ProductVariant,
   StockMovement,
 } from '../types/domain.ts';
+import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
 
 export type AdminSection =
   | 'dashboard'
+  | 'pdv'
   | 'orders'
   | 'customers'
   | 'catalog'
   | 'stock'
   | 'controlled'
+  | 'fiscal'
+  | 'financial'
+  | 'pro'
+  | 'billing'
   | 'settings';
 
 interface DashboardHomeProps {
+  storeId?: string;
+  storeName?: string;
   customers: Customer[];
   products: Product[];
   variants: ProductVariant[];
@@ -44,6 +54,8 @@ interface DashboardHomeProps {
 }
 
 export const DashboardHome: React.FC<DashboardHomeProps> = ({
+  storeId,
+  storeName,
   customers,
   products,
   variants,
@@ -85,28 +97,46 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-[#2C3618]">Painel da Loja</h1>
-          <p className="mt-1 text-sm text-[#4E5C2E]">
-            Acompanhamento de clientes, estoque por lote FEFO, reposição e alertas operacionais.
+          <h1 className="text-2xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+            Painel da Loja
+          </h1>
+          <p className="mt-1 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
+            Acompanhamento de PDV, clientes, estoque por lote FEFO, reposição e saúde fiscal/financeira.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => onNavigate('orders')}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-4 py-2 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+            onClick={() => onNavigate('pdv')}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#B55835] px-4 py-2 text-sm font-semibold text-[#FFFDF7] hover:bg-[#964427] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <ShoppingBag className="h-4 w-4 text-[#964427]" />
+            <Store className="h-4 w-4" />
+            Abrir PDV Balcão
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('orders')}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-4 py-2 text-sm font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F1EBDB] dark:hover:bg-[#272E20] transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+          >
+            <ShoppingBag className="h-4 w-4 text-[#964427] dark:text-[#E5987C]" />
             Pedidos ({pendingOrdersCount} novos)
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('stock', 'xml')}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-4 py-2 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => onNavigate('billing')}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-4 py-2 text-sm font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F1EBDB] dark:hover:bg-[#272E20] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <FileSpreadsheet className="h-4 w-4 text-[#3D4C20]" />
-            Importar XML NF-e
+            <CreditCard className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" />
+            Meu Plano
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('stock', 'xml')}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-4 py-2 text-sm font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F1EBDB] dark:hover:bg-[#272E20] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" />
+            Importar XML
           </button>
           <button
             type="button"
@@ -119,49 +149,57 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         </div>
       </div>
 
+      {storeId && (
+        <StorefrontLinkCard
+          storeId={storeId}
+          storeName={storeName || 'Sua Loja'}
+          compact
+        />
+      )}
+
       {/* KPIs principais */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-          <p className="text-xs font-medium text-[#4E5C2E]">Valor em estoque (custo)</p>
-          <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
+        <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
+          <p className="text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Valor em estoque (custo)</p>
+          <p className="mt-2 text-2xl font-bold text-[#2C3618] dark:text-[#F4F1E6] tabular-nums">
             {formatBRL(totalInventoryCostValue)}
           </p>
-          <p className="mt-1.5 text-xs text-[#4E5C2E] tabular-nums">
+          <p className="mt-1.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3] tabular-nums">
             {activeProducts.length} produtos · {variants.length} variações
           </p>
         </div>
 
-        <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-          <p className="text-xs font-medium text-[#4E5C2E]">Estoque abaixo do mínimo</p>
-          <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
+        <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
+          <p className="text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Estoque abaixo do mínimo</p>
+          <p className="mt-2 text-2xl font-bold text-[#2C3618] dark:text-[#F4F1E6] tabular-nums">
             {lowStockVariants.length}
           </p>
           <button
             type="button"
             onClick={() => onNavigate('stock', 'abc')}
-            className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-[#3D4C20] hover:underline cursor-pointer"
+            className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-[#3D4C20] dark:text-[#A9C27B] hover:underline cursor-pointer"
           >
             Ver sugestão de compra
             <ArrowUpRight className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-          <p className="text-xs font-medium text-[#4E5C2E]">Lotes vencidos ou até 30 dias</p>
-          <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
+        <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
+          <p className="text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Lotes vencidos ou até 30 dias</p>
+          <p className="mt-2 text-2xl font-bold text-[#2C3618] dark:text-[#F4F1E6] tabular-nums">
             {expiredBatches.length + expiringSoonBatches.length}
           </p>
-          <p className="mt-1.5 text-xs text-[#4E5C2E] tabular-nums">
+          <p className="mt-1.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3] tabular-nums">
             {expiredBatches.length} vencidos · {expiringSoonBatches.length} a vencer
           </p>
         </div>
 
-        <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-          <p className="text-xs font-medium text-[#4E5C2E]">Clientes &amp; saldo a prazo</p>
-          <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
+        <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
+          <p className="text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Clientes &amp; saldo a prazo</p>
+          <p className="mt-2 text-2xl font-bold text-[#2C3618] dark:text-[#F4F1E6] tabular-nums">
             {activeCustomers.length}
           </p>
-          <p className="mt-1.5 text-xs text-[#4E5C2E] tabular-nums">
+          <p className="mt-1.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3] tabular-nums">
             Fiado em aberto: {formatBRL(totalReceivable)}
           </p>
         </div>
@@ -169,48 +207,47 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 
       {/* Blocos operacionais */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* Alerta de estoque minimo */}
-        <section className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-          <div className="flex items-center justify-between gap-4 border-b border-[#DFD6BE] pb-3.5">
+        <section className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
+          <div className="flex items-center justify-between gap-4 border-b border-[#DFD6BE] dark:border-[#323A27] pb-3.5">
             <div className="flex items-center gap-2">
-              <Boxes className="h-4 w-4 text-[#3D4C20]" />
-              <h2 className="text-base font-semibold text-[#2C3618]">
+              <Boxes className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" />
+              <h2 className="text-base font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
                 Alerta de estoque mínimo
               </h2>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('stock', 'balances')}
-              className="text-xs font-medium text-[#3D4C20] hover:underline cursor-pointer whitespace-nowrap"
+              className="text-xs font-medium text-[#3D4C20] dark:text-[#A9C27B] hover:underline cursor-pointer whitespace-nowrap"
             >
               Gerenciar estoque
             </button>
           </div>
 
           {lowStockVariants.length === 0 ? (
-            <p className="py-6 text-sm text-[#4E5C2E]">
+            <p className="py-6 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
               Todas as variações estão acima do estoque mínimo configurado.
             </p>
           ) : (
-            <div className="divide-y divide-[#DFD6BE]">
+            <div className="divide-y divide-[#DFD6BE] dark:divide-[#323A27]">
               {lowStockVariants.slice(0, 6).map((v) => (
                 <div
                   key={v.id}
                   className="flex items-center justify-between gap-4 py-3 text-sm"
                 >
                   <div className="min-w-0">
-                    <p className="truncate font-medium text-[#2C3618]">
+                    <p className="truncate font-medium text-[#2C3618] dark:text-[#F4F1E6]">
                       {v.productName}
                     </p>
-                    <p className="text-xs text-[#4E5C2E]">
+                    <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                       {v.label} · SKU {v.sku}
                     </p>
                   </div>
                   <div className="text-right shrink-0 tabular-nums">
-                    <p className="font-semibold text-[#964427]">
+                    <p className="font-semibold text-[#964427] dark:text-[#E5987C]">
                       {v.isBulk ? formatKg(v.stockQty) : `${v.stockQty} un`}
                     </p>
-                    <p className="text-xs text-[#4E5C2E]">
+                    <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                       Mínimo: {v.isBulk ? formatKg(v.minStock) : `${v.minStock} un`}
                     </p>
                   </div>
@@ -220,30 +257,29 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           )}
         </section>
 
-        {/* Alerta de validade FEFO */}
-        <section className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-          <div className="flex items-center justify-between gap-4 border-b border-[#DFD6BE] pb-3.5">
+        <section className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
+          <div className="flex items-center justify-between gap-4 border-b border-[#DFD6BE] dark:border-[#323A27] pb-3.5">
             <div className="flex items-center gap-2">
-              <CalendarClock className="h-4 w-4 text-[#B55835]" />
-              <h2 className="text-base font-semibold text-[#2C3618]">
+              <CalendarClock className="h-4 w-4 text-[#B55835] dark:text-[#E5987C]" />
+              <h2 className="text-base font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
                 Lotes próximos do vencimento (FEFO)
               </h2>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('stock', 'batches')}
-              className="text-xs font-medium text-[#3D4C20] hover:underline cursor-pointer whitespace-nowrap"
+              className="text-xs font-medium text-[#3D4C20] dark:text-[#A9C27B] hover:underline cursor-pointer whitespace-nowrap"
             >
               Ver todos os lotes
             </button>
           </div>
 
           {expiredBatches.length === 0 && expiringSoonBatches.length === 0 ? (
-            <p className="py-6 text-sm text-[#4E5C2E]">
+            <p className="py-6 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
               Nenhum lote vencido ou com vencimento nos próximos 30 dias.
             </p>
           ) : (
-            <div className="divide-y divide-[#DFD6BE]">
+            <div className="divide-y divide-[#DFD6BE] dark:divide-[#323A27]">
               {[...expiredBatches, ...expiringSoonBatches].slice(0, 6).map((b) => {
                 const days = daysUntil(b.expiresAt);
                 const expired = days < 0;
@@ -253,17 +289,17 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                     className="flex items-center justify-between gap-4 py-3 text-sm"
                   >
                     <div className="min-w-0">
-                      <p className="truncate font-medium text-[#2C3618]">
+                      <p className="truncate font-medium text-[#2C3618] dark:text-[#F4F1E6]">
                         {b.productName}
                       </p>
-                      <p className="text-xs text-[#4E5C2E]">
+                      <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                         Lote {b.batchCode} · {b.variantLabel} · Saldo: {b.quantity}
                       </p>
                     </div>
                     <div className="text-right shrink-0 tabular-nums">
                       <p
                         className={`inline-flex items-center gap-1 text-xs font-semibold ${
-                          expired ? 'text-[#964427]' : 'text-[#8C5310]'
+                          expired ? 'text-[#964427] dark:text-[#E5987C]' : 'text-[#8C5310] dark:text-[#E3B369]'
                         }`}
                       >
                         <AlertTriangle className="h-3.5 w-3.5" />
@@ -271,7 +307,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                           ? 'Vencido (bloqueado)'
                           : `Vence em ${days} dias`}
                       </p>
-                      <p className="text-xs text-[#4E5C2E]">
+                      <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                         {formatDateBR(b.expiresAt)}
                       </p>
                     </div>
@@ -285,42 +321,42 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 
       {/* Ultimas movimentacoes e atalho de clientes */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <section className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 lg:col-span-2">
-          <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-3.5">
-            <h2 className="text-base font-semibold text-[#2C3618]">
+        <section className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 lg:col-span-2">
+          <div className="flex items-center justify-between border-b border-[#DFD6BE] dark:border-[#323A27] pb-3.5">
+            <h2 className="text-base font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
               Movimentações recentes de estoque
             </h2>
             <button
               type="button"
               onClick={() => onNavigate('stock', 'movements')}
-              className="text-xs font-medium text-[#3D4C20] hover:underline cursor-pointer"
+              className="text-xs font-medium text-[#3D4C20] dark:text-[#A9C27B] hover:underline cursor-pointer"
             >
               Histórico completo
             </button>
           </div>
 
           {movements.length === 0 ? (
-            <p className="py-6 text-sm text-[#4E5C2E]">
+            <p className="py-6 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
               Nenhuma movimentação registrada ainda. Experimente abrir um saco para granel ou importar um XML.
             </p>
           ) : (
-            <div className="divide-y divide-[#DFD6BE]">
+            <div className="divide-y divide-[#DFD6BE] dark:divide-[#323A27]">
               {movements.slice(0, 5).map((m) => (
                 <div
                   key={m.id}
                   className="flex items-center justify-between gap-4 py-3 text-sm"
                 >
                   <div className="min-w-0">
-                    <p className="truncate font-medium text-[#2C3618]">
+                    <p className="truncate font-medium text-[#2C3618] dark:text-[#F4F1E6]">
                       {m.productName} ({m.variantLabel})
                     </p>
-                    <p className="truncate text-xs text-[#4E5C2E]">
+                    <p className="truncate text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                       {m.reason} · por {m.actorName}
                     </p>
                   </div>
                   <span
                     className={`shrink-0 font-mono text-xs font-semibold tabular-nums ${
-                      m.quantityDelta >= 0 ? 'text-[#556B2F]' : 'text-[#964427]'
+                      m.quantityDelta >= 0 ? 'text-[#556B2F] dark:text-[#A9C27B]' : 'text-[#964427] dark:text-[#E5987C]'
                     }`}
                   >
                     {m.quantityDelta >= 0 ? `+${m.quantityDelta}` : m.quantityDelta}
@@ -331,15 +367,15 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           )}
         </section>
 
-        <section className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 flex flex-col justify-between">
+        <section className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2">
-              <Users className="h-4 w-4 text-[#3D4C20]" />
-              <h2 className="text-base font-semibold text-[#2C3618]">
+              <Users className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" />
+              <h2 className="text-base font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
                 Atendimento &amp; Cadastro
               </h2>
             </div>
-            <p className="mt-2 text-sm leading-relaxed text-[#4E5C2E]">
+            <p className="mt-2 text-sm leading-relaxed text-[#4E5C2E] dark:text-[#B4BEA3]">
               Cadastre tutores e produtores rurais com busca automática por CEP, ficha de animais (vacinas e consumo diário de ração) e consentimento LGPD.
             </p>
           </div>

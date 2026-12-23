@@ -1,0 +1,57 @@
+# CampoPet — Gestão Multi-Loja para Agropecuárias e Pet Shops
+
+Sistema SaaS web/PWA offline-first para gestão de varejo agropecuário, lojas de ração e pet shops (React 19, Vite, Express API, Firebase Auth & Firestore, Mercado Pago e Notaas fiscal).
+
+## Arquitetura
+
+- **Frontend (`src/`)**: React 19, Vite 8, Tailwind CSS 4, PWA (`vite-plugin-pwa`, `devOptions.enabled = false`).
+- **Backend (`server.ts` / `server/`)**: API Express montada com Vite middleware em desenvolvimento (`npm run dev`). Responsável por:
+  - Pedidos transacionais com cálculo de preço/estoque no servidor (`POST /api/orders`).
+  - Integração **Mercado Pago** (assinaturas SaaS e checkout por loja via Pix/Checkout Pro; segredos exclusivamente no servidor).
+  - Emissão fiscal multi-CNPJ **Notaas** (NFC-e/NF-e com criptografia AES-256-GCM).
+  - Verificação de webhooks com HMAC-SHA256.
+- **Banco e Regras (`firestore.rules`, `firebase-blueprint.json`)**: Firestore multi-tenant com isolamento por `storeId` e `organizationId`, além de segregação de acesso do `super_admin`.
+- **Cloud Functions (`functions/`)**: Esqueleto pronto para migração de jobs/callables no plano Blaze do Firebase.
+
+## Comandos
+
+```bash
+npm run dev          # Inicia servidor dev (Express + Vite) na porta 3000
+npm run typecheck    # Checagem TypeScript (strict: true)
+npm run lint         # ESLint nas regras do Firestore + tsc --noEmit
+npm run lint:rules   # ESLint @firebase/eslint-plugin-security-rules
+npm run test         # Executa todos os testes unitários (tsx --test)
+npm run test:rules   # Testa firestore.rules no Firebase Emulator (requer Java 21 + firebase-tools)
+npm run build        # Build de produção em dist/
+```
+
+## Variáveis de Ambiente
+
+Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` para segredos):
+
+- `APP_URL`: Origem pública da aplicação.
+- `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
+- `NOTAAS_API_BASE_URL`, `NOTAAS_ORG_API_KEY`, `FISCAL_CERT_ENCRYPTION_KEY`: Emissão fiscal multi-CNPJ.
+- `WHATSAPP_CLOUD_TOKEN`, `WHATSAPP_APP_SECRET`: WhatsApp Business Cloud API.
+
+## Política de Retenção e LGPD
+
+- **Dados de clientes, tutores e pets**: Anonimização de campos identificáveis mediante solicitação do titular, preservando integridade financeira/estatística sem PII.
+- **Dispensação controlada (`controlledDispensing`)**: Retenção obrigatória conforme **Portaria SDA/MAPA nº 837/2025** (base legal: cumprimento de obrigação legal/regulatória — art. 7º, II da LGPD). Os registros são append-only nas regras do Firestore.
+- **Logs e auditoria (`auditLogs`)**: Imutáveis (`update`/`delete` negados); logs de servidor mascaram e-mail, telefone, CPF/CNPJ, UID e tokens.
+
+## Checklist Manual de Produção (Firebase Console / GCP)
+
+1. **Custom claim de `super_admin`**:
+   - Configure `GOOGLE_APPLICATION_CREDENTIALS` localmente (nunca commite o JSON) e rode:
+     ```bash
+     npx tsx scripts/set-super-admin.ts <UID_DO_ADMIN>
+     ```
+   - Após confirmar o login com a claim ativa, remova o fallback `BOOTSTRAP_SUPER_ADMIN_EMAIL` de `firestore.rules`, `server/app.ts` e `src/App.tsx`.
+2. **Firebase App Check**: Ative **reCAPTCHA Enterprise** no Firebase Console (App Check) e restrinja a API Key web por *HTTP referrer* no Google Cloud Console.
+3. **Plano Blaze & Secret Manager** (se migrar de Express para Cloud Functions):
+   - Migre segredos para o Google Secret Manager e publique `functions/` com `firebase deploy --only functions`.
+4. **Regras e Emulator**:
+   - Revise `firestore.rules` antes de publicar em produção e rode `npm run test:rules` em CI.
+5. **Dependências (`package.json` / `bun.lock`)**:
+   - Este repositório usa `bun.lock`. Para migrar para `npm` puro ou atualizar `esbuild`/`vite`/Vitest, valide em uma branch separada para não quebrar o ambiente de build.

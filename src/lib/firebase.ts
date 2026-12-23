@@ -15,6 +15,12 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  AppOperationalError,
+  classifyError,
+  createCorrelationId,
+  type ErrorCategory,
+} from './errorHandling.ts';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
@@ -23,6 +29,7 @@ function createFirestoreDb(): Firestore {
     return initializeFirestore(
       app,
       {
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -50,21 +57,12 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
+export interface SafeErrorLogPayload {
+  correlationId: string;
+  category: ErrorCategory;
+  safeCode: string;
   operationType: OperationType;
   path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
 }
 
 export function handleFirestoreError(
@@ -72,35 +70,56 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null,
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
+  if (error instanceof AppOperationalError) {
+    throw error;
+  }
+
+  const correlationId = createCorrelationId('fs');
+  const classified = classifyError(error);
+
+  // Privacidade: nunca registrar email, UID ou providerData no console do navegador
+  const safePayload: SafeErrorLogPayload = {
+    correlationId,
+    category: classified.category,
+    safeCode: classified.safeCode,
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('CampoPet Firestore Error:', safePayload);
+
+  throw new AppOperationalError({
+    message: `${classified.category}:${classified.safeCode} (${correlationId})`,
+    userMessage: classified.userMessage,
+    category: classified.category,
+    correlationId,
+    operationType,
+    path,
+  });
 }
 
-export async function testConnection(): Promise<void> {
+export async function runHealthCheck(): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  category?: ErrorCategory;
+  message: string;
+}> {
+  const started = performance.now();
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    const latencyMs = Math.round(performance.now() - started);
+    return {
+      ok: true,
+      latencyMs,
+      message: `Firestore acessível (${latencyMs} ms).`,
+    };
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Verifique a conexão e a configuração do Firebase.');
-    }
+    const latencyMs = Math.round(performance.now() - started);
+    const classified = classifyError(error);
+    return {
+      ok: false,
+      latencyMs,
+      category: classified.category,
+      message: classified.userMessage,
+    };
   }
 }
-
-testConnection();
