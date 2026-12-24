@@ -573,9 +573,16 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                     }
                     className="mt-1.5 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2.5 text-sm text-[#2C3618] focus:border-[#3D4C20] focus:outline-none"
                   >
-                    <option value="starter">Starter — R$ 89,90/mês (ou R$ 74,90/mês anual)</option>
-                    <option value="essential">Essential — R$ 169,90/mês (Mais Popular)</option>
-                    <option value="pro">Pro — R$ 299,90/mês (Multi-Loja)</option>
+                    <option value="starter">
+                      Starter — {formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)}/mês (ou{' '}
+                      {formatBRL(PLAN_CATALOG.starter.annualMonthlyPriceBrl)}/mês anual)
+                    </option>
+                    <option value="essential">
+                      Essential — {formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)}/mês (Mais Popular)
+                    </option>
+                    <option value="pro">
+                      Pro — {formatBRL(PLAN_CATALOG.pro.monthlyPriceBrl)}/mês (Multi-Loja)
+                    </option>
                     <option value="indeciso">Ainda estou escolhendo / Quero demonstração</option>
                   </select>
                 </div>

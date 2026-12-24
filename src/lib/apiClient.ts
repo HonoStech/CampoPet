@@ -30,10 +30,12 @@ import type {
   StoreCheckoutOptionsDTO,
   StoreOrder,
   StoreTenant,
+  TaxAreaRule,
   TaxRegime,
   UnifiedCheckoutIntentResponse,
   UsageMeters,
 } from '../types/domain.ts';
+import type { InboundItemTaxOverrideInput } from './fiscalAutomation.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
 
 export class ApiEntitlementError extends AppOperationalError {
@@ -439,18 +441,28 @@ export function issueFiscalDocViaServer(payload: {
   storeId: string;
   model: '65' | '55';
   orderOrSaleId?: string;
+  clientTransactionId?: string;
   customerName: string;
   customerDocument?: string;
-  items: OrderLineItem[];
+  items: Array<
+    OrderLineItem & {
+      name?: string;
+      ncm?: string;
+      cfop?: string;
+      csosn?: string;
+      unit?: string;
+    }
+  >;
+  discountBrl?: number;
   totalBrl: number;
   paymentMethod: string;
   contingencyOffline?: boolean;
 }): Promise<{
   ok: boolean;
   document: FiscalDocument;
-  usageCount: number;
-  quotaLimit: number;
-  usageWarning80: boolean;
+  usageCount?: number;
+  quotaLimit?: number;
+  usageWarning80?: boolean;
 }> {
   return apiFetch('/api/fiscal/issue', {
     method: 'POST',
@@ -941,6 +953,65 @@ export function manifestInboundDfeViaServer(
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/${encodeURIComponent(chave)}/manifest`,
     { method: 'POST', body: { eventType, justification } },
+  );
+}
+
+export async function downloadMonthlyFiscalXmlZipBlob(
+  storeId: string,
+  month: string,
+): Promise<{ blob: Blob; filename: string; count: number }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sessão não autenticada.');
+  const token = await user.getIdToken();
+  const res = await fetch(
+    `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/monthly-xml?month=${encodeURIComponent(month)}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+    throw new Error(errBody.message || 'Falha ao baixar o pacote mensal de XMLs.');
+  }
+  const blob = await res.blob();
+  const count = Number(res.headers.get('X-Fiscal-Xml-Count') || '0');
+  return {
+    blob,
+    filename: `xmls_emitidos_${month.replace(/[^0-9-]/g, '')}.zip`,
+    count: Number.isFinite(count) ? count : 0,
+  };
+}
+
+export function autoIntegrateInboundDfeViaServer(
+  storeId: string,
+  payload: {
+    lastNsu?: string;
+    targetAccessKey?: string;
+    reapplyTaxOnly?: boolean;
+    itemOverrides?: InboundItemTaxOverrideInput[];
+  } = {},
+): Promise<{
+  ok: boolean;
+  integratedNotesCount: number;
+  skippedAlreadyIntegratedCount: number;
+  updatedTaxNotesCount: number;
+  totalItemsIntegrated: number;
+  notes: InboundDfeDocument[];
+}> {
+  return apiFetch(
+    `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/auto-integrate`,
+    { method: 'POST', body: payload as unknown as Record<string, unknown> },
+  );
+}
+
+export function updateStoreTaxAreaRulesViaServer(
+  storeId: string,
+  payload: {
+    taxAreaRules?: Partial<TaxAreaRule>[];
+    autoIntegrateInboundNfe?: boolean;
+  },
+): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
+  return apiFetch(
+    `/api/stores/${encodeURIComponent(storeId)}/fiscal/tax-areas`,
+    { method: 'PUT', body: payload as unknown as Record<string, unknown> },
   );
 }
 

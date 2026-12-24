@@ -370,9 +370,67 @@ export interface FiscalDocument {
   friendlyError?: string;
   cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string }>;
   cancellationReason?: string;
+  cancellationProtocol?: string;
+  lastCancellationError?: string;
+  lastCancellationCode?: string;
+  discountBrl?: number;
+  freightBrl?: number;
+  additionsBrl?: number;
+  attemptsHistory?: Array<{
+    attempt: number;
+    number: number;
+    status: FiscalDocumentStatus;
+    sefazCode?: string;
+    sefazMessage?: string;
+    at: string;
+  }>;
   issuedAt: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type TaxAreaKey =
+  | 'racao_nutricao'
+  | 'farmacia_veterinaria'
+  | 'agropecuaria_defensivos'
+  | 'higiene_acessorios'
+  | 'sementes_insumos'
+  | 'geral';
+
+export interface TaxAreaRule {
+  area: TaxAreaKey;
+  label: string;
+  icmsPercent: number;
+  pisPercent: number;
+  cofinsPercent: number;
+  ibsPercent: number;
+  cbsPercent: number;
+  cfopEntradaInterna: string;
+  cfopEntradaInterestadual: string;
+  csosnPadrao: string;
+  monofasicoPisCofins: boolean;
+  icmsSt: boolean;
+}
+
+export interface InboundItemTaxAdjustment {
+  itemNumber: number;
+  productName: string;
+  ncm: string;
+  gtin: string;
+  taxArea: TaxAreaKey;
+  taxAreaLabel: string;
+  emitterUf: string;
+  storeUf: string;
+  interstate: boolean;
+  cfop: string;
+  csosn: string;
+  icmsPercent: number;
+  pisPercent: number;
+  cofinsPercent: number;
+  ibsPercent: number;
+  cbsPercent: number;
+  monofasicoPisCofins: boolean;
+  adjustmentNote: string;
 }
 
 export interface SanitizedFiscalConfigDTO {
@@ -406,6 +464,8 @@ export interface SanitizedFiscalConfigDTO {
     thumbprint: string;
     status: 'missing' | 'valid' | 'expiring_soon' | 'expired';
   };
+  autoIntegrateInboundNfe?: boolean;
+  taxAreaRules?: TaxAreaRule[];
   isDemo: boolean;
   webhookUrl: string;
   updatedAt?: string;
@@ -417,6 +477,7 @@ export interface InboundDfeDocument {
   nsu: string;
   issuerName: string;
   issuerCnpjMasked: string;
+  destinationCnpj?: string;
   number: string;
   serie: string;
   issuedAt: string;
@@ -425,6 +486,9 @@ export interface InboundDfeDocument {
   xmlAvailable: boolean;
   xmlContent?: string;
   importedToStock?: boolean;
+  integratedItemsCount?: number;
+  autoIntegratedAt?: string;
+  taxAdjustments?: InboundItemTaxAdjustment[];
   provider: FiscalProviderKey;
 }
 
@@ -606,6 +670,12 @@ export interface Product {
   gtin: string;
   ibsCbsClass: string;
   monofasicoPisCofins?: boolean;
+  taxArea?: TaxAreaKey;
+  icmsPercent?: number;
+  pisPercent?: number;
+  cofinsPercent?: number;
+  ibsPercent?: number;
+  cbsPercent?: number;
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -627,6 +697,8 @@ export interface ProductVariant {
   stockQty: number;
   minStock: number;
   reservedQty: number;
+  manualEntry?: boolean;
+  excludeFromFiscal?: boolean;
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -645,6 +717,8 @@ export interface ProductBatch {
   costPrice: number;
   supplierName: string;
   nfeNumber: string;
+  manualEntry?: boolean;
+  excludeFromFiscal?: boolean;
   status: BatchStatus;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -781,6 +855,7 @@ export interface OrderLineItem {
   qty: number;
   unitPrice: number;
   isBulk: boolean;
+  excludeFromFiscal?: boolean;
 }
 
 export type PaymentStatus =

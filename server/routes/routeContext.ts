@@ -3,6 +3,7 @@ import type { StoreTenant, UserRole } from '../../src/types/domain.ts';
 
 export interface RequestWithCorrelation extends Request {
   correlationId?: string;
+  rawBody?: Buffer;
 }
 
 export interface CallerAccessResult {

@@ -297,7 +297,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'starter',
                 status: 'active' as const,
-                label: 'Starter (R$ 89,90)',
+                label: `Starter (${formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)})`,
                 isSelected: activeStatus === 'active' && activePlanId === 'starter',
               },
               {
@@ -309,13 +309,13 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'essential',
                 status: 'active' as const,
-                label: 'Essential (R$ 169,90)',
+                label: `Essential (${formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)})`,
                 isSelected: activeStatus === 'active' && activePlanId === 'essential',
               },
               {
                 id: 'pro',
                 status: 'active' as const,
-                label: 'Pro Multi-Loja (R$ 299,90)',
+                label: `Pro Multi-Loja (${formatBRL(PLAN_CATALOG.pro.monthlyPriceBrl)})`,
                 isSelected: activeStatus === 'active' && activePlanId === 'pro',
               },
             ] as const

@@ -34,7 +34,7 @@ function buildSub(overrides: Partial<OrganizationSubscription> = {}): Organizati
     currentPeriodStart: '2026-12-01',
     currentPeriodEnd: '2026-12-31',
     addons: {},
-    monthlyRecurringBrl: 89.9,
+    monthlyRecurringBrl: 76.4,
     ...overrides,
   };
 }
@@ -55,18 +55,21 @@ function buildUsage(overrides: Partial<UsageMeters> = {}): UsageMeters {
 
 describe('SaaS Plans, Trial & Entitlements (Good-Better-Best + Add-ons)', () => {
   it('aplica desconto anual (~17% a 18% off) e calcula recorrência com add-ons', () => {
-    assert.equal(PLAN_CATALOG.starter.monthlyPriceBrl, 89.9);
-    assert.equal(PLAN_CATALOG.starter.annualMonthlyPriceBrl, 74.9);
-    assert.equal(PLAN_CATALOG.essential.monthlyPriceBrl, 169.9);
-    assert.equal(PLAN_CATALOG.essential.annualMonthlyPriceBrl, 139.9);
-    assert.equal(PLAN_CATALOG.pro.monthlyPriceBrl, 299.9);
-    assert.equal(PLAN_CATALOG.pro.annualMonthlyPriceBrl, 249.9);
+    assert.equal(PLAN_CATALOG.starter.monthlyPriceBrl, 76.4);
+    assert.equal(PLAN_CATALOG.starter.annualMonthlyPriceBrl, 63.6);
+    assert.equal(PLAN_CATALOG.starter.annualTotalBrl, 763.2);
+    assert.equal(PLAN_CATALOG.essential.monthlyPriceBrl, 144.4);
+    assert.equal(PLAN_CATALOG.essential.annualMonthlyPriceBrl, 118.9);
+    assert.equal(PLAN_CATALOG.essential.annualTotalBrl, 1426.8);
+    assert.equal(PLAN_CATALOG.pro.monthlyPriceBrl, 254.9);
+    assert.equal(PLAN_CATALOG.pro.annualMonthlyPriceBrl, 212.4);
+    assert.equal(PLAN_CATALOG.pro.annualTotalBrl, 2548.8);
 
     const starterWithFiscalAndRegister = calculateRecurringMonthlyBrl('starter', 'monthly', {
       addon_fiscal: 1,
       addon_extra_register: 2,
     });
-    assert.equal(starterWithFiscalAndRegister, 229.6);
+    assert.equal(starterWithFiscalAndRegister, 216.1);
   });
 
   it('libera recursos do Essential durante o trial de 20 dias e bloqueia ao expirar', () => {

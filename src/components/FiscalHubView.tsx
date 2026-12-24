@@ -1,29 +1,35 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Ban,
+  CalendarClock,
   CheckCircle2,
   Download,
   FileCode2,
   FileSpreadsheet,
   FileText,
+  FolderDown,
   Inbox,
   KeyRound,
   Lock,
   Plus,
   Printer,
   RefreshCw,
+  Save,
   Search,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Upload,
   X,
 } from 'lucide-react';
 import {
   ApiEntitlementError,
+  autoIntegrateInboundDfeViaServer,
   cancelStoreFiscalDocViaServer,
   downloadFiscalArtifactBlob,
+  downloadMonthlyFiscalXmlZipBlob,
   emitStoreFiscalDocViaServer,
   fetchStoreFiscalConfig,
   inutilizeStoreFiscalRangeViaServer,
@@ -35,9 +41,19 @@ import {
   syncFiscalCompanyViaServer,
   testFiscalConnectionViaServer,
   updateStoreFiscalConfig,
+  updateStoreTaxAreaRulesViaServer,
   uploadFiscalCertificateViaServer,
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import {
+  DEFAULT_TAX_AREA_RULES,
+  getMonthlyXmlAvailability,
+  getPreviousClosedMonth,
+  mergeTaxAreaRules,
+  TAX_AREA_KEYS,
+  TAX_AREA_LABELS,
+  type InboundItemTaxOverrideInput,
+} from '../lib/fiscalAutomation.ts';
 import { maskCnpj, maskDocument } from '../lib/masking.ts';
 import { parseNfeSupplierXml, type ParsedNfeDocument } from '../lib/nfeXmlParser.ts';
 import { formatBRL, formatDateBR } from '../lib/utils.ts';
@@ -50,6 +66,8 @@ import type {
   SanitizedFiscalConfigDTO,
   StoreMainSettings,
   StoreTenant,
+  TaxAreaKey,
+  TaxAreaRule,
   TaxRegime,
   UsageMeters,
 } from '../types/domain.ts';
@@ -176,13 +194,32 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [inutEnd, setInutEnd] = useState(1);
   const [inutReason, setInutReason] = useState('Salto de numeração por falha de contingência no caixa.');
 
-  // Notas de Entrada (DistDF-e)
+  // Notas de Entrada (DistDF-e) + Integração Automática CNPJ & Alíquotas por Área/Item
   const [inboundNotes, setInboundNotes] = useState<InboundDfeDocument[]>([]);
   const [inboundLastNsu, setInboundLastNsu] = useState('0');
   const [parsedImportPreview, setParsedImportPreview] = useState<{
     note: InboundDfeDocument;
     parsed: ParsedNfeDocument;
   } | null>(null);
+  const [autoIntegrateInboundNfe, setAutoIntegrateInboundNfe] = useState(true);
+  const [taxAreaRules, setTaxAreaRules] = useState<TaxAreaRule[]>(() =>
+    mergeTaxAreaRules(DEFAULT_TAX_AREA_RULES),
+  );
+  const [showAreaRulesEditor, setShowAreaRulesEditor] = useState(false);
+  const [autoSyncRunning, setAutoSyncRunning] = useState(false);
+  const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
+  const [itemTaxDrafts, setItemTaxDrafts] = useState<Record<number, InboundItemTaxOverrideInput>>({});
+  const autoIntegratedStoreRef = useRef<string>('');
+
+  // Download mensal dos XMLs emitidos (ícone disponível exclusivamente a partir do 1º dia do mês subsequente)
+  const [selectedXmlMonth, setSelectedXmlMonth] = useState<string>(() => getPreviousClosedMonth());
+  const monthlyXmlAvailability = useMemo(() => {
+    try {
+      return getMonthlyXmlAvailability(selectedXmlMonth);
+    } catch {
+      return null;
+    }
+  }, [selectedXmlMonth]);
 
   useEffect(() => {
     setDocsList(fiscalDocuments);
@@ -207,6 +244,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setCscId(cfg.cscId || '');
       setA1Subject(cfg.certificate.subject || '');
       if (cfg.certificate.validUntil) setA1ExpiresAt(cfg.certificate.validUntil);
+      setAutoIntegrateInboundNfe(cfg.autoIntegrateInboundNfe !== false);
+      if (cfg.taxAreaRules) {
+        setTaxAreaRules(mergeTaxAreaRules(cfg.taxAreaRules));
+      }
     } catch {
       // Silencioso no primeiro carregamento caso offline/sem permissão
     }
@@ -215,6 +256,38 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  // Integração automática das NF-e destinadas ao CNPJ do lojista ao carregar o Hub Fiscal
+  useEffect(() => {
+    if (!hasFiscalFeature || !storeId || !serverConfig) return;
+    if (serverConfig.autoIntegrateInboundNfe === false) return;
+    if (autoIntegratedStoreRef.current === storeId) return;
+    autoIntegratedStoreRef.current = storeId;
+
+    let cancelled = false;
+    setAutoSyncRunning(true);
+    void autoIntegrateInboundDfeViaServer(storeId)
+      .then(async (res) => {
+        if (cancelled) return;
+        setInboundNotes(res.notes);
+        if (res.integratedNotesCount > 0) {
+          setFeedback(
+            `Integração automática CNPJ: ${res.integratedNotesCount} NF-e (${res.totalItemsIntegrated} item(ns)) integrada(s) ao estoque com ajuste de alíquotas por item e área.`,
+          );
+          await onRefresh();
+        }
+      })
+      .catch(() => {
+        // Falha silenciosa na rotina automática em segundo plano; botão manual continua disponível
+      })
+      .finally(() => {
+        if (!cancelled) setAutoSyncRunning(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasFiscalFeature, storeId, serverConfig, onRefresh]);
 
   const handleApiError = (err: unknown, fallback: string) => {
     if (err instanceof ApiEntitlementError) {
@@ -549,6 +622,132 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     }
   };
 
+  const handleDownloadMonthlyXmlZip = async () => {
+    if (!monthlyXmlAvailability?.isAvailable) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const { blob, filename, count } = await downloadMonthlyFiscalXmlZipBlob(
+        storeId,
+        selectedXmlMonth,
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setFeedback(
+        `Pacote ${filename} baixado com sucesso (${count} XML(s) emitido(s) em ${selectedXmlMonth}).`,
+      );
+    } catch (err) {
+      handleApiError(err, 'Não foi possível baixar os XMLs emitidos no mês.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAutoIntegrateNow = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await autoIntegrateInboundDfeViaServer(storeId, {
+        lastNsu: inboundLastNsu || undefined,
+      });
+      setInboundNotes(res.notes);
+      setFeedback(
+        res.integratedNotesCount > 0
+          ? `Integração CNPJ concluída: ${res.integratedNotesCount} NF-e (${res.totalItemsIntegrated} item(ns)) lançada(s) no estoque com alíquotas ajustadas por item e área.`
+          : `Nenhuma NF-e nova pendente (${res.skippedAlreadyIntegratedCount} já integrada(s) ao estoque).`,
+      );
+      if (res.integratedNotesCount > 0) {
+        await onRefresh();
+      }
+    } catch (err) {
+      handleApiError(err, 'Erro ao integrar notas fiscais destinadas ao CNPJ.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveTaxAreaRules = async (nextAutoFlag?: boolean) => {
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const flag = typeof nextAutoFlag === 'boolean' ? nextAutoFlag : autoIntegrateInboundNfe;
+      const res = await updateStoreTaxAreaRulesViaServer(storeId, {
+        taxAreaRules,
+        autoIntegrateInboundNfe: flag,
+      });
+      setServerConfig(res.config);
+      setAutoIntegrateInboundNfe(res.config.autoIntegrateInboundNfe !== false);
+      if (res.config.taxAreaRules) {
+        setTaxAreaRules(mergeTaxAreaRules(res.config.taxAreaRules));
+      }
+      setFeedback('Regras de alíquota por área e integração automática salvas com sucesso.');
+    } catch (err) {
+      handleApiError(err, 'Erro ao salvar regras de alíquota por área.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openNoteItemTaxEditor = (note: InboundDfeDocument) => {
+    if (editingNoteKey === note.accessKey) {
+      setEditingNoteKey(null);
+      setItemTaxDrafts({});
+      return;
+    }
+    const drafts: Record<number, InboundItemTaxOverrideInput> = {};
+    (note.taxAdjustments || []).forEach((adj, idx) => {
+      drafts[idx] = {
+        itemIndex: idx,
+        gtin: adj.gtin,
+        taxArea: adj.taxArea,
+        icmsPercent: adj.icmsPercent,
+        pisPercent: adj.pisPercent,
+        cofinsPercent: adj.cofinsPercent,
+        ibsPercent: adj.ibsPercent,
+        cbsPercent: adj.cbsPercent,
+        cfop: adj.cfop,
+        csosn: adj.csosn,
+        monofasicoPisCofins: adj.monofasicoPisCofins,
+      };
+    });
+    setItemTaxDrafts(drafts);
+    setEditingNoteKey(note.accessKey);
+  };
+
+  const handleApplyItemTaxOverrides = async (note: InboundDfeDocument) => {
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const itemOverrides = Object.values(itemTaxDrafts);
+      const res = await autoIntegrateInboundDfeViaServer(storeId, {
+        targetAccessKey: note.accessKey,
+        reapplyTaxOnly: Boolean(note.importedToStock),
+        itemOverrides,
+      });
+      setInboundNotes(res.notes);
+      setEditingNoteKey(null);
+      setItemTaxDrafts({});
+      setFeedback(
+        `Alíquotas individuais ajustadas e aplicadas aos itens da NF-e #${note.number}.`,
+      );
+      await onRefresh();
+    } catch (err) {
+      handleApiError(err, 'Erro ao aplicar alíquotas ajustadas por item.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!hasFiscalFeature) {
     return (
       <div className="mx-auto max-w-3xl rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-8 text-center">
@@ -601,11 +800,47 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Download mensal de XMLs emitidos: ícone exibido SOMENTE a partir do 1º dia do mês subsequente */}
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] px-2.5 py-1.5">
+              <CalendarClock className="h-3.5 w-3.5 text-[#4E5C2E] dark:text-[#A9C27B]" />
+              <label htmlFor="fiscal-monthly-xml-month" className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3] whitespace-nowrap">
+                XMLs do mês:
+              </label>
+              <input
+                id="fiscal-monthly-xml-month"
+                type="month"
+                value={selectedXmlMonth}
+                onChange={(e) => setSelectedXmlMonth(e.target.value)}
+                className="bg-transparent font-mono text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] focus:outline-none tabular-nums"
+              />
+              {monthlyXmlAvailability?.isAvailable ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDownloadMonthlyXmlZip()}
+                  title={`Baixar pacote ZIP dos XMLs emitidos em ${selectedXmlMonth}`}
+                  aria-label={`Baixar pacote ZIP dos XMLs emitidos em ${selectedXmlMonth}`}
+                  className="inline-flex items-center gap-1 rounded-md bg-[#3D4C20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#2E3A17] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  <FolderDown className="h-3.5 w-3.5" />
+                  Baixar ZIP
+                </button>
+              ) : (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#964427] dark:text-[#F0997B] whitespace-nowrap"
+                  title={monthlyXmlAvailability?.reason}
+                >
+                  <Lock className="h-3 w-3" />
+                  Libera em {monthlyXmlAvailability?.availableFromBr || '01/mês seg.'}
+                </span>
+              )}
+            </div>
+
             <button
               type="button"
               disabled={busy}
               onClick={handleTestConnection}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F3ECE0] dark:hover:bg-[#252B1E] cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F3ECE0] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
             >
               <Activity className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
               Testar Conexão & SEFAZ
@@ -614,7 +849,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               type="button"
               disabled={busy}
               onClick={() => setShowEmitModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2E3A17] cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2E3A17] cursor-pointer whitespace-nowrap"
             >
               <Plus className="h-3.5 w-3.5" />
               Emitir NFC-e / NF-e
@@ -855,97 +1090,513 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         </div>
       )}
 
-      {/* ABA 2: NOTAS DE ENTRADA (DistDF-e) */}
+      {/* ABA 2: NOTAS DE ENTRADA (DistDF-e) + INTEGRAÇÃO AUTOMÁTICA CNPJ & ALÍQUOTAS */}
       {tab === 'inbound' && (
         <div className="rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Notas Destinadas ao CNPJ da Loja (DistDF-e)
+                Notas Destinadas ao CNPJ da Loja (Integração Automática + Ajuste de Alíquotas)
               </h2>
               <p className="text-xs text-[#5B673D] dark:text-[#A7B293]">
-                Consulte NF-e emitidas por fornecedores, manifeste Ciência/Confirmação e importe os itens direto para entrada de estoque.
+                Todas as NF-e emitidas contra o CNPJ da unidade são integradas automaticamente ao estoque e cadastro fiscal, com ajuste de alíquotas (ICMS, PIS, COFINS, IBS, CBS, CFOP e CSOSN) por área e por item.
               </p>
+              <label className="mt-2 inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
+                <input
+                  type="checkbox"
+                  checked={autoIntegrateInboundNfe}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setAutoIntegrateInboundNfe(checked);
+                    void handleSaveTaxAreaRules(checked);
+                  }}
+                  className="h-4 w-4 rounded border-[#3D4C20] accent-[#3D4C20]"
+                />
+                Integrar automaticamente todas as notas destinadas ao CNPJ do lojista
+                {autoSyncRunning && (
+                  <span className="text-[11px] text-[#5B673D] dark:text-[#A9C27B]">
+                    (Sincronizando...)
+                  </span>
+                )}
+              </label>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAreaRulesEditor((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
+                Alíquotas por Área
+              </button>
               <input
                 type="text"
                 value={inboundLastNsu}
                 onChange={(e) => setInboundLastNsu(e.target.value)}
                 placeholder="Último NSU"
-                className="w-36 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs font-mono text-[#2C3618] dark:text-[#F4F1E6]"
+                className="w-32 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs font-mono text-[#2C3618] dark:text-[#F4F1E6]"
               />
               <button
                 type="button"
                 disabled={busy}
+                onClick={() => void handleAutoIntegrateNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${busy || autoSyncRunning ? 'animate-spin' : ''}`} />
+                Integrar CNPJ Agora
+              </button>
+              <button
+                type="button"
+                disabled={busy}
                 onClick={handleSearchInbound}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-3.5 w-3.5" />
-                Buscar na SEFAZ
+                Apenas Consultar
               </button>
             </div>
           </div>
 
+          {/* Tabela editável de Alíquotas por Área */}
+          {showAreaRulesEditor && (
+            <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]">
+                    Tabela de Alíquotas por Área (Aplicada na Integração Automática)
+                  </h3>
+                  <p className="text-[11px] text-[#5B673D] dark:text-[#A7B293]">
+                    Defina alíquotas padrão por segmento. Operações interestaduais ajustam CFOP e ICMS automaticamente.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSaveTaxAreaRules()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-50 cursor-pointer"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Salvar Alíquotas por Área
+                </button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#DFD6BE] dark:border-[#323A27] text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    <tr>
+                      <th className="py-2 pr-2">Área / Segmento</th>
+                      <th className="py-2 px-1.5">ICMS %</th>
+                      <th className="py-2 px-1.5">PIS %</th>
+                      <th className="py-2 px-1.5">COFINS %</th>
+                      <th className="py-2 px-1.5">IBS %</th>
+                      <th className="py-2 px-1.5">CBS %</th>
+                      <th className="py-2 px-1.5">CFOP Int.</th>
+                      <th className="py-2 px-1.5">CFOP Inter.</th>
+                      <th className="py-2 px-1.5">CSOSN</th>
+                      <th className="py-2 pl-1.5 text-center">Monof.</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DFD6BE]/70 dark:divide-[#323A27]">
+                    {taxAreaRules.map((rule, rIdx) => (
+                      <tr key={rule.area}>
+                        <td className="py-2 pr-2 font-medium text-[#2C3618] dark:text-[#F4F1E6] whitespace-nowrap">
+                          {rule.label}
+                        </td>
+                        {(['icmsPercent', 'pisPercent', 'cofinsPercent', 'ibsPercent', 'cbsPercent'] as const).map(
+                          (field) => (
+                            <td key={field} className="py-1.5 px-1">
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={100}
+                                disabled={
+                                  rule.monofasicoPisCofins &&
+                                  (field === 'pisPercent' || field === 'cofinsPercent')
+                                }
+                                value={rule[field]}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setTaxAreaRules((prev) =>
+                                    prev.map((item, idx) =>
+                                      idx === rIdx ? { ...item, [field]: val } : item,
+                                    ),
+                                  );
+                                }}
+                                className="w-16 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1.5 py-1 font-mono text-[11px] tabular-nums text-[#2C3618] dark:text-[#F4F1E6] disabled:opacity-50"
+                              />
+                            </td>
+                          ),
+                        )}
+                        <td className="py-1.5 px-1">
+                          <input
+                            type="text"
+                            maxLength={4}
+                            value={rule.cfopEntradaInterna}
+                            onChange={(e) =>
+                              setTaxAreaRules((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === rIdx ? { ...item, cfopEntradaInterna: e.target.value } : item,
+                                ),
+                              )
+                            }
+                            className="w-14 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1.5 py-1 font-mono text-[11px] text-[#2C3618] dark:text-[#F4F1E6]"
+                          />
+                        </td>
+                        <td className="py-1.5 px-1">
+                          <input
+                            type="text"
+                            maxLength={4}
+                            value={rule.cfopEntradaInterestadual}
+                            onChange={(e) =>
+                              setTaxAreaRules((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === rIdx
+                                    ? { ...item, cfopEntradaInterestadual: e.target.value }
+                                    : item,
+                                ),
+                              )
+                            }
+                            className="w-14 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1.5 py-1 font-mono text-[11px] text-[#2C3618] dark:text-[#F4F1E6]"
+                          />
+                        </td>
+                        <td className="py-1.5 px-1">
+                          <input
+                            type="text"
+                            maxLength={4}
+                            value={rule.csosnPadrao}
+                            onChange={(e) =>
+                              setTaxAreaRules((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === rIdx ? { ...item, csosnPadrao: e.target.value } : item,
+                                ),
+                              )
+                            }
+                            className="w-12 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1.5 py-1 font-mono text-[11px] text-[#2C3618] dark:text-[#F4F1E6]"
+                          />
+                        </td>
+                        <td className="py-1.5 pl-1.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={rule.monofasicoPisCofins}
+                            onChange={(e) => {
+                              const mono = e.target.checked;
+                              setTaxAreaRules((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === rIdx
+                                    ? {
+                                        ...item,
+                                        monofasicoPisCofins: mono,
+                                        pisPercent: mono ? 0 : item.pisPercent || 1.65,
+                                        cofinsPercent: mono ? 0 : item.cofinsPercent || 7.6,
+                                      }
+                                    : item,
+                                ),
+                              );
+                            }}
+                            className="h-3.5 w-3.5 accent-[#3D4C20]"
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {inboundNotes.length === 0 ? (
             <p className="py-8 text-center text-xs text-[#5B673D] dark:text-[#A7B293]">
-              Clique em &ldquo;Buscar na SEFAZ&rdquo; para sincronizar notas fiscais de fornecedores destinadas a esta unidade.
+              Clique em &ldquo;Integrar CNPJ Agora&rdquo; para sincronizar e integrar automaticamente todas as NF-e destinadas ao CNPJ desta unidade.
             </p>
           ) : (
-            <div className="space-y-2.5">
-              {inboundNotes.map((note) => (
-                <div
-                  key={note.id}
-                  className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FCF9F0] dark:bg-[#161A12] p-3.5 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                        {note.issuerName}
-                      </span>
-                      <span className="font-mono text-[11px] text-[#5B673D] dark:text-[#A7B293]">
-                        {note.issuerCnpjMasked}
-                      </span>
-                      <span className="rounded bg-[#E6EED4] dark:bg-[#232D19] px-2 py-0.5 text-[10px] font-semibold text-[#2C3618] dark:text-[#CBE09A]">
-                        {MANIFEST_LABELS[note.manifestStatus]}
-                      </span>
+            <div className="space-y-3">
+              {inboundNotes.map((note) => {
+                const isEditingItems = editingNoteKey === note.accessKey;
+                return (
+                  <div
+                    key={note.id}
+                    className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FCF9F0] dark:bg-[#161A12] p-3.5 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+                            {note.issuerName}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#5B673D] dark:text-[#A7B293]">
+                            {note.issuerCnpjMasked}
+                          </span>
+                          <span className="rounded bg-[#E6EED4] dark:bg-[#232D19] px-2 py-0.5 text-[10px] font-semibold text-[#2C3618] dark:text-[#CBE09A]">
+                            {MANIFEST_LABELS[note.manifestStatus]}
+                          </span>
+                          {note.importedToStock && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B]">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Integrada ao estoque ({note.integratedItemsCount ?? note.taxAdjustments?.length ?? 0} item(ns))
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                          NF-e #{note.number} Série {note.serie} · {formatDateBR(note.issuedAt)} ·{' '}
+                          <span className="font-semibold text-[#2C3618] dark:text-[#F4F1E6] tabular-nums">{formatBRL(note.totalBrl)}</span>
+                        </p>
+                        <p className="font-mono text-[10px] text-[#5B673D] dark:text-[#98A485] break-all">
+                          Chave: {note.accessKey} · NSU {note.nsu}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {note.taxAdjustments && note.taxAdjustments.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => openNoteItemTaxEditor(note)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#3D4C20]/40 px-2.5 py-1.5 text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] hover:bg-[#E6EED4] dark:hover:bg-[#232D19] cursor-pointer"
+                          >
+                            <SlidersHorizontal className="h-3 w-3" />
+                            {isEditingItems ? 'Fechar ajuste' : 'Ajustar alíquotas por item'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleManifestInbound(note, 'ciencia')}
+                          className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
+                        >
+                          Manifestar Ciência
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleManifestInbound(note, 'confirmacao')}
+                          className="rounded-md border border-emerald-400 dark:border-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                        >
+                          Confirmar Operação
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handlePreviewXmlForStock(note)}
+                          className="inline-flex items-center gap-1 rounded-md bg-[#3D4C20] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#2E3A17] cursor-pointer"
+                        >
+                          <FileCode2 className="h-3 w-3" /> Ver XML
+                        </button>
+                      </div>
                     </div>
-                    <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      NF-e #{note.number} Série {note.serie} · {formatDateBR(note.issuedAt)} ·{' '}
-                      <span className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">{formatBRL(note.totalBrl)}</span>
-                    </p>
-                    <p className="font-mono text-[10px] text-[#5B673D] dark:text-[#98A485] break-all">
-                      Chave: {note.accessKey} · NSU {note.nsu}
-                    </p>
+
+                    {/* Resumo / Editor de Alíquotas aplicadas por item e área */}
+                    {note.taxAdjustments && note.taxAdjustments.length > 0 && (
+                      <div className="border-t border-[#DFD6BE]/80 dark:border-[#323A27] pt-2.5 space-y-2">
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-[11px]">
+                            <thead className="text-[#5B673D] dark:text-[#A7B293]">
+                              <tr>
+                                <th className="py-1 pr-2">Item / NCM</th>
+                                <th className="py-1 px-1.5">Área Fiscal</th>
+                                <th className="py-1 px-1.5">CFOP / CSOSN</th>
+                                <th className="py-1 px-1.5 text-right">ICMS</th>
+                                <th className="py-1 px-1.5 text-right">PIS / COFINS</th>
+                                <th className="py-1 px-1.5 text-right">IBS / CBS</th>
+                                <th className="py-1 pl-2">Regra aplicada</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#DFD6BE]/50 dark:divide-[#323A27]">
+                              {note.taxAdjustments.map((adj, itemIdx) => {
+                                const draft = itemTaxDrafts[itemIdx];
+                                return (
+                                  <tr key={`${note.id}_adj_${itemIdx}`}>
+                                    <td className="py-1.5 pr-2">
+                                      <p className="font-medium text-[#2C3618] dark:text-[#F4F1E6]">
+                                        {adj.productName}
+                                      </p>
+                                      <p className="font-mono text-[10px] text-[#5B673D] dark:text-[#98A485]">
+                                        NCM {adj.ncm || '—'} · {adj.emitterUf}→{adj.storeUf}
+                                      </p>
+                                    </td>
+                                    <td className="py-1.5 px-1.5">
+                                      {isEditingItems && draft ? (
+                                        <select
+                                          value={draft.taxArea || adj.taxArea}
+                                          onChange={(e) => {
+                                            const nextArea = e.target.value as TaxAreaKey;
+                                            const areaRule = taxAreaRules.find((r) => r.area === nextArea);
+                                            setItemTaxDrafts((prev) => ({
+                                              ...prev,
+                                              [itemIdx]: {
+                                                ...prev[itemIdx],
+                                                taxArea: nextArea,
+                                                ...(areaRule
+                                                  ? {
+                                                      icmsPercent: areaRule.icmsPercent,
+                                                      pisPercent: areaRule.monofasicoPisCofins ? 0 : areaRule.pisPercent,
+                                                      cofinsPercent: areaRule.monofasicoPisCofins ? 0 : areaRule.cofinsPercent,
+                                                      ibsPercent: areaRule.ibsPercent,
+                                                      cbsPercent: areaRule.cbsPercent,
+                                                      cfop: adj.interstate
+                                                        ? areaRule.cfopEntradaInterestadual
+                                                        : areaRule.cfopEntradaInterna,
+                                                      csosn: areaRule.csosnPadrao,
+                                                      monofasicoPisCofins: areaRule.monofasicoPisCofins,
+                                                    }
+                                                  : {}),
+                                              },
+                                            }));
+                                          }}
+                                          className="rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1.5 py-1 text-[11px] text-[#2C3618] dark:text-[#F4F1E6]"
+                                        >
+                                          {TAX_AREA_KEYS.map((k) => (
+                                            <option key={k} value={k}>
+                                              {TAX_AREA_LABELS[k]}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      ) : (
+                                        <span className="font-medium text-[#2C3618] dark:text-[#F4F1E6]">
+                                          {adj.taxAreaLabel}
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 font-mono tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                                      {isEditingItems && draft ? (
+                                        <div className="flex items-center gap-1">
+                                          <input
+                                            type="text"
+                                            maxLength={4}
+                                            value={draft.cfop ?? adj.cfop}
+                                            onChange={(e) =>
+                                              setItemTaxDrafts((prev) => ({
+                                                ...prev,
+                                                [itemIdx]: { ...prev[itemIdx], cfop: e.target.value },
+                                              }))
+                                            }
+                                            className="w-12 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1 py-0.5 text-[11px]"
+                                          />
+                                          <input
+                                            type="text"
+                                            maxLength={4}
+                                            value={draft.csosn ?? adj.csosn}
+                                            onChange={(e) =>
+                                              setItemTaxDrafts((prev) => ({
+                                                ...prev,
+                                                [itemIdx]: { ...prev[itemIdx], csosn: e.target.value },
+                                              }))
+                                            }
+                                            className="w-10 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1 py-0.5 text-[11px]"
+                                          />
+                                        </div>
+                                      ) : (
+                                        `${adj.cfop} / ${adj.csosn}`
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                                      {isEditingItems && draft ? (
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          min={0}
+                                          max={100}
+                                          value={draft.icmsPercent ?? adj.icmsPercent}
+                                          onChange={(e) =>
+                                            setItemTaxDrafts((prev) => ({
+                                              ...prev,
+                                              [itemIdx]: {
+                                                ...prev[itemIdx],
+                                                icmsPercent: Number(e.target.value),
+                                              },
+                                            }))
+                                          }
+                                          className="w-14 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1 py-0.5 text-right text-[11px]"
+                                        />
+                                      ) : (
+                                        `${adj.icmsPercent}%`
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                                      {isEditingItems && draft ? (
+                                        <div className="inline-flex items-center gap-1">
+                                          <input
+                                            type="number"
+                                            step="0.01"
+                                            min={0}
+                                            max={100}
+                                            value={draft.pisPercent ?? adj.pisPercent}
+                                            onChange={(e) =>
+                                              setItemTaxDrafts((prev) => ({
+                                                ...prev,
+                                                [itemIdx]: {
+                                                  ...prev[itemIdx],
+                                                  pisPercent: Number(e.target.value),
+                                                  monofasicoPisCofins: false,
+                                                },
+                                              }))
+                                            }
+                                            className="w-12 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1 py-0.5 text-right text-[11px]"
+                                          />
+                                          <input
+                                            type="number"
+                                            step="0.01"
+                                            min={0}
+                                            max={100}
+                                            value={draft.cofinsPercent ?? adj.cofinsPercent}
+                                            onChange={(e) =>
+                                              setItemTaxDrafts((prev) => ({
+                                                ...prev,
+                                                [itemIdx]: {
+                                                  ...prev[itemIdx],
+                                                  cofinsPercent: Number(e.target.value),
+                                                  monofasicoPisCofins: false,
+                                                },
+                                              }))
+                                            }
+                                            className="w-12 rounded border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-1 py-0.5 text-right text-[11px]"
+                                          />
+                                        </div>
+                                      ) : adj.monofasicoPisCofins ? (
+                                        '0% (Monof.)'
+                                      ) : (
+                                        `${adj.pisPercent}% / ${adj.cofinsPercent}%`
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-1.5 text-right font-mono tabular-nums text-[#4E5C2E] dark:text-[#B4BEA3]">
+                                      {adj.ibsPercent}% / {adj.cbsPercent}%
+                                    </td>
+                                    <td className="py-1.5 pl-2 text-[#5B673D] dark:text-[#A7B293]">
+                                      {adj.adjustmentNote}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                        {isEditingItems && (
+                          <div className="flex justify-end gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingNoteKey(null);
+                                setItemTaxDrafts({});
+                              }}
+                              className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-3 py-1.5 text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3] cursor-pointer"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleApplyItemTaxOverrides(note)}
+                              className="inline-flex items-center gap-1 rounded-md bg-[#3D4C20] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Save className="h-3 w-3" />
+                              Aplicar alíquotas ajustadas aos itens
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleManifestInbound(note, 'ciencia')}
-                      className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
-                    >
-                      Manifestar Ciência
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleManifestInbound(note, 'confirmacao')}
-                      className="rounded-md border border-emerald-400 dark:border-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
-                    >
-                      Confirmar Operação
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handlePreviewXmlForStock(note)}
-                      className="inline-flex items-center gap-1 rounded-md bg-[#3D4C20] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#2E3A17] cursor-pointer"
-                    >
-                      <FileCode2 className="h-3 w-3" /> Importar XML p/ Estoque
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 

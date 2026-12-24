@@ -1,18 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Barcode,
+  Calendar,
   CheckCircle2,
   CloudOff,
   CreditCard,
   FileText,
+  HelpCircle,
+  Keyboard,
   Lock,
   Minus,
+  Monitor,
   Plus,
   Printer,
+  ReceiptText,
   RefreshCw,
   Scale,
   Search,
   ShoppingCart,
+  Tag,
   Trash2,
+  User,
   Wallet,
   Wifi,
   WifiOff,
@@ -163,6 +171,39 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<ReceiptPreviewData | null>(null);
+
+  // Estados de interface do Balcão Frente de Caixa (não interferem na emissão fiscal)
+  const [selectedCartVariantId, setSelectedCartVariantId] = useState<string | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<'balcao' | 'balanca'>('balcao');
+  const [priceCheckMode, setPriceCheckMode] = useState(false);
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
+  const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [keypadOpen, setKeypadOpen] = useState(false);
+  const [qtyModalOpen, setQtyModalOpen] = useState(false);
+  const [qtyModalValue, setQtyModalValue] = useState('1');
+  const [clockText, setClockText] = useState(() => {
+    const now = new Date();
+    const dd = String(now.getDate()).padStart(2, '0');
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const yyyy = now.getFullYear();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mi = String(now.getMinutes()).padStart(2, '0');
+    return `${dd}/${mm}/${yyyy} - ${hh}:${mi}`;
+  });
+
+  useEffect(() => {
+    const formatClock = () => {
+      const now = new Date();
+      const dd = String(now.getDate()).padStart(2, '0');
+      const mm = String(now.getMonth() + 1).padStart(2, '0');
+      const yyyy = now.getFullYear();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mi = String(now.getMinutes()).padStart(2, '0');
+      setClockText(`${dd}/${mm}/${yyyy} - ${hh}:${mi}`);
+    };
+    const timer = window.setInterval(formatClock, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Modal de Caixa (Abertura, Sangria, Suprimento, Fechamento)
   const [cashModalOpen, setCashModalOpen] = useState(false);
@@ -713,6 +754,24 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       .slice(0, 24);
   }, [searchInput, variants]);
 
+  const nonFiscalVariantIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const v of variants) {
+      if (v.excludeFromFiscal) set.add(v.id);
+    }
+    for (const b of batches) {
+      if (b.excludeFromFiscal && b.quantity > 0 && b.status === 'ativo') {
+        set.add(b.variantId);
+      }
+    }
+    return set;
+  }, [variants, batches]);
+
+  const nonFiscalCartCount = useMemo(
+    () => cart.filter((line) => nonFiscalVariantIds.has(line.variant.id)).length,
+    [cart, nonFiscalVariantIds],
+  );
+
   const totals = useMemo(() => {
     const subtotal = cart.reduce((sum, l) => sum + l.qty * l.unitPrice, 0);
     const pct = Math.max(0, Math.min(30, Number(discountPercent || 0)));
@@ -915,35 +974,114 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     totals,
   ]);
 
-  // Atalhos de teclado rapidos no balcao (F1, F3, F4, F6, F9, F10)
+  const selectedCartLine = useMemo(() => {
+    if (cart.length === 0) return null;
+    if (selectedCartVariantId) {
+      const found = cart.find((l) => l.variant.id === selectedCartVariantId);
+      if (found) return found;
+    }
+    return cart[cart.length - 1];
+  }, [cart, selectedCartVariantId]);
+
+  const handleCancelSelectedItem = useCallback(() => {
+    if (cart.length === 0) {
+      setErrorMsg('Nenhum item no cupom para cancelar.');
+      return;
+    }
+    const target = selectedCartLine || cart[cart.length - 1];
+    setCart((prev) => prev.filter((l) => l.variant.id !== target.variant.id));
+    setSelectedCartVariantId(null);
+    setFeedback(`Item "${target.variant.productName}" removido do cupom.`);
+  }, [cart, selectedCartLine]);
+
+  const handleOpenQtyModal = useCallback(() => {
+    if (cart.length === 0) {
+      setErrorMsg('Adicione um produto antes de ajustar a quantidade (F4).');
+      return;
+    }
+    const target = selectedCartLine || cart[cart.length - 1];
+    setSelectedCartVariantId(target.variant.id);
+    setQtyModalValue(String(target.qty).replace('.', ','));
+    setQtyModalOpen(true);
+  }, [cart, selectedCartLine]);
+
+  const handleApplyQtyModal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCartLine) {
+      setQtyModalOpen(false);
+      return;
+    }
+    const parsed = Number(qtyModalValue.replace(',', '.'));
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setErrorMsg('Informe uma quantidade válida maior que zero.');
+      return;
+    }
+    const normalized = selectedCartLine.variant.isBulk
+      ? Math.max(0.05, roundQty3(parsed))
+      : Math.max(1, Math.round(parsed));
+    setCart((prev) =>
+      prev.map((l) =>
+        l.variant.id === selectedCartLine.variant.id ? { ...l, qty: normalized } : l,
+      ),
+    );
+    setQtyModalOpen(false);
+  };
+
+  // Atalhos de teclado rapidos da Frente de Caixa (F1, F2, F3, F4, F6, F7, F9, F10, F12)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'F1') {
         e.preventDefault();
+        setHelpModalOpen((prev) => !prev);
+      } else if (e.key === 'F2') {
+        e.preventDefault();
+        setWorkspaceTab('balcao');
+        setPriceCheckMode((prev) => !prev);
         searchRef.current?.focus();
       } else if (e.key === 'F3') {
         e.preventDefault();
-        customerSelectRef.current?.focus();
+        searchRef.current?.focus();
+        searchRef.current?.select();
       } else if (e.key === 'F4') {
         e.preventDefault();
-        discountInputRef.current?.focus();
+        handleOpenQtyModal();
       } else if (e.key === 'F6') {
         e.preventDefault();
         setCashModalTab(activeSession ? 'movement' : 'open');
         setCashModalOpen(true);
+      } else if (e.key === 'F7') {
+        e.preventDefault();
+        handleCancelSelectedItem();
       } else if (e.key === 'F9') {
         e.preventDefault();
-        if (!submitting && cart.length > 0) {
-          void handleFinalizeSale();
-        }
+        setPaymentModalOpen((prev) => !prev);
       } else if (e.key === 'F10') {
         e.preventDefault();
-        handleCycleFiscalMode();
+        if (!submitting && cart.length > 0) {
+          setPaymentModalOpen(false);
+          void handleFinalizeSale();
+        }
+      } else if (e.key === 'F12') {
+        e.preventDefault();
+        setKeypadOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setHelpModalOpen(false);
+        setKeypadOpen(false);
+        setQtyModalOpen(false);
+        setPaymentModalOpen(false);
+        setPriceCheckMode(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeSession, cart.length, handleCycleFiscalMode, handleFinalizeSale, submitting]);
+  }, [
+    activeSession,
+    cart.length,
+    handleCancelSelectedItem,
+    handleFinalizeSale,
+    handleOpenQtyModal,
+    submitting,
+  ]);
 
   const handleOpenRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1019,938 +1157,1564 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
   };
 
+  const nextSaleSeq = String((activeSession?.salesCount ?? 0) + 1).padStart(4, '0');
+  const activeFiscalLabel =
+    fiscalMode === '65'
+      ? 'NFC-e (Mod. 65)'
+      : fiscalMode === '55'
+        ? 'NF-e (Mod. 55)'
+        : 'Recibo Balcão';
+
   return (
-    <div className="space-y-4">
-      {/* Barra de status operacional + atalhos */}
-      <div className="flex flex-col gap-3 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 sm:flex-row sm:items-center sm:justify-between dark:border-[#323A27] dark:bg-[#1D2218]">
-        <div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-              PDV Balcão Offline-First
-            </h1>
-            <span
-              className={`inline-flex items-center gap-1 text-xs font-semibold ${
-                effectiveOnline
-                  ? 'text-[#3D4C20] dark:text-[#A9BD78]'
-                  : 'text-[#964427] dark:text-[#F0997B]'
-              }`}
-            >
-              {effectiveOnline ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-              {effectiveOnline
-                ? 'Online · Sincronização ativa'
-                : simulatedOffline
-                  ? 'Offline (Simulação Demo) · Salvando em IndexedDB'
-                  : 'Offline · Operando em cache local'}
-            </span>
-            {isDemoPresenter && (
-              <button
-                type="button"
-                onClick={() => setSimulatedOffline((prev) => !prev)}
-                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
-                  simulatedOffline
-                    ? 'border-[#3D4C20] bg-[#EBF0DB] text-[#3D4C20] dark:border-[#A9BD78] dark:bg-[#242C1B] dark:text-[#A9BD78]'
-                    : 'border-[#964427]/35 bg-[#F8E9DF] text-[#964427] dark:border-[#964427]/50 dark:bg-[#2F1D17] dark:text-[#F0997B]'
-                }`}
-              >
-                {simulatedOffline ? 'Reconectar PDV (Sincronizar)' : 'Simular Queda de Internet'}
-              </button>
-            )}
-          </div>
-          <p className="mt-1 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-            Atalhos: F1 Busca/Balança · F3 Cliente · F4 Desconto · F6 Caixa · F9 Finalizar · F10 Fiscal
-          </p>
-        </div>
+    <div className="space-y-3">
+      {/* Frame principal Frente de Caixa · PDV (Paleta CampoPet) */}
+      <div className="overflow-hidden rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] shadow-sm dark:border-[#323A27] dark:bg-[#1D2218]">
+        <div className="grid lg:grid-cols-12 lg:min-h-[680px]">
+          {/* COLUNA ESQUERDA: Cabeçalho Escuro CampoPet + Área Central de Balcão + Barra Inferior de Pesquisa [F3] */}
+          <div className="flex flex-col justify-between bg-[#FAF6EC] dark:bg-[#141710] lg:col-span-8">
+            {/* Cabeçalho Frente de Caixa (Verde Oliva Profundo CampoPet) */}
+            <div className="bg-[#2C3618] px-4 py-3.5 text-[#FFFDF7] sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <h1 className="font-display text-base font-bold tracking-wide text-[#FFFDF7] sm:text-lg">
+                    FRENTE DE CAIXA · PDV
+                  </h1>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                      effectiveOnline ? 'text-[#C9DA9E]' : 'text-[#F0997B]'
+                    }`}
+                  >
+                    {effectiveOnline ? (
+                      <Wifi className="h-3.5 w-3.5" />
+                    ) : (
+                      <WifiOff className="h-3.5 w-3.5" />
+                    )}
+                    {effectiveOnline
+                      ? 'Online'
+                      : simulatedOffline
+                        ? 'Offline (Demo)'
+                        : 'Offline'}
+                  </span>
+                </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {outbox.length > 0 && (
-            <button
-              type="button"
-              disabled={!effectiveOnline || syncingOutbox}
-              onClick={() => void syncOutboxNow()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#964427]/40 bg-[#F8E9DF] px-3 py-1.5 text-xs font-semibold text-[#964427] disabled:opacity-60 dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B] cursor-pointer"
-            >
-              {syncingOutbox ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <CloudOff className="h-3.5 w-3.5" />
-              )}
-              Sincronizar fila ({outbox.length})
-            </button>
-          )}
+                {/* Controles operacionais de caixa e fila offline */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isDemoPresenter && (
+                    <button
+                      type="button"
+                      onClick={() => setSimulatedOffline((prev) => !prev)}
+                      className="rounded-md border border-[#FFFDF7]/25 bg-[#3D4C20] px-2 py-1 text-[11px] font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
+                    >
+                      {simulatedOffline ? 'Reconectar PDV' : 'Simular Offline'}
+                    </button>
+                  )}
 
-          {openSessions.length > 1 && (
-            <select
-              value={activeSession?.id || ''}
-              onChange={(e) => setSelectedRegisterId(e.target.value)}
-              aria-label="Selecionar caixa ativo"
-              className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs font-semibold text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-            >
-              {openSessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.registerName}
-                </option>
-              ))}
-            </select>
-          )}
+                  {outbox.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={!effectiveOnline || syncingOutbox}
+                      onClick={() => void syncOutboxNow()}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#F0997B]/50 bg-[#964427] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                    >
+                      {syncingOutbox ? (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <CloudOff className="h-3 w-3" />
+                      )}
+                      Sync ({outbox.length})
+                    </button>
+                  )}
 
-          {activeSession ? (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setClosingCountedStr(activeSession.expectedCashBrl.toFixed(2));
-                  setCashModalTab('movement');
-                  setCashModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-1.5 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] cursor-pointer"
-              >
-                <Wallet className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
-                {activeSession.registerName} · Gaveta{' '}
-                <span className="tabular-nums">{formatBRL(activeSession.expectedCashBrl)}</span>
-              </button>
-              <button
-                type="button"
-                disabled={readOnly || !effectiveOnline}
-                onClick={() => {
-                  setRegisterNameInput(`Caixa 0${openSessions.length + 1} · Balcão`);
-                  setCashModalTab('open');
-                  setCashModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-2.5 py-1.5 text-xs font-semibold text-[#3D4C20] hover:bg-[#EBF0DB] disabled:opacity-50 dark:border-[#6A8339]/40 dark:bg-[#1D2218] dark:text-[#A9BD78] cursor-pointer"
-                title="Abrir caixa simultâneo adicional (testa limite por plano)"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Novo Caixa ({openSessions.length})
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setCashModalTab('open');
-                setCashModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-            >
-              <Wallet className="h-3.5 w-3.5" />
-              Abrir Caixa (F6)
-            </button>
-          )}
-        </div>
-      </div>
+                  {openSessions.length > 1 && (
+                    <select
+                      value={activeSession?.id || ''}
+                      onChange={(e) => setSelectedRegisterId(e.target.value)}
+                      aria-label="Selecionar caixa ativo"
+                      className="rounded-md border border-[#FFFDF7]/25 bg-[#3D4C20] px-2 py-1 text-[11px] font-semibold text-[#FFFDF7]"
+                    >
+                      {openSessions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.registerName}
+                        </option>
+                      ))}
+                    </select>
+                  )}
 
-      {feedback && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-2.5 text-xs font-medium text-[#2C3618] dark:border-[#6A8339]/45 dark:bg-[#242C1B] dark:text-[#F4F1E6]">
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
-            {feedback}
-          </span>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#964427]/40 bg-[#F8E9DF] px-4 py-2.5 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]">
-          <span>{errorMsg}</span>
-          <button
-            type="button"
-            onClick={() => setErrorMsg(null)}
-            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {scaleBanner && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DFD6BE] bg-[#FAF6EC] px-4 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]">
-          <span className="flex items-center gap-2">
-            <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
-            {scaleBanner}
-          </span>
-          <button
-            type="button"
-            onClick={() => setScaleBanner(null)}
-            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Grid principal: Catalogo rapido esquerda + Carrinho & Pagamento direita */}
-      <div className="grid gap-5 lg:grid-cols-12">
-        {/* Esquerda: Busca, leitor EAN-13 balanca e grade de variantes */}
-        <div className="space-y-4 lg:col-span-7">
-          <form
-            onSubmit={handleBarcodeOrSearchSubmit}
-            className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 dark:border-[#323A27] dark:bg-[#1D2218]"
-          >
-            <label
-              htmlFor="pdv-search-input"
-              className="block text-xs font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]"
-            >
-              Código de barras, SKU ou etiqueta EAN-13 de balança (iniciada com 2)
-            </label>
-            <div className="mt-1.5 flex flex-wrap gap-2">
-              <div className="relative flex-1 min-w-[200px]">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#4E5C2E] dark:text-[#B4BEA3]" />
-                <input
-                  id="pdv-search-input"
-                  ref={searchRef}
-                  type="text"
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder="Bipar EAN-13 (ex.: 2000000025009) ou digitar nome da ração..."
-                  className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] py-2 pl-9 pr-3 text-sm text-[#2C3618] focus:border-[#3D4C20] focus:outline-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                />
+                  {activeSession ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClosingCountedStr(activeSession.expectedCashBrl.toFixed(2));
+                          setCashModalTab('movement');
+                          setCashModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#FFFDF7]/25 bg-[#3D4C20] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
+                      >
+                        <Wallet className="h-3 w-3 text-[#C9DA9E]" />
+                        Gaveta{' '}
+                        <span className="tabular-nums">
+                          {formatBRL(activeSession.expectedCashBrl)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={readOnly || !effectiveOnline}
+                        onClick={() => {
+                          setRegisterNameInput(`Caixa 0${openSessions.length + 1} · Balcão`);
+                          setCashModalTab('open');
+                          setCashModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#FFFDF7]/20 bg-transparent px-2 py-1 text-[11px] font-semibold text-[#EBF0DB] hover:bg-[#3D4C20] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                        title="Abrir caixa simultâneo adicional"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Caixa
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCashModalTab('open');
+                        setCashModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md bg-[#B55835] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] hover:bg-[#964427] cursor-pointer whitespace-nowrap"
+                    >
+                      <Wallet className="h-3 w-3" />
+                      Abrir Caixa [F6]
+                    </button>
+                  )}
+                </div>
               </div>
-              <button
-                type="submit"
-                className="rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
-              >
-                Lançar
-              </button>
-              <button
-                type="button"
-                disabled={readOnly}
-                onClick={() => {
-                  if (!hasScaleFeature) {
-                    onEntitlementError(
-                      new ApiEntitlementError({
-                        code: 'FEATURE_NOT_INCLUDED',
-                        message:
-                          'Integração com etiquetas EAN-13 de balanças etiquetadoras está inclusa a partir do plano Essential.',
-                        correlationId: 'pdv_scale_demo_btn',
-                        upgradePlanId: 'essential',
-                      }),
-                    );
-                    return;
-                  }
-                  const scaleCode = '2000000025009';
-                  const parsed = parseScaleBarcodeEan13(scaleCode, variants);
-                  if (parsed?.matchedVariant) {
-                    addVariantToCart(parsed.matchedVariant, parsed.weightKg);
-                    setScaleBanner(
-                      `Etiqueta EAN-13 (${scaleCode}) lida: ${parsed.matchedVariant.productName} · ${formatKg(parsed.weightKg)}`,
-                    );
-                  } else {
-                    setScaleBanner(
-                      'Nenhum item a granel com código de balança encontrado nesta unidade.',
-                    );
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
-                title="Testa leitura de etiqueta de balança (2,500 kg)"
-              >
-                {!hasScaleFeature && <Lock className="h-3 w-3 text-[#964427] dark:text-[#F0997B]" />}
-                <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
-                Balança 2,5 kg
-              </button>
-            </div>
-          </form>
 
-          {/* Painel de Balança Comercial: Serial (RS-232/USB-Serial), USB (HID/WebUSB) e Fallback Manual */}
-          <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 space-y-3 dark:border-[#323A27] dark:bg-[#1D2218]">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Scale className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
-                <h2 className="text-xs font-bold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]">
-                  Balança Serial / USB · Auto-inserção (1,5 s)
-                </h2>
-              </div>
-              <div className="inline-flex items-center rounded-xl border border-[#DCE3E6] bg-[#ECF1F2] p-0.5 text-[11px] dark:border-[#323A27] dark:bg-[#141710]">
-                <button
-                  type="button"
-                  disabled={scaleConnecting || readOnly}
-                  onClick={() => void handleConnectSerial()}
-                  className={`rounded-lg px-2.5 py-1 font-semibold transition-all cursor-pointer disabled:opacity-50 ${
-                    scaleTransport === 'serial' && scaleConnectedLabel
-                      ? 'bg-white text-[#1E2D24] shadow-xs dark:bg-[#242C1B] dark:text-[#F4F1E6]'
-                      : 'text-[#4E605B] hover:text-[#1E2D24] dark:text-[#B4BEA3]'
-                  }`}
-                >
-                  Serial
-                </button>
-                <button
-                  type="button"
-                  disabled={scaleConnecting || readOnly}
-                  onClick={() => void handleConnectUsb()}
-                  className={`rounded-lg px-2.5 py-1 font-semibold transition-all cursor-pointer disabled:opacity-50 ${
-                    scaleTransport === 'usb' && scaleConnectedLabel
-                      ? 'bg-white text-[#1E2D24] shadow-xs dark:bg-[#242C1B] dark:text-[#F4F1E6]'
-                      : 'text-[#4E605B] hover:text-[#1E2D24] dark:text-[#B4BEA3]'
-                  }`}
-                >
-                  USB
-                </button>
+              {/* Faixa de Metadados da Venda (estilo Frente de Caixa) */}
+              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#DCE6C5]">
                 <button
                   type="button"
                   onClick={() => {
-                    void disconnectCurrentScale();
-                    setScaleTransport('manual');
-                    setScaleError(null);
-                    window.setTimeout(() => manualWeightRef.current?.focus(), 40);
+                    setCashModalTab(activeSession ? 'movement' : 'open');
+                    setCashModalOpen(true);
                   }}
-                  className={`rounded-lg px-2.5 py-1 font-semibold transition-all cursor-pointer ${
-                    scaleTransport === 'manual' && !scaleConnectedLabel
-                      ? 'bg-white text-[#1E2D24] shadow-xs dark:bg-[#242C1B] dark:text-[#F4F1E6]'
-                      : 'text-[#4E605B] hover:text-[#1E2D24] dark:text-[#B4BEA3]'
-                  }`}
+                  className="inline-flex items-center gap-1 hover:text-white cursor-pointer"
                 >
-                  Manual
+                  <Monitor className="h-3 w-3 text-[#A9BD78]" />
+                  <span className="opacity-75">CAIXA:</span>
+                  <strong className="font-semibold text-[#FFFDF7]">
+                    {activeSession ? activeSession.registerName : '01 (Fechado)'}
+                  </strong>
                 </button>
-              </div>
-            </div>
 
-            <div className="grid gap-2.5 sm:grid-cols-12">
-              <div className="sm:col-span-6">
-                <label
-                  htmlFor="scale-bulk-variant"
-                  className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]"
-                >
-                  Produto a granel alvo da balança
-                </label>
-                <select
-                  id="scale-bulk-variant"
-                  value={selectedBulkVariant?.id || ''}
-                  onChange={(e) => setSelectedBulkVariantId(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                >
-                  {bulkVariants.length === 0 ? (
-                    <option value="">Nenhum item a granel cadastrado</option>
-                  ) : (
-                    bulkVariants.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.productName} ({formatBRL(v.salePrice)}/kg)
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
+                <span className="inline-flex items-center gap-1">
+                  <User className="h-3 w-3 text-[#A9BD78]" />
+                  <span className="opacity-75">OPERADOR:</span>
+                  <strong className="font-semibold text-[#FFFDF7]">{actorName}</strong>
+                </span>
 
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor="scale-baud-rate"
-                  className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]"
-                >
-                  Baud Serial
-                </label>
-                <select
-                  id="scale-baud-rate"
-                  value={scaleBaudRate}
-                  onChange={(e) => setScaleBaudRate(Number(e.target.value))}
-                  disabled={Boolean(scaleConnectedLabel && scaleTransport === 'serial')}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                >
-                  <option value={9600}>9600 bps</option>
-                  <option value={4800}>4800 bps</option>
-                  <option value={19200}>19200 bps</option>
-                  <option value={115200}>115200 bps</option>
-                </select>
-              </div>
-
-              <div className="flex items-end sm:col-span-3">
-                <label className="flex w-full items-center gap-2 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-[11px] font-medium text-[#2C3618] cursor-pointer dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]">
-                  <input
-                    type="checkbox"
-                    checked={scaleAutoInsertEnabled}
-                    onChange={(e) => setScaleAutoInsertEnabled(e.target.checked)}
-                    className="accent-[#3D4C20]"
-                  />
-                  Auto 1,5 s
-                </label>
-              </div>
-            </div>
-
-            {/* Visor de leitura e estabilização de 1,5 s */}
-            {(scaleConnectedLabel || scaleSimulating || scaleState.weightKg > 0) && (
-              <div className="rounded-xl border border-[#3D4C20]/25 bg-[#FAF6EC] p-3 dark:border-[#6A8339]/40 dark:bg-[#141710]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {scaleSimulating
-                        ? 'Simulação de pesagem (estabilização em 1,5 s)'
-                        : scaleConnectedLabel || 'Balança conectada'}
-                    </p>
-                    <p className="mt-0.5 text-2xl font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
-                      {scaleState.weightKg.toFixed(3).replace('.', ',')} kg
-                      {selectedBulkVariant && scaleState.weightKg > 0 && (
-                        <span className="ml-2 text-sm font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
-                          · {formatBRL(scaleState.weightKg * selectedBulkVariant.salePrice)}
-                        </span>
-                      )}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`text-[11px] font-semibold ${
-                        scaleState.status === 'committed'
-                          ? 'text-[#3D4C20] dark:text-[#A9BD78]'
-                          : scaleState.status === 'stabilizing'
-                            ? 'text-[#556B2F] dark:text-[#C4D39B]'
-                            : scaleState.status === 'unstable'
-                              ? 'text-[#964427] dark:text-[#F0997B]'
-                              : 'text-[#4E5C2E] dark:text-[#B4BEA3]'
-                      }`}
-                    >
-                      {scaleState.status === 'committed'
-                        ? 'Estabilizado · inserido na nota'
-                        : scaleState.status === 'stabilizing'
-                          ? `Estabilizando... ${(scaleState.elapsedMs / 1000).toFixed(1).replace('.', ',')} s / 1,5 s`
-                          : scaleState.status === 'unstable'
-                            ? 'Oscilando — aguardando estabilizar'
-                            : 'Aguardando produto no prato'}
-                    </span>
-                    {scaleConnectedLabel && (
-                      <button
-                        type="button"
-                        onClick={() => void disconnectCurrentScale()}
-                        className="rounded-md border border-[#DFD6BE] px-2 py-1 text-[11px] font-semibold text-[#964427] hover:bg-[#F8E9DF] cursor-pointer dark:border-[#323A27] dark:text-[#F0997B]"
-                      >
-                        Desconectar
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#DCE3E6] dark:bg-[#242C1B]">
-                  <div
-                    className={`h-full transition-all duration-100 ${
-                      scaleState.status === 'committed'
-                        ? 'bg-[#3D4C20]'
-                        : scaleState.status === 'unstable'
-                          ? 'bg-[#B55835]'
-                          : 'bg-[#556B2F]'
-                    }`}
-                    style={{ width: `${Math.round(scaleState.progress * 100)}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {scaleError && (
-              <div
-                role="alert"
-                className="rounded-lg border border-[#964427]/35 bg-[#F8E9DF] px-3 py-2 text-xs text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
-              >
-                {scaleError}
-              </div>
-            )}
-
-            {/* Fallback imediato para lançamento manual do peso */}
-            <form
-              onSubmit={handleManualWeightInsert}
-              className="flex flex-wrap items-end gap-2 border-t border-[#DFD6BE]/80 pt-3 dark:border-[#323A27]"
-            >
-              <div className="flex-1 min-w-[160px]">
-                <label
-                  htmlFor="pdv-manual-weight-input"
-                  className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]"
-                >
-                  Lançamento manual do peso (kg) — fallback se houver falha de comunicação
-                </label>
-                <input
-                  id="pdv-manual-weight-input"
-                  ref={manualWeightRef}
-                  type="text"
-                  inputMode="decimal"
-                  value={manualWeightInput}
-                  onChange={(e) => setManualWeightInput(e.target.value)}
-                  placeholder="Ex.: 1,250"
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs tabular-nums text-[#2C3618] focus:border-[#3D4C20] focus:outline-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={readOnly || !selectedBulkVariant}
-                className="rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-              >
-                Inserir peso na nota
-              </button>
-              {(isDemoPresenter || publicDemo) && (
                 <button
                   type="button"
-                  disabled={readOnly || scaleSimulating || !selectedBulkVariant}
-                  onClick={handleSimulateScaleStabilization}
-                  className="rounded-lg border border-[#3D4C20]/35 bg-[#EBF0DB] px-3 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#DFE8C6] disabled:opacity-50 cursor-pointer whitespace-nowrap dark:border-[#6A8339]/40 dark:bg-[#242C1B] dark:text-[#F4F1E6]"
-                  title="Simula leitura oscilante seguida de 1,5 s estável com inserção automática na nota"
+                  onClick={() => setPaymentModalOpen(true)}
+                  className="inline-flex items-center gap-1 hover:text-white cursor-pointer"
                 >
-                  {scaleSimulating ? 'Estabilizando...' : 'Simular 1,5 s'}
+                  <User className="h-3 w-3 text-[#A9BD78]" />
+                  <span className="opacity-75">CLIENTE:</span>
+                  <strong className="font-semibold text-[#FFFDF7]">
+                    {selectedCustomer?.name || 'Consumidor Final'}
+                  </strong>
                 </button>
-              )}
-            </form>
 
-            {!scaleCapabilities.anyHardwareApi && (
-              <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Este navegador não expõe Web Serial/WebHID. Você pode continuar usando o lançamento manual acima ou conectar uma balança USB em modo teclado (wedge) no campo de busca.
-              </p>
-            )}
-          </div>
+                <span className="inline-flex items-center gap-1 tabular-nums">
+                  <ShoppingCart className="h-3 w-3 text-[#A9BD78]" />
+                  <span className="opacity-75">VENDA:</span>
+                  <strong className="font-semibold text-[#FFFDF7]">#{nextSaleSeq}</strong>
+                </span>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            {filteredVariants.map((variant) => {
-              const parentProduct = productMap.get(variant.productId);
-              const isOut = variant.stockQty <= 0;
-              return (
-                <div
-                  key={variant.id}
-                  className="flex flex-col justify-between rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-3.5 dark:border-[#323A27] dark:bg-[#1D2218]"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <p className="text-sm font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                        {variant.productName}
-                      </p>
-                      <span className="tabular-nums text-sm font-bold text-[#3D4C20] dark:text-[#A9BD78] whitespace-nowrap">
-                        {formatBRL(variant.salePrice)}
-                        {variant.isBulk ? '/kg' : ''}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {variant.label} · SKU {variant.sku}
-                      {parentProduct?.ncm ? ` · NCM ${parentProduct.ncm}` : ''}
-                    </p>
-                    <p
-                      className={`mt-1 text-[11px] tabular-nums ${
-                        isOut
-                          ? 'font-semibold text-[#964427] dark:text-[#F0997B]'
-                          : 'text-[#4E5C2E] dark:text-[#B4BEA3]'
-                      }`}
-                    >
-                      Disponível:{' '}
-                      {variant.isBulk ? formatKg(variant.stockQty) : `${variant.stockQty} un.`}
-                    </p>
-                  </div>
-
-                  {variant.isBulk ? (
-                    <div className="mt-3 flex flex-wrap gap-1.5">
-                      {[0.25, 0.5, 1, 2].map((kg) => (
-                        <button
-                          key={kg}
-                          type="button"
-                          disabled={isOut || readOnly}
-                          onClick={() => addVariantToCart(variant, kg)}
-                          className="rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2 py-1 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] disabled:opacity-45 dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer tabular-nums"
-                        >
-                          +{kg} kg
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={isOut || readOnly}
-                      onClick={() => addVariantToCart(variant, 1)}
-                      className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#3D4C20]/30 bg-[#FAF6EC] py-1.5 text-xs font-semibold text-[#3D4C20] hover:bg-[#EBF0DB] disabled:opacity-45 dark:border-[#6A8339]/40 dark:bg-[#141710] dark:text-[#A9BD78] dark:hover:bg-[#242C1B] cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Adicionar ao cupom
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Direita: Cupom da venda, cliente, pagamento e documento fiscal */}
-        <div className="space-y-4 lg:col-span-5">
-          <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 dark:border-[#323A27] dark:bg-[#1D2218]">
-            <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-3 dark:border-[#323A27]">
-              <h2 className="flex items-center gap-2 text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                <ShoppingCart className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
-                Cupom Atual ({cart.length})
-              </h2>
-              {cart.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setCart([])}
-                  className="text-xs font-medium text-[#964427] hover:underline dark:text-[#F0997B] cursor-pointer"
-                >
-                  Limpar cupom
-                </button>
-              )}
+                <span className="inline-flex items-center gap-1 tabular-nums">
+                  <Calendar className="h-3 w-3 text-[#A9BD78]" />
+                  <span>{clockText}</span>
+                </span>
+              </div>
             </div>
 
-            {cart.length === 0 ? (
-              <p className="py-8 text-center text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Nenhum item lançado. Clique em um produto ou leia um código de barras.
-              </p>
-            ) : (
-              <div className="mt-3 max-h-72 space-y-2.5 overflow-y-auto pr-1">
-                {cart.map((line) => (
-                  <div
-                    key={line.variant.id}
-                    className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-2.5 dark:border-[#323A27] dark:bg-[#141710]"
+            {/* Área Central do Balcão */}
+            <div className="flex-1 flex flex-col gap-3 p-4 sm:p-5 overflow-y-auto max-h-[540px]">
+              {/* Alertas e retornos rápidos */}
+              {feedback && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[#556B2F]/35 bg-[#EBF0DB] px-3.5 py-2 text-xs font-medium text-[#2C3618] dark:border-[#6A8339]/45 dark:bg-[#242C1B] dark:text-[#F4F1E6]">
+                  <span className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-[#3D4C20] dark:text-[#A9BD78]" />
+                    {feedback}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setFeedback(null)}
+                    className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                          {line.variant.productName} ({line.variant.label})
-                        </p>
-                        {line.batchHint && (
-                          <p className="text-[10px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                            FEFO: {line.batchHint}
-                          </p>
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[#964427]/40 bg-[#F8E9DF] px-3.5 py-2 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]">
+                  <span>{errorMsg}</span>
+                  <button
+                    type="button"
+                    onClick={() => setErrorMsg(null)}
+                    className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {scaleBanner && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3.5 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]">
+                  <span className="flex items-center gap-2">
+                    <Scale className="h-3.5 w-3.5 shrink-0 text-[#3D4C20] dark:text-[#A9BD78]" />
+                    {scaleBanner}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setScaleBanner(null)}
+                    className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Barra compacta de abas do balcão + atalho de Balança e Documento Fiscal */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DFD6BE] pb-2.5 dark:border-[#323A27]">
+                <div className="inline-flex items-center rounded-lg bg-[#F1EBDB] p-0.5 dark:bg-[#1D2218]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceTab('balcao');
+                      setPriceCheckMode(false);
+                    }}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      workspaceTab === 'balcao' && !priceCheckMode
+                        ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs dark:bg-[#2C3618] dark:text-[#FFFDF7]'
+                        : 'text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3]'
+                    }`}
+                  >
+                    Catálogo Rápido
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceTab('balanca');
+                      setPriceCheckMode(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      workspaceTab === 'balanca'
+                        ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs dark:bg-[#2C3618] dark:text-[#FFFDF7]'
+                        : 'text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3]'
+                    }`}
+                  >
+                    <Scale className="h-3.5 w-3.5" />
+                    Balança Serial/USB
+                    {scaleConnectedLabel && (
+                      <span className="font-mono text-[10px] text-[#3D4C20] dark:text-[#A9BD78]">
+                        ({scaleState.weightKg.toFixed(3).replace('.', ',')} kg)
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceTab('balcao');
+                      setPriceCheckMode((prev) => !prev);
+                      searchRef.current?.focus();
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      priceCheckMode
+                        ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs dark:bg-[#2C3618] dark:text-[#FFFDF7]'
+                        : 'text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3]'
+                    }`}
+                  >
+                    <Tag className="h-3.5 w-3.5" />
+                    Consultar Preço [F2]
+                  </button>
+                </div>
+
+                {/* Atalho rápido de Documento Fiscal (mantém 100% das funções de notas intactas) */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleCycleFiscalMode}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
+                    title="Alternar emissão fiscal no fechamento (Recibo / NFC-e 65 / NF-e 55)"
+                  >
+                    {!hasFiscalFeature && (
+                      <Lock className="h-3 w-3 text-[#964427] dark:text-[#F0997B]" />
+                    )}
+                    <FileText className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
+                    Nota: {activeFiscalLabel}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={readOnly}
+                    onClick={() => {
+                      if (!hasScaleFeature) {
+                        onEntitlementError(
+                          new ApiEntitlementError({
+                            code: 'FEATURE_NOT_INCLUDED',
+                            message:
+                              'Integração com etiquetas EAN-13 de balanças etiquetadoras está inclusa a partir do plano Essential.',
+                            correlationId: 'pdv_scale_demo_btn',
+                            upgradePlanId: 'essential',
+                          }),
+                        );
+                        return;
+                      }
+                      const scaleCode = '2000000025009';
+                      const parsed = parseScaleBarcodeEan13(scaleCode, variants);
+                      if (parsed?.matchedVariant) {
+                        addVariantToCart(parsed.matchedVariant, parsed.weightKg);
+                        setScaleBanner(
+                          `Etiqueta EAN-13 (${scaleCode}) lida: ${parsed.matchedVariant.productName} · ${formatKg(parsed.weightKg)}`,
+                        );
+                      } else {
+                        setScaleBanner(
+                          'Nenhum item a granel com código de balança encontrado nesta unidade.',
+                        );
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
+                    title="Testa leitura de etiqueta EAN-13 de balança (2,500 kg)"
+                  >
+                    <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
+                    EAN-13 2,5 kg
+                  </button>
+                </div>
+              </div>
+
+              {/* Faixa ao vivo da balança quando ativa no modo Catálogo */}
+              {workspaceTab === 'balcao' &&
+                (scaleConnectedLabel || scaleSimulating || scaleState.weightKg > 0) && (
+                  <div className="rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-3.5 py-2.5 dark:border-[#6A8339]/40 dark:bg-[#1D2218]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        <Scale className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
+                        <span className="text-base font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                          {scaleState.weightKg.toFixed(3).replace('.', ',')} kg
+                        </span>
+                        {selectedBulkVariant && (
+                          <span className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                            {selectedBulkVariant.productName} ·{' '}
+                            <strong className="tabular-nums text-[#3D4C20] dark:text-[#A9BD78]">
+                              {formatBRL(scaleState.weightKg * selectedBulkVariant.salePrice)}
+                            </strong>
+                          </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCart((prev) =>
-                            prev.filter((i) => i.variant.id !== line.variant.id),
-                          )
-                        }
-                        aria-label="Remover item"
-                        className="text-[#964427] hover:opacity-80 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      <span className="text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
+                        {scaleState.status === 'committed'
+                          ? 'Estabilizado · inserido na nota'
+                          : scaleState.status === 'stabilizing'
+                            ? `Estabilizando ${(scaleState.elapsedMs / 1000).toFixed(1).replace('.', ',')}s / 1,5s`
+                            : 'Balança ativa'}
+                      </span>
                     </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#F1EBDB] dark:bg-[#242C1B]">
+                      <div
+                        className="h-full bg-[#3D4C20] transition-all duration-100"
+                        style={{ width: `${Math.round(scaleState.progress * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
 
-                    <div className="mt-2 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
+              {/* Modo Consulta de Preço [F2] */}
+              {priceCheckMode && (
+                <div className="rounded-xl border border-[#3D4C20]/35 bg-[#FFFDF7] p-5 dark:border-[#6A8339]/45 dark:bg-[#1D2218]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wide text-[#4E5C2E] dark:text-[#A9BD78]">
+                      Consulta Rápida de Preço [F2]
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPriceCheckMode(false)}
+                      className="text-xs font-medium text-[#4E5C2E] hover:underline dark:text-[#B4BEA3] cursor-pointer"
+                    >
+                      Voltar ao catálogo
+                    </button>
+                  </div>
+                  {filteredVariants[0] ? (
+                    <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <p className="text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+                          {filteredVariants[0].productName}
+                        </p>
+                        <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                          {filteredVariants[0].label} · SKU {filteredVariants[0].sku}
+                          {filteredVariants[0].barcode
+                            ? ` · EAN ${filteredVariants[0].barcode}`
+                            : ''}
+                          {' · '}Estoque:{' '}
+                          {filteredVariants[0].isBulk
+                            ? formatKg(filteredVariants[0].stockQty)
+                            : `${filteredVariants[0].stockQty} un.`}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-4">
+                        <div className="text-right">
+                          <span className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                            Preço de Balcão
+                          </span>
+                          <span className="text-2xl font-extrabold tabular-nums text-[#3D4C20] dark:text-[#A9BD78]">
+                            {formatBRL(filteredVariants[0].salePrice)}
+                            {filteredVariants[0].isBulk ? '/kg' : ''}
+                          </span>
+                        </div>
                         <button
                           type="button"
+                          disabled={filteredVariants[0].stockQty <= 0 || readOnly}
                           onClick={() => {
-                            const dec = line.variant.isBulk ? 0.25 : 1;
-                            const nextQty = roundQty3(line.qty - dec);
-                            if (nextQty <= 0) {
-                              setCart((prev) =>
-                                prev.filter((i) => i.variant.id !== line.variant.id),
-                              );
-                            } else {
+                            addVariantToCart(
+                              filteredVariants[0],
+                              filteredVariants[0].isBulk ? 0.5 : 1,
+                            );
+                            setPriceCheckMode(false);
+                          }}
+                          className="rounded-lg bg-[#3D4C20] px-4 py-2.5 text-xs font-bold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                        >
+                          Adicionar ao Cupom
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="mt-3 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                      Digite o nome, SKU ou bipe o código de barras na pesquisa abaixo para consultar o preço.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Conteúdo principal: Catálogo Rápido OU Painel Completo de Balança */}
+              {workspaceTab === 'balanca' ? (
+                <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 space-y-3 dark:border-[#323A27] dark:bg-[#1D2218]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Scale className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
+                      <h2 className="text-xs font-bold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]">
+                        Balança Serial / USB · Auto-inserção (1,5 s)
+                      </h2>
+                    </div>
+                    <div className="inline-flex items-center rounded-lg border border-[#DFD6BE] bg-[#F1EBDB] p-0.5 text-[11px] dark:border-[#323A27] dark:bg-[#141710]">
+                      <button
+                        type="button"
+                        disabled={scaleConnecting || readOnly}
+                        onClick={() => void handleConnectSerial()}
+                        className={`rounded-md px-2.5 py-1 font-semibold transition-all cursor-pointer disabled:opacity-50 ${
+                          scaleTransport === 'serial' && scaleConnectedLabel
+                            ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs dark:bg-[#242C1B] dark:text-[#F4F1E6]'
+                            : 'text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3]'
+                        }`}
+                      >
+                        Serial
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scaleConnecting || readOnly}
+                        onClick={() => void handleConnectUsb()}
+                        className={`rounded-md px-2.5 py-1 font-semibold transition-all cursor-pointer disabled:opacity-50 ${
+                          scaleTransport === 'usb' && scaleConnectedLabel
+                            ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs dark:bg-[#242C1B] dark:text-[#F4F1E6]'
+                            : 'text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3]'
+                        }`}
+                      >
+                        USB
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void disconnectCurrentScale();
+                          setScaleTransport('manual');
+                          setScaleError(null);
+                          window.setTimeout(() => manualWeightRef.current?.focus(), 40);
+                        }}
+                        className={`rounded-md px-2.5 py-1 font-semibold transition-all cursor-pointer ${
+                          scaleTransport === 'manual' && !scaleConnectedLabel
+                            ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs dark:bg-[#242C1B] dark:text-[#F4F1E6]'
+                            : 'text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3]'
+                        }`}
+                      >
+                        Manual
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-2.5 sm:grid-cols-12">
+                    <div className="sm:col-span-6">
+                      <label
+                        htmlFor="scale-bulk-variant"
+                        className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]"
+                      >
+                        Produto a granel alvo da balança
+                      </label>
+                      <select
+                        id="scale-bulk-variant"
+                        value={selectedBulkVariant?.id || ''}
+                        onChange={(e) => setSelectedBulkVariantId(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                      >
+                        {bulkVariants.length === 0 ? (
+                          <option value="">Nenhum item a granel cadastrado</option>
+                        ) : (
+                          bulkVariants.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.productName} ({formatBRL(v.salePrice)}/kg)
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-3">
+                      <label
+                        htmlFor="scale-baud-rate"
+                        className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]"
+                      >
+                        Baud Serial
+                      </label>
+                      <select
+                        id="scale-baud-rate"
+                        value={scaleBaudRate}
+                        onChange={(e) => setScaleBaudRate(Number(e.target.value))}
+                        disabled={Boolean(scaleConnectedLabel && scaleTransport === 'serial')}
+                        className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                      >
+                        <option value={9600}>9600 bps</option>
+                        <option value={4800}>4800 bps</option>
+                        <option value={19200}>19200 bps</option>
+                        <option value={115200}>115200 bps</option>
+                      </select>
+                    </div>
+
+                    <div className="flex items-end sm:col-span-3">
+                      <label className="flex w-full items-center gap-2 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-[11px] font-medium text-[#2C3618] cursor-pointer dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]">
+                        <input
+                          type="checkbox"
+                          checked={scaleAutoInsertEnabled}
+                          onChange={(e) => setScaleAutoInsertEnabled(e.target.checked)}
+                          className="accent-[#3D4C20]"
+                        />
+                        Auto 1,5 s
+                      </label>
+                    </div>
+                  </div>
+
+                  {(scaleConnectedLabel || scaleSimulating || scaleState.weightKg > 0) && (
+                    <div className="rounded-xl border border-[#3D4C20]/25 bg-[#FAF6EC] p-3 dark:border-[#6A8339]/40 dark:bg-[#141710]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
+                            {scaleSimulating
+                              ? 'Simulação de pesagem (estabilização em 1,5 s)'
+                              : scaleConnectedLabel || 'Balança conectada'}
+                          </p>
+                          <p className="mt-0.5 text-2xl font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                            {scaleState.weightKg.toFixed(3).replace('.', ',')} kg
+                            {selectedBulkVariant && scaleState.weightKg > 0 && (
+                              <span className="ml-2 text-sm font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
+                                · {formatBRL(scaleState.weightKg * selectedBulkVariant.salePrice)}
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              scaleState.status === 'committed'
+                                ? 'text-[#3D4C20] dark:text-[#A9BD78]'
+                                : scaleState.status === 'stabilizing'
+                                  ? 'text-[#556B2F] dark:text-[#C4D39B]'
+                                  : scaleState.status === 'unstable'
+                                    ? 'text-[#964427] dark:text-[#F0997B]'
+                                    : 'text-[#4E5C2E] dark:text-[#B4BEA3]'
+                            }`}
+                          >
+                            {scaleState.status === 'committed'
+                              ? 'Estabilizado · inserido na nota'
+                              : scaleState.status === 'stabilizing'
+                                ? `Estabilizando... ${(scaleState.elapsedMs / 1000).toFixed(1).replace('.', ',')} s / 1,5 s`
+                                : scaleState.status === 'unstable'
+                                  ? 'Oscilando — aguardando estabilizar'
+                                  : 'Aguardando produto no prato'}
+                          </span>
+                          {scaleConnectedLabel && (
+                            <button
+                              type="button"
+                              onClick={() => void disconnectCurrentScale()}
+                              className="rounded-md border border-[#DFD6BE] px-2 py-1 text-[11px] font-semibold text-[#964427] hover:bg-[#F8E9DF] cursor-pointer dark:border-[#323A27] dark:text-[#F0997B]"
+                            >
+                              Desconectar
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#DFD6BE] dark:bg-[#242C1B]">
+                        <div
+                          className={`h-full transition-all duration-100 ${
+                            scaleState.status === 'committed'
+                              ? 'bg-[#3D4C20]'
+                              : scaleState.status === 'unstable'
+                                ? 'bg-[#B55835]'
+                                : 'bg-[#556B2F]'
+                          }`}
+                          style={{ width: `${Math.round(scaleState.progress * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {scaleError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-[#964427]/35 bg-[#F8E9DF] px-3 py-2 text-xs text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+                    >
+                      {scaleError}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={handleManualWeightInsert}
+                    className="flex flex-wrap items-end gap-2 border-t border-[#DFD6BE]/80 pt-3 dark:border-[#323A27]"
+                  >
+                    <div className="flex-1 min-w-[160px]">
+                      <label
+                        htmlFor="pdv-manual-weight-input"
+                        className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]"
+                      >
+                        Lançamento manual do peso (kg) — fallback se houver falha de comunicação
+                      </label>
+                      <input
+                        id="pdv-manual-weight-input"
+                        ref={manualWeightRef}
+                        type="text"
+                        inputMode="decimal"
+                        value={manualWeightInput}
+                        onChange={(e) => setManualWeightInput(e.target.value)}
+                        placeholder="Ex.: 1,250"
+                        className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs tabular-nums text-[#2C3618] focus:border-[#3D4C20] focus:outline-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={readOnly || !selectedBulkVariant}
+                      className="rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      Inserir peso na nota
+                    </button>
+                    {(isDemoPresenter || publicDemo) && (
+                      <button
+                        type="button"
+                        disabled={readOnly || scaleSimulating || !selectedBulkVariant}
+                        onClick={handleSimulateScaleStabilization}
+                        className="rounded-lg border border-[#3D4C20]/35 bg-[#EBF0DB] px-3 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#DFE8C6] disabled:opacity-50 cursor-pointer whitespace-nowrap dark:border-[#6A8339]/40 dark:bg-[#242C1B] dark:text-[#F4F1E6]"
+                      >
+                        {scaleSimulating ? 'Estabilizando...' : 'Simular 1,5 s'}
+                      </button>
+                    )}
+                  </form>
+
+                  {!scaleCapabilities.anyHardwareApi && (
+                    <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                      Este navegador não expõe Web Serial/WebHID. Use o lançamento manual acima ou conecte uma balança USB em modo teclado (wedge) na busca abaixo.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                  {filteredVariants.length === 0 ? (
+                    <div className="col-span-full rounded-xl border border-dashed border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-xs text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
+                      Nenhum produto encontrado para &ldquo;{searchInput}&rdquo;. Limpe a busca ou tente outro código.
+                    </div>
+                  ) : (
+                    filteredVariants.map((variant) => {
+                      const parentProduct = productMap.get(variant.productId);
+                      const isOut = variant.stockQty <= 0;
+                      return (
+                        <div
+                          key={variant.id}
+                          className="flex flex-col justify-between rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-3 transition-colors hover:border-[#556B2F]/60 dark:border-[#323A27] dark:bg-[#1D2218]"
+                        >
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="text-xs font-bold leading-snug text-[#2C3618] dark:text-[#F4F1E6]">
+                                {variant.productName}
+                              </p>
+                              <span className="tabular-nums text-xs font-extrabold text-[#3D4C20] dark:text-[#A9BD78] whitespace-nowrap">
+                                {formatBRL(variant.salePrice)}
+                                {variant.isBulk ? '/kg' : ''}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                              {variant.label} · {variant.sku}
+                              {parentProduct?.ncm ? ` · NCM ${parentProduct.ncm}` : ''}
+                            </p>
+                            <p
+                              className={`mt-1 text-[11px] tabular-nums ${
+                                isOut
+                                  ? 'font-semibold text-[#964427] dark:text-[#F0997B]'
+                                  : 'text-[#687745] dark:text-[#B4BEA3]'
+                              }`}
+                            >
+                              Estoque:{' '}
+                              {variant.isBulk
+                                ? formatKg(variant.stockQty)
+                                : `${variant.stockQty} un.`}
+                              {nonFiscalVariantIds.has(variant.id) && (
+                                <span className="ml-1.5 font-semibold text-[#964427] dark:text-[#F0997B]">
+                                  · Manual (Sem NF)
+                                </span>
+                              )}
+                            </p>
+                          </div>
+
+                          {variant.isBulk ? (
+                            <div className="mt-2.5 flex flex-wrap gap-1">
+                              {[0.25, 0.5, 1, 2].map((kg) => (
+                                <button
+                                  key={kg}
+                                  type="button"
+                                  disabled={isOut || readOnly}
+                                  onClick={() => addVariantToCart(variant, kg)}
+                                  className="rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2 py-1 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] disabled:opacity-45 dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer tabular-nums"
+                                >
+                                  +{kg} kg
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isOut || readOnly}
+                              onClick={() => addVariantToCart(variant, 1)}
+                              className="mt-2.5 inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#3D4C20]/30 bg-[#FAF6EC] py-1.5 text-[11px] font-semibold text-[#3D4C20] hover:bg-[#EBF0DB] disabled:opacity-45 dark:border-[#6A8339]/40 dark:bg-[#141710] dark:text-[#A9BD78] dark:hover:bg-[#242C1B] cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Adicionar
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Barra Inferior de Pesquisa de Produtos [F3] + Legenda de Atalhos (igual à referência) */}
+            <div className="border-t border-[#DFD6BE] bg-[#FFFDF7] px-4 py-3 sm:px-5 dark:border-[#323A27] dark:bg-[#1D2218]">
+              <form onSubmit={handleBarcodeOrSearchSubmit} className="space-y-2">
+                <label
+                  htmlFor="pdv-search-input"
+                  className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]"
+                >
+                  <Search className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
+                  PESQUISA DE PRODUTOS [F3]
+                </label>
+
+                <div className="flex flex-wrap items-stretch gap-2">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#687745] dark:text-[#B4BEA3]" />
+                    <input
+                      id="pdv-search-input"
+                      ref={searchRef}
+                      type="text"
+                      value={searchInput}
+                      onChange={(e) => setSearchInput(e.target.value)}
+                      placeholder="Pesquisar produto por nome, código ou código de barras..."
+                      className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] py-2.5 pl-9 pr-9 text-sm text-[#2C3618] placeholder:text-[#687745] focus:border-[#3D4C20] focus:outline-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                    />
+                    <Barcode className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#687745] dark:text-[#B4BEA3]" />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3.5 py-2 text-xs font-bold tracking-wide text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer whitespace-nowrap"
+                  >
+                    [ENTER] BUSCAR
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setKeypadOpen((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-bold tracking-wide cursor-pointer whitespace-nowrap ${
+                      keypadOpen
+                        ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
+                        : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
+                    }`}
+                  >
+                    <Keyboard className="h-3.5 w-3.5" />
+                    TECLADO [F12]
+                  </button>
+                </div>
+
+                {/* Rodapé de atalhos clicáveis */}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  <button
+                    type="button"
+                    onClick={() => setHelpModalOpen(true)}
+                    className="hover:text-[#2C3618] dark:hover:text-[#F4F1E6] cursor-pointer"
+                  >
+                    <strong className="font-mono text-[#2C3618] dark:text-[#EBF0DB]">F1</strong> Ajuda
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceTab('balcao');
+                      setPriceCheckMode((prev) => !prev);
+                      searchRef.current?.focus();
+                    }}
+                    className="hover:text-[#2C3618] dark:hover:text-[#F4F1E6] cursor-pointer"
+                  >
+                    <strong className="font-mono text-[#2C3618] dark:text-[#EBF0DB]">F2</strong> Consultar Preço
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => searchRef.current?.focus()}
+                    className="hover:text-[#2C3618] dark:hover:text-[#F4F1E6] cursor-pointer"
+                  >
+                    <strong className="font-mono text-[#2C3618] dark:text-[#EBF0DB]">F3</strong> Pesquisar
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={handleOpenQtyModal}
+                    className="hover:text-[#2C3618] dark:hover:text-[#F4F1E6] cursor-pointer"
+                  >
+                    <strong className="font-mono text-[#2C3618] dark:text-[#EBF0DB]">F4</strong> Quantidade
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCashModalTab(activeSession ? 'movement' : 'open');
+                      setCashModalOpen(true);
+                    }}
+                    className="hover:text-[#2C3618] dark:hover:text-[#F4F1E6] cursor-pointer"
+                  >
+                    <strong className="font-mono text-[#2C3618] dark:text-[#EBF0DB]">F6</strong> Caixa
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          {/* COLUNA DIREITA: ITENS ADICIONADOS + Totais + Finalizar [F10] / Pagamento [F9] / Cancelar Item [F7] */}
+          <div className="flex flex-col justify-between border-t border-[#DFD6BE] bg-[#FFFDF7] dark:border-[#323A27] dark:bg-[#1D2218] lg:col-span-4 lg:border-t-0 lg:border-l">
+            {/* Topo do Cupom */}
+            <div className="flex items-center justify-between border-b border-[#DFD6BE] px-4 py-3.5 dark:border-[#323A27]">
+              <h2 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]">
+                <ReceiptText className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
+                ITENS ADICIONADOS
+              </h2>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-xs font-bold tabular-nums text-[#4E5C2E] dark:text-[#C9DA9E]">
+                  {String(cart.length).padStart(2, '0')} {cart.length === 1 ? 'ITEM' : 'ITENS'}
+                </span>
+                {cart.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCart([]);
+                      setSelectedCartVariantId(null);
+                    }}
+                    className="text-[11px] font-semibold text-[#964427] hover:underline dark:text-[#F0997B] cursor-pointer"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Tabela de Itens no estilo Cupom Frente de Caixa */}
+            <div className="flex-1 overflow-y-auto min-h-[260px] max-h-[420px]">
+              <div className="sticky top-0 z-10 grid grid-cols-12 border-b border-[#DFD6BE] bg-[#F1EBDB] px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#B4BEA3]">
+                <span className="col-span-1">ITEM</span>
+                <span className="col-span-5 pl-1">DESCRIÇÃO</span>
+                <span className="col-span-2 text-center">QTD</span>
+                <span className="col-span-2 text-right">VL. UNIT</span>
+                <span className="col-span-2 text-right">TOTAL</span>
+              </div>
+
+              {cart.length === 0 ? (
+                <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
+                  <ReceiptText className="h-8 w-8 text-[#DFD6BE] dark:text-[#323A27]" />
+                  <p className="mt-2.5 text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    Nenhum item lançado no cupom.
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#687745] dark:text-[#8E9B79]">
+                    Selecione um produto ao lado ou pesquise pelo código [F3].
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-[#DFD6BE]/70 dark:divide-[#323A27]">
+                  {cart.map((line, idx) => {
+                    const isSelected = selectedCartLine?.variant.id === line.variant.id;
+                    return (
+                      <div
+                        key={line.variant.id}
+                        onClick={() => setSelectedCartVariantId(line.variant.id)}
+                        className={`grid grid-cols-12 items-center px-3 py-2.5 text-xs transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-[#EBF0DB]/80 dark:bg-[#242C1B]/80'
+                            : 'hover:bg-[#FAF6EC] dark:hover:bg-[#141710]/60'
+                        }`}
+                      >
+                        <span className="col-span-1 font-mono text-[11px] font-semibold tabular-nums text-[#687745] dark:text-[#B4BEA3]">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+
+                        <div className="col-span-5 min-w-0 pl-1 pr-1">
+                          <p className="truncate font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
+                            {line.variant.productName}
+                          </p>
+                          <p className="truncate text-[10px] text-[#687745] dark:text-[#B4BEA3]">
+                            {line.variant.label}
+                            {line.batchHint ? ` · ${line.batchHint}` : ''}
+                            {nonFiscalVariantIds.has(line.variant.id) && (
+                              <span className="ml-1 font-semibold text-[#964427] dark:text-[#F0997B]">
+                                · Sem NF
+                              </span>
+                            )}
+                          </p>
+                        </div>
+
+                        <div
+                          className="col-span-2 flex items-center justify-center gap-0.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            aria-label="Diminuir quantidade"
+                            onClick={() => {
+                              const dec = line.variant.isBulk ? 0.25 : 1;
+                              const nextQty = roundQty3(line.qty - dec);
+                              if (nextQty <= 0) {
+                                setCart((prev) =>
+                                  prev.filter((i) => i.variant.id !== line.variant.id),
+                                );
+                              } else {
+                                setCart((prev) =>
+                                  prev.map((i) =>
+                                    i.variant.id === line.variant.id
+                                      ? { ...i, qty: nextQty }
+                                      : i,
+                                  ),
+                                );
+                              }
+                            }}
+                            className="rounded p-0.5 text-[#4E5C2E] hover:bg-[#DFD6BE]/60 dark:text-[#B4BEA3] cursor-pointer"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedCartVariantId(line.variant.id);
+                              setQtyModalValue(String(line.qty).replace('.', ','));
+                              setQtyModalOpen(true);
+                            }}
+                            className="min-w-[26px] text-center font-mono text-[11px] font-bold tabular-nums text-[#2C3618] hover:underline dark:text-[#F4F1E6] cursor-pointer"
+                            title="Clique para editar quantidade (F4)"
+                          >
+                            {line.variant.isBulk ? line.qty.toFixed(2).replace('.', ',') : line.qty}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Aumentar quantidade"
+                            onClick={() => {
+                              const inc = line.variant.isBulk ? 0.25 : 1;
                               setCart((prev) =>
                                 prev.map((i) =>
                                   i.variant.id === line.variant.id
-                                    ? { ...i, qty: nextQty }
+                                    ? { ...i, qty: roundQty3(i.qty + inc) }
                                     : i,
                                 ),
                               );
-                            }
-                          }}
-                          className="rounded border border-[#DFD6BE] p-1 text-[#2C3618] dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
-                        >
-                          <Minus className="h-3 w-3" />
-                        </button>
-                        <input
-                          type="number"
-                          step={line.variant.isBulk ? '0.05' : '1'}
-                          min={line.variant.isBulk ? '0.05' : '1'}
-                          value={line.qty}
-                          onChange={(e) => {
-                            const val = Math.max(
-                              line.variant.isBulk ? 0.05 : 1,
-                              Number(e.target.value) || 0,
-                            );
-                            setCart((prev) =>
-                              prev.map((i) =>
-                                i.variant.id === line.variant.id
-                                  ? { ...i, qty: roundQty3(val) }
-                                  : i,
-                              ),
-                            );
-                          }}
-                          className="w-16 rounded border border-[#DFD6BE] bg-[#FFFDF7] px-1.5 py-0.5 text-center text-xs tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const inc = line.variant.isBulk ? 0.25 : 1;
-                            setCart((prev) =>
-                              prev.map((i) =>
-                                i.variant.id === line.variant.id
-                                  ? { ...i, qty: roundQty3(i.qty + inc) }
-                                  : i,
-                              ),
-                            );
-                          }}
-                          className="rounded border border-[#DFD6BE] p-1 text-[#2C3618] dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
-                        >
-                          <Plus className="h-3 w-3" />
-                        </button>
-                        <span className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {line.variant.isBulk ? 'kg' : 'un'}
+                            }}
+                            className="rounded p-0.5 text-[#4E5C2E] hover:bg-[#DFD6BE]/60 dark:text-[#B4BEA3] cursor-pointer"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        <span className="col-span-2 text-right font-mono text-[11px] tabular-nums text-[#4E5C2E] dark:text-[#B4BEA3]">
+                          {formatBRL(line.unitPrice)}
+                        </span>
+
+                        <span className="col-span-2 text-right font-mono text-[11px] font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                          {formatBRL(line.qty * line.unitPrice)}
                         </span>
                       </div>
-
-                      <span className="tabular-nums text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                        {formatBRL(line.qty * line.unitPrice)}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Cliente, Desconto e Pagamento */}
-            <div className="mt-4 space-y-3 border-t border-[#DFD6BE] pt-3 dark:border-[#323A27]">
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                <div>
-                  <label className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    Cliente / CPF na nota (F3)
-                  </label>
-                  <select
-                    ref={customerSelectRef}
-                    value={selectedCustomerId}
-                    onChange={(e) => setSelectedCustomerId(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                  >
-                    <option value="">Consumidor Final (sem cadastro)</option>
-                    {customers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.document ? `(${maskDocument(c.document)})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    Desconto % (F4 · máx. 30%)
-                  </label>
-                  <input
-                    ref={discountInputRef}
-                    type="number"
-                    min={0}
-                    max={30}
-                    step="0.5"
-                    value={discountPercent}
-                    onChange={(e) =>
-                      setDiscountPercent(Math.max(0, Math.min(30, Number(e.target.value) || 0)))
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <span className="block text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Forma de pagamento
-                </span>
-                <div className="mt-1.5 grid grid-cols-3 gap-1.5 sm:grid-cols-5">
-                  {(['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const).map(
-                    (method) => {
-                      const blockedCrediario =
-                        method === 'crediario' && (!selectedCustomer || !hasCrediarioFeature);
-                      const active = paymentMethod === method;
-                      return (
-                        <button
-                          key={method}
-                          type="button"
-                          disabled={blockedCrediario}
-                          onClick={() => setPaymentMethod(method)}
-                          title={
-                            blockedCrediario
-                              ? 'Crediário / Caderneta requer um cliente cadastrado selecionado'
-                              : undefined
-                          }
-                          className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
-                            active
-                              ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
-                              : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
-                          }`}
-                        >
-                          {method === 'dinheiro'
-                            ? 'Dinheiro'
-                            : method === 'pix'
-                              ? 'Pix'
-                              : method === 'debito'
-                                ? 'Débito'
-                                : method === 'credito'
-                                  ? 'Crédito'
-                                  : 'Crediário'}
-                        </button>
-                      );
-                    },
-                  )}
-                </div>
-              </div>
-
-              {paymentMethod === 'pix' && (
-                <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-2.5 dark:border-[#323A27] dark:bg-[#141710] space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                      Pix Dinâmico (Agência ativa da loja)
-                    </span>
-                    <button
-                      type="button"
-                      disabled={pdvPixBusy || totals.totalBrl <= 0}
-                      onClick={async () => {
-                        setPdvPixBusy(true);
-                        setErrorMsg(null);
-                        try {
-                          const res = await createPdvDynamicPixViaServer(storeId, {
-                            amountBrl: totals.totalBrl,
-                            reference: `PDV${Date.now().toString().slice(-6)}`,
-                            customerName: selectedCustomer?.name || 'Consumidor Balcão',
-                          });
-                          setPdvPixIntent(res.intent);
-                        } catch (err) {
-                          setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar Pix dinâmico no PDV.');
-                        } finally {
-                          setPdvPixBusy(false);
-                        }
-                      }}
-                      className="rounded-md bg-[#3D4C20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-40 cursor-pointer"
-                    >
-                      {pdvPixBusy ? 'Gerando...' : 'Gerar QR Pix'}
-                    </button>
-                  </div>
-                  {pdvPixIntent?.pix && (
-                    <div className="space-y-1.5 border-t border-[#DFD6BE] dark:border-[#323A27] pt-2">
-                      <p className="text-[10px] font-semibold text-[#4E5C2E] dark:text-[#A7B293]">
-                        {pdvPixIntent.providerName} · {formatBRL(pdvPixIntent.amountBrl)}
-                      </p>
-                      <div className="rounded bg-white dark:bg-[#1D2218] p-2 font-mono text-[10px] break-all text-[#2C3618] dark:text-[#F4F1E6] max-h-16 overflow-y-auto">
-                        {pdvPixIntent.pix.qrCodeText}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(pdvPixIntent.pix!.qrCodeText);
-                            setPdvPixCopied(true);
-                            setTimeout(() => setPdvPixCopied(false), 2000);
-                          } catch {
-                            // fallback silencioso
-                          }
-                        }}
-                        className="w-full rounded-md border border-[#DFD6BE] dark:border-[#323A27] py-1 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] cursor-pointer"
-                      >
-                        {pdvPixCopied ? 'Copiado!' : 'Copiar Pix Copia e Cola'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {paymentMethod === 'dinheiro' && (
-                <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-2.5 dark:border-[#323A27] dark:bg-[#141710]">
-                  <div>
-                    <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      Valor recebido (R$)
-                    </label>
-                    <input
-                      type="text"
-                      value={cashReceived}
-                      onChange={(e) => setCashReceived(e.target.value)}
-                      placeholder={totals.totalBrl.toFixed(2)}
-                      className="mt-1 w-full rounded border border-[#DFD6BE] bg-[#FFFDF7] px-2 py-1 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]"
-                    />
-                  </div>
-                  <div className="flex flex-col justify-center text-right">
-                    <span className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      Troco
-                    </span>
-                    <span className="tabular-nums text-sm font-bold text-[#3D4C20] dark:text-[#A9BD78]">
-                      {formatBRL(changeBrl)}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Documento Fiscal no Balcao (F10) */}
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    Emissão Fiscal no fechamento (F10)
-                  </span>
-                  {!hasFiscalFeature && (
-                    <button
-                      type="button"
-                      onClick={onNavigateToBilling}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#964427] hover:underline dark:text-[#F0997B] cursor-pointer"
-                    >
-                      <Lock className="h-3 w-3" />
-                      Liberar NFC-e / NF-e
-                    </button>
-                  )}
-                </div>
-                <div className="mt-1.5 grid grid-cols-3 gap-1.5">
-                  {(
-                    [
-                      { id: 'none', label: 'Recibo Balcão' },
-                      { id: '65', label: 'NFC-e (Mod. 65)' },
-                      { id: '55', label: 'NF-e (Mod. 55)' },
-                    ] as const
-                  ).map((opt) => {
-                    const needsUpgrade = opt.id !== 'none' && !hasFiscalFeature;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          if (needsUpgrade) {
-                            onEntitlementError(
-                              new ApiEntitlementError({
-                                code: 'FEATURE_NOT_INCLUDED',
-                                message:
-                                  'Emissão fiscal NFC-e/NF-e no PDV está disponível no plano Essential ou com o Add-on Fiscal no Starter.',
-                                correlationId: 'pdv_fiscal_btn',
-                                upgradePlanId: 'essential',
-                                addonId: 'addon_fiscal',
-                              }),
-                            );
-                            return;
-                          }
-                          setFiscalMode(opt.id);
-                        }}
-                        className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                          fiscalMode === opt.id
-                            ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
-                            : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
-                        }`}
-                      >
-                        {needsUpgrade && <Lock className="h-3 w-3 opacity-70" />}
-                        {opt.label}
-                      </button>
                     );
                   })}
                 </div>
-              </div>
+              )}
+            </div>
 
-              {/* Resumo de valores */}
-              <div className="space-y-1 border-t border-[#DFD6BE] pt-3 text-xs dark:border-[#323A27]">
-                <div className="flex justify-between text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  <span>Subtotal</span>
-                  <span className="tabular-nums">{formatBRL(totals.subtotalBrl)}</span>
+            {/* Rodapé do Cupom: Resumo, Caixa de TOTAL em destaque e Botões F10 / F9 / F7 */}
+            <div className="border-t border-[#DFD6BE] bg-[#FFFDF7] px-4 py-3.5 space-y-3 dark:border-[#323A27] dark:bg-[#1D2218]">
+              {/* Subtotal e Descontos */}
+              <div className="space-y-1 text-xs">
+                <div className="flex items-center justify-between text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  <span>Subtotal:</span>
+                  <span className="font-mono font-semibold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                    {formatBRL(totals.subtotalBrl)}
+                  </span>
                 </div>
-                {totals.discountBrl > 0 && (
-                  <div className="flex justify-between text-[#964427] dark:text-[#F0997B]">
-                    <span>Desconto ({discountPercent}%)</span>
-                    <span className="tabular-nums">-{formatBRL(totals.discountBrl)}</span>
-                  </div>
+                <div className="flex items-center justify-between text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  <button
+                    type="button"
+                    onClick={() => setPaymentModalOpen(true)}
+                    className="hover:underline cursor-pointer"
+                  >
+                    Descontos{discountPercent > 0 ? ` (${discountPercent}%)` : ''}:
+                  </button>
+                  <span
+                    className={`font-mono font-semibold tabular-nums ${
+                      totals.discountBrl > 0
+                        ? 'text-[#964427] dark:text-[#F0997B]'
+                        : 'text-[#2C3618] dark:text-[#F4F1E6]'
+                    }`}
+                  >
+                    {totals.discountBrl > 0 ? `-${formatBRL(totals.discountBrl)}` : formatBRL(0)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-0.5 text-[11px] text-[#687745] dark:text-[#B4BEA3]">
+                  <span>
+                    {PAYMENT_LABELS[paymentMethod]} · {activeFiscalLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentModalOpen(true)}
+                    className="font-semibold text-[#3D4C20] hover:underline dark:text-[#A9BD78] cursor-pointer"
+                  >
+                    Configurar
+                  </button>
+                </div>
+                {nonFiscalCartCount > 0 && fiscalMode !== 'none' && (
+                  <p className="pt-0.5 text-[11px] font-medium text-[#964427] dark:text-[#F0997B]">
+                    {nonFiscalCartCount} item(ns) manual(is) marcado(s) como Sem NF não serão lançados na nota fiscal.
+                  </p>
                 )}
-                <div className="flex justify-between text-base font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                  <span>Total a receber</span>
-                  <span className="tabular-nums">{formatBRL(totals.totalBrl)}</span>
-                </div>
               </div>
 
+              {/* Caixa TOTAL em destaque (Paleta CampoPet Olive Suave) */}
+              <div className="flex items-center justify-between rounded-lg border border-[#3D4C20]/35 bg-[#EBF0DB] px-3.5 py-2.5 dark:border-[#6A8339]/50 dark:bg-[#242C1B]">
+                <div>
+                  <span className="block text-xs font-extrabold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]">
+                    TOTAL:
+                  </span>
+                  <span className="block text-[10px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    Valor a Pagar
+                  </span>
+                </div>
+                <span className="font-display text-2xl font-extrabold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                  {formatBRL(totals.totalBrl)}
+                </span>
+              </div>
+
+              {/* Botão Principal: FINALIZAR VENDA [F10] */}
               <button
                 type="button"
                 disabled={submitting || cart.length === 0 || readOnly}
                 onClick={() => void handleFinalizeSale()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#3D4C20] py-3 text-sm font-bold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#3D4C20] py-3 text-sm font-extrabold uppercase tracking-wide text-[#FFFDF7] transition-colors hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer"
               >
-                <CreditCard className="h-4 w-4" />
                 {submitting
-                  ? 'Finalizando venda...'
-                  : isOnline
-                    ? `Finalizar Venda (F9) · ${formatBRL(totals.totalBrl)}`
-                    : `Salvar Venda Offline (F9) · ${formatBRL(totals.totalBrl)}`}
+                  ? 'FINALIZANDO VENDA...'
+                  : effectiveOnline
+                    ? 'FINALIZAR VENDA [F10]'
+                    : 'SALVAR OFFLINE [F10]'}
               </button>
+
+              {/* Botões Secundários: PAGAMENTO [F9] e CANCELAR ITEM [F7] */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPaymentModalOpen(true)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#556B2F] px-3 py-2.5 text-xs font-bold uppercase tracking-wide text-[#FFFDF7] transition-colors hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
+                >
+                  <CreditCard className="h-3.5 w-3.5" />
+                  PAGAMENTO [F9]
+                </button>
+                <button
+                  type="button"
+                  disabled={cart.length === 0 || readOnly}
+                  onClick={handleCancelSelectedItem}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#B55835] bg-[#FFFDF7] px-3 py-2.5 text-xs font-bold uppercase tracking-wide text-[#964427] transition-colors hover:bg-[#F8E9DF] disabled:opacity-45 dark:bg-[#1D2218] dark:text-[#F0997B] dark:hover:bg-[#2F1D17] cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  CANCELAR ITEM [F7]
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
+
+      {/* Modal PAGAMENTO [F9]: Cliente, Desconto, Forma de Pagamento, Pix Dinâmico, Troco e Emissão Fiscal */}
+      {paymentModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 shadow-2xl dark:border-[#323A27] dark:bg-[#1D2218] max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-3 dark:border-[#323A27]">
+              <div>
+                <h3 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+                  Pagamento, Cliente e Nota Fiscal [F9]
+                </h3>
+                <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  Total atual do cupom:{' '}
+                  <strong className="tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                    {formatBRL(totals.totalBrl)}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPaymentModalOpen(false)}
+                className="p-1 text-[#4E5C2E] hover:text-[#2C3618] dark:text-[#B4BEA3] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  Cliente / CPF na nota
+                </label>
+                <select
+                  ref={customerSelectRef}
+                  value={selectedCustomerId}
+                  onChange={(e) => setSelectedCustomerId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                >
+                  <option value="">Consumidor Final (sem cadastro)</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} {c.document ? `(${maskDocument(c.document)})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  Desconto % (máx. 30%)
+                </label>
+                <input
+                  ref={discountInputRef}
+                  type="number"
+                  min={0}
+                  max={30}
+                  step="0.5"
+                  value={discountPercent}
+                  onChange={(e) =>
+                    setDiscountPercent(Math.max(0, Math.min(30, Number(e.target.value) || 0)))
+                  }
+                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <span className="block text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
+                Forma de pagamento
+              </span>
+              <div className="mt-1.5 grid grid-cols-3 gap-1.5 sm:grid-cols-5">
+                {(['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const).map((method) => {
+                  const blockedCrediario =
+                    method === 'crediario' && (!selectedCustomer || !hasCrediarioFeature);
+                  const active = paymentMethod === method;
+                  return (
+                    <button
+                      key={method}
+                      type="button"
+                      disabled={blockedCrediario}
+                      onClick={() => setPaymentMethod(method)}
+                      title={
+                        blockedCrediario
+                          ? 'Crediário / Caderneta requer um cliente cadastrado selecionado'
+                          : undefined
+                      }
+                      className={`rounded-lg border px-2 py-2 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                        active
+                          ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
+                          : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
+                      }`}
+                    >
+                      {method === 'dinheiro'
+                        ? 'Dinheiro'
+                        : method === 'pix'
+                          ? 'Pix'
+                          : method === 'debito'
+                            ? 'Débito'
+                            : method === 'credito'
+                              ? 'Crédito'
+                              : 'Crediário'}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {paymentMethod === 'pix' && (
+              <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 dark:border-[#323A27] dark:bg-[#141710] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
+                    Pix Dinâmico (Agência ativa da loja)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pdvPixBusy || totals.totalBrl <= 0}
+                    onClick={async () => {
+                      setPdvPixBusy(true);
+                      setErrorMsg(null);
+                      try {
+                        const res = await createPdvDynamicPixViaServer(storeId, {
+                          amountBrl: totals.totalBrl,
+                          reference: `PDV${Date.now().toString().slice(-6)}`,
+                          customerName: selectedCustomer?.name || 'Consumidor Balcão',
+                        });
+                        setPdvPixIntent(res.intent);
+                      } catch (err) {
+                        setErrorMsg(
+                          err instanceof Error
+                            ? err.message
+                            : 'Erro ao gerar Pix dinâmico no PDV.',
+                        );
+                      } finally {
+                        setPdvPixBusy(false);
+                      }
+                    }}
+                    className="rounded-md bg-[#3D4C20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4B5D28] disabled:opacity-40 cursor-pointer"
+                  >
+                    {pdvPixBusy ? 'Gerando...' : 'Gerar QR Pix'}
+                  </button>
+                </div>
+                {pdvPixIntent?.pix && (
+                  <div className="space-y-1.5 border-t border-[#DFD6BE] dark:border-[#323A27] pt-2">
+                    <p className="text-[10px] font-semibold text-[#4E5C2E] dark:text-[#A7B293]">
+                      {pdvPixIntent.providerName} · {formatBRL(pdvPixIntent.amountBrl)}
+                    </p>
+                    <div className="rounded bg-white dark:bg-[#1D2218] p-2 font-mono text-[10px] break-all text-[#2C3618] dark:text-[#F4F1E6] max-h-16 overflow-y-auto">
+                      {pdvPixIntent.pix.qrCodeText}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(pdvPixIntent.pix!.qrCodeText);
+                          setPdvPixCopied(true);
+                          setTimeout(() => setPdvPixCopied(false), 2000);
+                        } catch {
+                          // fallback silencioso
+                        }
+                      }}
+                      className="w-full rounded-md border border-[#DFD6BE] dark:border-[#323A27] py-1 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] cursor-pointer"
+                    >
+                      {pdvPixCopied ? 'Copiado!' : 'Copiar Pix Copia e Cola'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {paymentMethod === 'dinheiro' && (
+              <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 dark:border-[#323A27] dark:bg-[#141710]">
+                <div>
+                  <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    Valor recebido (R$)
+                  </label>
+                  <input
+                    type="text"
+                    value={cashReceived}
+                    onChange={(e) => setCashReceived(e.target.value)}
+                    placeholder={totals.totalBrl.toFixed(2)}
+                    className="mt-1 w-full rounded border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]"
+                  />
+                </div>
+                <div className="flex flex-col justify-center text-right">
+                  <span className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Troco</span>
+                  <span className="tabular-nums text-base font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                    {formatBRL(changeBrl)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Documento Fiscal no Fechamento (100% intacto) */}
+            <div>
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  Emissão Fiscal no fechamento
+                </span>
+                {!hasFiscalFeature && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaymentModalOpen(false);
+                      onNavigateToBilling();
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#964427] hover:underline dark:text-[#F0997B] cursor-pointer"
+                  >
+                    <Lock className="h-3 w-3" />
+                    Liberar NFC-e / NF-e
+                  </button>
+                )}
+              </div>
+              <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'none', label: 'Recibo Balcão' },
+                    { id: '65', label: 'NFC-e (Mod. 65)' },
+                    { id: '55', label: 'NF-e (Mod. 55)' },
+                  ] as const
+                ).map((opt) => {
+                  const needsUpgrade = opt.id !== 'none' && !hasFiscalFeature;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        if (needsUpgrade) {
+                          onEntitlementError(
+                            new ApiEntitlementError({
+                              code: 'FEATURE_NOT_INCLUDED',
+                              message:
+                                'Emissão fiscal NFC-e/NF-e no PDV está disponível no plano Essential ou com o Add-on Fiscal no Starter.',
+                              correlationId: 'pdv_fiscal_btn',
+                              upgradePlanId: 'essential',
+                              addonId: 'addon_fiscal',
+                            }),
+                          );
+                          return;
+                        }
+                        setFiscalMode(opt.id);
+                      }}
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-2 text-[11px] font-semibold cursor-pointer ${
+                        fiscalMode === opt.id
+                          ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
+                          : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
+                      }`}
+                    >
+                      {needsUpgrade && <Lock className="h-3 w-3 opacity-70" />}
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[#DFD6BE] pt-3 dark:border-[#323A27]">
+              <button
+                type="button"
+                onClick={() => setPaymentModalOpen(false)}
+                className="rounded-lg border border-[#DFD6BE] px-4 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#FAF6EC] dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
+              >
+                Voltar ao Balcão
+              </button>
+              <button
+                type="button"
+                disabled={submitting || cart.length === 0 || readOnly}
+                onClick={() => {
+                  setPaymentModalOpen(false);
+                  void handleFinalizeSale();
+                }}
+                className="rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-bold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer"
+              >
+                Finalizar Venda · {formatBRL(totals.totalBrl)}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal QUANTIDADE [F4] */}
+      {qtyModalOpen && selectedCartLine && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleApplyQtyModal}
+            className="w-full max-w-xs rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 shadow-xl dark:border-[#323A27] dark:bg-[#1D2218] space-y-3"
+          >
+            <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-2.5 dark:border-[#323A27]">
+              <h3 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+                Ajustar Quantidade [F4]
+              </h3>
+              <button
+                type="button"
+                onClick={() => setQtyModalOpen(false)}
+                className="p-1 text-[#4E5C2E] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
+              {selectedCartLine.variant.productName} ({selectedCartLine.variant.label})
+            </p>
+            <div>
+              <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                Nova quantidade ({selectedCartLine.variant.isBulk ? 'kg' : 'unidades'})
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                autoFocus
+                value={qtyModalValue}
+                onChange={(e) => setQtyModalValue(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-base font-bold tabular-nums text-[#2C3618] focus:border-[#3D4C20] focus:outline-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setQtyModalOpen(false)}
+                className="rounded-lg border border-[#DFD6BE] px-3 py-1.5 text-xs font-semibold text-[#2C3618] dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-[#3D4C20] px-4 py-1.5 text-xs font-bold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+              >
+                Aplicar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal TECLADO VIRTUAL [F12] */}
+      {keypadOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-xs rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 shadow-2xl dark:border-[#323A27] dark:bg-[#1D2218] space-y-3">
+            <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-2 dark:border-[#323A27]">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+                <Keyboard className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
+                Teclado Numérico [F12]
+              </span>
+              <button
+                type="button"
+                onClick={() => setKeypadOpen(false)}
+                className="p-1 text-[#4E5C2E] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 font-mono text-base font-bold tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] min-h-[40px] flex items-center justify-between">
+              <span className="truncate">{searchInput || 'Digite código...'}</span>
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => setSearchInput('')}
+                  className="text-[11px] font-sans font-semibold text-[#964427] cursor-pointer"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {['7', '8', '9', '4', '5', '6', '1', '2', '3', '0', ',', '⌫'].map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    if (key === '⌫') {
+                      setSearchInput((prev) => prev.slice(0, -1));
+                    } else {
+                      setSearchInput((prev) => `${prev}${key}`);
+                    }
+                  }}
+                  className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] py-3 font-mono text-sm font-bold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6] cursor-pointer"
+                >
+                  {key}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const fakeEvent = { preventDefault: () => {} } as React.FormEvent;
+                handleBarcodeOrSearchSubmit(fakeEvent);
+                setKeypadOpen(false);
+              }}
+              className="w-full rounded-lg bg-[#3D4C20] py-2.5 text-xs font-bold uppercase tracking-wide text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+            >
+              [ENTER] Buscar / Lançar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal AJUDA [F1] */}
+      {helpModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 shadow-2xl dark:border-[#323A27] dark:bg-[#1D2218] space-y-3">
+            <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-2.5 dark:border-[#323A27]">
+              <h3 className="flex items-center gap-2 text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
+                <HelpCircle className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
+                Atalhos da Frente de Caixa [F1]
+              </h3>
+              <button
+                type="button"
+                onClick={() => setHelpModalOpen(false)}
+                className="p-1 text-[#4E5C2E] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="divide-y divide-[#DFD6BE]/70 text-xs dark:divide-[#323A27]">
+              {[
+                ['F1', 'Abrir / fechar esta tela de ajuda'],
+                ['F2', 'Consultar preço de um produto pelo código ou nome'],
+                ['F3', 'Focar na barra de pesquisa / leitor de código de barras'],
+                ['F4', 'Editar quantidade (unidades ou kg) do item selecionado'],
+                ['F6', 'Controle de Caixa (abertura, sangria, suprimento e fechamento)'],
+                ['F7', 'Cancelar / remover item selecionado no cupom'],
+                ['F9', 'Abrir pagamento, cliente, desconto, Pix dinâmico e nota fiscal'],
+                ['F10', 'Finalizar venda e gerar cupom / NFC-e / NF-e'],
+                ['F12', 'Abrir teclado numérico virtual para telas touch'],
+              ].map(([shortcut, desc]) => (
+                <div key={shortcut} className="flex items-center justify-between gap-3 py-2">
+                  <span className="font-mono font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                    {shortcut}
+                  </span>
+                  <span className="text-right text-[#4E5C2E] dark:text-[#B4BEA3]">{desc}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Controle de Caixa (F6) */}
       {cashModalOpen && (

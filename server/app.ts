@@ -7,6 +7,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { FieldValue } from 'firebase-admin/firestore';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
+import { filterFiscalEligibleItems } from '../src/lib/fiscalAutomation.ts';
 import {
   canTransitionOrderStatus,
   normalizeAndValidateOrderItems,
@@ -80,6 +81,7 @@ function extractRequestOrigin(req: Request): string {
 
 interface RequestWithCorrelation extends Request {
   correlationId?: string;
+  rawBody?: Buffer;
 }
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -133,10 +135,20 @@ function sendErrorResponse(
     });
     return;
   }
-  const statusCode = (err as Error & { statusCode?: number }).statusCode || 500;
+  const typedErr = err as Error & {
+    statusCode?: number;
+    code?: string;
+    sefazCode?: string;
+    recoverable?: boolean;
+    document?: unknown;
+  };
+  const statusCode = typedErr.statusCode || 500;
   res.status(statusCode).json({
-    error: statusCode === 401 || statusCode === 403 ? 'FORBIDDEN' : fallbackCode,
+    error: typedErr.code || (statusCode === 401 || statusCode === 403 ? 'FORBIDDEN' : fallbackCode),
     message: err instanceof Error ? err.message : fallbackMessage,
+    ...(typedErr.sefazCode ? { sefazCode: typedErr.sefazCode } : {}),
+    ...(typedErr.recoverable !== undefined ? { recoverable: typedErr.recoverable } : {}),
+    ...(typedErr.document ? { document: typedErr.document } : {}),
     correlationId,
   });
 }
@@ -611,7 +623,15 @@ export function createApiApp(): express.Express {
     next();
   });
 
-  app.use('/api', express.json({ limit: '4mb' }));
+  app.use(
+    '/api',
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        (req as RequestWithCorrelation).rawBody = Buffer.from(buf);
+      },
+    }),
+  );
 
   // 1. Health check explicito
   app.get('/api/health', async (req: RequestWithCorrelation, res: Response) => {
@@ -1904,6 +1924,7 @@ export function createApiApp(): express.Express {
           qtyMap.set(vid, roundQty3((qtyMap.get(vid) || 0) + q));
         }
 
+        const batchById = new Map(allBatches.map((b) => [b.id, b]));
         const lineItems: OrderLineItem[] = [];
         let subtotalBrl = 0;
 
@@ -1922,7 +1943,12 @@ export function createApiApp(): express.Express {
           }
 
           const fefo = allocateBatchesFEFO(allBatches, vid, qty, today);
+          let hasManualNonFiscalBatch = false;
           for (const alloc of fefo.allocations) {
+            const allocatedBatch = batchById.get(alloc.batchId);
+            if (allocatedBatch?.excludeFromFiscal) {
+              hasManualNonFiscalBatch = true;
+            }
             const bRef = adminDb.doc(`stores/${storeId}/batches/${alloc.batchId}`);
             tx.update(bRef, {
               quantity: alloc.remainingBatchQty,
@@ -1966,6 +1992,7 @@ export function createApiApp(): express.Express {
             qty,
             unitPrice,
             isBulk: Boolean(v.isBulk),
+            excludeFromFiscal: Boolean(v.excludeFromFiscal) || hasManualNonFiscalBatch,
           });
         }
 
@@ -2079,37 +2106,71 @@ export function createApiApp(): express.Express {
         txRes.order &&
         (body.issueFiscalDoc === '65' || body.issueFiscalDoc === '55')
       ) {
-        try {
-          const emitted = await fiscalService.emitDocument({
-            storeId,
-            organizationId: access.store.organizationId || `org_${storeId}`,
-            model: body.issueFiscalDoc,
-            orderOrSaleId: txRes.order.id,
-            clientTransactionId: clientTransactionId || txRes.order.id,
-            customerName: txRes.order.customerName,
-            customerDocument: String(body.customerDocument || ''),
-            items: txRes.lineItems.map((it) => ({
-              name: `${it.productName} ${it.label}`.trim(),
-              ncm: '23091000',
-              cfop: '5102',
-              unit: it.isBulk ? 'KG' : 'UN',
-              qty: Number(it.qty || 1),
-              unitPrice: Number(it.unitPrice || 0),
-            })),
-            totalBrl: txRes.order.totalBrl,
-            paymentMethod,
-            actorUid: decoded.uid,
-            correlationId,
-          });
-          fiscalDoc = emitted;
-          await adminDb.doc(`stores/${storeId}/orders/${txRes.order.id}`).update({
-            fiscalDocId: fiscalDoc.id,
-          });
-        } catch (fiscalErr) {
-          if (fiscalErr instanceof EntitlementError) {
-            fiscalWarning = fiscalErr.message;
-          } else {
-            fiscalWarning = 'Venda gravada; emissão fiscal ficou pendente para reenvio.';
+        const fiscalSplit = filterFiscalEligibleItems(txRes.lineItems, discountPercent);
+        if (fiscalSplit.allExcluded) {
+          fiscalWarning =
+            'Venda gravada sem emissão fiscal: todos os itens foram adicionados manualmente e marcados para não lançar em nota fiscal.';
+        } else {
+          try {
+            const uniqueProductIds = Array.from(
+              new Set(fiscalSplit.fiscalItems.map((it) => it.productId).filter(Boolean)),
+            );
+            const productDocs = new Map<string, Partial<Product>>();
+            if (uniqueProductIds.length > 0) {
+              const snaps = await Promise.all(
+                uniqueProductIds.map((pid) => adminDb.doc(`stores/${storeId}/products/${pid}`).get()),
+              );
+              for (const snap of snaps) {
+                if (snap.exists) {
+                  productDocs.set(snap.id, snap.data() as Partial<Product>);
+                }
+              }
+            }
+
+            const emitted = await fiscalService.emitDocument({
+              storeId,
+              organizationId: access.store.organizationId || `org_${storeId}`,
+              model: body.issueFiscalDoc,
+              orderOrSaleId: txRes.order.id,
+              clientTransactionId: clientTransactionId || txRes.order.id,
+              customerName: txRes.order.customerName,
+              customerDocument: String(body.customerDocument || ''),
+              items: fiscalSplit.fiscalItems.map((it) => {
+                const prod = productDocs.get(it.productId);
+                return {
+                  productId: it.productId,
+                  variantId: it.variantId,
+                  name: `${it.productName} ${it.label}`.trim(),
+                  ncm: prod?.ncm || '23091000',
+                  cfop: prod?.cfop || '5102',
+                  csosn: prod?.csosn || '102',
+                  ibsPercent: prod?.ibsPercent,
+                  cbsPercent: prod?.cbsPercent,
+                  ibsCbsClass: prod?.ibsCbsClass,
+                  unit: it.isBulk ? 'KG' : 'UN',
+                  qty: Number(it.qty || 1),
+                  unitPrice: Number(it.unitPrice || 0),
+                };
+              }),
+              discountBrl: fiscalSplit.fiscalDiscountBrl,
+              totalBrl: fiscalSplit.fiscalTotalBrl,
+              paymentMethod,
+              actorUid: decoded.uid,
+              correlationId,
+            });
+            fiscalDoc = emitted;
+            await adminDb.doc(`stores/${storeId}/orders/${txRes.order.id}`).update({
+              fiscalDocId: fiscalDoc.id,
+            });
+            if (fiscalSplit.excludedManualItems.length > 0) {
+              fiscalWarning = `${fiscalSplit.excludedManualItems.length} item(ns) adicionado(s) manualmente ficaram fora da nota fiscal conforme marcação.`;
+            }
+          } catch (fiscalErr) {
+            if (fiscalErr instanceof EntitlementError) {
+              fiscalWarning = fiscalErr.message;
+            } else {
+              fiscalWarning = 'Venda gravada; emissão fiscal ficou pendente para reenvio.';
+            }
           }
         }
       }

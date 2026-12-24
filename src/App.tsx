@@ -1450,26 +1450,45 @@ export default function App() {
     } catch {
       parsedItems = [];
     }
+    const productMap = new Map(products.map((p) => [p.id, p]));
+    const enrichedItems =
+      parsedItems.length > 0
+        ? parsedItems.map((it) => {
+            const prod = productMap.get(it.productId);
+            return {
+              ...it,
+              name: `${it.productName} ${it.label}`.trim(),
+              ncm: prod?.ncm || '',
+              cfop: prod?.cfop || '',
+              csosn: prod?.csosn || '',
+              unit: it.isBulk ? 'KG' : prod?.unit || 'UN',
+            };
+          })
+        : [
+            {
+              variantId: 'pedido',
+              productId: 'pedido',
+              productName: ord.itemsSummary || 'Pedido Loja',
+              label: 'Un',
+              name: ord.itemsSummary || 'Pedido Loja',
+              ncm: '23091000',
+              cfop: '5102',
+              csosn: '102',
+              unit: 'UN',
+              qty: 1,
+              unitPrice: ord.totalBrl,
+              isBulk: false,
+            },
+          ];
     try {
       const res = await issueFiscalDocViaServer({
         storeId: activeStoreId,
         model: '65',
         orderOrSaleId: ord.id,
+        clientTransactionId: ord.id,
         customerName: ord.customerName || 'Consumidor Final',
-        items:
-          parsedItems.length > 0
-            ? parsedItems
-            : [
-                {
-                  variantId: 'pedido',
-                  productId: 'pedido',
-                  productName: ord.itemsSummary || 'Pedido Loja',
-                  label: 'Un',
-                  qty: 1,
-                  unitPrice: ord.totalBrl,
-                  isBulk: false,
-                },
-              ],
+        items: enrichedItems,
+        discountBrl: ord.discountBrl || 0,
         totalBrl: ord.totalBrl,
         paymentMethod: ord.paymentMethod,
       });

@@ -14,10 +14,42 @@ import type {
   FiscalEnvironment,
   FiscalProviderKey,
   InboundDfeDocument,
+  InboundItemTaxAdjustment,
+  Product,
+  ProductVariant,
   SanitizedFiscalConfigDTO,
+  StoreMainSettings,
+  TaxAreaRule,
   TaxRegime,
 } from '../src/types/domain.ts';
+import {
+  canTransitionFiscalStatus,
+  computeInboundItemTaxAdjustment,
+  computeRegularRegimeIbsCbs,
+  fromCents,
+  getMonthlyXmlAvailability,
+  getYearMonthSaoPaulo,
+  inferUfFromAccessKey,
+  mapPaymentMethodToSefazCode,
+  mergeTaxAreaRules,
+  resolveOutboundSaleCfop,
+  TAX_AREA_LABELS,
+  toCents,
+  validateAndNormalizeFiscalTotals,
+  type InboundItemTaxOverrideInput,
+  type RegularRegimeIbsCbsItem,
+} from '../src/lib/fiscalAutomation.ts';
+import {
+  computeNfeAccessKeyDv,
+  formatCnpj,
+  isValidCnpj,
+  isValidCpfOrCnpj,
+  normalizeCnpj,
+  normalizeCpfOrCnpj,
+  normalizeNfeAccessKey,
+} from '../src/lib/fiscalIdentifiers.ts';
 import { maskApiKey, maskCnpj, maskDocument } from '../src/lib/masking.ts';
+import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { assertEntitlementForStore } from './entitlementGuard.ts';
 import { logStructured } from './logger.ts';
@@ -28,6 +60,48 @@ import {
   readPrivateSecrets,
   writePrivateSecrets,
 } from './secretVault.ts';
+import { buildZipBuffer } from './zipBuilder.ts';
+
+/**
+ * Remove profundamente propriedades com valor `undefined` antes de gravar no Firestore,
+ * preservando `null`, `0`, `false`, `""`, `Date`, `Buffer` e sentinels do Firestore (`FieldValue`).
+ */
+export function stripUndefined<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefined(item)) as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    // Preserva Date, Buffer, FieldValue.serverTimestamp(), FieldValue.delete(), etc.
+    return value;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (val !== undefined) {
+      clean[key] = stripUndefined(val);
+    }
+  }
+  return clean as T;
+}
+
+function isRecoverableProviderError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { recoverable?: boolean; statusCode?: number; name?: string; code?: string; message?: string };
+  if (e.recoverable === true) return true;
+  if (e.statusCode === 502 || e.statusCode === 503 || e.statusCode === 504) return true;
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true;
+  if (e.code === 'FISCAL_PROVIDER_TIMEOUT' || e.code === 'FISCAL_PROVIDER_UNAVAILABLE') return true;
+  const msg = String(e.message || '').toLowerCase();
+  if (msg.includes('timeout') || msg.includes('aborted') || msg.includes('econnrefused') || msg.includes('fetch failed')) {
+    return true;
+  }
+  return false;
+}
 
 async function assertStoreEntitlement(
   storeId: string,
@@ -163,14 +237,27 @@ export interface CanonicalFiscalDocument {
 }
 
 export interface FiscalEmissionItem {
+  productId?: string;
+  variantId?: string;
+  productName?: string;
+  label?: string;
+  sku?: string;
   name: string;
   ncm: string;
   cfop: string;
   unit: string;
   qty: number;
   unitPrice: number;
+  discountBrl?: number;
+  itemTotalBrl?: number;
   csosn?: string;
   cest?: string;
+  icmsSt?: boolean;
+  ibsPercent?: number;
+  cbsPercent?: number;
+  ibsCbsClass?: string;
+  ibsCbs?: RegularRegimeIbsCbsItem;
+  excludeFromFiscal?: boolean;
 }
 
 export interface FiscalEmissionInput {
@@ -181,8 +268,15 @@ export interface FiscalEmissionInput {
   customerName: string;
   customerDocument: string;
   customerStateRegistration?: string;
+  customerUf?: string;
   paymentMethod: string;
+  subtotalBrl?: number;
+  discountBrl?: number;
+  freightBrl?: number;
+  additionsBrl?: number;
   totalBrl: number;
+  taxRegime?: TaxRegime;
+  ibsCbsTotal?: { vBC: number; vIBS: number; vCBS: number };
   operationNature?: string;
   isReturn?: boolean;
   referenceAccessKey?: string;
@@ -276,7 +370,14 @@ export interface IFiscalProvider {
   getDocumentStatus(idOrKey: string): Promise<Partial<CanonicalFiscalDocument> | null>;
   downloadXml(idOrKey: string, fallbackXml?: string): Promise<FiscalBinaryPayload>;
   downloadPdf(idOrKey: string, fallbackDoc?: FiscalDocument): Promise<FiscalBinaryPayload>;
-  cancelDocument(idOrKey: string, reason: string): Promise<{ protocol: string; status: FiscalDocumentStatus; message: string }>;
+  cancelDocument(idOrKey: string, reason: string): Promise<{
+    approved: boolean;
+    protocol: string;
+    status: FiscalDocumentStatus;
+    sefazCode?: string;
+    sefazMessage?: string;
+    message: string;
+  }>;
   sendCorrectionLetter(idOrKey: string, text: string, seq: number): Promise<{ protocol: string; message: string }>;
   inutilizeRange(input: {
     model: '55' | '65';
@@ -284,7 +385,7 @@ export interface IFiscalProvider {
     startNumber: number;
     endNumber: number;
     reason: string;
-  }): Promise<{ protocol: string; message: string }>;
+  }): Promise<{ approved: boolean; protocol: string; sefazCode?: string; message: string }>;
   searchInboundDfe(input: { lastNsu?: string; cnpj: string }): Promise<{
     lastNsu: string;
     maxNsu: string;
@@ -295,7 +396,7 @@ export interface IFiscalProvider {
     eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
     justification?: string;
   }): Promise<{ protocol: string; status: InboundDfeDocument['manifestStatus']; message: string }>;
-  parseWebhookEvent(payload: Record<string, unknown>): FiscalWebhookNormalizedEvent;
+  parseWebhookEvent(payload: Record<string, unknown>, deliveryIdHeader?: string): FiscalWebhookNormalizedEvent;
 }
 
 /**
@@ -351,21 +452,14 @@ function generateSyntheticAccessKey(
   serie: string,
   number: number,
 ): string {
-  const cleanCnpj = (cnpj || '00000000000191').replace(/\D/g, '').padEnd(14, '0').slice(0, 14);
+  const cleanCnpj = normalizeCnpj(cnpj || '00000000000191').padEnd(14, '0').slice(0, 14);
   const now = new Date();
   const aamm = `${String(now.getUTCFullYear()).slice(-2)}${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
   const paddedSerie = serie.replace(/\D/g, '').padStart(3, '0').slice(-3);
   const paddedNum = String(number).padStart(9, '0').slice(-9);
   const randomCode = crypto.randomInt(10000000, 99999999).toString();
   const base43 = `35${aamm}${cleanCnpj}${model}${paddedSerie}${paddedNum}1${randomCode}`.slice(0, 43);
-  let sum = 0;
-  let weight = 2;
-  for (let i = base43.length - 1; i >= 0; i -= 1) {
-    sum += Number(base43[i]) * weight;
-    weight = weight === 9 ? 2 : weight + 1;
-  }
-  const mod = sum % 11;
-  const dv = mod === 0 || mod === 1 ? 0 : 11 - mod;
+  const dv = computeNfeAccessKeyDv(base43);
   return `${base43}${dv}`;
 }
 
@@ -393,16 +487,23 @@ function buildMinimalXml(doc: {
           item.unit || 'UN',
         )}</uCom><qCom>${item.qty.toFixed(4)}</qCom><vUnCom>${item.unitPrice.toFixed(
           2,
-        )}</vUnCom><vProd>${(item.qty * item.unitPrice).toFixed(2)}</vProd></prod></det>`,
+        )}</vUnCom><vProd>${(item.itemTotalBrl ?? item.qty * item.unitPrice).toFixed(2)}</vProd></prod></det>`,
     )
     .join('');
 
+  const cleanDestDoc = normalizeCpfOrCnpj(doc.customerDocument || '');
+  const destDocTag =
+    cleanDestDoc.length === 14
+      ? `<CNPJ>${cleanDestDoc}</CNPJ>`
+      : cleanDestDoc.length === 11
+        ? `<CPF>${cleanDestDoc}</CPF>`
+        : '';
+
+  const issuerCnpjClean = normalizeCnpj(doc.issuerCnpj || '00000000000191');
+
   return `<?xml version="1.0" encoding="UTF-8"?><nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe"><NFe><infNFe Id="NFe${doc.accessKey}" versao="4.00"><ide><mod>${doc.model}</mod><serie>${Number(
     doc.serie || 1,
-  )}</serie><nNF>${doc.number}</nNF><tpAmb>${tpAmb}</tpAmb></ide><emit><CNPJ>${doc.issuerCnpj.replace(
-    /\D/g,
-    '',
-  )}</CNPJ></emit><dest><xNome>${escapeXml(doc.customerName || 'CONSUMIDOR FINAL')}</xNome></dest>${itemsXml}<total><ICMSTot><vNF>${doc.totalBrl.toFixed(
+  )}</serie><nNF>${doc.number}</nNF><tpAmb>${tpAmb}</tpAmb></ide><emit><CNPJ>${issuerCnpjClean}</CNPJ></emit><dest>${destDocTag}<xNome>${escapeXml(doc.customerName || 'CONSUMIDOR FINAL')}</xNome></dest>${itemsXml}<total><ICMSTot><vNF>${doc.totalBrl.toFixed(
     2,
   )}</vNF></ICMSTot></total></infNFe></NFe><protNFe versao="4.00"><infProt><chNFe>${
     doc.accessKey
@@ -488,6 +589,7 @@ function buildDemoInboundNotes(provider: FiscalProviderKey, issuerSeedCnpj: stri
       { name: 'Antipulgas NexGard 10 a 25kg cx c/ 3', ncm: '30049099', cfop: '5102', unit: 'CX', qty: 10, unitPrice: 98.15 },
     ],
   });
+  const cleanDestCnpj = normalizeCnpj(issuerSeedCnpj).padEnd(14, '0').slice(0, 14);
   return [
     {
       id: `dfe_${key1.slice(-12)}`,
@@ -495,6 +597,7 @@ function buildDemoInboundNotes(provider: FiscalProviderKey, issuerSeedCnpj: stri
       nsu: '000000000000142',
       issuerName: 'Distribuidora AgroPet Brasil Ltda',
       issuerCnpjMasked: maskCnpj('11222333000181'),
+      destinationCnpj: cleanDestCnpj,
       number: '48219',
       serie: '001',
       issuedAt: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10),
@@ -511,6 +614,7 @@ function buildDemoInboundNotes(provider: FiscalProviderKey, issuerSeedCnpj: stri
       nsu: '000000000000143',
       issuerName: 'Nutricao Rural & Sementes S/A',
       issuerCnpjMasked: maskCnpj('44555666000199'),
+      destinationCnpj: cleanDestCnpj,
       number: '9104',
       serie: '002',
       issuedAt: new Date(Date.now() - 172_800_000).toISOString().slice(0, 10),
@@ -579,17 +683,33 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
   ): Promise<T> {
     const { baseUrl, headers } = this.assertLiveConfigured();
     const url = `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
-    const res = await fetch(url, {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...headers,
-        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey, 'X-Idempotency-Key': idempotencyKey } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(20_000),
-    });
+    const timeoutMs = Math.max(250, Number(process.env.FISCAL_HTTP_TIMEOUT_MS || 20_000));
+
+    let res: globalThis.Response;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...headers,
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey, 'X-Idempotency-Key': idempotencyKey } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (fetchErr) {
+      const err = new Error(
+        `Instabilidade ou timeout ao comunicar com ${this.providerKey.toUpperCase()}: ${
+          fetchErr instanceof Error ? fetchErr.message : 'falha de rede'
+        }`,
+      );
+      (err as Error & { statusCode?: number; code?: string; recoverable?: boolean; sefazCode?: string }).statusCode = 503;
+      (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_TIMEOUT';
+      (err as Error & { recoverable?: boolean }).recoverable = true;
+      (err as Error & { sefazCode?: string }).sefazCode = '999';
+      throw err;
+    }
 
     const rawText = await res.text();
     let parsed: Record<string, unknown> = {};
@@ -601,15 +721,29 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
 
     if (!res.ok) {
       const cStat = parsed.cStat ?? parsed.sefazCode ?? parsed.code;
-      const xMotivo = parsed.xMotivo ?? parsed.message ?? parsed.error ?? rawText.slice(0, 180);
+      const xMotivo = parsed.xMotivo ?? parsed.message ?? parsed.error ?? parsed.rawMessage ?? rawText.slice(0, 180);
+      const isServerError = res.status >= 500 || res.status === 408 || res.status === 429;
       const err = new Error(
         mapSefazRejection(
           typeof cStat === 'string' || typeof cStat === 'number' ? cStat : String(res.status),
           typeof xMotivo === 'string' ? xMotivo : `Erro HTTP ${res.status}`,
         ),
       );
-      (err as Error & { statusCode?: number; sefazCode?: string }).statusCode = res.status >= 500 ? 502 : 422;
+      (err as Error & {
+        statusCode?: number;
+        sefazCode?: string;
+        sefazMessage?: string;
+        recoverable?: boolean;
+        code?: string;
+      }).statusCode = isServerError ? 503 : res.status === 404 ? 404 : 422;
       (err as Error & { sefazCode?: string }).sefazCode = String(cStat || res.status);
+      (err as Error & { sefazMessage?: string }).sefazMessage = typeof xMotivo === 'string' ? xMotivo : `Erro HTTP ${res.status}`;
+      if (isServerError) {
+        (err as Error & { recoverable?: boolean }).recoverable = true;
+        (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_UNAVAILABLE';
+      } else if (res.status === 404) {
+        (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_NOT_FOUND';
+      }
       throw err;
     }
 
@@ -660,31 +794,32 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
       };
     }
 
+    const normalizedCnpj = normalizeCnpj(input.cnpj);
     const payload =
       this.providerKey === 'nnotas'
         ? {
-            cnpj: input.cnpj.replace(/\D/g, ''),
+            cnpj: normalizedCnpj,
             razao_social: input.razaoSocial,
             nome_fantasia: input.nomeFantasia || input.razaoSocial,
             inscricao_estadual: input.stateRegistration,
             uf: input.uf,
             crt: input.crt,
-            csc_id: input.cscId || undefined,
-            csc_token: input.cscToken || undefined,
+            ...(input.cscId ? { csc_id: input.cscId } : {}),
+            ...(input.cscToken ? { csc_token: input.cscToken } : {}),
             serie_nfce: input.nfceSerie,
             serie_nfe: input.nfeSerie,
             ambiente: this.config.environment,
           }
         : {
-            cnpj: input.cnpj.replace(/\D/g, ''),
+            cnpj: normalizedCnpj,
             legalName: input.razaoSocial,
             tradeName: input.nomeFantasia || input.razaoSocial,
             stateRegistration: input.stateRegistration,
             uf: input.uf,
             taxRegime: input.taxRegime,
             crt: input.crt,
-            cscId: input.cscId || undefined,
-            cscToken: input.cscToken || undefined,
+            ...(input.cscId ? { cscId: input.cscId } : {}),
+            ...(input.cscToken ? { cscToken: input.cscToken } : {}),
             nfceSerie: input.nfceSerie,
             nfeSerie: input.nfeSerie,
             environment: this.config.environment === 'producao' ? 'production' : 'homologation',
@@ -841,82 +976,143 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     }
 
     const endpoint = input.model === '65' ? this.endpoints.emitNfce : this.endpoints.emitNfe;
+    const naturezaOperacao =
+      input.operationNature || (input.isReturn ? 'DEVOLUCAO DE MERCADORIA' : 'VENDA DE MERCADORIA');
+    const recipientDocNormalized = normalizeCpfOrCnpj(input.customerDocument || '');
+    const tPag = mapPaymentMethodToSefazCode(input.paymentMethod);
+    const subtotalBrl = input.subtotalBrl ?? input.totalBrl;
+    const discountBrl = input.discountBrl ?? 0;
+    const freightBrl = input.freightBrl ?? 0;
+    const additionsBrl = input.additionsBrl ?? 0;
+    const isRegularRegime = input.taxRegime === 'regime_regular';
+
     const payload =
       this.providerKey === 'nnotas'
-        ? {
+        ? stripUndefined({
             referencia_externa: input.externalRef,
             empresa_id: this.config.companyId,
             modelo: input.model,
             serie: input.serie,
             numero: input.number,
             ambiente: this.config.environment,
-            natureza_operacao: input.operationNature || (input.isReturn ? 'DEVOLUCAO DE MERCADORIA' : 'VENDA DE MERCADORIA'),
+            natureza_operacao: naturezaOperacao,
             chave_referenciada: input.referenceAccessKey || undefined,
             destinatario: {
               nome: input.customerName || 'CONSUMIDOR FINAL',
-              documento: input.customerDocument.replace(/\D/g, ''),
+              documento: recipientDocNormalized,
               ie: input.customerStateRegistration || undefined,
+              uf: input.customerUf || undefined,
             },
-            pagamento: {
-              forma: input.paymentMethod,
-              valor_total: input.totalBrl,
-            },
-            itens: input.items.map((it) => ({
-              descricao: it.name,
-              ncm: it.ncm,
-              cfop: it.cfop,
-              unidade: it.unit,
-              quantidade: it.qty,
-              valor_unitario: it.unitPrice,
-              csosn: it.csosn || '102',
-              cest: it.cest || undefined,
-            })),
-          }
-        : {
+            pagamentos: [
+              {
+                forma: tPag,
+                descricao: input.paymentMethod,
+                valor: input.totalBrl,
+              },
+            ],
+            valor_produtos: subtotalBrl,
+            valor_desconto: discountBrl,
+            valor_frete: freightBrl,
+            valor_outros: additionsBrl,
+            valor_total: input.totalBrl,
+            ...(input.ibsCbsTotal ? { totais_ibs_cbs: input.ibsCbsTotal } : {}),
+            itens: input.items.map((it, idx) =>
+              stripUndefined({
+                codigo: it.sku || it.productId || `ITEM-${idx + 1}`,
+                descricao: it.name,
+                ncm: it.ncm,
+                cfop: it.cfop,
+                unidade: it.unit,
+                quantidade: it.qty,
+                valor_unitario: it.unitPrice,
+                valor_total: it.itemTotalBrl ?? fromCents(Math.round(it.qty * it.unitPrice * 100)),
+                valor_desconto: it.discountBrl || 0,
+                ...(isRegularRegime ? { cst: it.csosn || '00' } : { csosn: it.csosn || '102' }),
+                cest: it.cest || undefined,
+                ...(it.ibsCbs ? { impostos: { ibsCbs: it.ibsCbs } } : {}),
+              }),
+            ),
+          })
+        : stripUndefined({
             externalRef: input.externalRef,
             companyId: this.config.companyId,
             model: input.model,
             serie: input.serie,
             number: input.number,
             environment: this.config.environment === 'producao' ? 'production' : 'homologation',
-            operationNature: input.operationNature || (input.isReturn ? 'DEVOLUCAO DE MERCADORIA' : 'VENDA DE MERCADORIA'),
-            referenceAccessKey: input.referenceAccessKey || undefined,
-            customer: {
-              name: input.customerName || 'CONSUMIDOR FINAL',
-              document: input.customerDocument.replace(/\D/g, ''),
-              stateRegistration: input.customerStateRegistration || undefined,
+            naturezaOperacao,
+            chaveReferenciada: input.referenceAccessKey || undefined,
+            destinatario: {
+              nome: input.customerName || 'CONSUMIDOR FINAL',
+              documento: recipientDocNormalized,
+              ie: input.customerStateRegistration || undefined,
+              uf: input.customerUf || undefined,
             },
-            paymentMethod: input.paymentMethod,
-            totalBrl: input.totalBrl,
-            items: input.items,
-          };
+            pagamentos: [
+              {
+                forma: tPag,
+                descricao: input.paymentMethod,
+                valor: input.totalBrl,
+              },
+            ],
+            valorSubtotal: subtotalBrl,
+            valorDesconto: discountBrl,
+            valorFrete: freightBrl,
+            valorOutros: additionsBrl,
+            valorTotal: input.totalBrl,
+            totais: stripUndefined({
+              valorProdutos: subtotalBrl,
+              valorDesconto: discountBrl,
+              valorFrete: freightBrl,
+              valorOutros: additionsBrl,
+              valorTotal: input.totalBrl,
+              ...(input.ibsCbsTotal ? { ibsCbs: input.ibsCbsTotal } : {}),
+            }),
+            itens: input.items.map((it, idx) =>
+              stripUndefined({
+                codigo: it.sku || it.productId || `ITEM-${idx + 1}`,
+                descricao: it.name,
+                ncm: it.ncm,
+                cfop: it.cfop,
+                unidade: it.unit,
+                quantidade: it.qty,
+                valorUnitario: it.unitPrice,
+                valorTotal: it.itemTotalBrl ?? fromCents(Math.round(it.qty * it.unitPrice * 100)),
+                valorDesconto: it.discountBrl || 0,
+                ...(isRegularRegime ? { cst: it.csosn || '00' } : { csosn: it.csosn || '102' }),
+                cest: it.cest || undefined,
+                ...(it.ibsCbs ? { impostos: { ibsCbs: it.ibsCbs } } : {}),
+              }),
+            ),
+          });
 
     const data = await this.requestJson<Record<string, unknown>>('POST', endpoint, payload, input.externalRef);
     const status = normalizeSefazStatusToDocStatus(String(data.status || data.situacao || 'processing'));
     const sefazCode = String(data.cStat || data.sefazCode || (status === 'authorized' ? '100' : ''));
     const sefazMessage = String(data.xMotivo || data.sefazMessage || data.message || '');
-    const accessKey = String(data.accessKey || data.chave_acesso || data.chave || '');
+    const accessKey = normalizeNfeAccessKey(String(data.accessKey || data.chave_acesso || data.chave || ''));
     const protocol = String(data.protocol || data.protocolo || '');
+    const docOut: CanonicalFiscalDocument = {
+      id: `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+      externalId: String(data.id || data.externalId || data.nota_id || input.externalRef),
+      externalRef: input.externalRef,
+      provider: this.providerKey,
+      environment: envLabel,
+      model: input.model,
+      serie: input.serie,
+      number: Number(data.number || data.numero || input.number),
+      accessKey,
+      protocol,
+      status,
+      sefazCode,
+      sefazMessage,
+      ...(status === 'rejected' ? { friendlyError: mapSefazRejection(sefazCode, sefazMessage) } : {}),
+      xmlContent: String(data.xml || data.xmlContent || ''),
+      danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${input.number} Série ${input.serie} · ${accessKey || 'Processando'}`,
+      issuedAt: String(data.issuedAt || data.data_emissao || new Date().toISOString()),
+    };
     return {
-      document: {
-        id: `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-        externalId: String(data.id || data.externalId || data.nota_id || input.externalRef),
-        externalRef: input.externalRef,
-        provider: this.providerKey,
-        environment: envLabel,
-        model: input.model,
-        serie: input.serie,
-        number: Number(data.number || data.numero || input.number),
-        accessKey,
-        protocol,
-        status,
-        sefazCode,
-        sefazMessage,
-        friendlyError: status === 'rejected' ? mapSefazRejection(sefazCode, sefazMessage) : undefined,
-        xmlContent: String(data.xml || data.xmlContent || ''),
-        danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${input.number} Série ${input.serie} · ${accessKey || 'Processando'}`,
-        issuedAt: String(data.issuedAt || data.data_emissao || new Date().toISOString()),
-      },
+      document: docOut,
       rawStatus: String(data.status || data.situacao || ''),
     };
   }
@@ -968,25 +1164,49 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
 
   async getDocumentStatus(idOrKey: string): Promise<Partial<CanonicalFiscalDocument> | null> {
     if (this.config.isDemo) return null;
-    const data = await this.requestJson<Record<string, unknown>>('GET', this.endpoints.getDocument(idOrKey));
-    const status = normalizeSefazStatusToDocStatus(String(data.status || data.situacao || 'processing'));
-    const sefazCode = String(data.cStat || data.sefazCode || '');
-    const sefazMessage = String(data.xMotivo || data.sefazMessage || data.message || '');
-    return {
-      externalId: String(data.id || data.nota_id || idOrKey),
-      accessKey: String(data.accessKey || data.chave_acesso || ''),
-      protocol: String(data.protocol || data.protocolo || ''),
-      status,
-      sefazCode,
-      sefazMessage,
-      friendlyError: status === 'rejected' ? mapSefazRejection(sefazCode, sefazMessage) : undefined,
-      xmlContent: typeof data.xml === 'string' ? data.xml : undefined,
-    };
+    try {
+      const data = await this.requestJson<Record<string, unknown>>('GET', this.endpoints.getDocument(idOrKey));
+      const status = normalizeSefazStatusToDocStatus(String(data.status || data.situacao || 'processing'));
+      const sefazCode = String(data.cStat || data.sefazCode || '');
+      const sefazMessage = String(data.xMotivo || data.sefazMessage || data.message || '');
+      const result: Partial<CanonicalFiscalDocument> = {
+        externalId: String(data.id || data.nota_id || idOrKey),
+        accessKey: normalizeNfeAccessKey(String(data.accessKey || data.chave_acesso || data.chave || '')),
+        protocol: String(data.protocol || data.protocolo || ''),
+        status,
+        sefazCode,
+        sefazMessage,
+      };
+      if (status === 'rejected') {
+        result.friendlyError = mapSefazRejection(sefazCode, sefazMessage);
+      }
+      if (typeof data.xml === 'string' && data.xml.trim()) {
+        result.xmlContent = data.xml;
+      } else if (typeof data.xmlContent === 'string' && data.xmlContent.trim()) {
+        result.xmlContent = data.xmlContent;
+      }
+      if (typeof data.number === 'number' || typeof data.numero === 'number') {
+        result.number = Number(data.number ?? data.numero);
+      }
+      return result;
+    } catch (err) {
+      if (err && typeof err === 'object' && (err as { statusCode?: number }).statusCode === 404) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   async downloadXml(idOrKey: string, fallbackXml?: string): Promise<FiscalBinaryPayload> {
-    if (this.config.isDemo || fallbackXml) {
-      const xml = fallbackXml || `<?xml version="1.0" encoding="UTF-8"?><nota id="${escapeXml(idOrKey)}" />`;
+    if (fallbackXml && fallbackXml.trim()) {
+      return {
+        contentType: 'application/xml; charset=utf-8',
+        filename: `nota_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.xml`,
+        buffer: Buffer.from(fallbackXml, 'utf8'),
+      };
+    }
+    if (this.config.isDemo) {
+      const xml = `<?xml version="1.0" encoding="UTF-8"?><nota id="${escapeXml(idOrKey)}" />`;
       return {
         contentType: 'application/xml; charset=utf-8',
         filename: `nota_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.xml`,
@@ -994,6 +1214,12 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
       };
     }
     const { buffer, contentType } = await this.requestBinary(this.endpoints.downloadXml(idOrKey), 'application/xml');
+    if (!buffer || buffer.length === 0) {
+      const err = new Error('XML autorizado não disponível no provedor fiscal.');
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 404;
+      (err as Error & { code?: string }).code = 'FISCAL_XML_UNAVAILABLE';
+      throw err;
+    }
     return {
       contentType,
       filename: `nota_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.xml`,
@@ -1052,20 +1278,67 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
   async cancelDocument(
     idOrKey: string,
     reason: string,
-  ): Promise<{ protocol: string; status: FiscalDocumentStatus; message: string }> {
+  ): Promise<{
+    approved: boolean;
+    protocol: string;
+    status: FiscalDocumentStatus;
+    sefazCode?: string;
+    sefazMessage?: string;
+    message: string;
+  }> {
     if (this.config.isDemo) {
       return {
+        approved: true,
         protocol: `13526CANC${crypto.randomInt(100000, 999999)}`,
         status: 'canceled',
+        sefazCode: '135',
+        sefazMessage: 'Evento registrado e vinculado a NF-e',
         message: `Cancelamento homologado em modo demonstração (${this.providerKey.toUpperCase()}).`,
       };
     }
     const payload = this.providerKey === 'nnotas' ? { justificativa: reason } : { reason };
     const data = await this.requestJson<Record<string, unknown>>('POST', this.endpoints.cancelDocument(idOrKey), payload);
+    const cStat = String(data.cStat ?? data.sefazCode ?? data.codigo ?? '').trim();
+    const rawStatus = String(data.status ?? data.situacao ?? '').trim().toLowerCase();
+    const sefazMessage = String(data.xMotivo ?? data.sefazMessage ?? data.message ?? data.error ?? '').trim();
+
+    const approvedCodes = new Set(['101', '135', '155']);
+    const rejectedStatuses = new Set(['rejected', 'rejeitado', 'rejeitada', 'denied', 'denegado', 'error', 'failed', 'falha']);
+    const approvedStatuses = new Set(['canceled', 'cancelled', 'cancelado', 'cancelada', 'authorized', 'autorizado', 'ok', 'success']);
+
+    const explicitReject =
+      data.ok === false ||
+      data.approved === false ||
+      data.success === false ||
+      rejectedStatuses.has(rawStatus) ||
+      (cStat !== '' && !approvedCodes.has(cStat));
+
+    const explicitApprove =
+      !explicitReject &&
+      (approvedCodes.has(cStat) ||
+        approvedStatuses.has(rawStatus) ||
+        data.ok === true ||
+        data.approved === true ||
+        data.success === true);
+
+    if (!explicitApprove) {
+      return {
+        approved: false,
+        protocol: String(data.protocol || data.protocolo || ''),
+        status: 'rejected',
+        sefazCode: cStat || '999',
+        sefazMessage: sefazMessage || 'Cancelamento não autorizado pela SEFAZ.',
+        message: mapSefazRejection(cStat || undefined, sefazMessage || 'Cancelamento não autorizado pela SEFAZ.'),
+      };
+    }
+
     return {
+      approved: true,
       protocol: String(data.protocol || data.protocolo || `CANC_${Date.now()}`),
       status: 'canceled',
-      message: String(data.message || data.xMotivo || 'Nota fiscal cancelada na SEFAZ.'),
+      sefazCode: cStat || '135',
+      sefazMessage: sefazMessage || 'Evento de cancelamento homologado na SEFAZ.',
+      message: sefazMessage || 'Nota fiscal cancelada na SEFAZ.',
     };
   }
 
@@ -1097,10 +1370,12 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     startNumber: number;
     endNumber: number;
     reason: string;
-  }): Promise<{ protocol: string; message: string }> {
+  }): Promise<{ approved: boolean; protocol: string; sefazCode?: string; message: string }> {
     if (this.config.isDemo) {
       return {
+        approved: true,
         protocol: `13526INUT${crypto.randomInt(100000, 999999)}`,
+        sefazCode: '102',
         message: `Faixa ${input.startNumber}–${input.endNumber} (Mod ${input.model}, Série ${input.serie}) inutilizada em modo demonstração.`,
       };
     }
@@ -1121,9 +1396,26 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
             reason: input.reason,
           };
     const data = await this.requestJson<Record<string, unknown>>('POST', this.endpoints.inutilize, payload);
+    const cStat = String(data.cStat ?? data.sefazCode ?? '').trim();
+    const rawStatus = String(data.status ?? data.situacao ?? '').trim().toLowerCase();
+    const sefazMessage = String(data.xMotivo ?? data.message ?? data.error ?? '').trim();
+    const rejected =
+      data.ok === false ||
+      data.approved === false ||
+      ['rejected', 'rejeitado', 'rejeitada', 'error', 'failed'].includes(rawStatus) ||
+      (cStat !== '' && cStat !== '102');
+    if (rejected) {
+      const err = new Error(mapSefazRejection(cStat || undefined, sefazMessage || 'Inutilização rejeitada pela SEFAZ.'));
+      (err as Error & { statusCode?: number; sefazCode?: string; code?: string }).statusCode = 422;
+      (err as Error & { sefazCode?: string }).sefazCode = cStat || '999';
+      (err as Error & { code?: string }).code = 'FISCAL_INUTILIZE_REJECTED';
+      throw err;
+    }
     return {
+      approved: true,
       protocol: String(data.protocol || data.protocolo || `INUT_${Date.now()}`),
-      message: String(data.message || data.xMotivo || 'Numeração inutilizada na SEFAZ.'),
+      sefazCode: cStat || '102',
+      message: sefazMessage || 'Numeração inutilizada na SEFAZ.',
     };
   }
 
@@ -1142,7 +1434,8 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     }
     const params = new URLSearchParams();
     if (input.lastNsu) params.set('lastNsu', input.lastNsu);
-    if (input.cnpj) params.set('cnpj', input.cnpj.replace(/\D/g, ''));
+    const cleanCnpj = normalizeCnpj(input.cnpj || '');
+    if (cleanCnpj) params.set('cnpj', cleanCnpj);
     const data = await this.requestJson<Record<string, unknown>>(
       'GET',
       `${this.endpoints.inboundSearch}?${params.toString()}`,
@@ -1154,23 +1447,32 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
         : [];
     const documents: InboundDfeDocument[] = rawList.map((entry) => {
       const r = entry as Record<string, unknown>;
-      const accessKey = String(r.accessKey || r.chave_acesso || r.chave || '');
-      return {
+      const accessKey = normalizeNfeAccessKey(String(r.accessKey || r.chave_acesso || r.chave || ''));
+      const rawXml =
+        typeof r.xml === 'string' && r.xml.trim()
+          ? r.xml
+          : typeof r.xmlContent === 'string' && r.xmlContent.trim()
+            ? r.xmlContent
+            : '';
+      const destCnpj = normalizeCnpj(String(r.destinationCnpj || r.destinatario_cnpj || cleanCnpj || ''));
+      const doc: InboundDfeDocument = {
         id: `dfe_${accessKey.slice(-12) || crypto.randomUUID().slice(0, 10)}`,
         accessKey,
         nsu: String(r.nsu || '0'),
         issuerName: String(r.issuerName || r.emitente_nome || 'Fornecedor'),
         issuerCnpjMasked: maskCnpj(String(r.issuerCnpj || r.emitente_cnpj || '')),
+        ...(destCnpj ? { destinationCnpj: destCnpj } : {}),
         number: String(r.number || r.numero || accessKey.slice(25, 34)),
         serie: String(r.serie || accessKey.slice(22, 25) || '001'),
         issuedAt: String(r.issuedAt || r.data_emissao || new Date().toISOString().slice(0, 10)).slice(0, 10),
         totalBrl: Number(r.totalBrl || r.valor_total || 0),
         manifestStatus: (String(r.manifestStatus || r.manifestacao || 'pendente') as InboundDfeDocument['manifestStatus']),
-        xmlAvailable: Boolean(r.xmlAvailable ?? r.xml ?? r.xmlContent),
-        xmlContent: typeof r.xml === 'string' ? r.xml : typeof r.xmlContent === 'string' ? r.xmlContent : undefined,
+        xmlAvailable: Boolean(rawXml || r.xmlAvailable === true),
+        ...(rawXml ? { xmlContent: rawXml } : {}),
         importedToStock: false,
         provider: this.providerKey,
       };
+      return doc;
     });
     return {
       lastNsu: String(data.lastNsu || data.ultNSU || input.lastNsu || '0'),
@@ -1193,8 +1495,8 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     }
     const payload =
       this.providerKey === 'nnotas'
-        ? { tipo_evento: input.eventType, justificativa: input.justification }
-        : { eventType: input.eventType, justification: input.justification };
+        ? stripUndefined({ tipo_evento: input.eventType, justificativa: input.justification })
+        : stripUndefined({ eventType: input.eventType, justification: input.justification });
     const data = await this.requestJson<Record<string, unknown>>(
       'POST',
       this.endpoints.inboundManifest(input.chave),
@@ -1207,26 +1509,72 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     };
   }
 
-  parseWebhookEvent(payload: Record<string, unknown>): FiscalWebhookNormalizedEvent {
-    const data = (payload.data && typeof payload.data === 'object'
-      ? (payload.data as Record<string, unknown>)
-      : payload);
+  parseWebhookEvent(payload: Record<string, unknown>, deliveryIdHeader?: string): FiscalWebhookNormalizedEvent {
+    const data =
+      payload.data && typeof payload.data === 'object'
+        ? (payload.data as Record<string, unknown>)
+        : payload;
     const rawStatus = data.status ?? data.situacao ?? payload.status;
-    return {
-      eventId: String(
+    const eventType = String(payload.event ?? payload.eventType ?? payload.type ?? rawStatus ?? 'update').trim();
+    const externalId =
+      typeof (data.id ?? data.externalId ?? data.nota_id) === 'string'
+        ? String(data.id ?? data.externalId ?? data.nota_id)
+        : undefined;
+    const externalRef =
+      typeof (data.externalRef ?? data.referencia_externa) === 'string'
+        ? String(data.externalRef ?? data.referencia_externa)
+        : undefined;
+    const accessKey =
+      typeof (data.accessKey ?? data.chave_acesso ?? data.chave) === 'string'
+        ? normalizeNfeAccessKey(String(data.accessKey ?? data.chave_acesso ?? data.chave))
+        : undefined;
+    const protocol =
+      typeof (data.protocol ?? data.protocolo) === 'string'
+        ? String(data.protocol ?? data.protocolo)
+        : undefined;
+    const sefazCode = data.cStat !== undefined ? String(data.cStat) : undefined;
+    const timestamp = String(payload.timestamp ?? payload.createdAt ?? data.updatedAt ?? '');
+
+    // F16: prioriza ID único de entrega/evento; nunca usa apenas o ID do documento como chave de deduplicação
+    const explicitEventId = String(
+      deliveryIdHeader ||
+        payload.deliveryId ||
+        payload.delivery_id ||
         payload.eventId ||
-          payload.event_id ||
-          payload.id ||
-          `${this.providerKey}_${String(data.accessKey || data.chave_acesso || data.id || Date.now())}_${String(rawStatus || '')}`,
-      ),
+        payload.event_id ||
+        payload.webhookId ||
+        payload.webhook_id ||
+        '',
+    ).trim();
+
+    const fallbackFingerprint = crypto
+      .createHash('sha256')
+      .update(
+        [
+          this.providerKey,
+          eventType,
+          externalId || '',
+          externalRef || '',
+          accessKey || '',
+          String(rawStatus || ''),
+          protocol || '',
+          sefazCode || '',
+          timestamp,
+        ].join('|'),
+      )
+      .digest('hex')
+      .slice(0, 32);
+
+    return {
+      eventId: explicitEventId || `${this.providerKey}_evt_${fallbackFingerprint}`,
       provider: this.providerKey,
       storeId: typeof (payload.storeId ?? data.storeId) === 'string' ? String(payload.storeId ?? data.storeId) : undefined,
-      externalId: typeof (data.id ?? data.externalId ?? data.nota_id) === 'string' ? String(data.id ?? data.externalId ?? data.nota_id) : undefined,
-      externalRef: typeof (data.externalRef ?? data.referencia_externa) === 'string' ? String(data.externalRef ?? data.referencia_externa) : undefined,
-      accessKey: typeof (data.accessKey ?? data.chave_acesso ?? data.chave) === 'string' ? String(data.accessKey ?? data.chave_acesso ?? data.chave) : undefined,
+      externalId,
+      externalRef,
+      accessKey,
       status: rawStatus ? normalizeSefazStatusToDocStatus(String(rawStatus)) : undefined,
-      protocol: typeof (data.protocol ?? data.protocolo) === 'string' ? String(data.protocol ?? data.protocolo) : undefined,
-      sefazCode: data.cStat !== undefined ? String(data.cStat) : undefined,
+      protocol,
+      sefazCode,
       sefazMessage: typeof (data.xMotivo ?? data.message) === 'string' ? String(data.xMotivo ?? data.message) : undefined,
       xmlContent: typeof (data.xml ?? data.xmlContent) === 'string' ? String(data.xml ?? data.xmlContent) : undefined,
     };
@@ -1293,6 +1641,16 @@ export function createFiscalProvider(
   return new NotaasFiscalAdapter({ ...config, provider: 'notaas' });
 }
 
+interface StoredInutilizedRange {
+  model: '55' | '65';
+  serie: string;
+  startNumber: number;
+  endNumber: number;
+  protocol: string;
+  reason: string;
+  createdAt: string;
+}
+
 interface StoredFiscalSettingsDoc {
   provider?: FiscalProviderKey;
   environment?: FiscalEnvironment;
@@ -1313,7 +1671,174 @@ interface StoredFiscalSettingsDoc {
   certificateThumbprint?: string;
   certificateInstalled?: boolean;
   lastInboundNsu?: string;
+  autoIntegrateInboundNfe?: boolean;
+  taxAreaRules?: TaxAreaRule[];
+  inutilizedRanges?: StoredInutilizedRange[];
   updatedAtIso?: string;
+}
+
+interface StoredEmissionLockDoc {
+  state: 'in_flight' | 'completed' | 'failed_recoverable';
+  externalRef: string;
+  model: '55' | '65';
+  serie: string;
+  allocatedNumber: number;
+  docId: string;
+  status?: FiscalDocumentStatus;
+  lastPayloadHash: string;
+  attemptCount: number;
+  startedAtMs: number;
+  lastError?: string;
+}
+
+function normalizeSerieKey(serie: string | number | undefined): string {
+  const digits = String(serie ?? '1').replace(/\D/g, '');
+  return String(Number(digits || '1'));
+}
+
+function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart <= bEnd && bStart <= aEnd;
+}
+
+function nextAvailableFiscalNumber(
+  candidate: number,
+  model: '55' | '65',
+  serie: string,
+  ranges: StoredInutilizedRange[] | undefined,
+): number {
+  let num = Math.max(1, Math.floor(candidate));
+  if (!Array.isArray(ranges) || ranges.length === 0) return num;
+  const serieKey = normalizeSerieKey(serie);
+  const matching = ranges
+    .filter((r) => r && r.model === model && normalizeSerieKey(r.serie) === serieKey)
+    .sort((a, b) => a.startNumber - b.startNumber);
+  let shifted = true;
+  while (shifted) {
+    shifted = false;
+    for (const r of matching) {
+      if (num >= r.startNumber && num <= r.endNumber) {
+        num = r.endNumber + 1;
+        shifted = true;
+      }
+    }
+  }
+  return num;
+}
+
+function computeEmissionPayloadHash(params: {
+  model: '55' | '65';
+  customerName: string;
+  customerDocument: string;
+  customerUf?: string;
+  paymentMethod: string;
+  subtotalCents: number;
+  discountCents: number;
+  freightCents: number;
+  additionsCents: number;
+  totalCents: number;
+  operationNature?: string;
+  isReturn?: boolean;
+  items: Array<{
+    name: string;
+    ncm: string;
+    cfop: string;
+    csosn?: string;
+    unit: string;
+    qty: number;
+    unitPrice: number;
+    discountBrl?: number;
+  }>;
+}): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(params))
+    .digest('hex');
+}
+
+function verifyWebhookAuth(params: {
+  provider: FiscalProviderKey;
+  signatureHeader?: string;
+  secretHeader?: string;
+  rawBody?: Buffer;
+  payload: Record<string, unknown>;
+}): void {
+  const providerEnvKey =
+    params.provider === 'nnotas' ? process.env.NNOTAS_WEBHOOK_SECRET : process.env.NOTAAS_WEBHOOK_SECRET;
+  const expectedSecret = String(providerEnvKey || process.env.FISCAL_WEBHOOK_SECRET || '').trim();
+
+  // F14: jamais aceitar webhooks anônimos quando o segredo não estiver configurado
+  if (!expectedSecret) {
+    const err = new Error('Segredo de webhook fiscal não configurado no servidor.');
+    (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
+    (err as Error & { code?: string }).code = 'WEBHOOK_SECRET_NOT_CONFIGURED';
+    throw err;
+  }
+
+  // F15: valida HMAC-SHA256 sobre o corpo bruto com comparação em tempo constante
+  const sigHeader = String(params.signatureHeader || '').trim();
+  if (sigHeader) {
+    const rawBuf =
+      params.rawBody && Buffer.isBuffer(params.rawBody)
+        ? params.rawBody
+        : Buffer.from(JSON.stringify(params.payload || {}), 'utf8');
+
+    let providedHex = sigHeader;
+    let timestampPrefix = '';
+    if (sigHeader.toLowerCase().startsWith('sha256=')) {
+      providedHex = sigHeader.slice(7).trim();
+    } else if (sigHeader.includes('v1=')) {
+      const parts = sigHeader.split(',').map((p) => p.trim());
+      const tPart = parts.find((p) => p.startsWith('t='));
+      const v1Part = parts.find((p) => p.startsWith('v1='));
+      timestampPrefix = tPart ? tPart.slice(2).trim() : '';
+      providedHex = v1Part ? v1Part.slice(3).trim() : '';
+    }
+
+    if (!/^[0-9a-f]{64}$/i.test(providedHex)) {
+      const err = new Error('Assinatura HMAC-SHA256 do webhook fiscal malformada.');
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
+      (err as Error & { code?: string }).code = 'INVALID_WEBHOOK_SIGNATURE';
+      throw err;
+    }
+
+    const providedBuf = Buffer.from(providedHex.toLowerCase(), 'hex');
+    const directDigest = crypto.createHmac('sha256', expectedSecret).update(rawBuf).digest();
+    let valid =
+      directDigest.length === providedBuf.length && crypto.timingSafeEqual(directDigest, providedBuf);
+
+    if (!valid && timestampPrefix) {
+      const signedPayload = Buffer.concat([Buffer.from(`${timestampPrefix}.`, 'utf8'), rawBuf]);
+      const tsDigest = crypto.createHmac('sha256', expectedSecret).update(signedPayload).digest();
+      valid = tsDigest.length === providedBuf.length && crypto.timingSafeEqual(tsDigest, providedBuf);
+    }
+
+    if (!valid) {
+      const err = new Error('Assinatura HMAC-SHA256 do webhook fiscal inválida.');
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
+      (err as Error & { code?: string }).code = 'INVALID_WEBHOOK_SIGNATURE';
+      throw err;
+    }
+    return;
+  }
+
+  // Fallback autenticado via header dedicado de segredo compartilhado (tempo constante)
+  const providedSecret = String(params.secretHeader || '').trim();
+  if (!providedSecret) {
+    const err = new Error('Cabeçalho de autenticação/assinatura do webhook fiscal ausente.');
+    (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
+    (err as Error & { code?: string }).code = 'MISSING_WEBHOOK_AUTH';
+    throw err;
+  }
+  const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+  const providedBuf = Buffer.from(providedSecret, 'utf8');
+  const valid =
+    expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+  if (!valid) {
+    const err = new Error('Segredo de webhook fiscal inválido.');
+    (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
+    (err as Error & { code?: string }).code = 'INVALID_WEBHOOK_SECRET';
+    throw err;
+  }
 }
 
 function defaultProviderFromEnv(): FiscalProviderKey {
@@ -1351,6 +1876,7 @@ export function buildSanitizedFiscalConfigDTO(params: {
       : defaultProviderFromEnv();
   const environment = normalizeFiscalEnvironment(fiscalDoc.environment);
   const rawCnpj = String(storeData.cnpj || '');
+  const normalizedCnpj = normalizeCnpj(rawCnpj);
   const cityUf = String(storeData.cityUf || '');
   const ufMatch = cityUf.match(/([A-Z]{2})$/);
   const uf = (fiscalDoc.uf || (ufMatch ? ufMatch[1] : 'SP')).toUpperCase();
@@ -1396,7 +1922,7 @@ export function buildSanitizedFiscalConfigDTO(params: {
     environment,
     companyId: String(fiscalDoc.companyId || storeData.notaasCompanyId || ''),
     cnpjMasked: rawCnpj ? maskCnpj(rawCnpj) : '',
-    hasCnpj: Boolean(rawCnpj.replace(/\D/g, '').length >= 14),
+    hasCnpj: Boolean(normalizedCnpj.length === 14),
     razaoSocial: String(fiscalDoc.razaoSocial || storeData.name || ''),
     nomeFantasia: String(fiscalDoc.nomeFantasia || storeData.name || ''),
     stateRegistration: String(fiscalDoc.stateRegistration || storeData.stateRegistration || ''),
@@ -1421,6 +1947,8 @@ export function buildSanitizedFiscalConfigDTO(params: {
       thumbprint: certThumbprint,
       status: computeCertificateStatus(certValidUntil, certInstalled),
     },
+    autoIntegrateInboundNfe: fiscalDoc.autoIntegrateInboundNfe !== false,
+    taxAreaRules: mergeTaxAreaRules(fiscalDoc.taxAreaRules),
     isDemo,
     webhookUrl: `${origin.replace(/\/+$/, '')}/api/webhooks/fiscal/${provider}`,
     updatedAt: fiscalDoc.updatedAtIso,
@@ -1428,6 +1956,69 @@ export function buildSanitizedFiscalConfigDTO(params: {
 }
 
 export class FiscalService {
+  /**
+   * F09: contabiliza a cota fiscal mensal uma única vez por documento efetivamente autorizado,
+   * de forma atômica via ledger de idempotência + contador mensal em usageMeters/current.
+   */
+  async recordFiscalQuotaOnce(
+    organizationId: string,
+    docId: string,
+    issuedAtIso?: string,
+  ): Promise<{ incremented: boolean; fiscalDocumentsCount?: number }> {
+    if (!organizationId || !docId || organizationId.startsWith('org_demo_')) {
+      return { incremented: false };
+    }
+    const safeDocId = docId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const periodKey = getYearMonthSaoPaulo(issuedAtIso || new Date()) || getYearMonthSaoPaulo(new Date());
+    const ledgerRef = adminDb.doc(`organizations/${organizationId}/fiscalQuotaLedger/${safeDocId}`);
+    const usageRef = adminDb.doc(`organizations/${organizationId}/usageMeters/current`);
+
+    return adminDb.runTransaction(async (tx) => {
+      const [ledgerSnap, usageSnap] = await Promise.all([tx.get(ledgerRef), tx.get(usageRef)]);
+      if (ledgerSnap.exists) {
+        const existingCount = usageSnap.exists ? Number(usageSnap.data()?.fiscalDocumentsCount || 0) : 0;
+        return { incremented: false, fiscalDocumentsCount: existingCount };
+      }
+
+      const usageData = usageSnap.exists ? (usageSnap.data() as Record<string, unknown>) : {};
+      const existingPeriod = String(usageData.periodKey || '');
+      const existingCount = Math.max(0, Number(usageData.fiscalDocumentsCount || 0));
+
+      tx.set(ledgerRef, {
+        docId,
+        periodKey,
+        countedAt: FieldValue.serverTimestamp(),
+      });
+
+      // Não regride nem zera o contador do mês atual se chegar evento tardio de competência anterior
+      if (existingPeriod && periodKey < existingPeriod) {
+        return { incremented: true, fiscalDocumentsCount: existingCount };
+      }
+
+      const samePeriod = existingPeriod === periodKey;
+      const baseCount = samePeriod ? existingCount : 0;
+      const nextCount = baseCount + 1;
+
+      tx.set(
+        usageRef,
+        stripUndefined({
+          id: 'current',
+          organizationId,
+          periodKey,
+          fiscalDocumentsCount: nextCount,
+          whatsappMessagesCount: samePeriod ? Number(usageData.whatsappMessagesCount || 0) : 0,
+          activeRegistersCount: Number(usageData.activeRegistersCount || 0),
+          activeUsersCount: Math.max(1, Number(usageData.activeUsersCount || 1)),
+          activeStoresCount: Math.max(1, Number(usageData.activeStoresCount || 1)),
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+        { merge: true },
+      );
+
+      return { incremented: true, fiscalDocumentsCount: nextCount };
+    });
+  }
+
   async loadStoreFiscalContext(storeId: string, correlationId?: string): Promise<{
     storeData: Record<string, unknown>;
     fiscalDoc: StoredFiscalSettingsDoc;
@@ -1529,6 +2120,23 @@ export class FiscalService {
           : ctx.fiscalDoc.taxRegime || 'simples_nacional';
     const crt: '1' | '3' = input.crt === '3' || taxRegime === 'regime_regular' ? '3' : '1';
 
+    // F26: valida e normaliza CNPJ numérico e alfanumérico (IN RFB nº 2.229/2024) sem converter letras em números
+    let formattedIncomingCnpj: string | undefined;
+    if (input.cnpj !== undefined && input.cnpj.trim() !== '') {
+      const normalized = normalizeCnpj(input.cnpj);
+      if (!ctx.isDemo && !isValidCnpj(input.cnpj)) {
+        const err = new Error(
+          'CNPJ inválido. Informe um CNPJ numérico ou alfanumérico válido de 14 caracteres conforme regra da Receita Federal.',
+        );
+        (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+        (err as Error & { code?: string }).code = 'INVALID_CNPJ';
+        throw err;
+      }
+      if (normalized.length === 14) {
+        formattedIncomingCnpj = formatCnpj(normalized);
+      }
+    }
+
     const nextCscEncrypted = preserveSecretIfMasked(
       input.cscToken,
       typeof ctx.secrets.cscTokenEncrypted === 'string' ? ctx.secrets.cscTokenEncrypted : '',
@@ -1542,17 +2150,17 @@ export class FiscalService {
       typeof ctx.secrets.apiSecretEncrypted === 'string' ? ctx.secrets.apiSecretEncrypted : '',
     );
 
-    const secretPatch: Record<string, unknown> = {
+    const secretPatch: Record<string, unknown> = stripUndefined({
       provider,
       cscId: input.cscId !== undefined ? input.cscId.trim() : ctx.fiscalDoc.cscId || '',
       cscTokenEncrypted: nextCscEncrypted,
       apiKeyEncrypted: nextApiKeyEncrypted,
       apiSecretEncrypted: nextApiSecretEncrypted,
       updatedByUid: input.actorUid,
-    };
+    });
     await writePrivateSecrets(adminDb, input.storeId, 'fiscal', secretPatch);
 
-    const fiscalSettingsUpdate: StoredFiscalSettingsDoc = {
+    const fiscalSettingsUpdate: StoredFiscalSettingsDoc = stripUndefined({
       ...ctx.fiscalDoc,
       provider,
       environment,
@@ -1568,34 +2176,32 @@ export class FiscalService {
       nfeNextNumber: Math.max(1, Number(input.nfeNextNumber || ctx.fiscalDoc.nfeNextNumber || 1)),
       cscId: input.cscId !== undefined ? input.cscId.trim() : ctx.fiscalDoc.cscId || '',
       updatedAtIso: new Date().toISOString(),
-    };
+    });
 
-    const storePatch: Record<string, unknown> = {
+    const storePatch: Record<string, unknown> = stripUndefined({
       stateRegistration: fiscalSettingsUpdate.stateRegistration,
       taxRegime,
       nfceSerie: fiscalSettingsUpdate.nfceSerie,
       nfceNextNumber: fiscalSettingsUpdate.nfceNextNumber,
       nfeSerie: fiscalSettingsUpdate.nfeSerie,
       nfeNextNumber: fiscalSettingsUpdate.nfeNextNumber,
+      ...(formattedIncomingCnpj ? { cnpj: formattedIncomingCnpj } : {}),
       updatedAt: FieldValue.serverTimestamp(),
-    };
-    const cleanIncomingCnpj = (input.cnpj || '').replace(/\D/g, '');
-    if (cleanIncomingCnpj.length === 14) {
-      storePatch.cnpj = cleanIncomingCnpj;
-    }
+    });
 
     await Promise.all([
       adminDb.doc(`stores/${input.storeId}/settings/fiscal`).set(
-        {
+        stripUndefined({
           ...fiscalSettingsUpdate,
           updatedByUid: input.actorUid,
           updatedAt: FieldValue.serverTimestamp(),
-        },
+        }),
         { merge: true },
       ),
       adminDb.doc(`stores/${input.storeId}`).set(storePatch, { merge: true }),
+      adminDb.doc(`stores/${input.storeId}/settings/main`).set(storePatch, { merge: true }),
       adminDb.doc(`stores/${input.storeId}/settings/integrations`).set(
-        {
+        stripUndefined({
           fiscalProvider: provider,
           fiscalEnvironment: ctx.isDemo ? 'simulator' : environment === 'producao' ? 'production' : 'homologation',
           fiscalTokenHint: nextApiKeyEncrypted ? `${provider.toUpperCase()} configurado` : `${provider.toUpperCase()} via env`,
@@ -1606,7 +2212,7 @@ export class FiscalService {
           cscId: fiscalSettingsUpdate.cscId,
           updatedByUid: input.actorUid,
           updatedAt: FieldValue.serverTimestamp(),
-        },
+        }),
         { merge: true },
       ),
     ]);
@@ -1623,10 +2229,14 @@ export class FiscalService {
   async syncCompany(storeId: string, actorUid: string, correlationId: string) {
     await assertStoreEntitlement(storeId, 'fiscal');
     const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-    const cnpj = String(ctx.storeData.cnpj || '').replace(/\D/g, '');
-    if (!ctx.isDemo && cnpj.length !== 14) {
-      const err = new Error('Informe um CNPJ válido (14 dígitos) antes de sincronizar a empresa no provedor fiscal.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
+    const rawCnpj = String(ctx.storeData.cnpj || '');
+    const normalizedCnpj = normalizeCnpj(rawCnpj);
+    if (!ctx.isDemo && !isValidCnpj(rawCnpj)) {
+      const err = new Error(
+        'Informe um CNPJ válido (14 caracteres numéricos ou alfanuméricos com DV válido) antes de sincronizar a empresa no provedor fiscal.',
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { code?: string }).code = 'INVALID_CNPJ';
       throw err;
     }
     let cscToken = '';
@@ -1635,8 +2245,9 @@ export class FiscalService {
     } catch {
       cscToken = '';
     }
+    const effectiveCnpj = normalizedCnpj || '00000000000191';
     const result = await ctx.adapter.syncCompany({
-      cnpj: cnpj || '00000000000191',
+      cnpj: effectiveCnpj,
       razaoSocial: ctx.fiscalDoc.razaoSocial || String(ctx.storeData.name || 'Loja CampoPet'),
       nomeFantasia: ctx.fiscalDoc.nomeFantasia || String(ctx.storeData.name || 'Loja CampoPet'),
       stateRegistration: ctx.fiscalDoc.stateRegistration || String(ctx.storeData.stateRegistration || 'ISENTO'),
@@ -1649,13 +2260,18 @@ export class FiscalService {
       nfeSerie: ctx.fiscalDoc.nfeSerie || '001',
     });
 
+    const formattedCnpj = formatCnpj(effectiveCnpj);
     await Promise.all([
       adminDb.doc(`stores/${storeId}/settings/fiscal`).set(
-        { companyId: result.companyId, updatedByUid: actorUid, updatedAt: FieldValue.serverTimestamp() },
+        stripUndefined({ companyId: result.companyId, updatedByUid: actorUid, updatedAt: FieldValue.serverTimestamp() }),
         { merge: true },
       ),
       adminDb.doc(`stores/${storeId}`).set(
-        { notaasCompanyId: result.companyId, updatedAt: FieldValue.serverTimestamp() },
+        stripUndefined({
+          notaasCompanyId: result.companyId,
+          ...(normalizedCnpj.length === 14 ? { cnpj: formattedCnpj } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
         { merge: true },
       ),
     ]);
@@ -1665,7 +2281,12 @@ export class FiscalService {
       provider: ctx.provider,
       companyId: result.companyId,
     });
-    return { ...result, provider: ctx.provider };
+    return {
+      ...result,
+      provider: ctx.provider,
+      cnpjNormalized: effectiveCnpj,
+      cnpjFormatted: formattedCnpj,
+    };
   }
 
   async uploadCertificate(input: {
@@ -1701,23 +2322,23 @@ export class FiscalService {
 
     await Promise.all([
       adminDb.doc(`stores/${input.storeId}/settings/fiscal`).set(
-        {
+        stripUndefined({
           certificateInstalled: true,
           certificateSubject: meta.subject,
           certificateValidUntil: meta.validUntil,
           certificateThumbprint: meta.thumbprint,
           updatedByUid: input.actorUid,
           updatedAt: FieldValue.serverTimestamp(),
-        },
+        }),
         { merge: true },
       ),
       adminDb.doc(`stores/${input.storeId}`).set(
-        {
+        stripUndefined({
           hasA1Certificate: true,
           a1CertSubject: meta.subject,
           a1CertExpiresAt: meta.validUntil,
           updatedAt: FieldValue.serverTimestamp(),
-        },
+        }),
         { merge: true },
       ),
     ]);
@@ -1749,6 +2370,174 @@ export class FiscalService {
     return result;
   }
 
+  /**
+   * F05: resolve itens completos a partir de produto/variante ou pedido armazenado,
+   * valida campos obrigatórios (descrição, NCM 8 dígitos) e aplica CFOP de saída (F04).
+   */
+  private async resolveAndValidateEmissionItems(params: {
+    storeId: string;
+    orderOrSaleId: string;
+    rawItems: FiscalEmissionItem[];
+    model: '55' | '65';
+    storeUf: string;
+    customerUf?: string;
+    taxRegime: TaxRegime;
+    isReturn?: boolean;
+  }): Promise<FiscalEmissionItem[]> {
+    let sourceItems = Array.isArray(params.rawItems) ? params.rawItems.filter((it) => !it.excludeFromFiscal) : [];
+
+    // Fallback: se nenhum item veio no payload mas o pedido existe no Firestore, resolve a partir do pedido
+    if (sourceItems.length === 0 && params.orderOrSaleId) {
+      const orderSnap = await adminDb.doc(`stores/${params.storeId}/orders/${params.orderOrSaleId}`).get();
+      if (orderSnap.exists) {
+        const orderData = orderSnap.data() as {
+          items?: Array<{
+            productId?: string;
+            variantId?: string;
+            productName?: string;
+            label?: string;
+            qty?: number;
+            unitPrice?: number;
+            excludeFromFiscal?: boolean;
+          }>;
+        };
+        if (Array.isArray(orderData.items)) {
+          sourceItems = orderData.items
+            .filter((it) => !it.excludeFromFiscal)
+            .map((it) => ({
+              productId: it.productId,
+              variantId: it.variantId,
+              productName: it.productName,
+              label: it.label,
+              name: it.productName
+                ? it.label
+                  ? `${it.productName} ${it.label}`
+                  : it.productName
+                : '',
+              ncm: '',
+              cfop: '',
+              unit: 'UN',
+              qty: Number(it.qty || 1),
+              unitPrice: Number(it.unitPrice || 0),
+            }));
+        }
+      }
+    }
+
+    if (sourceItems.length === 0) {
+      const err = new Error('A emissão fiscal exige ao menos um item elegível.');
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { code?: string }).code = 'FISCAL_EMPTY_ITEMS';
+      throw err;
+    }
+
+    // Coleta IDs de variantes e produtos necessários para enriquecimento fiscal
+    const variantIds = new Set<string>();
+    const productIds = new Set<string>();
+    for (const item of sourceItems) {
+      if (item.variantId) variantIds.add(item.variantId);
+      if (item.productId) productIds.add(item.productId);
+    }
+
+    const variantsMap = new Map<string, ProductVariant>();
+    if (variantIds.size > 0) {
+      await Promise.all(
+        Array.from(variantIds).map(async (vid) => {
+          const snap = await adminDb.doc(`stores/${params.storeId}/productVariants/${vid}`).get();
+          if (snap.exists) {
+            const v = { id: snap.id, ...(snap.data() as Omit<ProductVariant, 'id'>) };
+            variantsMap.set(vid, v);
+            if (v.productId) productIds.add(v.productId);
+          }
+        }),
+      );
+    }
+
+    const productsMap = new Map<string, Product>();
+    if (productIds.size > 0) {
+      await Promise.all(
+        Array.from(productIds).map(async (pid) => {
+          const snap = await adminDb.doc(`stores/${params.storeId}/products/${pid}`).get();
+          if (snap.exists) {
+            productsMap.set(pid, { id: snap.id, ...(snap.data() as Omit<Product, 'id'>) });
+          }
+        }),
+      );
+    }
+
+    const resolved: FiscalEmissionItem[] = [];
+    for (let i = 0; i < sourceItems.length; i += 1) {
+      const raw = sourceItems[i];
+      const variant = raw.variantId ? variantsMap.get(raw.variantId) : undefined;
+      const resolvedProductId = raw.productId || variant?.productId;
+      const product = resolvedProductId ? productsMap.get(resolvedProductId) : undefined;
+
+      const fallbackProductName = raw.productName || variant?.productName || product?.name || '';
+      const fallbackLabel = raw.label || variant?.label || '';
+      const name = String(
+        raw.name ||
+          (fallbackProductName && fallbackLabel
+            ? `${fallbackProductName} ${fallbackLabel}`
+            : fallbackProductName),
+      ).trim();
+
+      if (!name) {
+        const err = new Error(`Descrição obrigatória ausente no item #${i + 1}.`);
+        (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+        (err as Error & { code?: string }).code = 'FISCAL_INVALID_ITEM_NAME';
+        throw err;
+      }
+
+      const cleanNcm = String(raw.ncm || product?.ncm || '').replace(/\D/g, '');
+      if (cleanNcm.length !== 8) {
+        const err = new Error(
+          `NCM inválido ou ausente no item #${i + 1} (${name}). Informe um NCM válido de 8 dígitos.`,
+        );
+        (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+        (err as Error & { code?: string }).code = 'FISCAL_INVALID_ITEM_NCM';
+        throw err;
+      }
+
+      const defaultCsosn = params.taxRegime === 'regime_regular' ? '00' : '102';
+      const csosn = String(raw.csosn || product?.csosn || defaultCsosn).replace(/\D/g, '') || defaultCsosn;
+      const rawCfop = String(raw.cfop || product?.cfop || '').replace(/\D/g, '');
+
+      // F04: sempre calcula CFOP de saída adequado (nunca reutiliza CFOP de entrada 1xxx/2xxx/3xxx)
+      const outboundCfop = resolveOutboundSaleCfop({
+        rawCfop,
+        csosn,
+        icmsSt: raw.icmsSt,
+        model: params.model,
+        storeUf: params.storeUf,
+        customerUf: params.customerUf,
+        isReturn: params.isReturn,
+      });
+
+      const unit = String(raw.unit || product?.unit || 'UN').trim().toUpperCase().slice(0, 10) || 'UN';
+
+      resolved.push({
+        productId: resolvedProductId,
+        variantId: raw.variantId,
+        sku: raw.sku || variant?.sku || product?.sku,
+        name,
+        ncm: cleanNcm,
+        cfop: outboundCfop,
+        csosn,
+        cest: raw.cest || product?.cest || undefined,
+        unit,
+        qty: Number(raw.qty),
+        unitPrice: Number(raw.unitPrice),
+        discountBrl: raw.discountBrl,
+        icmsSt: raw.icmsSt,
+        ibsPercent: raw.ibsPercent !== undefined ? raw.ibsPercent : product?.ibsPercent,
+        cbsPercent: raw.cbsPercent !== undefined ? raw.cbsPercent : product?.cbsPercent,
+        ibsCbsClass: raw.ibsCbsClass || product?.ibsCbsClass,
+      });
+    }
+
+    return resolved;
+  }
+
   async emitDocument(input: {
     storeId: string;
     organizationId: string;
@@ -1758,8 +2547,12 @@ export class FiscalService {
     customerName: string;
     customerDocument?: string;
     customerStateRegistration?: string;
+    customerUf?: string;
     paymentMethod: string;
-    totalBrl: number;
+    discountBrl?: number;
+    freightBrl?: number;
+    additionsBrl?: number;
+    totalBrl?: number;
     operationNature?: string;
     isReturn?: boolean;
     referenceAccessKey?: string;
@@ -1768,98 +2561,650 @@ export class FiscalService {
     correlationId: string;
   }): Promise<FiscalDocument> {
     await assertStoreEntitlement(input.storeId, 'fiscal', { checkQuota: true });
+    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
     const externalRef = (input.clientTransactionId || input.orderOrSaleId || `ref_${crypto.randomUUID()}`).trim();
+    const storeUf = String(ctx.fiscalDoc.uf || 'SP').toUpperCase().slice(0, 2);
+    const taxRegime: TaxRegime = ctx.fiscalDoc.taxRegime || 'simples_nacional';
+    const rawRecipientDoc = String(input.customerDocument || '').trim();
 
-    // Idempotência: retorna o documento já emitido para a mesma venda/referência externa
-    const existingSnap = await adminDb
-      .collection(`stores/${input.storeId}/fiscalDocuments`)
-      .where('externalRef', '==', externalRef)
-      .limit(1)
-      .get();
-    if (!existingSnap.empty) {
-      const found = existingSnap.docs[0];
-      return { id: found.id, ...(found.data() as Omit<FiscalDocument, 'id'>) };
+    // F10: NF-e (Modelo 55) exige CPF/CNPJ válido do destinatário; NFC-e (65) permite consumidor não identificado, mas rejeita documento inválido
+    if (!ctx.isDemo) {
+      if (input.model === '55') {
+        if (!rawRecipientDoc || !isValidCpfOrCnpj(rawRecipientDoc)) {
+          const err = new Error('NF-e (Modelo 55) exige CPF ou CNPJ válido do destinatário antes da transmissão.');
+          (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+          (err as Error & { code?: string }).code = 'INVALID_RECIPIENT_DOCUMENT';
+          throw err;
+        }
+      } else if (rawRecipientDoc && !isValidCpfOrCnpj(rawRecipientDoc)) {
+        const err = new Error('CPF ou CNPJ do destinatário informado na NFC-e é inválido.');
+        (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+        (err as Error & { code?: string }).code = 'INVALID_RECIPIENT_DOCUMENT';
+        throw err;
+      }
     }
 
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
-    const serie = input.model === '65'
-      ? ctx.fiscalDoc.nfceSerie || String(ctx.storeData.nfceSerie || '001')
-      : ctx.fiscalDoc.nfeSerie || String(ctx.storeData.nfeSerie || '001');
+    // F04 + F05: resolve itens completos (descrição, NCM, CFOP de saída)
+    const resolvedItems = await this.resolveAndValidateEmissionItems({
+      storeId: input.storeId,
+      orderOrSaleId: input.orderOrSaleId,
+      rawItems: input.items,
+      model: input.model,
+      storeUf,
+      customerUf: input.customerUf,
+      taxRegime,
+      isReturn: input.isReturn,
+    });
 
-    // Aloca numeração de forma transacional para evitar colisão em emissão concorrente
-    const allocatedNumber = await adminDb.runTransaction(async (tx) => {
-      const ref = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
-      const snap = await tx.get(ref);
-      const data = (snap.exists ? (snap.data() as StoredFiscalSettingsDoc) : {}) || {};
-      const field = input.model === '65' ? 'nfceNextNumber' : 'nfeNextNumber';
-      const fallback = input.model === '65'
+    // F03: validação contábil rigorosa em centavos inteiros
+    const accounting = validateAndNormalizeFiscalTotals({
+      items: resolvedItems.map((it) => ({
+        name: it.name,
+        qty: it.qty,
+        unitPrice: it.unitPrice,
+        discountBrl: it.discountBrl,
+      })),
+      declaredTotalBrl: input.totalBrl,
+      discountBrl: input.discountBrl,
+      freightBrl: input.freightBrl,
+      additionsBrl: input.additionsBrl,
+    });
+
+    // F11: cálculo parametrizado de IBS/CBS exclusivamente no Regime Regular (sem inventar alíquotas)
+    let storeIbsPercent: number | undefined;
+    let storeCbsPercent: number | undefined;
+    if (taxRegime === 'regime_regular') {
+      const mainSnap = await adminDb.doc(`stores/${input.storeId}/settings/main`).get();
+      if (mainSnap.exists) {
+        const mainData = mainSnap.data() as Partial<StoreMainSettings>;
+        if (typeof mainData.ibsRatePercent === 'number') storeIbsPercent = mainData.ibsRatePercent;
+        if (typeof mainData.cbsRatePercent === 'number') storeCbsPercent = mainData.cbsRatePercent;
+      }
+    }
+
+    let sumIbsBcCents = 0;
+    let sumIbsCents = 0;
+    let sumCbsCents = 0;
+    const enrichedItems: FiscalEmissionItem[] = resolvedItems.map((it, idx) => {
+      const norm = accounting.items[idx];
+      const ibsCbs = computeRegularRegimeIbsCbs({
+        taxRegime,
+        itemNetCents: norm.itemNetCents,
+        itemIbsPercent: it.ibsPercent,
+        itemCbsPercent: it.cbsPercent,
+        storeIbsPercent,
+        storeCbsPercent,
+        ibsCbsClass: it.ibsCbsClass,
+      });
+      if (ibsCbs) {
+        sumIbsBcCents += toCents(ibsCbs.vBC);
+        sumIbsCents += toCents(ibsCbs.vIBS);
+        sumCbsCents += toCents(ibsCbs.vCBS);
+      }
+      return {
+        ...it,
+        itemTotalBrl: norm.itemTotalBrl,
+        discountBrl: norm.itemDiscountBrl,
+        ...(ibsCbs ? { ibsCbs } : {}),
+      };
+    });
+
+    const ibsCbsTotal =
+      taxRegime === 'regime_regular'
+        ? {
+            vBC: fromCents(sumIbsBcCents),
+            vIBS: fromCents(sumIbsCents),
+            vCBS: fromCents(sumCbsCents),
+          }
+        : undefined;
+
+    const serie =
+      input.model === '65'
+        ? ctx.fiscalDoc.nfceSerie || String(ctx.storeData.nfceSerie || '001')
+        : ctx.fiscalDoc.nfeSerie || String(ctx.storeData.nfeSerie || '001');
+
+    const payloadHash = computeEmissionPayloadHash({
+      model: input.model,
+      customerName: input.customerName || 'CONSUMIDOR FINAL',
+      customerDocument: normalizeCpfOrCnpj(rawRecipientDoc),
+      customerUf: input.customerUf,
+      paymentMethod: input.paymentMethod,
+      subtotalCents: accounting.subtotalCents,
+      discountCents: accounting.discountCents,
+      freightCents: accounting.freightCents,
+      additionsCents: accounting.additionsCents,
+      totalCents: accounting.totalCents,
+      operationNature: input.operationNature,
+      isReturn: Boolean(input.isReturn),
+      items: enrichedItems.map((it) => ({
+        name: it.name,
+        ncm: it.ncm,
+        cfop: it.cfop,
+        csosn: it.csosn,
+        unit: it.unit,
+        qty: it.qty,
+        unitPrice: it.unitPrice,
+        discountBrl: it.discountBrl,
+      })),
+    });
+
+    // F01b + F06 + F07 + F08 + F13: lock atômico no banco + alocação transacional pulando faixas inutilizadas
+    const lockKey = crypto
+      .createHash('sha256')
+      .update(`${input.storeId}::${input.model}::${externalRef}`)
+      .digest('hex')
+      .slice(0, 32);
+    const lockRef = adminDb.doc(`stores/${input.storeId}/fiscalEmissionLocks/${lockKey}`);
+    const fiscalSettingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
+    const numberField = input.model === '65' ? 'nfceNextNumber' : 'nfeNextNumber';
+    const fallbackNextNumber =
+      input.model === '65'
         ? Number(ctx.storeData.nfceNextNumber || 1)
         : Number(ctx.storeData.nfeNextNumber || 1);
-      const current = Math.max(1, Number(data[field] || fallback || 1));
-      tx.set(ref, { [field]: current + 1, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-      return current;
+
+    type LockDecision =
+      | { action: 'return_existing'; existingDoc: FiscalDocument }
+      | { action: 'wait_in_flight' }
+      | {
+          action: 'emit' | 'recover_or_emit';
+          docId: string;
+          allocatedNumber: number;
+          attemptNumber: number;
+          previousDoc?: FiscalDocument;
+        };
+
+    const decision: LockDecision = await adminDb.runTransaction(async (tx) => {
+      const [lockSnap, settingsSnap] = await Promise.all([tx.get(lockRef), tx.get(fiscalSettingsRef)]);
+      const settingsData = (settingsSnap.exists ? (settingsSnap.data() as StoredFiscalSettingsDoc) : {}) || {};
+      const ranges = settingsData.inutilizedRanges;
+
+      if (lockSnap.exists) {
+        const lock = lockSnap.data() as StoredEmissionLockDoc;
+
+        if (lock.state === 'completed' && lock.docId) {
+          const docSnap = await tx.get(adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${lock.docId}`));
+          if (docSnap.exists) {
+            const existingDoc = { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
+            if (existingDoc.status !== 'rejected') {
+              return { action: 'return_existing', existingDoc };
+            }
+            // F07: após rejeição, exige correção antes de nova tentativa
+            if (lock.lastPayloadHash === payloadHash) {
+              const err = new Error(
+                'A tentativa anterior foi rejeitada pela SEFAZ. Corrija os dados fiscais antes de reenviar esta venda.',
+              );
+              (err as Error & { statusCode?: number; code?: string; document?: FiscalDocument }).statusCode = 409;
+              (err as Error & { code?: string }).code = 'FISCAL_CORRECTION_REQUIRED';
+              (err as Error & { document?: FiscalDocument }).document = existingDoc;
+              throw err;
+            }
+            const nextRaw = Math.max(1, Number(settingsData[numberField] || fallbackNextNumber || 1));
+            const allocatedNumber = nextAvailableFiscalNumber(nextRaw, input.model, serie, ranges);
+            const attemptNumber = (lock.attemptCount || 1) + 1;
+
+            tx.set(
+              fiscalSettingsRef,
+              { [numberField]: allocatedNumber + 1, updatedAt: FieldValue.serverTimestamp() },
+              { merge: true },
+            );
+            tx.set(
+              lockRef,
+              stripUndefined({
+                state: 'in_flight',
+                externalRef,
+                model: input.model,
+                serie,
+                allocatedNumber,
+                docId: existingDoc.id,
+                lastPayloadHash: payloadHash,
+                attemptCount: attemptNumber,
+                startedAtMs: Date.now(),
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+              { merge: true },
+            );
+            return {
+              action: 'emit',
+              docId: existingDoc.id,
+              allocatedNumber,
+              attemptNumber,
+              previousDoc: existingDoc,
+            };
+          }
+        }
+
+        if (lock.state === 'failed_recoverable') {
+          // F08: preserva numeração já alocada e consulta o provedor antes de reenviar
+          const attemptNumber = (lock.attemptCount || 1) + 1;
+          tx.set(
+            lockRef,
+            stripUndefined({
+              state: 'in_flight',
+              lastPayloadHash: payloadHash,
+              attemptCount: attemptNumber,
+              startedAtMs: Date.now(),
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          );
+          return {
+            action: 'recover_or_emit',
+            docId: lock.docId || `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+            allocatedNumber: lock.allocatedNumber,
+            attemptNumber,
+          };
+        }
+
+        if (lock.state === 'in_flight') {
+          const ageMs = Date.now() - Number(lock.startedAtMs || 0);
+          if (ageMs < 60_000) {
+            return { action: 'wait_in_flight' };
+          }
+          // Lock expirado (>60s): recupera consultando o provedor antes de reenviar com a mesma numeração
+          const attemptNumber = (lock.attemptCount || 1) + 1;
+          tx.set(
+            lockRef,
+            stripUndefined({
+              state: 'in_flight',
+              attemptCount: attemptNumber,
+              startedAtMs: Date.now(),
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          );
+          return {
+            action: 'recover_or_emit',
+            docId: lock.docId || `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+            allocatedNumber: lock.allocatedNumber,
+            attemptNumber,
+          };
+        }
+      }
+
+      // Primeira tentativa: aloca numeração pulando faixas inutilizadas (F13) e adquire lock
+      const nextRaw = Math.max(1, Number(settingsData[numberField] || fallbackNextNumber || 1));
+      const allocatedNumber = nextAvailableFiscalNumber(nextRaw, input.model, serie, ranges);
+      const docId = `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+
+      tx.set(
+        fiscalSettingsRef,
+        { [numberField]: allocatedNumber + 1, updatedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+      tx.set(
+        lockRef,
+        stripUndefined({
+          state: 'in_flight',
+          externalRef,
+          model: input.model,
+          serie,
+          allocatedNumber,
+          docId,
+          lastPayloadHash: payloadHash,
+          attemptCount: 1,
+          startedAtMs: Date.now(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+      );
+
+      return {
+        action: 'emit',
+        docId,
+        allocatedNumber,
+        attemptNumber: 1,
+      };
     });
 
-    const result = await ctx.adapter.emitDocument({
-      externalRef,
-      model: input.model,
-      serie,
-      number: allocatedNumber,
-      customerName: input.customerName || 'CONSUMIDOR FINAL',
-      customerDocument: (input.customerDocument || '').trim(),
-      customerStateRegistration: input.customerStateRegistration,
-      paymentMethod: input.paymentMethod,
-      totalBrl: Number(input.totalBrl || 0),
-      operationNature: input.operationNature,
-      isReturn: input.isReturn,
-      referenceAccessKey: input.referenceAccessKey,
-      items: input.items,
-    });
+    if (decision.action === 'return_existing') {
+      return decision.existingDoc;
+    }
 
-    const docId = result.document.id;
-    const savedDoc: FiscalDocument = {
+    if (decision.action === 'wait_in_flight') {
+      // F06: segunda requisição concorrente aguarda a conclusão da emissão em andamento e retorna o mesmo documento
+      for (let attempt = 0; attempt < 160; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const latestLockSnap = await lockRef.get();
+        if (!latestLockSnap.exists) break;
+        const latestLock = latestLockSnap.data() as StoredEmissionLockDoc;
+        if (latestLock.state === 'completed' && latestLock.docId) {
+          const docSnap = await adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${latestLock.docId}`).get();
+          if (docSnap.exists) {
+            return { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
+          }
+        }
+        if (latestLock.state === 'failed_recoverable') {
+          const docSnap = latestLock.docId
+            ? await adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${latestLock.docId}`).get()
+            : null;
+          const pendingDoc =
+            docSnap && docSnap.exists
+              ? ({ id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) } as FiscalDocument)
+              : undefined;
+          const err = new Error(
+            latestLock.lastError || 'Emissão fiscal temporariamente indisponível. Reprocesse para concluir.',
+          );
+          (err as Error & { statusCode?: number; code?: string; recoverable?: boolean; document?: FiscalDocument }).statusCode = 503;
+          (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_UNAVAILABLE';
+          (err as Error & { recoverable?: boolean }).recoverable = true;
+          if (pendingDoc) (err as Error & { document?: FiscalDocument }).document = pendingDoc;
+          throw err;
+        }
+      }
+      const err = new Error('Emissão fiscal desta venda já está em andamento. Aguarde alguns segundos e consulte o status.');
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
+      (err as Error & { code?: string }).code = 'FISCAL_EMISSION_IN_PROGRESS';
+      throw err;
+    }
+
+    const { docId, allocatedNumber, attemptNumber, previousDoc } = decision;
+    const priorHistory = Array.isArray(previousDoc?.attemptsHistory) ? [...previousDoc.attemptsHistory] : [];
+    if (previousDoc && previousDoc.status === 'rejected') {
+      priorHistory.push({
+        attempt: Math.max(1, attemptNumber - 1),
+        number: previousDoc.number,
+        status: previousDoc.status,
+        sefazCode: previousDoc.sefazCode,
+        sefazMessage: previousDoc.sefazMessage,
+        at: previousDoc.issuedAt || new Date().toISOString(),
+      });
+    }
+
+    const envLabel = ctx.isDemo
+      ? 'simulator'
+      : ctx.environment === 'producao'
+        ? 'production'
+        : 'homologation';
+
+    let emissionDoc: CanonicalFiscalDocument | null = null;
+
+    try {
+      // F08: em reprocessamento após timeout/5xx, consulta primeiro o provedor para resolver resultado ambíguo sem duplicar emissão
+      if (decision.action === 'recover_or_emit' && !ctx.isDemo) {
+        const remote = await ctx.adapter.getDocumentStatus(externalRef);
+        if (remote && remote.status) {
+          emissionDoc = {
+            id: docId,
+            externalId: remote.externalId || externalRef,
+            externalRef,
+            provider: ctx.provider,
+            environment: envLabel,
+            model: input.model,
+            serie,
+            number: remote.number || allocatedNumber,
+            accessKey: remote.accessKey || '',
+            protocol: remote.protocol || '',
+            status: remote.status,
+            sefazCode: remote.sefazCode || '',
+            sefazMessage: remote.sefazMessage || '',
+            ...(remote.status === 'rejected' && remote.friendlyError ? { friendlyError: remote.friendlyError } : {}),
+            xmlContent: remote.xmlContent || '',
+            danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${remote.number || allocatedNumber} Série ${serie} · ${remote.accessKey || 'Processando'}`,
+            issuedAt: new Date().toISOString(),
+          };
+        }
+      }
+
+      if (!emissionDoc) {
+        const result = await ctx.adapter.emitDocument({
+          externalRef,
+          model: input.model,
+          serie,
+          number: allocatedNumber,
+          customerName: input.customerName || 'CONSUMIDOR FINAL',
+          customerDocument: rawRecipientDoc,
+          customerStateRegistration: input.customerStateRegistration,
+          customerUf: input.customerUf,
+          paymentMethod: input.paymentMethod,
+          subtotalBrl: accounting.subtotalBrl,
+          discountBrl: accounting.discountBrl,
+          freightBrl: accounting.freightBrl,
+          additionsBrl: accounting.additionsBrl,
+          totalBrl: accounting.totalBrl,
+          taxRegime,
+          ibsCbsTotal,
+          operationNature: input.operationNature,
+          isReturn: input.isReturn,
+          referenceAccessKey: input.referenceAccessKey,
+          items: enrichedItems,
+        });
+        emissionDoc = result.document;
+      }
+    } catch (providerErr) {
+      if (isRecoverableProviderError(providerErr)) {
+        // F08: persiste documento pendente com numeração preservada e permite reprocessamento seguro
+        const errMsg =
+          providerErr instanceof Error ? providerErr.message : 'Indisponibilidade temporária do provedor fiscal.';
+        const pendingDoc: FiscalDocument = stripUndefined({
+          id: docId,
+          organizationId: input.organizationId,
+          storeId: input.storeId,
+          model: input.model,
+          serie,
+          number: allocatedNumber,
+          accessKey: '',
+          protocol: '',
+          status: 'pending_contingency',
+          environment: envLabel,
+          provider: ctx.provider,
+          externalId: externalRef,
+          externalRef,
+          orderOrSaleId: input.orderOrSaleId,
+          customerName: input.customerName || 'CONSUMIDOR FINAL',
+          customerDocument: rawRecipientDoc ? maskDocument(rawRecipientDoc) : '',
+          discountBrl: accounting.discountBrl,
+          freightBrl: accounting.freightBrl,
+          additionsBrl: accounting.additionsBrl,
+          totalBrl: accounting.totalBrl,
+          xmlContent: '',
+          danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${allocatedNumber} Série ${serie} · Pendente de contingência`,
+          sefazCode: '999',
+          sefazMessage: errMsg,
+          friendlyError: mapSefazRejection('999', errMsg),
+          cceHistory: [],
+          ...(priorHistory.length > 0 ? { attemptsHistory: priorHistory } : {}),
+          issuedAt: new Date().toISOString(),
+        });
+
+        await Promise.all([
+          adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set(
+            stripUndefined({
+              ...pendingDoc,
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          ),
+          lockRef.set(
+            stripUndefined({
+              state: 'failed_recoverable',
+              docId,
+              allocatedNumber,
+              status: 'pending_contingency',
+              lastPayloadHash: payloadHash,
+              lastError: errMsg,
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          ),
+        ]);
+
+        const outErr = new Error(errMsg);
+        (outErr as Error & { statusCode?: number; code?: string; recoverable?: boolean; document?: FiscalDocument }).statusCode = 503;
+        (outErr as Error & { code?: string }).code = 'FISCAL_PROVIDER_UNAVAILABLE';
+        (outErr as Error & { recoverable?: boolean }).recoverable = true;
+        (outErr as Error & { document?: FiscalDocument }).document = pendingDoc;
+        throw outErr;
+      }
+
+      // Rejeição SEFAZ retornada via HTTP 422 pelo provedor: persiste documento rejeitado com código e mensagem amigável
+      const statusCode =
+        providerErr && typeof providerErr === 'object' ? Number((providerErr as { statusCode?: number }).statusCode || 0) : 0;
+      if (statusCode === 422) {
+        const sefazCode = String((providerErr as { sefazCode?: string }).sefazCode || '999');
+        const sefazMessage = String(
+          (providerErr as { sefazMessage?: string }).sefazMessage ||
+            (providerErr instanceof Error ? providerErr.message : 'Rejeição SEFAZ'),
+        );
+        const friendlyError =
+          providerErr instanceof Error ? providerErr.message : mapSefazRejection(sefazCode, sefazMessage);
+
+        const rejectedDoc: FiscalDocument = stripUndefined({
+          id: docId,
+          organizationId: input.organizationId,
+          storeId: input.storeId,
+          model: input.model,
+          serie,
+          number: allocatedNumber,
+          accessKey: '',
+          protocol: '',
+          status: 'rejected',
+          environment: envLabel,
+          provider: ctx.provider,
+          externalId: externalRef,
+          externalRef,
+          orderOrSaleId: input.orderOrSaleId,
+          customerName: input.customerName || 'CONSUMIDOR FINAL',
+          customerDocument: rawRecipientDoc ? maskDocument(rawRecipientDoc) : '',
+          discountBrl: accounting.discountBrl,
+          freightBrl: accounting.freightBrl,
+          additionsBrl: accounting.additionsBrl,
+          totalBrl: accounting.totalBrl,
+          xmlContent: '',
+          danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${allocatedNumber} Série ${serie} · Rejeitada`,
+          sefazCode,
+          sefazMessage,
+          friendlyError,
+          cceHistory: [],
+          ...(priorHistory.length > 0 ? { attemptsHistory: priorHistory } : {}),
+          issuedAt: new Date().toISOString(),
+        });
+
+        await Promise.all([
+          adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set(
+            stripUndefined({
+              ...rejectedDoc,
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          ),
+          lockRef.set(
+            stripUndefined({
+              state: 'completed',
+              docId,
+              allocatedNumber,
+              status: 'rejected',
+              lastPayloadHash: payloadHash,
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          ),
+        ]);
+
+        (providerErr as Error & { document?: FiscalDocument }).document = rejectedDoc;
+        throw providerErr;
+      }
+
+      // Erro de configuração/validação local: libera lock se foi a 1ª tentativa para não travar a venda
+      if (attemptNumber === 1) {
+        try {
+          await lockRef.delete();
+        } catch {
+          // noop
+        }
+      }
+      throw providerErr;
+    }
+
+    const finalAttemptsHistory =
+      priorHistory.length > 0
+        ? [
+            ...priorHistory,
+            stripUndefined({
+              attempt: attemptNumber,
+              number: emissionDoc.number || allocatedNumber,
+              status: emissionDoc.status,
+              sefazCode: emissionDoc.sefazCode,
+              sefazMessage: emissionDoc.sefazMessage,
+              at: emissionDoc.issuedAt || new Date().toISOString(),
+            }),
+          ]
+        : [];
+
+    const savedDoc: FiscalDocument = stripUndefined({
       id: docId,
       organizationId: input.organizationId,
       storeId: input.storeId,
       model: input.model,
       serie,
-      number: result.document.number,
-      accessKey: result.document.accessKey,
-      protocol: result.document.protocol,
-      status: result.document.status,
-      environment: result.document.environment,
+      number: emissionDoc.number || allocatedNumber,
+      accessKey: emissionDoc.accessKey || '',
+      protocol: emissionDoc.protocol || '',
+      status: emissionDoc.status,
+      environment: emissionDoc.environment,
       provider: ctx.provider,
-      externalId: result.document.externalId,
+      externalId: emissionDoc.externalId || externalRef,
       externalRef,
       orderOrSaleId: input.orderOrSaleId,
       customerName: input.customerName || 'CONSUMIDOR FINAL',
-      customerDocument: input.customerDocument ? maskDocument(input.customerDocument) : '',
-      totalBrl: Number(input.totalBrl || 0),
-      xmlContent: result.document.xmlContent || '',
-      danfeSummary: result.document.danfeSummary || '',
-      sefazCode: result.document.sefazCode,
-      sefazMessage: result.document.sefazMessage,
-      friendlyError: result.document.friendlyError,
-      cceHistory: [],
-      issuedAt: result.document.issuedAt,
-    };
-
-    await adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set({
-      ...savedDoc,
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
+      customerDocument: rawRecipientDoc ? maskDocument(rawRecipientDoc) : '',
+      discountBrl: accounting.discountBrl,
+      freightBrl: accounting.freightBrl,
+      additionsBrl: accounting.additionsBrl,
+      totalBrl: accounting.totalBrl,
+      xmlContent: emissionDoc.xmlContent || '',
+      danfeSummary: emissionDoc.danfeSummary || '',
+      ...(emissionDoc.sefazCode !== undefined ? { sefazCode: emissionDoc.sefazCode } : {}),
+      ...(emissionDoc.sefazMessage !== undefined ? { sefazMessage: emissionDoc.sefazMessage } : {}),
+      ...(emissionDoc.status === 'rejected' && emissionDoc.friendlyError
+        ? { friendlyError: emissionDoc.friendlyError }
+        : {}),
+      cceHistory: previousDoc?.cceHistory || [],
+      ...(finalAttemptsHistory.length > 0 ? { attemptsHistory: finalAttemptsHistory } : {}),
+      issuedAt: emissionDoc.issuedAt || new Date().toISOString(),
     });
 
-    await adminDb.doc(`stores/${input.storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set({
-      action: input.model === '65' ? 'fiscal.nfce.emit' : 'fiscal.nfe.emit',
-      entityType: 'fiscalDocument',
-      entityId: docId,
-      summary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${savedDoc.number} (${ctx.provider.toUpperCase()}) · ${savedDoc.status}`,
-      actorUid: input.actorUid,
-      actorEmail: '',
-      actorRole: 'staff',
-      createdAt: FieldValue.serverTimestamp(),
-    });
+    await Promise.all([
+      adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set(
+        stripUndefined({
+          ...savedDoc,
+          ...(savedDoc.status !== 'rejected' && previousDoc?.friendlyError
+            ? { friendlyError: FieldValue.delete() }
+            : {}),
+          createdAt: previousDoc?.createdAt || FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+      ),
+      lockRef.set(
+        stripUndefined({
+          state: 'completed',
+          docId,
+          allocatedNumber: savedDoc.number,
+          status: savedDoc.status,
+          lastPayloadHash: payloadHash,
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+        { merge: true },
+      ),
+      adminDb.doc(`stores/${input.storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set(
+        stripUndefined({
+          action: input.model === '65' ? 'fiscal.nfce.emit' : 'fiscal.nfe.emit',
+          entityType: 'fiscalDocument',
+          entityId: docId,
+          summary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${savedDoc.number} (${ctx.provider.toUpperCase()}) · ${savedDoc.status}`,
+          actorUid: input.actorUid,
+          actorEmail: '',
+          actorRole: 'staff',
+          createdAt: FieldValue.serverTimestamp(),
+        }),
+      ),
+    ]);
+
+    // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
+    if (savedDoc.status === 'authorized') {
+      await this.recordFiscalQuotaOnce(input.organizationId, docId, savedDoc.issuedAt);
+    }
 
     logStructured('info', 'fiscal.document.emitted', input.correlationId, {
       storeId: input.storeId,
@@ -1892,17 +3237,27 @@ export class FiscalService {
             .limit(1)
             .get();
           if (!matchSnap.empty) {
+            const existing = matchSnap.docs[0].data() as FiscalDocument;
+            const allowStatus = canTransitionFiscalStatus(existing.status, r.status);
+            const nextStatus = allowStatus ? r.status : existing.status;
             await matchSnap.docs[0].ref.set(
-              {
-                status: r.status,
-                protocol: r.protocol || matchSnap.docs[0].data().protocol || '',
-                accessKey: r.accessKey || matchSnap.docs[0].data().accessKey || '',
-                sefazCode: r.sefazCode || '',
-                sefazMessage: r.sefazMessage || '',
+              stripUndefined({
+                status: nextStatus,
+                protocol: r.protocol || existing.protocol || '',
+                accessKey: r.accessKey || existing.accessKey || '',
+                sefazCode: r.sefazCode || existing.sefazCode || '',
+                sefazMessage: r.sefazMessage || existing.sefazMessage || '',
                 updatedAt: FieldValue.serverTimestamp(),
-              },
+              }),
               { merge: true },
             );
+            if (existing.status !== 'authorized' && nextStatus === 'authorized') {
+              await this.recordFiscalQuotaOnce(
+                existing.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`),
+                matchSnap.docs[0].id,
+                existing.issuedAt,
+              );
+            }
           }
         }
       } catch (err) {
@@ -1933,11 +3288,11 @@ export class FiscalService {
     if (filters.endDate) items = items.filter((d) => (d.issuedAt || '').slice(0, 10) <= filters.endDate!);
     if (filters.number) items = items.filter((d) => String(d.number).includes(filters.number!.trim()));
     if (filters.chaveAcesso) {
-      const cleanKey = filters.chaveAcesso.replace(/\D/g, '');
-      items = items.filter((d) => (d.accessKey || '').includes(cleanKey));
+      const cleanKey = normalizeNfeAccessKey(filters.chaveAcesso);
+      items = items.filter((d) => normalizeNfeAccessKey(d.accessKey || '').includes(cleanKey));
     }
     if (filters.recipientDoc) {
-      const cleanDoc = filters.recipientDoc.replace(/\D/g, '');
+      const cleanDoc = normalizeCpfOrCnpj(filters.recipientDoc);
       const tail = cleanDoc.slice(-2);
       items = items.filter(
         (d) => (d.customerDocument || '').includes(cleanDoc) || (tail && (d.customerDocument || '').endsWith(tail)),
@@ -1975,9 +3330,10 @@ export class FiscalService {
         doc: { id: directSnap.id, ...(directSnap.data() as Omit<FiscalDocument, 'id'>) },
       };
     }
+    const normalizedKey = normalizeNfeAccessKey(idOrKey);
     const byKey = await adminDb
       .collection(`stores/${storeId}/fiscalDocuments`)
-      .where('accessKey', '==', idOrKey)
+      .where('accessKey', '==', normalizedKey || idOrKey)
       .limit(1)
       .get();
     if (!byKey.empty) {
@@ -1991,6 +3347,15 @@ export class FiscalService {
       .get();
     if (!byExt.empty) {
       const d = byExt.docs[0];
+      return { ref: d.ref, doc: { id: d.id, ...(d.data() as Omit<FiscalDocument, 'id'>) } };
+    }
+    const byRef = await adminDb
+      .collection(`stores/${storeId}/fiscalDocuments`)
+      .where('externalRef', '==', idOrKey)
+      .limit(1)
+      .get();
+    if (!byRef.empty) {
+      const d = byRef.docs[0];
       return { ref: d.ref, doc: { id: d.id, ...(d.data() as Omit<FiscalDocument, 'id'>) } };
     }
     return null;
@@ -2009,17 +3374,45 @@ export class FiscalService {
       const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
       const remote = await ctx.adapter.getDocumentStatus(current.externalId || current.accessKey || current.id);
       if (remote) {
-        const patch: Partial<FiscalDocument> = {
-          status: remote.status || current.status,
+        const allowStatus = canTransitionFiscalStatus(current.status, remote.status);
+        const nextStatus = allowStatus && remote.status ? remote.status : current.status;
+        const patchForState: Partial<FiscalDocument> = {
+          status: nextStatus,
           protocol: remote.protocol || current.protocol,
           accessKey: remote.accessKey || current.accessKey,
-          sefazCode: remote.sefazCode || current.sefazCode,
-          sefazMessage: remote.sefazMessage || current.sefazMessage,
-          friendlyError: remote.friendlyError,
-          xmlContent: remote.xmlContent || current.xmlContent,
+          ...(remote.sefazCode || current.sefazCode ? { sefazCode: remote.sefazCode || current.sefazCode } : {}),
+          ...(remote.sefazMessage || current.sefazMessage
+            ? { sefazMessage: remote.sefazMessage || current.sefazMessage }
+            : {}),
+          ...(remote.xmlContent || current.xmlContent ? { xmlContent: remote.xmlContent || current.xmlContent } : {}),
+          ...(nextStatus === 'rejected' && remote.friendlyError ? { friendlyError: remote.friendlyError } : {}),
         };
-        await found.ref.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-        current = { ...current, ...patch };
+
+        // F01c: nunca escreve friendlyError: undefined no Firestore; usa FieldValue.delete() se limpando erro antigo
+        const writePayload: Record<string, unknown> = stripUndefined({
+          ...patchForState,
+          ...(nextStatus !== 'rejected' && current.friendlyError ? { friendlyError: FieldValue.delete() } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        await found.ref.set(writePayload, { merge: true });
+
+        const previousStatus = current.status;
+        current = stripUndefined({
+          ...current,
+          ...patchForState,
+        });
+        if (nextStatus !== 'rejected') {
+          delete current.friendlyError;
+        }
+
+        // F09: contabiliza cota atomicamente quando um documento em processamento transita para autorizado
+        if (previousStatus !== 'authorized' && nextStatus === 'authorized') {
+          await this.recordFiscalQuotaOnce(
+            current.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`),
+            current.id,
+            current.issuedAt,
+          );
+        }
       }
     }
     return {
@@ -2032,6 +3425,12 @@ export class FiscalService {
     await assertStoreEntitlement(storeId, 'fiscal');
     const found = await this.findDocumentRef(storeId, idOrKey);
     const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
+    if (found && !ctx.isDemo && !['authorized', 'canceled'].includes(found.doc.status)) {
+      const err = new Error('XML autorizado disponível apenas para documentos fiscais autorizados ou cancelados.');
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 404;
+      (err as Error & { code?: string }).code = 'FISCAL_XML_UNAVAILABLE';
+      throw err;
+    }
     return ctx.adapter.downloadXml(
       found?.doc.externalId || found?.doc.accessKey || idOrKey,
       found?.doc.xmlContent || undefined,
@@ -2056,7 +3455,8 @@ export class FiscalService {
     const reason = input.reason.trim();
     if (reason.length < 15) {
       const err = new Error('A justificativa de cancelamento SEFAZ exige no mínimo 15 caracteres.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { code?: string }).code = 'FISCAL_CANCEL_REASON_TOO_SHORT';
       throw err;
     }
     const found = await this.findDocumentRef(input.storeId, input.idOrKey);
@@ -2067,19 +3467,57 @@ export class FiscalService {
     }
     if (found.doc.status === 'canceled') {
       const err = new Error('Este documento fiscal já se encontra cancelado.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { code?: string }).code = 'FISCAL_ALREADY_CANCELED';
       throw err;
     }
+    if (found.doc.status !== 'authorized') {
+      const err = new Error(
+        `Somente documentos fiscais autorizados podem ser cancelados na SEFAZ (status atual: ${found.doc.status}).`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { code?: string }).code = 'FISCAL_INVALID_STATE_FOR_CANCEL';
+      throw err;
+    }
+
     const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
     const res = await ctx.adapter.cancelDocument(found.doc.externalId || found.doc.accessKey || found.doc.id, reason);
 
+    // F12: resposta HTTP 200 do provedor não implica cancelamento autorizado; só atualiza quando confirmado
+    if (!res.approved) {
+      const rejectionMsg = res.message || mapSefazRejection(res.sefazCode, res.sefazMessage);
+      await found.ref.set(
+        stripUndefined({
+          lastCancellationError: rejectionMsg,
+          lastCancellationCode: res.sefazCode || '999',
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+        { merge: true },
+      );
+
+      logStructured('warn', 'fiscal.document.cancel_rejected', input.correlationId, {
+        storeId: input.storeId,
+        docId: found.doc.id,
+        provider: ctx.provider,
+        sefazCode: res.sefazCode || '999',
+      });
+
+      const err = new Error(rejectionMsg);
+      (err as Error & { statusCode?: number; code?: string; sefazCode?: string }).statusCode = 422;
+      (err as Error & { code?: string }).code = 'FISCAL_CANCEL_REJECTED';
+      (err as Error & { sefazCode?: string }).sefazCode = res.sefazCode || '999';
+      throw err;
+    }
+
     await found.ref.set(
-      {
+      stripUndefined({
         status: 'canceled',
         cancellationReason: reason,
         cancellationProtocol: res.protocol,
+        ...(res.sefazCode ? { sefazCode: res.sefazCode } : {}),
+        ...(res.sefazMessage ? { sefazMessage: res.sefazMessage } : {}),
         updatedAt: FieldValue.serverTimestamp(),
-      },
+      }),
       { merge: true },
     );
 
@@ -2116,12 +3554,17 @@ export class FiscalService {
       (err as Error & { statusCode?: number }).statusCode = 400;
       throw err;
     }
+    if (found.doc.status !== 'authorized') {
+      const err = new Error('Carta de Correção (CC-e) só pode ser emitida para NF-e autorizada.');
+      (err as Error & { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
     const history = Array.isArray(found.doc.cceHistory) ? [...found.doc.cceHistory] : [];
     const seq = history.length + 1;
     const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
     const res = await ctx.adapter.sendCorrectionLetter(found.doc.externalId || found.doc.accessKey || found.doc.id, text, seq);
     history.push({ seq, text, protocol: res.protocol, createdAt: new Date().toISOString() });
-    await found.ref.set({ cceHistory: history, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await found.ref.set(stripUndefined({ cceHistory: history, updatedAt: FieldValue.serverTimestamp() }), { merge: true });
     return { docId: found.doc.id, seq, ...res };
   }
 
@@ -2143,12 +3586,59 @@ export class FiscalService {
       (err as Error & { statusCode?: number }).statusCode = 400;
       throw err;
     }
-    if (input.startNumber < 1 || input.endNumber < input.startNumber) {
+    if (
+      !Number.isInteger(input.startNumber) ||
+      !Number.isInteger(input.endNumber) ||
+      input.startNumber < 1 ||
+      input.endNumber < input.startNumber
+    ) {
       const err = new Error('Faixa numérica inválida para inutilização.');
       (err as Error & { statusCode?: number }).statusCode = 400;
       throw err;
     }
+
     const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const serieKey = normalizeSerieKey(input.serie);
+
+    // F13: verifica sobreposição com faixas já inutilizadas ou documentos emitidos na mesma série/modelo
+    const existingRanges = Array.isArray(ctx.fiscalDoc.inutilizedRanges) ? ctx.fiscalDoc.inutilizedRanges : [];
+    const overlappingRange = existingRanges.find(
+      (r) =>
+        r.model === input.model &&
+        normalizeSerieKey(r.serie) === serieKey &&
+        rangesOverlap(r.startNumber, r.endNumber, input.startNumber, input.endNumber),
+    );
+    if (overlappingRange) {
+      const err = new Error(
+        `A faixa ${input.startNumber}–${input.endNumber} sobrepõe uma faixa já inutilizada (${overlappingRange.startNumber}–${overlappingRange.endNumber}).`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
+      (err as Error & { code?: string }).code = 'FISCAL_NUMBER_RANGE_OVERLAP';
+      throw err;
+    }
+
+    const existingDocsSnap = await adminDb
+      .collection(`stores/${input.storeId}/fiscalDocuments`)
+      .where('model', '==', input.model)
+      .get();
+    const conflictingDoc = existingDocsSnap.docs
+      .map((d) => d.data() as FiscalDocument)
+      .find(
+        (d) =>
+          normalizeSerieKey(d.serie) === serieKey &&
+          d.status !== 'rejected' &&
+          d.number >= input.startNumber &&
+          d.number <= input.endNumber,
+      );
+    if (conflictingDoc) {
+      const err = new Error(
+        `Não é possível inutilizar a faixa ${input.startNumber}–${input.endNumber}: o número #${conflictingDoc.number} já possui documento (${conflictingDoc.status}).`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
+      (err as Error & { code?: string }).code = 'FISCAL_NUMBER_RANGE_OVERLAP';
+      throw err;
+    }
+
     const res = await ctx.adapter.inutilizeRange({
       model: input.model,
       serie: input.serie,
@@ -2158,30 +3648,104 @@ export class FiscalService {
     });
 
     const docId = `inut_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    await adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set({
-      id: docId,
-      organizationId: input.organizationId,
-      storeId: input.storeId,
+    const nowIso = new Date().toISOString();
+    const newRange: StoredInutilizedRange = {
       model: input.model,
       serie: input.serie,
-      number: input.startNumber,
-      accessKey: `INUT-${input.model}-${input.serie}-${input.startNumber}-${input.endNumber}`,
+      startNumber: input.startNumber,
+      endNumber: input.endNumber,
       protocol: res.protocol,
-      status: 'inutilized',
-      environment: ctx.isDemo ? 'simulator' : ctx.environment === 'producao' ? 'production' : 'homologation',
-      provider: ctx.provider,
-      externalId: docId,
-      externalRef: docId,
-      orderOrSaleId: `inutilizacao_${input.startNumber}_${input.endNumber}`,
-      customerName: 'INUTILIZAÇÃO DE NUMERAÇÃO',
-      customerDocument: '',
-      totalBrl: 0,
-      xmlContent: '',
-      danfeSummary: `Faixa ${input.startNumber}–${input.endNumber} inutilizada · ${reason}`,
-      cancellationReason: reason,
-      issuedAt: new Date().toISOString(),
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
+      reason,
+      createdAt: nowIso,
+    };
+
+    // F13: grava a faixa inutilizada e avança nfceNextNumber/nfeNextNumber de forma transacional
+    await adminDb.runTransaction(async (tx) => {
+      const settingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
+      const settingsSnap = await tx.get(settingsRef);
+      const settingsData = (settingsSnap.exists ? (settingsSnap.data() as StoredFiscalSettingsDoc) : {}) || {};
+      const currentRanges = Array.isArray(settingsData.inutilizedRanges) ? [...settingsData.inutilizedRanges] : [];
+      const concurrentOverlap = currentRanges.find(
+        (r) =>
+          r.model === input.model &&
+          normalizeSerieKey(r.serie) === serieKey &&
+          rangesOverlap(r.startNumber, r.endNumber, input.startNumber, input.endNumber),
+      );
+      if (concurrentOverlap) {
+        const err = new Error('Faixa numérica já inutilizada por outra operação concorrente.');
+        (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
+        (err as Error & { code?: string }).code = 'FISCAL_NUMBER_RANGE_OVERLAP';
+        throw err;
+      }
+      currentRanges.push(newRange);
+
+      const numberField = input.model === '65' ? 'nfceNextNumber' : 'nfeNextNumber';
+      const activeSerie =
+        input.model === '65'
+          ? settingsData.nfceSerie || String(ctx.storeData.nfceSerie || '001')
+          : settingsData.nfeSerie || String(ctx.storeData.nfeSerie || '001');
+      const currentNext = Math.max(1, Number(settingsData[numberField] || 1));
+      const updatedNext =
+        normalizeSerieKey(activeSerie) === serieKey
+          ? nextAvailableFiscalNumber(Math.max(currentNext, input.endNumber + 1), input.model, activeSerie, currentRanges)
+          : currentNext;
+
+      tx.set(
+        settingsRef,
+        stripUndefined({
+          inutilizedRanges: currentRanges,
+          [numberField]: updatedNext,
+          updatedByUid: input.actorUid,
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+        { merge: true },
+      );
+      tx.set(
+        adminDb.doc(`stores/${input.storeId}/settings/main`),
+        stripUndefined({
+          [numberField]: updatedNext,
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+        { merge: true },
+      );
+      tx.set(
+        adminDb.doc(`stores/${input.storeId}`),
+        stripUndefined({
+          [numberField]: updatedNext,
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+        { merge: true },
+      );
+
+      tx.set(
+        adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`),
+        stripUndefined({
+          id: docId,
+          organizationId: input.organizationId,
+          storeId: input.storeId,
+          model: input.model,
+          serie: input.serie,
+          number: input.startNumber,
+          accessKey: `INUT-${input.model}-${input.serie}-${input.startNumber}-${input.endNumber}`,
+          protocol: res.protocol,
+          status: 'inutilized',
+          environment: ctx.isDemo ? 'simulator' : ctx.environment === 'producao' ? 'production' : 'homologation',
+          provider: ctx.provider,
+          externalId: docId,
+          externalRef: docId,
+          orderOrSaleId: `inutilizacao_${input.startNumber}_${input.endNumber}`,
+          customerName: 'INUTILIZAÇÃO DE NUMERAÇÃO',
+          customerDocument: '',
+          totalBrl: 0,
+          xmlContent: '',
+          danfeSummary: `Faixa ${input.startNumber}–${input.endNumber} inutilizada · ${reason}`,
+          cancellationReason: reason,
+          sefazCode: res.sefazCode || '102',
+          issuedAt: nowIso,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }),
+      );
     });
 
     return { docId, ...res };
@@ -2199,18 +3763,19 @@ export class FiscalService {
     const batch = adminDb.batch();
     for (const doc of res.documents) {
       const docRef = adminDb.doc(`stores/${storeId}/fiscalInbound/${doc.id}`);
+      // F19 + Regra 5: remove quaisquer propriedades undefined (ex.: documento-resumo sem xmlContent)
       batch.set(
         docRef,
-        {
+        stripUndefined({
           ...doc,
           updatedAt: FieldValue.serverTimestamp(),
-        },
+        }),
         { merge: true },
       );
     }
     batch.set(
       adminDb.doc(`stores/${storeId}/settings/fiscal`),
-      { lastInboundNsu: res.lastNsu, updatedAt: FieldValue.serverTimestamp() },
+      stripUndefined({ lastInboundNsu: res.lastNsu, updatedAt: FieldValue.serverTimestamp() }),
       { merge: true },
     );
     await batch.commit();
@@ -2244,51 +3809,719 @@ export class FiscalService {
   }) {
     await assertStoreEntitlement(input.storeId, 'fiscal');
     const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const normalizedChave = normalizeNfeAccessKey(input.chave) || input.chave;
     const res = await ctx.adapter.manifestInboundDfe({
-      chave: input.chave,
+      chave: normalizedChave,
       eventType: input.eventType,
       justification: input.justification,
     });
 
     const snap = await adminDb
       .collection(`stores/${input.storeId}/fiscalInbound`)
-      .where('accessKey', '==', input.chave)
+      .where('accessKey', '==', normalizedChave)
       .limit(1)
       .get();
     if (!snap.empty) {
       await snap.docs[0].ref.set(
-        {
+        stripUndefined({
           manifestStatus: res.status,
           manifestProtocol: res.protocol,
           manifestedByUid: input.actorUid,
           updatedAt: FieldValue.serverTimestamp(),
-        },
+        }),
         { merge: true },
       );
     }
     return res;
   }
 
-  async handleWebhook(input: {
-    provider: FiscalProviderKey;
-    secretHeader: string | undefined;
-    payload: Record<string, unknown>;
+  async updateTaxAreaRules(input: {
+    storeId: string;
+    taxAreaRules?: Partial<TaxAreaRule>[];
+    autoIntegrateInboundNfe?: boolean;
+    actorUid: string;
+    origin: string;
     correlationId: string;
-  }): Promise<{ ok: boolean; duplicate?: boolean; updatedDocId?: string }> {
-    const expectedSecret = (process.env.FISCAL_WEBHOOK_SECRET || '').trim();
-    if (expectedSecret) {
-      const provided = String(input.secretHeader || '').trim();
-      const expectedBuf = Buffer.from(expectedSecret, 'utf8');
-      const providedBuf = Buffer.from(provided, 'utf8');
-      const valid =
-        expectedBuf.length === providedBuf.length &&
-        crypto.timingSafeEqual(expectedBuf, providedBuf);
-      if (!valid) {
-        const err = new Error('Assinatura/segredo de webhook fiscal inválido.');
-        (err as Error & { statusCode?: number }).statusCode = 401;
-        throw err;
+  }): Promise<SanitizedFiscalConfigDTO> {
+    await assertStoreEntitlement(input.storeId, 'fiscal');
+    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const mergedRules = input.taxAreaRules
+      ? mergeTaxAreaRules(input.taxAreaRules)
+      : mergeTaxAreaRules(ctx.fiscalDoc.taxAreaRules);
+    const autoIntegrate =
+      typeof input.autoIntegrateInboundNfe === 'boolean'
+        ? input.autoIntegrateInboundNfe
+        : ctx.fiscalDoc.autoIntegrateInboundNfe !== false;
+
+    await adminDb.doc(`stores/${input.storeId}/settings/fiscal`).set(
+      stripUndefined({
+        taxAreaRules: mergedRules,
+        autoIntegrateInboundNfe: autoIntegrate,
+        updatedByUid: input.actorUid,
+        updatedAtIso: new Date().toISOString(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }),
+      { merge: true },
+    );
+
+    logStructured('info', 'fiscal.tax_areas.updated', input.correlationId, {
+      storeId: input.storeId,
+      autoIntegrateInboundNfe: autoIntegrate,
+      rulesCount: mergedRules.length,
+    });
+
+    return this.getSanitizedConfig(input.storeId, input.origin);
+  }
+
+  async downloadMonthlyXmlZip(
+    storeId: string,
+    targetMonth: string,
+    correlationId: string,
+  ): Promise<FiscalBinaryPayload & { count: number; targetMonth: string }> {
+    await assertStoreEntitlement(storeId, 'fiscal');
+    let availability;
+    try {
+      availability = getMonthlyXmlAvailability(targetMonth);
+    } catch (err) {
+      const e = new Error(err instanceof Error ? err.message : 'Competência inválida.');
+      (e as Error & { statusCode?: number }).statusCode = 400;
+      throw e;
+    }
+
+    if (!availability.isAvailable) {
+      const err = new Error(availability.reason);
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+      (err as Error & { statusCode?: number; code?: string }).code = 'MONTHLY_XML_LOCKED';
+      throw err;
+    }
+
+    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
+
+    // F23: paginação completa sem truncar em 500 documentos
+    const PAGE_SIZE = 300;
+    const allMonthDocs: FiscalDocument[] = [];
+    let lastDocSnap: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+    while (true) {
+      let q = adminDb
+        .collection(`stores/${storeId}/fiscalDocuments`)
+        .orderBy('issuedAt', 'desc')
+        .limit(PAGE_SIZE);
+      if (lastDocSnap) {
+        q = q.startAfter(lastDocSnap);
+      }
+      const pageSnap = await q.get();
+      if (pageSnap.empty) break;
+
+      for (const d of pageSnap.docs) {
+        const doc = { id: d.id, ...(d.data() as Omit<FiscalDocument, 'id'>) };
+        // F22: competência calculada em America/Sao_Paulo (evita deslocamento na virada da meia-noite UTC)
+        if (getYearMonthSaoPaulo(doc.issuedAt) === availability.targetMonth) {
+          allMonthDocs.push(doc);
+        }
+      }
+
+      if (pageSnap.docs.length < PAGE_SIZE) break;
+      lastDocSnap = pageSnap.docs[pageSnap.docs.length - 1];
+    }
+
+    // F24: inclui apenas documentos fiscalmente legítimos (autorizados ou cancelados); jamais fabrica XML
+    const eligibleDocs = allMonthDocs.filter(
+      (doc) => doc.status === 'authorized' || doc.status === 'canceled',
+    );
+    const skippedStatusDocs = allMonthDocs.filter(
+      (doc) => doc.status !== 'authorized' && doc.status !== 'canceled',
+    );
+
+    const entries: Array<{ name: string; content: string | Buffer }> = [];
+    const exportedDocs: FiscalDocument[] = [];
+    const missingXmlDocs: Array<{
+      id: string;
+      model: string;
+      serie: string;
+      number: number;
+      status: string;
+      accessKey: string;
+      motivo: string;
+    }> = [];
+
+    for (const doc of eligibleDocs) {
+      let xml = String(doc.xmlContent || '').trim();
+      if (!xml && !ctx.isDemo) {
+        try {
+          const downloaded = await ctx.adapter.downloadXml(doc.externalId || doc.accessKey || doc.id);
+          xml = downloaded.buffer.toString('utf8').trim();
+        } catch {
+          xml = '';
+        }
+      }
+
+      if (!xml) {
+        missingXmlDocs.push({
+          id: doc.id,
+          model: doc.model,
+          serie: doc.serie,
+          number: doc.number,
+          status: doc.status,
+          accessKey: doc.accessKey || '',
+          motivo: 'XML autorizado indisponível no armazenamento e no provedor',
+        });
+        continue;
+      }
+
+      exportedDocs.push(doc);
+      const safeKey = String(doc.accessKey || doc.id).replace(/[^a-zA-Z0-9_-]/g, '');
+      const filename = `mod${doc.model}_serie${String(doc.serie || '001').replace(/\D/g, '')}_num${doc.number}_${safeKey}.xml`;
+      entries.push({ name: filename, content: xml });
+    }
+
+    const manifest = {
+      storeId,
+      competencia: availability.targetMonth,
+      fusoHorario: 'America/Sao_Paulo',
+      liberadoEm: availability.availableFromIso,
+      geradoEm: new Date().toISOString(),
+      totalDocumentos: exportedDocs.length,
+      totalElegiveis: eligibleDocs.length,
+      totalAusentes: missingXmlDocs.length,
+      totalIgnoradosPorStatus: skippedStatusDocs.length,
+      documentos: exportedDocs.map((d) => ({
+        id: d.id,
+        model: d.model,
+        serie: d.serie,
+        number: d.number,
+        status: d.status,
+        accessKey: d.accessKey,
+        issuedAt: d.issuedAt,
+        totalBrl: d.totalBrl,
+      })),
+      ausentes: missingXmlDocs,
+    };
+    entries.push({
+      name: `resumo_${availability.targetMonth}.json`,
+      content: JSON.stringify(manifest, null, 2),
+    });
+
+    const buffer = buildZipBuffer(entries);
+    logStructured('info', 'fiscal.monthly_xml.exported', correlationId, {
+      storeId,
+      targetMonth: availability.targetMonth,
+      count: exportedDocs.length,
+      missingCount: missingXmlDocs.length,
+      skippedCount: skippedStatusDocs.length,
+    });
+
+    return {
+      contentType: 'application/zip',
+      filename: `xmls_emitidos_${availability.targetMonth}.zip`,
+      buffer,
+      count: exportedDocs.length,
+      targetMonth: availability.targetMonth,
+    };
+  }
+
+  async autoIntegrateInboundNfe(input: {
+    storeId: string;
+    lastNsu?: string;
+    targetAccessKey?: string;
+    reapplyTaxOnly?: boolean;
+    itemOverrides?: InboundItemTaxOverrideInput[];
+    actorUid: string;
+    actorName?: string;
+    correlationId: string;
+  }): Promise<{
+    integratedNotesCount: number;
+    skippedAlreadyIntegratedCount: number;
+    updatedTaxNotesCount: number;
+    totalItemsIntegrated: number;
+    notes: InboundDfeDocument[];
+  }> {
+    await assertStoreEntitlement(input.storeId, 'fiscal');
+    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const storeCnpj = normalizeCnpj(String(ctx.storeData.cnpj || ''));
+    const storeUf = String(ctx.fiscalDoc.uf || 'SP').toUpperCase().slice(0, 2);
+    const taxRegime: TaxRegime = ctx.fiscalDoc.taxRegime || 'simples_nacional';
+    const areaRules = mergeTaxAreaRules(ctx.fiscalDoc.taxAreaRules);
+
+    const [mainSettingsSnap, categoriesSnap, variantsSnap] = await Promise.all([
+      adminDb.doc(`stores/${input.storeId}/settings/main`).get(),
+      adminDb.collection(`stores/${input.storeId}/catalogCategories`).limit(20).get(),
+      adminDb.collection(`stores/${input.storeId}/productVariants`).limit(500).get(),
+    ]);
+
+    const mainSettings = mainSettingsSnap.exists
+      ? (mainSettingsSnap.data() as Partial<StoreMainSettings>)
+      : {};
+    const storeIbsPercent =
+      typeof mainSettings.ibsRatePercent === 'number' ? mainSettings.ibsRatePercent : undefined;
+    const storeCbsPercent =
+      typeof mainSettings.cbsRatePercent === 'number' ? mainSettings.cbsRatePercent : undefined;
+
+    const defaultCategoryDoc = categoriesSnap.docs[0];
+    const defaultCategoryId = defaultCategoryDoc?.id || 'cat_racao';
+    const defaultCategoryName = String(defaultCategoryDoc?.data()?.name || 'Geral / Entrada NF-e').slice(0, 60);
+
+    const variantsList: ProductVariant[] = variantsSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<ProductVariant, 'id'>),
+    }));
+
+    const searchResult = await this.searchInboundDfe(
+      input.storeId,
+      input.lastNsu,
+      input.correlationId,
+    );
+
+    const targetKeyNorm = input.targetAccessKey ? normalizeNfeAccessKey(input.targetAccessKey) : '';
+    const candidateNotes = targetKeyNorm
+      ? searchResult.documents.filter((n) => normalizeNfeAccessKey(n.accessKey) === targetKeyNorm)
+      : searchResult.documents;
+
+    let integratedNotesCount = 0;
+    let skippedAlreadyIntegratedCount = 0;
+    let updatedTaxNotesCount = 0;
+    let totalItemsIntegrated = 0;
+
+    const overridesList = Array.isArray(input.itemOverrides) ? input.itemOverrides : [];
+    const actorName = String(input.actorName || 'Integração Automática NF-e').slice(0, 120);
+    const defaultExpiryIso = new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
+
+    for (const note of candidateNotes) {
+      // F19: tolera documento-resumo (resNFe) sem XML sem derrubar a integração
+      if (!note.xmlContent || !String(note.xmlContent).trim()) continue;
+
+      let parsed;
+      try {
+        parsed = parseNfeSupplierXml(note.xmlContent);
+      } catch {
+        continue;
+      }
+
+      // F25: comparação de CNPJ compatível com formato numérico e alfanumérico
+      const destCnpj = normalizeCnpj(parsed.destinationCnpj || note.destinationCnpj || '');
+      if (!ctx.isDemo && storeCnpj.length === 14 && destCnpj.length === 14 && destCnpj !== storeCnpj) {
+        continue;
+      }
+
+      const normalizedAccessKey = normalizeNfeAccessKey(parsed.nfeKey || note.accessKey);
+      const lockAccessKeyId = (normalizedAccessKey || note.id || crypto.randomUUID()).replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      const alreadyImported = Boolean(note.importedToStock);
+      if (alreadyImported && !input.reapplyTaxOnly) {
+        skippedAlreadyIntegratedCount += 1;
+        continue;
+      }
+
+      // Manifesta ciência automaticamente se pendente
+      if (!alreadyImported && note.manifestStatus === 'pendente') {
+        try {
+          await this.manifestInboundDfe({
+            storeId: input.storeId,
+            chave: normalizedAccessKey || note.accessKey,
+            eventType: 'ciencia',
+            actorUid: input.actorUid,
+            correlationId: input.correlationId,
+          });
+        } catch {
+          // Segue integração mesmo se manifestação remota retornar aviso em homologação
+        }
+      }
+
+      const emitterUf = parsed.supplierUf || inferUfFromAccessKey(parsed.nfeKey) || storeUf;
+      const taxAdjustments: InboundItemTaxAdjustment[] = [];
+
+      const preparedItems = parsed.items.map((item, idx) => {
+        const override = overridesList.find(
+          (ov) =>
+            (ov.itemIndex !== undefined && ov.itemIndex === idx) ||
+            (ov.gtin && item.gtin && ov.gtin === item.gtin),
+        );
+        const taxAdj = computeInboundItemTaxAdjustment({
+          itemNumber: idx + 1,
+          productName: item.name,
+          ncm: item.ncm,
+          gtin: item.gtin,
+          xmlCfop: item.cfop,
+          storeUf,
+          emitterUf,
+          taxRegime,
+          storeIbsPercent,
+          storeCbsPercent,
+          areaRules,
+          itemOverride: override,
+        });
+        taxAdjustments.push(taxAdj);
+
+        // F04: grava no cadastro do produto o CFOP de SAÍDA adequado (mantendo o CFOP de entrada em taxAdjustments)
+        const outboundSaleCfop = resolveOutboundSaleCfop({
+          rawCfop: taxAdj.cfop,
+          csosn: taxAdj.csosn,
+          icmsSt: taxAdj.csosn === '500' || taxAdj.csosn === '60',
+          model: '65',
+          storeUf,
+        });
+
+        const normItemName = item.name.trim().toLowerCase();
+        const matchedVariant = variantsList.find(
+          (v) =>
+            (item.gtin && v.barcode && v.barcode === item.gtin) ||
+            (item.supplierCode && v.sku && v.sku.toLowerCase() === item.supplierCode.toLowerCase()) ||
+            v.productName.trim().toLowerCase() === normItemName,
+        );
+
+        return { item, taxAdj, outboundSaleCfop, matchedVariant, itemIndex: idx };
+      });
+
+      const inboundDocId = (note.id || `dfe_${lockAccessKeyId.slice(-16)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const inboundRef = adminDb.doc(`stores/${input.storeId}/fiscalInbound/${inboundDocId}`);
+      // F20: trava atômica por chave de acesso impede duplicação mesmo se note.id variar ou houver concorrência
+      const integrationLockRef = adminDb.doc(`stores/${input.storeId}/fiscalInboundIntegrations/${lockAccessKeyId}`);
+
+      const txOutcome = await adminDb.runTransaction(async (tx) => {
+        const [freshInboundSnap, integrationLockSnap] = await Promise.all([
+          tx.get(inboundRef),
+          tx.get(integrationLockRef),
+        ]);
+        const freshInboundData = freshInboundSnap.exists
+          ? (freshInboundSnap.data() as Partial<InboundDfeDocument>)
+          : {};
+        const isAlreadyImportedInDb = Boolean(freshInboundData.importedToStock || integrationLockSnap.exists);
+
+        if (isAlreadyImportedInDb && !input.reapplyTaxOnly) {
+          return { status: 'skipped' as const, itemsCount: 0 };
+        }
+
+        // Pre-read all matched variants inside transaction
+        const matchedVariantSnaps = new Map<string, ProductVariant>();
+        for (const entry of preparedItems) {
+          if (entry.matchedVariant && !matchedVariantSnaps.has(entry.matchedVariant.id)) {
+            const vRef = adminDb.doc(`stores/${input.storeId}/productVariants/${entry.matchedVariant.id}`);
+            const vSnap = await tx.get(vRef);
+            if (vSnap.exists) {
+              matchedVariantSnaps.set(entry.matchedVariant.id, {
+                id: vSnap.id,
+                ...(vSnap.data() as Omit<ProductVariant, 'id'>),
+              });
+            }
+          }
+        }
+
+        const runningQty = new Map<string, number>();
+        for (const [vid, v] of matchedVariantSnaps.entries()) {
+          runningQty.set(vid, Number(v.stockQty) || 0);
+        }
+
+        // Se só estiver reaplicando ajuste de alíquotas por item/área, atualiza produtos sem duplicar estoque
+        if (isAlreadyImportedInDb && input.reapplyTaxOnly) {
+          for (const { matchedVariant, taxAdj, outboundSaleCfop } of preparedItems) {
+            if (!matchedVariant) continue;
+            const prodRef = adminDb.doc(`stores/${input.storeId}/products/${matchedVariant.productId}`);
+            tx.set(
+              prodRef,
+              stripUndefined({
+                ncm: taxAdj.ncm || '23091000',
+                cfop: outboundSaleCfop,
+                csosn: taxAdj.csosn,
+                monofasicoPisCofins: taxAdj.monofasicoPisCofins,
+                taxArea: taxAdj.taxArea,
+                icmsPercent: taxAdj.icmsPercent,
+                pisPercent: taxAdj.pisPercent,
+                cofinsPercent: taxAdj.cofinsPercent,
+                ibsPercent: taxAdj.ibsPercent,
+                cbsPercent: taxAdj.cbsPercent,
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+              { merge: true },
+            );
+          }
+
+          tx.set(
+            inboundRef,
+            stripUndefined({
+              taxAdjustments,
+              updatedAt: FieldValue.serverTimestamp(),
+            }),
+            { merge: true },
+          );
+          return { status: 'tax_updated' as const, itemsCount: preparedItems.length };
+        }
+
+        // Integração automática completa (produtos + alíquotas ajustadas + lotes FEFO multi-<rastro> + estoque + movimentação)
+        for (const { item, taxAdj, outboundSaleCfop, matchedVariant, itemIndex } of preparedItems) {
+          const qty = Math.max(0.001, Math.round((Number(item.quantity) || 1) * 1000) / 1000);
+          const unitCost = Math.max(0, Math.round((Number(item.unitCost) || 0) * 100) / 100);
+          let targetProductId = matchedVariant?.productId || '';
+          let targetVariantId = matchedVariant?.id || '';
+          let targetProductName = matchedVariant?.productName || item.name.slice(0, 140);
+          let targetVariantLabel = matchedVariant?.label || (item.unit || 'UN').slice(0, 60);
+
+          if (matchedVariant && matchedVariantSnaps.has(matchedVariant.id)) {
+            const prodRef = adminDb.doc(`stores/${input.storeId}/products/${matchedVariant.productId}`);
+            tx.set(
+              prodRef,
+              stripUndefined({
+                ncm: taxAdj.ncm || '23091000',
+                cfop: outboundSaleCfop,
+                csosn: taxAdj.csosn,
+                monofasicoPisCofins: taxAdj.monofasicoPisCofins,
+                taxArea: taxAdj.taxArea,
+                icmsPercent: taxAdj.icmsPercent,
+                pisPercent: taxAdj.pisPercent,
+                cofinsPercent: taxAdj.cofinsPercent,
+                ibsPercent: taxAdj.ibsPercent,
+                cbsPercent: taxAdj.cbsPercent,
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+              { merge: true },
+            );
+          } else {
+            const safeSuffix = crypto
+              .createHash('sha256')
+              .update(`${lockAccessKeyId}:${itemIndex}:${item.gtin || item.supplierCode || item.name}`)
+              .digest('hex')
+              .slice(0, 10);
+            targetProductId = `prd_nfe_${safeSuffix}`;
+            targetVariantId = `var_nfe_${safeSuffix}`;
+            const sku = (item.supplierCode || `NFE-${parsed.nfeNumber || safeSuffix}`).slice(0, 40);
+            const salePrice = Math.round(unitCost * 1.35 * 100) / 100 || 1;
+            const marginPercent = salePrice > 0 ? Math.round(((salePrice - unitCost) / salePrice) * 10000) / 100 : 0;
+
+            tx.set(
+              adminDb.doc(`stores/${input.storeId}/products/${targetProductId}`),
+              stripUndefined({
+                name: targetProductName,
+                sku,
+                categoryId: defaultCategoryId,
+                categoryName: defaultCategoryName,
+                subdivision: TAX_AREA_LABELS[taxAdj.taxArea].slice(0, 60),
+                productType: 'Entrada NF-e Automática',
+                brand: parsed.supplierName.slice(0, 80),
+                supplier: parsed.supplierName.slice(0, 120),
+                description: `Integrado automaticamente via NF-e #${parsed.nfeNumber} (${taxAdj.adjustmentNote})`.slice(0, 1000),
+                indication: '',
+                imageUrl: '',
+                restrictionType: 'livre',
+                ncm: (taxAdj.ncm || '23091000').slice(0, 12),
+                cest: '',
+                cfop: outboundSaleCfop.slice(0, 8),
+                csosn: taxAdj.csosn.slice(0, 8),
+                origin: '0',
+                unit: (item.unit || 'UN').slice(0, 10),
+                gtin: (item.gtin || '').slice(0, 20),
+                ibsCbsClass: taxAdj.taxArea,
+                monofasicoPisCofins: taxAdj.monofasicoPisCofins,
+                taxArea: taxAdj.taxArea,
+                icmsPercent: taxAdj.icmsPercent,
+                pisPercent: taxAdj.pisPercent,
+                cofinsPercent: taxAdj.cofinsPercent,
+                ibsPercent: taxAdj.ibsPercent,
+                cbsPercent: taxAdj.cbsPercent,
+                active: true,
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+            );
+
+            tx.set(
+              adminDb.doc(`stores/${input.storeId}/productVariants/${targetVariantId}`),
+              stripUndefined({
+                productId: targetProductId,
+                productName: targetProductName,
+                label: targetVariantLabel,
+                sku: sku.slice(0, 50),
+                barcode: (item.gtin || '').slice(0, 30),
+                packWeightKg: 0,
+                isBulk: false,
+                bulkSourceVariantId: '',
+                costPrice: unitCost,
+                salePrice,
+                marginPercent,
+                stockQty: qty,
+                minStock: 2,
+                reservedQty: 0,
+                manualEntry: false,
+                excludeFromFiscal: false,
+                active: true,
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+            );
+            runningQty.set(targetVariantId, qty);
+          }
+
+          const prevQty =
+            matchedVariant && matchedVariantSnaps.has(matchedVariant.id)
+              ? (runningQty.get(targetVariantId) ?? 0)
+              : 0;
+          const nextQty =
+            matchedVariant && matchedVariantSnaps.has(matchedVariant.id)
+              ? Math.round((prevQty + qty) * 1000) / 1000
+              : qty;
+
+          if (matchedVariant && matchedVariantSnaps.has(matchedVariant.id)) {
+            runningQty.set(targetVariantId, nextQty);
+            tx.update(
+              adminDb.doc(`stores/${input.storeId}/productVariants/${targetVariantId}`),
+              stripUndefined({
+                stockQty: nextQty,
+                ...(unitCost > 0 ? { costPrice: unitCost } : {}),
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+            );
+          }
+
+          // F21: gera um lote FEFO para cada elemento <rastro> do item, validando quantidade e validade
+          const rastroBatches =
+            Array.isArray(item.batches) && item.batches.length > 0
+              ? item.batches.map((b) => ({
+                  batchCode: (b.batchCode || `NFE-${parsed.nfeNumber || 'AUTO'}`).slice(0, 60),
+                  quantity: Math.max(0.001, Math.round((Number(b.quantity) || 0) * 1000) / 1000),
+                  expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(b.expiresAt || '') ? b.expiresAt : defaultExpiryIso,
+                }))
+              : [
+                  {
+                    batchCode: (item.batchCode || `NFE-${parsed.nfeNumber || 'AUTO'}`).slice(0, 60),
+                    quantity: qty,
+                    expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(item.expiresAt || '') ? item.expiresAt : defaultExpiryIso,
+                  },
+                ];
+
+          let rollingMovementQty = prevQty;
+          for (let rIdx = 0; rIdx < rastroBatches.length; rIdx += 1) {
+            const rb = rastroBatches[rIdx];
+            const batchId = `lot_dfe_${lockAccessKeyId.slice(-16)}_i${itemIndex}_r${rIdx}`;
+            const movId = `mov_dfe_${lockAccessKeyId.slice(-16)}_i${itemIndex}_r${rIdx}`;
+            const afterBatchQty = Math.round((rollingMovementQty + rb.quantity) * 1000) / 1000;
+
+            tx.set(
+              adminDb.doc(`stores/${input.storeId}/batches/${batchId}`),
+              stripUndefined({
+                variantId: targetVariantId,
+                productId: targetProductId,
+                productName: targetProductName,
+                variantLabel: targetVariantLabel,
+                batchCode: rb.batchCode,
+                expiresAt: rb.expiresAt,
+                quantity: rb.quantity,
+                initialQty: rb.quantity,
+                costPrice: unitCost,
+                supplierName: parsed.supplierName.slice(0, 120),
+                nfeNumber: (parsed.nfeNumber || note.number || '').slice(0, 30),
+                nfeKey: (normalizedAccessKey || note.accessKey).slice(0, 60),
+                manualEntry: false,
+                excludeFromFiscal: false,
+                status: 'ativo',
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              }),
+            );
+
+            tx.set(
+              adminDb.doc(`stores/${input.storeId}/stockMovements/${movId}`),
+              stripUndefined({
+                variantId: targetVariantId,
+                productId: targetProductId,
+                productName: targetProductName,
+                variantLabel: targetVariantLabel,
+                batchId,
+                batchCode: rb.batchCode,
+                movementType: 'entrada_xml',
+                quantityDelta: rb.quantity,
+                previousQty: rollingMovementQty,
+                newQty: afterBatchQty,
+                reason: `Integração auto NF-e #${parsed.nfeNumber || note.number} (${taxAdj.taxAreaLabel} · ICMS ${taxAdj.icmsPercent}% · CFOP ${taxAdj.cfop})`.slice(0, 240),
+                nfeKey: (normalizedAccessKey || note.accessKey).slice(0, 60),
+                actorUid: input.actorUid,
+                actorName,
+                createdAt: FieldValue.serverTimestamp(),
+              }),
+            );
+            rollingMovementQty = afterBatchQty;
+          }
+        }
+
+        const integratedAtIso = new Date().toISOString();
+        tx.set(
+          integrationLockRef,
+          stripUndefined({
+            accessKey: normalizedAccessKey || note.accessKey,
+            inboundDocId,
+            integratedItemsCount: preparedItems.length,
+            integratedAt: integratedAtIso,
+            actorUid: input.actorUid,
+            createdAt: FieldValue.serverTimestamp(),
+          }),
+        );
+
+        tx.set(
+          inboundRef,
+          stripUndefined({
+            importedToStock: true,
+            integratedItemsCount: preparedItems.length,
+            autoIntegratedAt: integratedAtIso,
+            destinationCnpj: destCnpj || storeCnpj,
+            taxAdjustments,
+            updatedAt: FieldValue.serverTimestamp(),
+          }),
+          { merge: true },
+        );
+
+        return { status: 'integrated' as const, itemsCount: preparedItems.length };
+      });
+
+      if (txOutcome.status === 'integrated') {
+        integratedNotesCount += 1;
+        totalItemsIntegrated += txOutcome.itemsCount;
+      } else if (txOutcome.status === 'tax_updated') {
+        updatedTaxNotesCount += 1;
+      } else {
+        skippedAlreadyIntegratedCount += 1;
       }
     }
+
+    const refreshedSnap = await adminDb
+      .collection(`stores/${input.storeId}/fiscalInbound`)
+      .orderBy('issuedAt', 'desc')
+      .limit(50)
+      .get();
+    const notes = refreshedSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<InboundDfeDocument, 'id'>),
+    }));
+
+    logStructured('info', 'fiscal.inbound.auto_integrated', input.correlationId, {
+      storeId: input.storeId,
+      integratedNotesCount,
+      updatedTaxNotesCount,
+      skippedAlreadyIntegratedCount,
+      totalItemsIntegrated,
+    });
+
+    return {
+      integratedNotesCount,
+      skippedAlreadyIntegratedCount,
+      updatedTaxNotesCount,
+      totalItemsIntegrated,
+      notes,
+    };
+  }
+
+  async handleWebhook(input: {
+    provider: FiscalProviderKey;
+    secretHeader?: string;
+    signatureHeader?: string;
+    deliveryIdHeader?: string;
+    rawBody?: Buffer;
+    payload: Record<string, unknown>;
+    correlationId: string;
+  }): Promise<{ ok: boolean; duplicate?: boolean; ignoredRegression?: boolean; updatedDocId?: string }> {
+    // F14 + F15: exige segredo configurado e valida HMAC-SHA256 sobre rawBody (ou header de segredo) em tempo constante
+    verifyWebhookAuth({
+      provider: input.provider,
+      signatureHeader: input.signatureHeader,
+      secretHeader: input.secretHeader,
+      rawBody: input.rawBody,
+      payload: input.payload,
+    });
 
     const adapter = createFiscalProvider(input.provider, {
       storeId: String(input.payload.storeId || 'webhook'),
@@ -2296,63 +4529,148 @@ export class FiscalService {
       isDemo: false,
       correlationId: input.correlationId,
     });
-    const event = adapter.parseWebhookEvent(input.payload);
-    const eventDocRef = adminDb.doc(`fiscalWebhookEvents/${event.eventId.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
-    const already = await eventDocRef.get();
-    if (already.exists) {
+
+    // F16: deduplicação por ID de entrega/evento (não somente ID da nota)
+    const event = adapter.parseWebhookEvent(input.payload, input.deliveryIdHeader);
+    const safeEventId = event.eventId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    const eventDocRef = adminDb.doc(`fiscalWebhookEvents/${safeEventId}`);
+
+    let foundRef: FirebaseFirestore.DocumentReference | null = null;
+    if (event.storeId && (event.externalId || event.accessKey || event.externalRef)) {
+      const lookupCandidates = [event.externalId, event.accessKey, event.externalRef].filter(
+        (v): v is string => Boolean(v && v.trim()),
+      );
+      for (const key of lookupCandidates) {
+        const found = await this.findDocumentRef(event.storeId, key);
+        if (found) {
+          foundRef = found.ref;
+          break;
+        }
+      }
+    }
+
+    // F17 + F18: inbox + atualização monotônica do documento + auditoria na mesma transação atômica
+    const txResult = await adminDb.runTransaction(async (tx) => {
+      const alreadySnap = await tx.get(eventDocRef);
+      if (alreadySnap.exists && alreadySnap.data()?.status === 'processed') {
+        return {
+          duplicate: true,
+          ignoredRegression: false,
+          updatedDocId: undefined as string | undefined,
+          newlyAuthorized: false,
+          organizationId: undefined as string | undefined,
+          issuedAt: undefined as string | undefined,
+        };
+      }
+
+      let updatedDocId: string | undefined;
+      let ignoredRegression = false;
+      let newlyAuthorized = false;
+      let organizationId: string | undefined;
+      let issuedAt: string | undefined;
+
+      if (foundRef) {
+        const docSnap = await tx.get(foundRef);
+        if (docSnap.exists) {
+          const currentDoc = { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
+          updatedDocId = currentDoc.id;
+          organizationId = currentDoc.organizationId;
+          issuedAt = currentDoc.issuedAt;
+
+          const transitionAllowed = event.status
+            ? canTransitionFiscalStatus(currentDoc.status, event.status)
+            : true;
+
+          if (!transitionAllowed) {
+            ignoredRegression = true;
+          } else {
+            const nextStatus = event.status || currentDoc.status;
+            if (currentDoc.status !== 'authorized' && nextStatus === 'authorized') {
+              newlyAuthorized = true;
+            }
+            const docPatch: Record<string, unknown> = stripUndefined({
+              ...(event.status ? { status: event.status } : {}),
+              ...(event.protocol ? { protocol: event.protocol } : {}),
+              ...(event.accessKey ? { accessKey: event.accessKey } : {}),
+              ...(event.sefazCode ? { sefazCode: event.sefazCode } : {}),
+              ...(event.sefazMessage ? { sefazMessage: event.sefazMessage } : {}),
+              ...(event.status === 'rejected'
+                ? { friendlyError: mapSefazRejection(event.sefazCode, event.sefazMessage) }
+                : event.status && currentDoc.friendlyError
+                  ? { friendlyError: FieldValue.delete() }
+                  : {}),
+              ...(event.xmlContent ? { xmlContent: event.xmlContent } : {}),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            tx.set(foundRef, docPatch, { merge: true });
+          }
+
+          if (event.storeId) {
+            tx.set(
+              adminDb.doc(`stores/${event.storeId}/auditLogs/whk_${crypto.randomUUID().slice(0, 12)}`),
+              stripUndefined({
+                action: `fiscal.webhook.${input.provider}`,
+                entityType: 'fiscalDocument',
+                entityId: currentDoc.id,
+                summary: ignoredRegression
+                  ? `Webhook ${input.provider.toUpperCase()} ignorado por regressão de estado (${currentDoc.status} -> ${event.status || 'desconhecido'})`
+                  : `Webhook ${input.provider.toUpperCase()} atualizou nota para ${event.status || currentDoc.status}`,
+                actorUid: 'system_webhook',
+                actorEmail: '',
+                actorRole: 'system',
+                createdAt: FieldValue.serverTimestamp(),
+              }),
+            );
+          }
+        }
+      }
+
+      tx.set(
+        eventDocRef,
+        stripUndefined({
+          status: 'processed',
+          provider: input.provider,
+          eventId: event.eventId,
+          storeId: event.storeId || '',
+          accessKey: event.accessKey || '',
+          targetStatus: event.status || '',
+          updatedDocId: updatedDocId || '',
+          ignoredRegression,
+          receivedAt: FieldValue.serverTimestamp(),
+        }),
+      );
+
+      return {
+        duplicate: false,
+        ignoredRegression,
+        updatedDocId,
+        newlyAuthorized,
+        organizationId,
+        issuedAt,
+      };
+    });
+
+    if (txResult.duplicate) {
       return { ok: true, duplicate: true };
     }
 
-    await eventDocRef.set({
-      provider: input.provider,
-      eventId: event.eventId,
-      storeId: event.storeId || '',
-      accessKey: event.accessKey || '',
-      status: event.status || '',
-      receivedAt: FieldValue.serverTimestamp(),
-    });
-
-    let updatedDocId: string | undefined;
-    if (event.storeId && (event.externalId || event.accessKey || event.externalRef)) {
-      const lookupKey = event.externalId || event.accessKey || event.externalRef || '';
-      const found = await this.findDocumentRef(event.storeId, lookupKey);
-      if (found) {
-        updatedDocId = found.doc.id;
-        await found.ref.set(
-          {
-            ...(event.status ? { status: event.status } : {}),
-            ...(event.protocol ? { protocol: event.protocol } : {}),
-            ...(event.accessKey ? { accessKey: event.accessKey } : {}),
-            ...(event.sefazCode ? { sefazCode: event.sefazCode } : {}),
-            ...(event.sefazMessage ? { sefazMessage: event.sefazMessage } : {}),
-            ...(event.status === 'rejected'
-              ? { friendlyError: mapSefazRejection(event.sefazCode, event.sefazMessage) }
-              : {}),
-            ...(event.xmlContent ? { xmlContent: event.xmlContent } : {}),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-        await adminDb.doc(`stores/${event.storeId}/auditLogs/whk_${crypto.randomUUID().slice(0, 12)}`).set({
-          action: `fiscal.webhook.${input.provider}`,
-          entityType: 'fiscalDocument',
-          entityId: found.doc.id,
-          summary: `Webhook ${input.provider.toUpperCase()} atualizou nota para ${event.status || 'evento'}`,
-          actorUid: 'system_webhook',
-          actorEmail: '',
-          actorRole: 'system',
-          createdAt: FieldValue.serverTimestamp(),
-        });
-      }
+    // F09: contabiliza cota mensal uma única vez quando o webhook confirma autorização
+    if (txResult.newlyAuthorized && txResult.updatedDocId && txResult.organizationId) {
+      await this.recordFiscalQuotaOnce(txResult.organizationId, txResult.updatedDocId, txResult.issuedAt);
     }
 
     logStructured('info', 'fiscal.webhook.processed', input.correlationId, {
       provider: input.provider,
       eventId: event.eventId,
-      updatedDocId: updatedDocId || 'none',
+      updatedDocId: txResult.updatedDocId || 'none',
+      ignoredRegression: txResult.ignoredRegression,
     });
 
-    return { ok: true, updatedDocId };
+    return {
+      ok: true,
+      ...(txResult.ignoredRegression ? { ignoredRegression: true } : {}),
+      updatedDocId: txResult.updatedDocId,
+    };
   }
 }
 

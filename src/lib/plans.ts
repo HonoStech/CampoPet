@@ -8,9 +8,9 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     id: 'starter',
     name: 'Starter',
     tagline: 'Entrada ideal para pequenas lojas de ração e agropecuárias de bairro.',
-    monthlyPriceBrl: 89.9,
-    annualMonthlyPriceBrl: 74.9,
-    annualTotalBrl: 898.8,
+    monthlyPriceBrl: 76.4,
+    annualMonthlyPriceBrl: 63.6,
+    annualTotalBrl: 763.2,
     annualDiscountPercent: 17,
     limits: {
       maxRegisters: 1,
@@ -43,9 +43,9 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     name: 'Essential',
     tagline: 'Mais popular para agropecuárias e pet shops estruturados com NFC-e/NF-e.',
     badge: 'Mais Popular',
-    monthlyPriceBrl: 169.9,
-    annualMonthlyPriceBrl: 139.9,
-    annualTotalBrl: 1678.8,
+    monthlyPriceBrl: 144.4,
+    annualMonthlyPriceBrl: 118.9,
+    annualTotalBrl: 1426.8,
     annualDiscountPercent: 18,
     limits: {
       maxRegisters: 3,
@@ -83,9 +83,9 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     name: 'Pro',
     tagline: 'Para redes multi-loja, operações de alto giro e inteligência tributária.',
     badge: 'Multi-Loja',
-    monthlyPriceBrl: 299.9,
-    annualMonthlyPriceBrl: 249.9,
-    annualTotalBrl: 2998.8,
+    monthlyPriceBrl: 254.9,
+    annualMonthlyPriceBrl: 212.4,
+    annualTotalBrl: 2548.8,
     annualDiscountPercent: 17,
     limits: {
       maxRegisters: -1, // Ilimitado

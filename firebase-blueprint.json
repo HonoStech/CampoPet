@@ -271,6 +271,15 @@
         "gtin": { "type": "string", "maxLength": 20 },
         "ibsCbsClass": { "type": "string", "maxLength": 40 },
         "monofasicoPisCofins": { "type": "boolean" },
+        "taxArea": {
+          "type": "string",
+          "enum": ["racao_nutricao", "farmacia_veterinaria", "agropecuaria_defensivos", "higiene_acessorios", "sementes_insumos", "geral"]
+        },
+        "icmsPercent": { "type": "number" },
+        "pisPercent": { "type": "number" },
+        "cofinsPercent": { "type": "number" },
+        "ibsPercent": { "type": "number" },
+        "cbsPercent": { "type": "number" },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -301,6 +310,8 @@
         "stockQty": { "type": "number" },
         "minStock": { "type": "number" },
         "reservedQty": { "type": "number" },
+        "manualEntry": { "type": "boolean" },
+        "excludeFromFiscal": { "type": "boolean" },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -327,6 +338,8 @@
         "costPrice": { "type": "number" },
         "supplierName": { "type": "string", "maxLength": 120 },
         "nfeNumber": { "type": "string", "maxLength": 30 },
+        "manualEntry": { "type": "boolean" },
+        "excludeFromFiscal": { "type": "boolean" },
         "status": { "type": "string", "enum": ["ativo", "esgotado", "vencido"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

@@ -3,7 +3,17 @@
  * Suporta Notaas e NNotas com autenticação, isolamento por storeId e validação de plano.
  */
 import type { Express, Response } from 'express';
-import type { FiscalDocumentStatus, FiscalEnvironment, FiscalProviderKey, TaxRegime } from '../../src/types/domain.ts';
+import {
+  filterFiscalEligibleItems,
+  type InboundItemTaxOverrideInput,
+} from '../../src/lib/fiscalAutomation.ts';
+import type {
+  FiscalDocumentStatus,
+  FiscalEnvironment,
+  FiscalProviderKey,
+  TaxAreaRule,
+  TaxRegime,
+} from '../../src/types/domain.ts';
 import { verifyBearerToken } from '../firebaseAdmin.ts';
 import { fiscalService, type FiscalEmissionItem } from '../fiscalProvider.ts';
 import { newCorrelationId } from '../logger.ts';
@@ -155,10 +165,31 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         clientTransactionId?: string;
         customerName?: string;
         customerDocument?: string;
+        customerUf?: string;
         paymentMethod?: string;
+        discountBrl?: number;
+        freightBrl?: number;
+        additionsBrl?: number;
         totalBrl?: number;
         items?: FiscalEmissionItem[];
       };
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      const split = filterFiscalEligibleItems(rawItems, 0);
+      if (rawItems.length > 0 && split.allExcluded) {
+        const err = new Error(
+          'Todos os itens desta venda foram adicionados manualmente e marcados para não lançar na nota fiscal.',
+        );
+        (err as Error & { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      const effectiveItems = split.fiscalItems;
+      const effectiveTotal =
+        split.excludedManualItems.length > 0
+          ? split.fiscalTotalBrl
+          : body.totalBrl !== undefined
+            ? Number(body.totalBrl)
+            : undefined;
+
       const document = await fiscalService.emitDocument({
         storeId,
         organizationId: access.store.organizationId || `org_${storeId}`,
@@ -167,13 +198,22 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         clientTransactionId: body.clientTransactionId ? String(body.clientTransactionId) : undefined,
         customerName: String(body.customerName || 'CONSUMIDOR FINAL'),
         customerDocument: body.customerDocument ? String(body.customerDocument) : '',
+        customerUf: body.customerUf ? String(body.customerUf) : undefined,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
-        totalBrl: Number(body.totalBrl || 0),
-        items: Array.isArray(body.items) ? body.items : [],
+        discountBrl: body.discountBrl !== undefined ? Number(body.discountBrl) : undefined,
+        freightBrl: body.freightBrl !== undefined ? Number(body.freightBrl) : undefined,
+        additionsBrl: body.additionsBrl !== undefined ? Number(body.additionsBrl) : undefined,
+        totalBrl: effectiveTotal,
+        items: effectiveItems,
         actorUid: decoded.uid,
         correlationId,
       });
-      res.status(201).json({ ok: true, document, correlationId });
+      res.status(201).json({
+        ok: true,
+        document,
+        excludedManualItemsCount: split.excludedManualItems.length,
+        correlationId,
+      });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_NFCE_EMIT_ERROR', 'Erro ao emitir NFC-e.', correlationId);
     }
@@ -191,13 +231,34 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerName?: string;
         customerDocument?: string;
         customerStateRegistration?: string;
+        customerUf?: string;
         paymentMethod?: string;
+        discountBrl?: number;
+        freightBrl?: number;
+        additionsBrl?: number;
         totalBrl?: number;
         operationNature?: string;
         isReturn?: boolean;
         referenceAccessKey?: string;
         items?: FiscalEmissionItem[];
       };
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      const split = filterFiscalEligibleItems(rawItems, 0);
+      if (rawItems.length > 0 && split.allExcluded) {
+        const err = new Error(
+          'Todos os itens selecionados foram adicionados manualmente e marcados para não lançar na nota fiscal.',
+        );
+        (err as Error & { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      const effectiveItems = split.fiscalItems;
+      const effectiveTotal =
+        split.excludedManualItems.length > 0
+          ? split.fiscalTotalBrl
+          : body.totalBrl !== undefined
+            ? Number(body.totalBrl)
+            : undefined;
+
       const document = await fiscalService.emitDocument({
         storeId,
         organizationId: access.store.organizationId || `org_${storeId}`,
@@ -207,16 +268,25 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerName: String(body.customerName || 'CLIENTE'),
         customerDocument: body.customerDocument ? String(body.customerDocument) : '',
         customerStateRegistration: body.customerStateRegistration ? String(body.customerStateRegistration) : undefined,
+        customerUf: body.customerUf ? String(body.customerUf) : undefined,
         paymentMethod: String(body.paymentMethod || 'boleto'),
-        totalBrl: Number(body.totalBrl || 0),
+        discountBrl: body.discountBrl !== undefined ? Number(body.discountBrl) : undefined,
+        freightBrl: body.freightBrl !== undefined ? Number(body.freightBrl) : undefined,
+        additionsBrl: body.additionsBrl !== undefined ? Number(body.additionsBrl) : undefined,
+        totalBrl: effectiveTotal,
         operationNature: body.operationNature ? String(body.operationNature) : undefined,
         isReturn: Boolean(body.isReturn),
         referenceAccessKey: body.referenceAccessKey ? String(body.referenceAccessKey) : undefined,
-        items: Array.isArray(body.items) ? body.items : [],
+        items: effectiveItems,
         actorUid: decoded.uid,
         correlationId,
       });
-      res.status(201).json({ ok: true, document, correlationId });
+      res.status(201).json({
+        ok: true,
+        document,
+        excludedManualItemsCount: split.excludedManualItems.length,
+        correlationId,
+      });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_NFE_EMIT_ERROR', 'Erro ao emitir NF-e.', correlationId);
     }
@@ -250,6 +320,30 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_LIST_ERROR', 'Erro ao buscar documentos fiscais.', correlationId);
+    }
+  });
+
+  // 8b. GET /api/stores/:storeId/fiscal/documents/monthly-xml?month=YYYY-MM — pacote ZIP mensal (somente a partir do 1º dia do mês subsequente)
+  // Registrado ANTES de /documents/:idOrKey para evitar conflito de rota no Express
+  app.get('/api/stores/:storeId/fiscal/documents/monthly-xml', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const month = String(req.query.month || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      const zip = await fiscalService.downloadMonthlyXmlZip(storeId, month, correlationId);
+      res.setHeader('Content-Type', zip.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${zip.filename}"`);
+      res.setHeader('X-Fiscal-Xml-Count', String(zip.count));
+      res.status(200).send(zip.buffer);
+    } catch (err) {
+      ctx.sendErrorResponse(
+        res,
+        err,
+        'FISCAL_MONTHLY_XML_ERROR',
+        'Não foi possível gerar o pacote mensal de XMLs.',
+        correlationId,
+      );
     }
   });
 
@@ -312,6 +406,73 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_MANIFEST_ERROR', 'Erro ao manifestar nota fiscal de entrada.', correlationId);
+    }
+  });
+
+  // 11b. POST /api/stores/:storeId/fiscal/inbound/auto-integrate — integra automaticamente todas as NF-e destinadas ao CNPJ da loja com ajuste de alíquota por item e área
+  app.post('/api/stores/:storeId/fiscal/inbound/auto-integrate', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
+      const body = (req.body || {}) as {
+        lastNsu?: string;
+        targetAccessKey?: string;
+        reapplyTaxOnly?: boolean;
+        itemOverrides?: InboundItemTaxOverrideInput[];
+      };
+      const result = await fiscalService.autoIntegrateInboundNfe({
+        storeId,
+        lastNsu: typeof body.lastNsu === 'string' ? body.lastNsu : undefined,
+        targetAccessKey: typeof body.targetAccessKey === 'string' ? body.targetAccessKey : undefined,
+        reapplyTaxOnly: Boolean(body.reapplyTaxOnly),
+        itemOverrides: Array.isArray(body.itemOverrides) ? body.itemOverrides : undefined,
+        actorUid: decoded.uid,
+        actorName: access.displayName,
+        correlationId,
+      });
+      res.status(200).json({ ok: true, ...result, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(
+        res,
+        err,
+        'FISCAL_AUTO_INTEGRATE_ERROR',
+        'Erro ao integrar automaticamente as notas destinadas ao CNPJ da loja.',
+        correlationId,
+      );
+    }
+  });
+
+  // 11c. PUT /api/stores/:storeId/fiscal/tax-areas — salva tabela de alíquotas por área e flag de integração automática CNPJ
+  app.put('/api/stores/:storeId/fiscal/tax-areas', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const body = (req.body || {}) as {
+        taxAreaRules?: Partial<TaxAreaRule>[];
+        autoIntegrateInboundNfe?: boolean;
+      };
+      const config = await fiscalService.updateTaxAreaRules({
+        storeId,
+        taxAreaRules: Array.isArray(body.taxAreaRules) ? body.taxAreaRules : undefined,
+        autoIntegrateInboundNfe:
+          typeof body.autoIntegrateInboundNfe === 'boolean'
+            ? body.autoIntegrateInboundNfe
+            : undefined,
+        actorUid: decoded.uid,
+        origin: ctx.extractRequestOrigin(req),
+        correlationId,
+      });
+      res.status(200).json({ ok: true, config, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(
+        res,
+        err,
+        'FISCAL_TAX_AREAS_ERROR',
+        'Erro ao salvar regras de alíquota por área.',
+        correlationId,
+      );
     }
   });
 
@@ -432,18 +593,33 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 18. POST /api/webhooks/fiscal/:provider — webhook assíncrono Notaas/NNotas
+  // 18. POST /api/webhooks/fiscal/:provider — webhook assíncrono Notaas/NNotas (HMAC-SHA256 + idempotência atômica)
   app.post('/api/webhooks/fiscal/:provider', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const provider = parseProviderParam(req.params.provider);
+      const signatureHeader =
+        req.header('x-notaas-signature') ||
+        req.header('x-nnotas-signature') ||
+        req.header('x-webhook-signature') ||
+        req.header('x-signature') ||
+        undefined;
+      const deliveryIdHeader =
+        req.header('x-notaas-delivery-id') ||
+        req.header('x-nnotas-delivery-id') ||
+        req.header('x-webhook-delivery-id') ||
+        req.header('x-event-id') ||
+        undefined;
       const secretHeader =
         req.header('x-fiscal-webhook-secret') ||
         req.header('x-webhook-secret') ||
-        (typeof req.query.secret === 'string' ? req.query.secret : undefined);
+        undefined;
       const result = await fiscalService.handleWebhook({
         provider,
         secretHeader,
+        signatureHeader,
+        deliveryIdHeader,
+        rawBody: req.rawBody,
         payload: (req.body || {}) as Record<string, unknown>,
         correlationId,
       });
@@ -501,16 +677,37 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const body = (req.body || {}) as Record<string, unknown>;
       const storeId = String(body.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const rawItems = Array.isArray(body.items) ? (body.items as FiscalEmissionItem[]) : [];
+      const split = filterFiscalEligibleItems(rawItems, 0);
+      if (rawItems.length > 0 && split.allExcluded) {
+        const err = new Error(
+          'Todos os itens deste pedido foram adicionados manualmente e marcados para não lançar na nota fiscal.',
+        );
+        (err as Error & { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      const effectiveItems = split.fiscalItems;
+      const effectiveTotal =
+        split.excludedManualItems.length > 0
+          ? split.fiscalTotalBrl
+          : body.totalBrl !== undefined
+            ? Number(body.totalBrl)
+            : undefined;
       const doc = await fiscalService.emitDocument({
         storeId,
         organizationId: access.store.organizationId || `org_${storeId}`,
         model: body.model === '55' ? '55' : '65',
-        orderOrSaleId: String(body.orderOrSaleId || `manual_${Date.now()}`),
+        orderOrSaleId: String(body.orderOrSaleId || body.clientTransactionId || `manual_${Date.now()}`),
+        clientTransactionId: typeof body.clientTransactionId === 'string' ? body.clientTransactionId : undefined,
         customerName: String(body.customerName || 'CONSUMIDOR FINAL'),
         customerDocument: typeof body.customerDocument === 'string' ? body.customerDocument : '',
+        customerUf: typeof body.customerUf === 'string' ? body.customerUf : undefined,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
-        totalBrl: Number(body.totalBrl || 0),
-        items: Array.isArray(body.items) ? (body.items as FiscalEmissionItem[]) : [],
+        discountBrl: body.discountBrl !== undefined ? Number(body.discountBrl) : undefined,
+        freightBrl: body.freightBrl !== undefined ? Number(body.freightBrl) : undefined,
+        additionsBrl: body.additionsBrl !== undefined ? Number(body.additionsBrl) : undefined,
+        totalBrl: effectiveTotal,
+        items: effectiveItems,
         actorUid: decoded.uid,
         correlationId,
       });

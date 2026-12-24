@@ -25,9 +25,9 @@ export function maskCnpj(cnpj: string | null | undefined): string {
   const trimmed = String(cnpj).trim();
   if (!trimmed) return '—';
   if (isMaskedValue(trimmed)) return trimmed;
-  const digits = trimmed.replace(/\D/g, '');
-  if (digits.length < 4) return '**.***.***/****-**';
-  const lastTwo = digits.slice(-2);
+  const alnum = trimmed.toUpperCase().replace(/[^0-9A-Z]/g, '');
+  if (alnum.length < 4) return '**.***.***/****-**';
+  const lastTwo = alnum.slice(-2);
   return `**.***.***/****-${lastTwo}`;
 }
 
@@ -47,10 +47,11 @@ export function maskDocument(doc: string | null | undefined): string {
   const trimmed = String(doc).trim();
   if (!trimmed) return '—';
   if (isMaskedValue(trimmed)) return trimmed;
+  const alnum = trimmed.toUpperCase().replace(/[^0-9A-Z]/g, '');
+  if (alnum.length >= 13) return maskCnpj(alnum);
   const digits = trimmed.replace(/\D/g, '');
-  if (digits.length >= 13) return maskCnpj(digits);
   if (digits.length >= 10) return maskCpf(digits);
-  if (digits.length >= 2) return `••••${digits.slice(-2)}`;
+  if (alnum.length >= 2) return `••••${alnum.slice(-2)}`;
   return '••••';
 }
 

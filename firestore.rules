@@ -326,7 +326,8 @@ service cloud.firestore {
           'name', 'sku', 'categoryId', 'categoryName', 'subdivision', 'productType',
           'brand', 'supplier', 'description', 'indication', 'imageUrl', 'restrictionType',
           'ncm', 'cest', 'cfop', 'csosn', 'origin', 'unit', 'gtin', 'ibsCbsClass',
-          'monofasicoPisCofins', 'active', 'createdAt', 'updatedAt'
+          'monofasicoPisCofins', 'taxArea', 'icmsPercent', 'pisPercent', 'cofinsPercent',
+          'ibsPercent', 'cbsPercent', 'active', 'createdAt', 'updatedAt'
         ])
         && strRange(d.name, 2, 140)
         && strRange(d.sku, 1, 40)
@@ -349,6 +350,12 @@ service cloud.firestore {
         && strRange(d.gtin, 0, 20)
         && strRange(d.ibsCbsClass, 0, 40)
         && (!('monofasicoPisCofins' in d) || d.monofasicoPisCofins is bool)
+        && (!('taxArea' in d) || d.taxArea in ['racao_nutricao', 'farmacia_veterinaria', 'agropecuaria_defensivos', 'higiene_acessorios', 'sementes_insumos', 'geral'])
+        && (!('icmsPercent' in d) || numBounded(d.icmsPercent, 100))
+        && (!('pisPercent' in d) || numBounded(d.pisPercent, 100))
+        && (!('cofinsPercent' in d) || numBounded(d.cofinsPercent, 100))
+        && (!('ibsPercent' in d) || numBounded(d.ibsPercent, 100))
+        && (!('cbsPercent' in d) || numBounded(d.cbsPercent, 100))
         && d.active is bool
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -363,7 +370,8 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'productId', 'productName', 'label', 'sku', 'barcode', 'packWeightKg',
           'isBulk', 'bulkSourceVariantId', 'costPrice', 'salePrice', 'marginPercent',
-          'stockQty', 'minStock', 'reservedQty', 'active', 'createdAt', 'updatedAt'
+          'stockQty', 'minStock', 'reservedQty', 'manualEntry', 'excludeFromFiscal',
+          'active', 'createdAt', 'updatedAt'
         ])
         && strRange(d.productId, 1, 128)
         && strRange(d.productName, 2, 140)
@@ -379,6 +387,8 @@ service cloud.firestore {
         && numBounded(d.stockQty, 1000000)
         && numBounded(d.minStock, 1000000)
         && numBounded(d.reservedQty, 1000000)
+        && (!('manualEntry' in d) || d.manualEntry is bool)
+        && (!('excludeFromFiscal' in d) || d.excludeFromFiscal is bool)
         && d.active is bool
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -393,7 +403,7 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'variantId', 'productId', 'productName', 'variantLabel', 'batchCode',
           'expiresAt', 'quantity', 'initialQty', 'costPrice', 'supplierName',
-          'nfeNumber', 'status', 'createdAt', 'updatedAt'
+          'nfeNumber', 'manualEntry', 'excludeFromFiscal', 'status', 'createdAt', 'updatedAt'
         ])
         && strRange(d.variantId, 1, 128)
         && strRange(d.productId, 1, 128)
@@ -406,6 +416,8 @@ service cloud.firestore {
         && numBounded(d.costPrice, 1000000)
         && strRange(d.supplierName, 0, 120)
         && strRange(d.nfeNumber, 0, 30)
+        && (!('manualEntry' in d) || d.manualEntry is bool)
+        && (!('excludeFromFiscal' in d) || d.excludeFromFiscal is bool)
         && d.status in ['ativo', 'esgotado', 'vencido']
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -953,7 +965,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             isStoreManagerOrAdmin(storeId) ||
-            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'updatedAt']))
+            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'manualEntry', 'excludeFromFiscal', 'updatedAt']))
           );
         allow delete: if isValidId(storeId) && isValidId(variantId) && isStoreAdmin(storeId);
       }
@@ -980,7 +992,7 @@ service cloud.firestore {
             isStoreManagerOrAdmin(storeId) ||
             (
               isStoreStockEditor(storeId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'status', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'status', 'manualEntry', 'excludeFromFiscal', 'updatedAt'])
               && !(existing().status == 'vencido' && incoming().status == 'ativo')
               && incoming().quantity <= existing().initialQty
             )

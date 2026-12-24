@@ -36,8 +36,9 @@ import {
 } from '../lib/apiClient.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
+import { PLAN_CATALOG } from '../lib/plans.ts';
 import { BrandLogo } from './BrandLogo.tsx';
-import { makeSafeId, normalizeEmail } from '../lib/utils.ts';
+import { formatBRL, makeSafeId, normalizeEmail } from '../lib/utils.ts';
 import {
   DEMO_STORE_ID,
   ROLE_LABELS,
@@ -1314,9 +1315,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     }
                     className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-sm text-[#2C3618]"
                   >
-                    <option value="starter">Starter · R$ 89,90/mês</option>
-                    <option value="essential">Essential · R$ 169,90/mês</option>
-                    <option value="pro">Pro · R$ 299,90/mês</option>
+                    <option value="starter">
+                      Starter · {formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)}/mês
+                    </option>
+                    <option value="essential">
+                      Essential · {formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)}/mês
+                    </option>
+                    <option value="pro">
+                      Pro · {formatBRL(PLAN_CATALOG.pro.monthlyPriceBrl)}/mês
+                    </option>
                   </select>
                 </div>
 

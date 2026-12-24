@@ -24,12 +24,34 @@ function getAdminApp(): App {
 }
 
 export const adminApp = getAdminApp();
-export const adminAuth = getAuth(adminApp);
-export const adminDb: Firestore =
+export let adminAuth = getAuth(adminApp);
+export let adminDb: Firestore =
   firebaseConfig.firestoreDatabaseId &&
   firebaseConfig.firestoreDatabaseId !== '(default)'
     ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId)
     : getFirestore(adminApp);
+
+const defaultAdminDb = adminDb;
+const defaultAdminAuth = adminAuth;
+
+export function setFirebaseAdminForTests(overrides: {
+  db?: Firestore;
+  auth?: ReturnType<typeof getAuth>;
+}): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.CAMPOPET_ALLOW_TEST_HARNESS !== '1') {
+    throw new Error('setFirebaseAdminForTests só pode ser utilizado em ambiente de testes.');
+  }
+  if (overrides.db) adminDb = overrides.db;
+  if (overrides.auth) adminAuth = overrides.auth;
+}
+
+export function resetFirebaseAdminForTests(): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.CAMPOPET_ALLOW_TEST_HARNESS !== '1') {
+    return;
+  }
+  adminDb = defaultAdminDb;
+  adminAuth = defaultAdminAuth;
+}
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID =
