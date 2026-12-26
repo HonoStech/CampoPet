@@ -6,10 +6,13 @@ import type { ProductBatch, ProductVariant } from '../types/domain.ts';
  */
 export function parseBrlInput(raw: string): number | null {
   const clean = raw.replace(/R\$|\s/g, '');
-  const thousandsOnly = /^\d{1,3}(\.\d{3})+$/.test(clean);
-  const normalized = clean.includes(',') || thousandsOnly ? clean.replace(/\./g, '').replace(',', '.') : clean;
-  if (!/^\d+(\.\d+)?$/.test(normalized)) return null;
-  return Math.round((Number(normalized) + Number.EPSILON) * 100) / 100;
+  // "1.250,00", "1.250" ou "12,5"; sem vírgula e sem grupos de milhar, o ponto é decimal ("12.50").
+  const parts = clean.match(/^([1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,(\d+))?$/) || clean.match(/^(\d+)\.(\d+)$/);
+  if (!parts) return null;
+  const [, whole, fraction = ''] = parts;
+  // Arredonda pelos dígitos: em ponto flutuante, 10,075 viraria 10,07.
+  const cents = Number(whole.replace(/\./g, '')) * 100 + Number(fraction.slice(0, 2).padEnd(2, '0'));
+  return (cents + (Number(fraction[2] || 0) >= 5 ? 1 : 0)) / 100;
 }
 
 export function formatBRL(value: number): string {
@@ -154,6 +157,20 @@ export interface CepAddressResult {
   state: string;
   /** Código IBGE do município (7 dígitos), exigido no endereço da NF-e. */
   ibgeCode: string;
+}
+
+/** Preenche o endereço da nota com o CEP consultado, sem apagar o que o CEP não traz. */
+export function mergeCepIntoAddress<
+  T extends { logradouro: string; bairro: string; cidade: string; uf: string; codigoMunicipio: string },
+>(address: T, found: CepAddressResult): T {
+  return {
+    ...address,
+    logradouro: found.street || address.logradouro,
+    bairro: found.neighborhood || address.bairro,
+    cidade: found.city || address.cidade,
+    uf: found.state || address.uf,
+    codigoMunicipio: found.ibgeCode || address.codigoMunicipio,
+  };
 }
 
 const cepCache = new Map<string, CepAddressResult>();

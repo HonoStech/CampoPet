@@ -767,7 +767,8 @@ export function searchStoreFiscalDocumentsViaServer(
   const qs = params.toString();
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents${qs ? `?${qs}` : ''}`,
-    { method: 'GET' },
+    // Com `refresh`, o servidor consulta o provedor antes de responder.
+    { method: 'GET', ...(filters.refresh ? { timeoutMs: FISCAL_TIMEOUT_MS } : {}) },
   );
 }
 
@@ -777,6 +778,17 @@ export function refreshFiscalDocumentStatusViaServer(
 ): Promise<{ ok: boolean; document: FiscalDocument }> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(idOrKey)}?refresh=true`,
+    { method: 'GET', timeoutMs: FISCAL_TIMEOUT_MS },
+  );
+}
+
+/** Nota como está gravada, sem consultar o provedor. */
+export function fetchStoredFiscalDocumentViaServer(
+  storeId: string,
+  idOrKey: string,
+): Promise<{ ok: boolean; document: FiscalDocument }> {
+  return apiFetch(
+    `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(idOrKey)}?refresh=false`,
     { method: 'GET' },
   );
 }

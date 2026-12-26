@@ -14,6 +14,7 @@ import type {
 export function useDynamicCheckout(storeId: string) {
   const [options, setOptions] = useState<StoreCheckoutOptionsDTO | null>(null);
   const [loadingOptions, setLoadingOptions] = useState(false);
+  const [optionsFailed, setOptionsFailed] = useState(false);
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethodKey>('pix');
   const [installments, setInstallments] = useState(1);
   const [activeIntent, setActiveIntent] = useState<UnifiedCheckoutIntentResponse | null>(null);
@@ -25,6 +26,7 @@ export function useDynamicCheckout(storeId: string) {
   const loadOptions = useCallback(async () => {
     if (!storeId) return;
     setLoadingOptions(true);
+    setOptionsFailed(false);
     try {
       const res = await fetchPublicCheckoutOptions(storeId);
       setOptions(res.options);
@@ -34,24 +36,9 @@ export function useDynamicCheckout(storeId: string) {
         );
       }
     } catch {
-      setOptions({
-        storeId,
-        storeName: 'Loja CampoPet',
-        activeProvider: 'custom_pix_manual',
-        providerName: 'Pagamento na entrega',
-        checkoutMode: 'manual',
-        environment: 'production',
-        // Sem resposta do servidor não há como saber quais meios a loja aceita.
-        enabledMethods: ['pay_on_delivery'],
-        maxInstallments: 1,
-        pixDiscountPercent: 0,
-        recurringDiscountPercent: 0,
-        pixExpirationMinutes: 30,
-        boletoDaysToExpire: 3,
-        allowPayOnDelivery: true,
-        isDemo: false,
-      });
-      setSelectedMethod('pay_on_delivery');
+      // Sem resposta do servidor não há como saber quais meios a loja aceita.
+      setOptions(null);
+      setOptionsFailed(true);
     } finally {
       setLoadingOptions(false);
     }
@@ -172,6 +159,7 @@ export function useDynamicCheckout(storeId: string) {
   return {
     options,
     loadingOptions,
+    optionsFailed,
     selectedMethod,
     setSelectedMethod,
     installments,

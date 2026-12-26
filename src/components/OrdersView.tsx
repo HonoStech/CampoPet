@@ -108,7 +108,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       await updateOrderStatusViaServer(order.id, storeId, nextStatus, isDemoPresenter);
       setCancelConfirmId(null);
       setFeedback(
-        `Pedido ${order.orderNumber} atualizado para "${ORDER_STATUS_LABELS[nextStatus]}".`,
+        nextStatus === 'cancelado' && order.paymentStatus === 'paid'
+          ? `Pedido ${order.orderNumber} cancelado. O pagamento de ${formatBRL(order.totalBrl)} não volta sozinho: devolva o valor ao cliente.`
+          : `Pedido ${order.orderNumber} atualizado para "${ORDER_STATUS_LABELS[nextStatus]}".`,
       );
       await onRefresh();
     } catch (err) {

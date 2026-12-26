@@ -1,14 +1,16 @@
 import { Send, X } from 'lucide-react';
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  emitStoreFiscalDocViaServer,
   getFiscalReturnSourceViaServer,
   type FiscalRecipientAddressInput,
 } from '../lib/apiClient.ts';
+import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AppOperationalError } from '../lib/errorHandling.ts';
+import { describeFiscalOutcome } from '../lib/fiscalAutomation.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
-import { formatBRL, lookupCep } from '../lib/utils.ts';
+import { formatBRL, lookupCep, mergeCepIntoAddress } from '../lib/utils.ts';
 import type { FiscalDocument, FiscalReturnSource } from '../types/domain.ts';
+import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
 
 const INPUT =
   'rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]';
@@ -33,9 +35,11 @@ interface ReturnNoteModalProps {
   noteId: string;
   onClose: () => void;
   onEmitted: (doc: FiscalDocument) => void;
+  /** Uma nota enviada antes foi localizada; os dados que estão na tela ainda não foram enviados. */
+  onPreviousFound: () => void;
 }
 
-export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteId, onClose, onEmitted }) => {
+export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteId, onClose, onEmitted, onPreviousFound }) => {
   const [source, setSource] = useState<FiscalReturnSource | null>(null);
   const [quantities, setQuantities] = useState<Record<number, string>>({});
   const [name, setName] = useState('');
@@ -46,8 +50,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // O mesmo conteúdo reenviado usa a mesma referência: um clique repetido não gera duas notas.
-  const attemptRef = useRef<{ id: string; fingerprint: string; rejected: boolean } | null>(null);
+  const emission = useFiscalEmission(storeId, 'devolucao');
 
   useEffect(() => {
     let active = true;
@@ -83,29 +86,27 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
     if (address.cep.replace(/\D/g, '').length !== 8) return;
     try {
       const found = await lookupCep(address.cep);
-      setAddress((prev) => ({
-        ...prev,
-        logradouro: found.street || prev.logradouro,
-        bairro: found.neighborhood || prev.bairro,
-        cidade: found.city || prev.cidade,
-        uf: found.state || prev.uf,
-        codigoMunicipio: found.ibgeCode || prev.codigoMunicipio,
-      }));
+      setAddress((prev) => (prev.cep === address.cep ? mergeCepIntoAddress(prev, found) : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Não foi possível consultar o CEP.');
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!source) return;
-    if (lines.length === 0) return setError('Informe a quantidade devolvida de ao menos um item.');
-    if (exceeding) {
-      return setError(`${exceeding.item.name}: restam ${exceeding.item.availableQty} ${exceeding.item.unit} para devolver.`);
+  const buildPayload = () => {
+    if (!source) return null;
+    const problem =
+      lines.length === 0
+        ? 'Informe a quantidade devolvida de ao menos um item.'
+        : exceeding
+          ? `${exceeding.item.name}: restam ${exceeding.item.availableQty} ${exceeding.item.unit} para devolver.`
+          : !isValidCpfOrCnpj(document)
+            ? 'Informe um CPF ou CNPJ válido.'
+            : null;
+    if (problem) {
+      setError(problem);
+      return null;
     }
-    if (!isValidCpfOrCnpj(document)) return setError('Informe um CPF ou CNPJ válido.');
-
-    const payload = {
+    return {
       customerName: name.trim(),
       customerDocument: document,
       customerStateRegistration: stateRegistration || undefined,
@@ -126,46 +127,47 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
         };
       }),
     };
-    const fingerprint = JSON.stringify(payload);
-    const previous = attemptRef.current;
-    const attempt =
-      previous && (previous.rejected || previous.fingerprint === fingerprint)
-        ? { ...previous, fingerprint }
-        : { id: `devolucao_${crypto.randomUUID()}`, fingerprint, rejected: false };
-    attemptRef.current = attempt;
-    const send = (confirmResend: boolean) =>
-      emitStoreFiscalDocViaServer(storeId, '55', { ...payload, clientTransactionId: attempt.id, confirmResend });
+  };
 
+  const emitWith = async (action: () => Promise<FiscalDocument | null>, isPrevious = false) => {
     setBusy(true);
     setError(null);
     try {
-      let res: Awaited<ReturnType<typeof send>>;
-      try {
-        res = await send(false);
-      } catch (err) {
-        const needsConfirmation = err instanceof AppOperationalError && err.code === 'FISCAL_RESEND_CONFIRMATION_REQUIRED';
-        if (!needsConfirmation || !window.confirm(`${err.userMessage}\n\nReenviar agora?`)) throw err;
-        res = await send(true);
-      }
-      if (res.document.status === 'rejected') {
-        attempt.rejected = true;
-        setError(res.document.friendlyError || res.document.sefazMessage || 'A SEFAZ rejeitou a devolução.');
+      const doc = await action();
+      if (!doc) return;
+      if (isPrevious) {
+        setError(`Envio anterior: ${describeFiscalOutcome(doc)} Os dados desta tela não foram enviados. Se ainda falta devolver, confira as quantidades e emita de novo.`);
+        onPreviousFound();
+        // O que já voltou naquela nota não pode ser devolvido outra vez.
+        const refreshed = await getFiscalReturnSourceViaServer(storeId, noteId).catch(() => null);
+        if (refreshed) setSource(refreshed.source);
         return;
       }
-      onEmitted(res.document);
+      if (doc.status === 'rejected') {
+        setError(doc.friendlyError || doc.sefazMessage || 'A SEFAZ rejeitou a devolução.');
+        return;
+      }
+      onEmitted(doc);
     } catch (err) {
-      if (err instanceof AppOperationalError && err.statusCode === 422) attempt.rejected = true;
       setError(err instanceof AppOperationalError ? err.userMessage : 'Não foi possível emitir a devolução.');
     } finally {
       setBusy(false);
     }
   };
 
+  const submitWith = (send: typeof emission.emit) => {
+    const payload = buildPayload();
+    if (payload) void emitWith(() => send('55', payload));
+  };
+
   const isSale = source?.kind === 'sale';
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="return-note-title">
       <form
-        onSubmit={handleSubmit}
+        onSubmit={(e) => {
+          e.preventDefault();
+          submitWith(emission.emit);
+        }}
         className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-3"
       >
         <div className="flex items-center justify-between">
@@ -304,6 +306,13 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
           <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
             {error}
           </p>
+        )}
+        {emission.needsDecision && (
+          <UnresolvedEmissionNotice
+            busy={busy}
+            onResume={() => void emitWith(emission.resumePrevious, true)}
+            onEmitAsNew={() => submitWith(emission.emitAsNew)}
+          />
         )}
         {source && source.items.length > 0 && (
           <button

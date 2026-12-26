@@ -102,7 +102,13 @@ interface StoredPaymentIntent extends UnifiedCheckoutIntentResponse {
   createdAtMs?: number;
 }
 
-type StoredOrder = StoreOrder & { paymentIntentId?: string; paymentProvider?: PaymentProviderId };
+type StoredOrder = StoreOrder & {
+  /** Cobrança em aberto; depois do pagamento, a que quitou o pedido. */
+  paymentIntentId?: string;
+  paymentProvider?: PaymentProviderId;
+  /** Outras cobranças pagas do mesmo pedido, que a loja precisa devolver. */
+  extraPaidIntentIds?: string[];
+};
 
 function toPublicIntent(intent: StoredPaymentIntent, allowSimulation: boolean): UnifiedCheckoutIntentResponse {
   return withoutUndefined({
@@ -124,6 +130,18 @@ function toPublicIntent(intent: StoredPaymentIntent, allowSimulation: boolean): 
     card: intent.card,
     canSimulateSandbox: Boolean(intent.canSimulateSandbox) && allowSimulation,
     message: intent.message,
+  });
+}
+
+/** O pedido fica com o meio, o desconto e o total da cobrança que o quitou, não da última que foi gerada. */
+function settledBy(intent: StoredPaymentIntent | null): Partial<StoredOrder> {
+  if (!intent || intent.source === 'pdv') return {};
+  return withoutUndefined({
+    paymentIntentId: intent.intentId,
+    paymentProvider: intent.provider,
+    paymentMethod: ORDER_METHOD_BY_KEY[intent.method],
+    discountBrl: intent.discountBrl,
+    totalBrl: intent.amountBrl,
   });
 }
 
@@ -406,7 +424,8 @@ export class PaymentOrchestrator {
       ...Object.fromEntries(Object.keys(currentSecrets).map((k) => [k, ''])),
       activeProvider: input.activeProvider,
       updatedByUid: input.actorUid,
-      ...(!sameProvider && Object.keys(currentSecrets).length > 0
+      // Agência sem segredo (InfinitePay usa só a InfiniteTag) também é guardada: o aviso de um pagamento em aberto ainda chega.
+      ...(!sameProvider && (stored.activeProvider || Object.keys(currentSecrets).length > 0)
         ? {
             providerVault: {
               [runtime.providerId]: {
@@ -759,7 +778,7 @@ export class PaymentOrchestrator {
     if (!caller.isStaff && data.customerUid !== caller.uid) {
       throw new PaymentError(403, 'FORBIDDEN', 'Você não tem permissão para consultar esta cobrança.');
     }
-    const status = data.status === 'pending' && (await this.confirmPendingCharge(storeId, data)) ? 'paid' : data.status;
+    const status = data.status === 'pending' ? await this.refreshPendingCharge(storeId, data) : data.status;
     const result = { intentId, orderId: data.orderId, provider: data.provider, status };
     if (data.source === 'pdv' || !DOC_ID_RE.test(data.orderId || '')) return result;
     const orderSnap = await adminDb.doc(`stores/${storeId}/orders/${data.orderId}`).get();
@@ -776,14 +795,14 @@ export class PaymentOrchestrator {
   private readonly lastPollMs = new Map<string, number>();
 
   /** Pergunta ao provedor se a cobrança aberta já foi paga e dá a baixa. Falha não derruba a consulta da tela. */
-  private async confirmPendingCharge(storeId: string, intent: StoredPaymentIntent): Promise<boolean> {
-    if (intent.environment !== 'production' || !createPaymentAdapter(intent.provider).confirmsByPolling) return false;
-    if (Date.now() - (this.lastPollMs.get(intent.intentId) || 0) < 8_000) return false;
+  private async refreshPendingCharge(storeId: string, intent: StoredPaymentIntent): Promise<StoredPaymentIntent['status']> {
+    if (intent.environment !== 'production' || !createPaymentAdapter(intent.provider).confirmsByPolling) return intent.status;
+    if (Date.now() - (this.lastPollMs.get(intent.intentId) || 0) < 8_000) return intent.status;
     if (this.lastPollMs.size > 5_000) this.lastPollMs.clear();
     this.lastPollMs.set(intent.intentId, Date.now());
     try {
       const { runtime } = await this.loadRuntimeConfig(storeId, '', intent.provider);
-      if (!createPaymentAdapter(intent.provider).canLookup(runtime)) return false;
+      if (!createPaymentAdapter(intent.provider).canLookup(runtime)) return intent.status;
       const { status } = await this.processWebhookEvent(
         storeId,
         runtime,
@@ -797,14 +816,17 @@ export class PaymentOrchestrator {
         },
         intent.intentId,
       );
-      return status === 'paid';
+      if (status === 'pending') return intent.status;
+      // Vale o que ficou gravado: um estorno registrado durante a consulta não pode aparecer como pago.
+      const saved = await adminDb.doc(`stores/${storeId}/paymentIntents/${intent.intentId}`).get();
+      return (saved.data() as StoredPaymentIntent).status;
     } catch (err) {
       logStructured('warn', 'payments.poll.failed', intent.intentId, {
         storeId,
         provider: intent.provider,
         code: err instanceof PaymentError ? err.code : 'UNKNOWN',
       });
-      return false;
+      return intent.status;
     }
   }
 
@@ -846,6 +868,18 @@ export class PaymentOrchestrator {
       const orderSnap = orderRef ? await tx.get(orderRef) : null;
       const order = orderSnap?.exists ? (orderSnap.data() as StoredOrder) : null;
       if (!intent && !order) return { outcome: 'ignored' as const };
+      const extraPaidIds = order?.extraPaidIntentIds || [];
+      const settledIntentId = order?.paymentIntentId;
+      // Só o estorno olha outra cobrança do pedido: a que quitou, ou a paga a mais que assume o lugar dela.
+      const otherIntentId =
+        input.status !== 'refunded' || !input.intentId
+          ? undefined
+          : settledIntentId !== input.intentId
+            ? settledIntentId
+            : extraPaidIds.find((id) => id !== input.intentId);
+      const otherSnap = otherIntentId ? await tx.get(adminDb.doc(`${base}/paymentIntents/${otherIntentId}`)) : null;
+      const otherPaidIntent =
+        otherSnap?.exists && otherSnap.data()?.status === 'paid' ? (otherSnap.data() as StoredPaymentIntent) : null;
 
       const now = FieldValue.serverTimestamp();
       const patchIntent = (patch: Record<string, unknown>) => {
@@ -868,6 +902,11 @@ export class PaymentOrchestrator {
       };
 
       if (input.status === 'paid') {
+        // Consulta feita antes do estorno e gravada depois dele: a situação mais nova vale.
+        if (intent?.status === 'refunded') {
+          registerEvent();
+          return { outcome: 'ignored' as const, orderStatus: order?.status };
+        }
         const expected = roundBrl(Number(intent?.amountBrl ?? order?.totalBrl ?? 0));
         if (input.amountBrl !== undefined && input.amountBrl + 0.009 < expected) {
           patchIntent({ statusDetail: 'amount_mismatch', receivedAmountBrl: input.amountBrl });
@@ -881,17 +920,22 @@ export class PaymentOrchestrator {
         if (order.paymentStatus === 'paid') {
           // Duas cobranças diferentes pagas para o mesmo pedido: a loja precisa devolver uma.
           if (intent && !intentWasPaid) {
-            patchOrder({ mpPaymentStatusDetail: 'duplicate_payment' });
+            patchOrder({
+              // No pedido cancelado, a loja devolve tudo, e não só uma das cobranças.
+              mpPaymentStatusDetail: order.status === 'cancelado' ? 'refund_required' : 'duplicate_payment',
+              extraPaidIntentIds: FieldValue.arrayUnion(intent.intentId),
+            });
             return { outcome: 'duplicate_payment' as const, orderStatus: order.status };
           }
           return { outcome: 'already_paid' as const, orderStatus: order.status };
         }
         if (order.status === 'cancelado') {
-          patchOrder({ paymentStatus: 'paid', paidAt: now, mpPaymentStatusDetail: 'paid_after_cancel' });
+          patchOrder({ ...settledBy(intent), paymentStatus: 'paid', paidAt: now, mpPaymentStatusDetail: 'paid_after_cancel' });
           return { outcome: 'paid_after_cancel' as const, orderStatus: order.status };
         }
         const orderStatus: OrderStatus = order.status === 'aguardando_pagamento' ? 'em_preparo' : order.status;
         patchOrder({
+          ...settledBy(intent),
           paymentStatus: 'paid',
           status: orderStatus,
           paidAt: now,
@@ -906,7 +950,18 @@ export class PaymentOrchestrator {
       if (input.status === 'refunded') {
         const settledOrder = order?.paymentStatus === 'paid' && (!intent || intent.status === 'paid');
         patchIntent({ status: 'refunded', statusDetail: input.detail });
-        if (settledOrder) patchOrder({ paymentStatus: 'refunded', mpPaymentStatusDetail: input.detail.slice(0, 120) });
+        if (settledOrder && otherPaidIntent) {
+          // Pagou duas vezes e uma foi devolvida: o pedido segue pago pela outra.
+          const remaining = extraPaidIds.filter((id) => id !== input.intentId && id !== otherPaidIntent.intentId);
+          const duplicateDetail = remaining.length > 0 ? 'duplicate_payment' : 'duplicate_refunded';
+          patchOrder({
+            ...settledBy(otherPaidIntent),
+            extraPaidIntentIds: remaining,
+            mpPaymentStatusDetail: order.status === 'cancelado' ? 'refund_required' : duplicateDetail,
+          });
+        } else if (settledOrder) {
+          patchOrder({ paymentStatus: 'refunded', mpPaymentStatusDetail: input.detail.slice(0, 120) });
+        }
         return { outcome: 'refunded' as const, orderStatus: order?.status };
       }
 

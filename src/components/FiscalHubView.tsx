@@ -31,7 +31,6 @@ import {
   cancelStoreFiscalDocViaServer,
   downloadFiscalArtifactBlob,
   downloadMonthlyFiscalXmlZipBlob,
-  emitStoreFiscalDocViaServer,
   fetchStoreFiscalConfig,
   inutilizeStoreFiscalRangeViaServer,
   manifestInboundDfeViaServer,
@@ -58,9 +57,11 @@ import {
   type InboundItemTaxOverrideInput,
 } from '../lib/fiscalAutomation.ts';
 import { maskCnpj, maskDocument } from '../lib/masking.ts';
+import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { ReturnNoteModal } from './ReturnNoteModal.tsx';
+import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
 import { parseNfeSupplierXml, type ParsedNfeDocument } from '../lib/nfeXmlParser.ts';
-import { formatBRL, formatDateBR, lookupCep } from '../lib/utils.ts';
+import { formatBRL, formatDateBR, lookupCep, mergeCepIntoAddress } from '../lib/utils.ts';
 import type {
   FiscalDocument,
   FiscalDocumentStatus,
@@ -195,8 +196,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [emitItemNcm, setEmitItemNcm] = useState('');
   const [emitItemQty, setEmitItemQty] = useState(1);
   const [emitItemPrice, setEmitItemPrice] = useState(0);
-  // Mesma nota, mesma referência: repetir o envio não pode gerar outra.
-  const emitAttemptRef = useRef<{ id: string; fingerprint: string; rejected: boolean } | null>(null);
+  const [emitItemCst, setEmitItemCst] = useState('00');
+  const [emitItemIcms, setEmitItemIcms] = useState('');
+  const [emitItemClassTrib, setEmitItemClassTrib] = useState('');
+  const emission = useFiscalEmission(storeId, 'avulsa');
   const [emitPaymentMethod, setEmitPaymentMethod] = useState('pix');
 
   // Modais de Cancelamento e CC-e
@@ -476,78 +479,64 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     if (emitAddress.cep.replace(/\D/g, '').length !== 8) return;
     try {
       const found = await lookupCep(emitAddress.cep);
-      setEmitAddress((prev) => ({
-        ...prev,
-        logradouro: found.street || prev.logradouro,
-        bairro: found.neighborhood || prev.bairro,
-        cidade: found.city || prev.cidade,
-        uf: found.state || prev.uf,
-        codigoMunicipio: found.ibgeCode || prev.codigoMunicipio,
-      }));
+      setEmitAddress((prev) => (prev.cep === emitAddress.cep ? mergeCepIntoAddress(prev, found) : prev));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Não foi possível consultar o CEP.');
     }
   };
 
-  const handleEmitManual = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const isRegularRegime = (serverConfig?.taxRegime || mainSettings?.taxRegime) === 'regime_regular';
+  const buildManualPayload = () => ({
+    customerName: emitCustomerName || 'CONSUMIDOR FINAL',
+    customerDocument: emitCustomerDoc,
+    ...(emitModel === '55'
+      ? {
+          customerStateRegistration: emitCustomerIe || undefined,
+          customerUf: emitAddress.uf || undefined,
+          customerAddress: emitAddress,
+        }
+      : {}),
+    paymentMethod: emitPaymentMethod,
+    totalBrl: Math.round(emitItemQty * emitItemPrice * 100) / 100,
+    items: [
+      {
+        name: emitItemName,
+        ncm: emitItemNcm,
+        // Vazio: o servidor escolhe pela situação do ICMS e pela UF do destinatário.
+        cfop: '',
+        unit: 'UN',
+        qty: emitItemQty,
+        unitPrice: emitItemPrice,
+        // O item avulso não vem do cadastro: no regime regular, os tributos são informados aqui.
+        ...(isRegularRegime
+          ? {
+              csosn: emitItemCst,
+              ...(emitItemCst === '00' ? { icmsPercent: Number(emitItemIcms) } : {}),
+              ibsCbsClass: emitItemClassTrib,
+            }
+          : {}),
+      },
+    ],
+  });
+
+  const emitManualWith = async (action: () => Promise<FiscalDocument | null>, isPrevious = false) => {
     setBusy(true);
     setErrorMsg(null);
     setFeedback(null);
-    const payload = {
-      customerName: emitCustomerName || 'CONSUMIDOR FINAL',
-      customerDocument: emitCustomerDoc,
-      ...(emitModel === '55'
-        ? {
-            customerStateRegistration: emitCustomerIe || undefined,
-            customerUf: emitAddress.uf || undefined,
-            customerAddress: emitAddress,
-          }
-        : {}),
-      paymentMethod: emitPaymentMethod,
-      totalBrl: Math.round(emitItemQty * emitItemPrice * 100) / 100,
-      items: [
-        {
-          name: emitItemName,
-          ncm: emitItemNcm,
-          cfop: '5102',
-          unit: 'UN',
-          qty: emitItemQty,
-          unitPrice: emitItemPrice,
-        },
-      ],
-    };
-    const fingerprint = JSON.stringify([emitModel, payload]);
-    const previous = emitAttemptRef.current;
-    const attempt =
-      previous && (previous.rejected || previous.fingerprint === fingerprint)
-        ? { ...previous, fingerprint }
-        : { id: `avulsa_${crypto.randomUUID()}`, fingerprint, rejected: false };
-    emitAttemptRef.current = attempt;
-    const send = (confirmResend: boolean) =>
-      emitStoreFiscalDocViaServer(storeId, emitModel, { ...payload, clientTransactionId: attempt.id, confirmResend });
     try {
-      let res: Awaited<ReturnType<typeof send>>;
-      try {
-        res = await send(false);
-      } catch (err) {
-        const needsConfirmation =
-          err instanceof AppOperationalError && err.code === 'FISCAL_RESEND_CONFIRMATION_REQUIRED';
-        if (!needsConfirmation || !window.confirm(`${err.userMessage}\n\nReenviar agora?`)) throw err;
-        res = await send(true);
-      }
-      if (res.document.status === 'rejected') {
-        attempt.rejected = true;
-        setErrorMsg(describeFiscalOutcome(res.document));
+      const doc = await action();
+      if (!doc) return;
+      if (isPrevious) {
+        setErrorMsg(`Envio anterior: ${describeFiscalOutcome(doc)} Se ainda precisa da nota com os dados desta tela, transmita de novo.`);
+      } else if (doc.status === 'rejected') {
+        setErrorMsg(describeFiscalOutcome(doc));
       } else {
-        emitAttemptRef.current = null;
         setShowEmitModal(false);
-        setFeedback(describeFiscalOutcome(res.document));
+        setFeedback(describeFiscalOutcome(doc));
       }
       await loadDocuments();
       await onRefresh();
     } catch (err) {
-      if (err instanceof AppOperationalError && err.statusCode === 422) attempt.rejected = true;
       handleApiError(err, 'Erro ao emitir nota fiscal.');
     } finally {
       setBusy(false);
@@ -1215,7 +1204,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 Notas Destinadas ao CNPJ da Loja (Integração Automática + Ajuste de Alíquotas)
               </h2>
               <p className="text-xs text-[#5B673D] dark:text-[#A7B293]">
-                Todas as NF-e emitidas contra o CNPJ da unidade são integradas automaticamente ao estoque e cadastro fiscal, com ajuste de alíquotas (ICMS, PIS, COFINS, IBS, CBS, CFOP e CSOSN) por área e por item.
+                As NF-e emitidas contra o CNPJ da unidade entram sozinhas no estoque e no cadastro fiscal, com ajuste de alíquotas (ICMS, PIS, COFINS, IBS, CBS, CFOP e CSOSN) por área e por item. Compras de antes da primeira captura só entram pelo botão "Lançar no estoque".
               </p>
               <label className="mt-2 inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
                 <input
@@ -2206,7 +2195,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       {showEmitModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <form
-            onSubmit={handleEmitManual}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void emitManualWith(() => emission.emit(emitModel, buildManualPayload()));
+            }}
             className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-3"
           >
             <div className="flex items-center justify-between">
@@ -2332,10 +2324,57 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
               />
             </div>
+            {isRegularRegime && (
+              <div className="grid grid-cols-3 gap-2">
+                <select
+                  value={emitItemCst}
+                  onChange={(e) => setEmitItemCst(e.target.value)}
+                  aria-label="Situação do ICMS (CST)"
+                  className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+                >
+                  <option value="00">CST 00 · tributado</option>
+                  <option value="40">CST 40 · isento</option>
+                  <option value="41">CST 41 · não tributado</option>
+                  <option value="60">CST 60 · ICMS já pago (ST)</option>
+                </select>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  max={100}
+                  required={emitItemCst === '00'}
+                  disabled={emitItemCst !== '00'}
+                  value={emitItemCst === '00' ? emitItemIcms : ''}
+                  onChange={(e) => setEmitItemIcms(e.target.value)}
+                  placeholder="ICMS %"
+                  aria-label="Alíquota de ICMS"
+                  className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6] disabled:opacity-50"
+                />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  pattern="[0-9]{6}"
+                  title="6 dígitos. 000001 é a tributação integral; confirme com o contador."
+                  value={emitItemClassTrib}
+                  onChange={(e) => setEmitItemClassTrib(e.target.value.trim())}
+                  placeholder="cClassTrib"
+                  aria-label="Classificação IBS/CBS (cClassTrib)"
+                  className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+                />
+              </div>
+            )}
             {errorMsg && (
               <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
                 {errorMsg}
               </p>
+            )}
+            {emission.needsDecision && (
+              <UnresolvedEmissionNotice
+                busy={busy}
+                onResume={() => void emitManualWith(emission.resumePrevious, true)}
+                onEmitAsNew={() => void emitManualWith(() => emission.emitAsNew(emitModel, buildManualPayload()))}
+              />
             )}
             <button
               type="submit"
@@ -2357,6 +2396,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             setReturnNoteId(null);
             setErrorMsg(null);
             setFeedback(`Devolução: ${describeFiscalOutcome(doc)}`);
+            void loadDocuments();
+            void onRefresh();
+          }}
+          onPreviousFound={() => {
             void loadDocuments();
             void onRefresh();
           }}

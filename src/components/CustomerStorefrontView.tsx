@@ -170,6 +170,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const dynamicCheckout = useDynamicCheckout(storeId);
   const {
     options: checkoutOptions,
+    optionsFailed: checkoutOptionsFailed,
+    reloadOptions: reloadCheckoutOptions,
     selectedMethod: dynamicMethod,
     setSelectedMethod: setDynamicMethod,
     installments: dynamicInstallments,
@@ -386,6 +388,13 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const pixOrRecurringDiscount = Number(((cartSubtotal * onlineDiscountPercent) / 100).toFixed(2));
   const cartTotal = Math.max(0, Number((cartSubtotal - pixOrRecurringDiscount).toFixed(2)));
 
+  const checkoutReady = publicDemo || Boolean(checkoutOptions);
+  const checkoutUnavailableText = checkoutOptionsFailed
+    ? 'Não foi possível carregar as formas de pagamento desta loja. Tente de novo em instantes.'
+    : 'Carregando as formas de pagamento...';
+  // Documento digitado para outro meio de pagamento e ainda incompleto não vai junto com a cobrança.
+  const validPayerDocument = isValidCpfOrCnpj(payerDocument) ? payerDocument : undefined;
+
   const needsPayerDocument = (method: PaymentMethodKey) =>
     !publicDemo && Boolean(checkoutOptions?.methodsRequiringDocument?.includes(method));
 
@@ -414,7 +423,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       return;
     }
 
-    if (!publicDemo && checkoutOptions && checkoutOptions.enabledMethods.length === 0) {
+    if (!checkoutReady) {
+      setErrorBanner(checkoutUnavailableText);
+      return;
+    }
+    if (!publicDemo && checkoutOptions?.enabledMethods.length === 0) {
       setErrorBanner('Esta loja ainda não configurou uma forma de pagamento. Fale com o lojista para concluir a compra.');
       return;
     }
@@ -498,7 +511,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
             method: dynamicMethod,
             installments: dynamicInstallments,
             payerName: actorName,
-            payerDocument: payerDocument || undefined,
+            payerDocument: validPayerDocument,
           },
           () => {
             void onRefresh();
@@ -563,6 +576,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     }
     const method = resolveOrderMethodKey(ord);
     setFeedback(null);
+    if (!checkoutReady) {
+      setErrorBanner(checkoutUnavailableText);
+      if (checkoutOptionsFailed) void reloadCheckoutOptions();
+      return;
+    }
     if (!method) {
       setErrorBanner('Esta loja não está recebendo pagamentos on-line no momento. Fale com o lojista.');
       return;
@@ -580,7 +598,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           method,
           installments: dynamicInstallments,
           payerName: actorName,
-          payerDocument: payerDocument || undefined,
+          payerDocument: validPayerDocument,
         },
         () => {
           void onRefresh();
@@ -2138,20 +2156,35 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         </span>
                       )}
                     </div>
-                    <select
-                      value={dynamicMethod}
-                      onChange={(e) => setDynamicMethod(e.target.value as typeof dynamicMethod)}
-                      className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
-                    >
-                      {(checkoutOptions?.enabledMethods || ['pix', 'pay_on_delivery']).map((m) => (
-                        <option key={m} value={m}>
-                          {PAYMENT_METHOD_LABELS[m]}
-                          {m === 'pix' && resolveStoreDiscounts(checkoutOptions).pixDiscountPercent > 0
-                            ? ` (${String(resolveStoreDiscounts(checkoutOptions).pixDiscountPercent).replace('.', ',')}% OFF)`
-                            : ''}
-                        </option>
-                      ))}
-                    </select>
+                    {checkoutReady ? (
+                      <select
+                        value={dynamicMethod}
+                        onChange={(e) => setDynamicMethod(e.target.value as typeof dynamicMethod)}
+                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                      >
+                        {(checkoutOptions?.enabledMethods || ['pix', 'pay_on_delivery']).map((m) => (
+                          <option key={m} value={m}>
+                            {PAYMENT_METHOD_LABELS[m]}
+                            {m === 'pix' && resolveStoreDiscounts(checkoutOptions).pixDiscountPercent > 0
+                              ? ` (${String(resolveStoreDiscounts(checkoutOptions).pixDiscountPercent).replace('.', ',')}% OFF)`
+                              : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#964427]" role="status">
+                        <span>{checkoutUnavailableText}</span>
+                        {checkoutOptionsFailed && (
+                          <button
+                            type="button"
+                            onClick={() => void reloadCheckoutOptions()}
+                            className="shrink-0 rounded-md border border-[#964427]/40 px-2 py-1 font-semibold cursor-pointer"
+                          >
+                            Tentar de novo
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {checkoutOptions && checkoutOptions.enabledMethods.length === 0 && (
                       <p className="text-[11px] text-[#964427]">
                         Esta loja ainda não configurou uma forma de pagamento.
@@ -2257,7 +2290,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   ) : (
                     <button
                       type="submit"
-                      disabled={saving}
+                      disabled={saving || !checkoutReady}
                       className="w-full rounded-lg bg-[#3D4C20] py-3 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
                     >
                       {saving ? 'Validando estoque e criando pedido...' : 'Confirmar pedido no catálogo'}

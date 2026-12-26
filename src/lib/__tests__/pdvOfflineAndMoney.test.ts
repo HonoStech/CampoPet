@@ -16,6 +16,14 @@ test('parseBrlInput entende o formato brasileiro e recusa texto inválido', () =
     ['abc', null],
     ['-10', null],
     ['1,2,3', null],
+    ['10,075', 10.08],
+    ['10.075', 10075],
+    ['0,999', 1],
+    ['0.500', 0.5],
+    ['1,250.00', null],
+    ['12.3,45', null],
+    ['1.2.3', null],
+    ['1250,', null],
   ];
   for (const [raw, expected] of cases) assert.equal(parseBrlInput(raw), expected, raw);
 });

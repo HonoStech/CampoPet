@@ -135,14 +135,14 @@ import {
   ApiEntitlementError,
   bootstrapDemoSaasViaServer,
   fetchOrgBillingOverview,
-  issueFiscalDocViaServer,
   simulateDemoPlanViaServer,
   toggleAddonViaServer,
   updateOrderStatusViaServer,
   type OrgBillingOverviewResponse,
 } from './lib/apiClient.ts';
-import { AppOperationalError, classifyError } from './lib/errorHandling.ts';
+import { classifyError } from './lib/errorHandling.ts';
 import { describeFiscalOutcome } from './lib/fiscalAutomation.ts';
+import { issueOrResumeOrderNote } from './lib/fiscalEmission.ts';
 import {
   auth,
   db,
@@ -1444,25 +1444,8 @@ export default function App() {
       );
       return null;
     }
-    const issue = (confirmResend: boolean) =>
-      issueFiscalDocViaServer({
-        storeId: activeStoreId,
-        model: '65',
-        orderOrSaleId: ord.id,
-        customerName: ord.customerName || 'Consumidor Final',
-        paymentMethod: ord.paymentMethod,
-        confirmResend,
-      });
     try {
-      let res: Awaited<ReturnType<typeof issue>>;
-      try {
-        res = await issue(false);
-      } catch (err) {
-        const needsConfirmation =
-          err instanceof AppOperationalError && err.code === 'FISCAL_RESEND_CONFIRMATION_REQUIRED';
-        if (!needsConfirmation || !window.confirm(`${err.userMessage}\n\nReenviar agora?`)) throw err;
-        res = await issue(true);
-      }
+      const note = await issueOrResumeOrderNote(activeStoreId, ord);
       await loadSectionOnDemand(
         'fiscal',
         activeStoreId,
@@ -1472,7 +1455,7 @@ export default function App() {
         currentStore?.organizationId,
       );
       await refreshActiveWorkspace();
-      return `${describeFiscalOutcome(res.document)} Pedido ${ord.orderNumber}.`;
+      return `${describeFiscalOutcome(note)} Pedido ${ord.orderNumber}.`;
     } catch (err) {
       if (err instanceof ApiEntitlementError) {
         handleEntitlementError(err);

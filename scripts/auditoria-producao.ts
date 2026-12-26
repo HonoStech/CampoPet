@@ -10,6 +10,7 @@
  */
 import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { applicationDefault } from 'firebase-admin/app';
 import type { Firestore, Query, QueryDocumentSnapshot } from 'firebase-admin/firestore';
 
 export interface Achado {
@@ -146,6 +147,8 @@ export function toCsv(achados: Achado[]): string {
 }
 
 async function main() {
+  // Sem esta checagem, a falta de credencial derruba o processo com um erro interno do Firestore.
+  await applicationDefault().getAccessToken();
   const { adminDb, adminAuth } = await import('../server/firebaseAdmin.ts');
   const achados = await auditarProducao(adminDb);
   writeFileSync('auditoria-producao.csv', toCsv(achados));

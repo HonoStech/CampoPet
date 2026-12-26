@@ -549,6 +549,7 @@ async function settlePlanCharge(params: {
       chargeId,
       mpPaymentId: chargeId,
       mpPreapprovalId: invoice.mpPreapprovalId,
+      automaticRenewal: true,
     });
   } else {
     await invoiceRef.update({ chargeIds: FieldValue.arrayUnion(chargeId) });
@@ -569,7 +570,11 @@ async function applyAddonInvoice(
   const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
   const invoiceRef = adminDb.doc(`organizations/${organizationId}/invoices/${invoiceId}`);
   const updated = await adminDb.runTransaction(async (tx) => {
-    const [subSnap, invoiceSnap] = await Promise.all([tx.get(subRef), tx.get(invoiceRef)]);
+    const [subSnap, invoiceSnap, storesSnap] = await Promise.all([
+      tx.get(subRef),
+      tx.get(invoiceRef),
+      tx.get(organizationStores(organizationId)),
+    ]);
     const sub = subSnap.data() as OrganizationSubscription;
     const invoice = invoiceSnap.data() as BillingInvoice;
     if (invoice.status === 'paid') return sub;
@@ -585,7 +590,9 @@ async function applyAddonInvoice(
       chargeIds: FieldValue.arrayUnion(chargeId),
       updatedAt: FieldValue.serverTimestamp(),
     });
-    return { ...sub, addons, monthlyRecurringBrl };
+    const next = { ...sub, addons, monthlyRecurringBrl };
+    copyPlanToStores(tx, storesSnap, next, { reactivate: false });
+    return next;
   });
   invalidateOrganizationEntitlementCache(organizationId);
   return updated;
@@ -600,12 +607,14 @@ export async function activateOrganizationSubscription(params: {
   chargeId?: string;
   mpPaymentId?: string;
   mpPreapprovalId?: string;
+  /** Cobrança mensal do cartão: renova o período, mas não tira a suspensão que o operador colocou. */
+  automaticRenewal?: boolean;
 }): Promise<OrganizationSubscription> {
   const today = isoToday();
   const subRef = adminDb.doc(`organizations/${params.organizationId}/subscriptions/current`);
 
   const updated = await adminDb.runTransaction(async (tx) => {
-    const subSnap = await tx.get(subRef);
+    const [subSnap, storesSnap] = await Promise.all([tx.get(subRef), tx.get(organizationStores(params.organizationId))]);
     const existing = subSnap.exists
       ? (subSnap.data() as OrganizationSubscription)
       : undefined;
@@ -682,30 +691,39 @@ export async function activateOrganizationSubscription(params: {
       );
     }
 
+    copyPlanToStores(tx, storesSnap, nextSub, { reactivate: !params.automaticRenewal });
     return nextSub;
   });
 
-  // Sincroniza o plano nas unidades pertencentes a organizacao
-  const storesSnap = await adminDb
-    .collection('stores')
-    .where('organizationId', '==', params.organizationId)
-    .get();
-  const quotas = computeEffectiveQuotas(updated);
-  if (!storesSnap.empty) {
-    const batch = adminDb.batch();
-    for (const s of storesSnap.docs) {
-      batch.update(s.ref, {
-        plan: params.targetPlanId,
-        status: 'active',
-        maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  }
-
   invalidateOrganizationEntitlementCache(params.organizationId);
   return updated;
+}
+
+function organizationStores(organizationId: string): FirebaseFirestore.Query {
+  return adminDb.collection('stores').where('organizationId', '==', organizationId);
+}
+
+/**
+ * Copia o plano para as lojas na mesma transação que muda a assinatura: ou tudo muda, ou o reenvio do aviso refaz tudo.
+ * Só a contratação de um plano tira a suspensão que o operador colocou; renovação e adicional não.
+ */
+function copyPlanToStores(
+  tx: FirebaseFirestore.Transaction,
+  stores: FirebaseFirestore.QuerySnapshot,
+  subscription: OrganizationSubscription,
+  options: { reactivate: boolean },
+): void {
+  if (subscription.status !== 'active') return;
+  const quotas = computeEffectiveQuotas(subscription);
+  for (const s of stores.docs) {
+    const keepSuspended = (s.data() as StoreTenant).status === 'suspended' && !options.reactivate;
+    tx.update(s.ref, {
+      plan: subscription.planId,
+      ...(keepSuspended ? {} : { status: 'active' }),
+      maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
 }
 
 /**
