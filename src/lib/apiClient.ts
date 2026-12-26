@@ -411,6 +411,8 @@ export function syncPdvSaleViaServer(payload: PdvSalePayload): Promise<{
   order: StoreOrder;
   fiscalDoc?: FiscalDocument | null;
   fiscalWarning?: string;
+  /** Venda feita sem internet que passou do limite de crédito do cliente. */
+  creditWarning?: string;
 }> {
   return apiFetch('/api/pdv/sync-sale', {
     method: 'POST',
@@ -920,6 +922,7 @@ export function saveStorePaymentConfigViaServer(
     enabledMethods?: PaymentMethodKey[];
     maxInstallments?: number;
     pixDiscountPercent?: number;
+    recurringDiscountPercent?: number;
     pixExpirationMinutes?: number;
     boletoDaysToExpire?: number;
     allowPayOnDelivery?: boolean;

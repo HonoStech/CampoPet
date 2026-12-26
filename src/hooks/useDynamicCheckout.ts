@@ -45,6 +45,7 @@ export function useDynamicCheckout(storeId: string) {
         enabledMethods: ['pay_on_delivery'],
         maxInstallments: 1,
         pixDiscountPercent: 0,
+        recurringDiscountPercent: 0,
         pixExpirationMinutes: 30,
         boletoDaysToExpire: 3,
         allowPayOnDelivery: true,

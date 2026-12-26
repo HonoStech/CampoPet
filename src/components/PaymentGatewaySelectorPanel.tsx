@@ -61,7 +61,8 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
   const [enabledMethods, setEnabledMethods] = useState<PaymentMethodKey[]>(['pix', 'credit_card', 'pay_on_delivery']);
   const [allowPayOnDelivery, setAllowPayOnDelivery] = useState(true);
   const [maxInstallments, setMaxInstallments] = useState(6);
-  const [pixDiscountPercent, setPixDiscountPercent] = useState(0);
+  const [pixDiscountPercent, setPixDiscountPercent] = useState(5);
+  const [recurringDiscountPercent, setRecurringDiscountPercent] = useState(5);
   const [pixExpirationMinutes, setPixExpirationMinutes] = useState(30);
   const [boletoDaysToExpire, setBoletoDaysToExpire] = useState(3);
 
@@ -79,6 +80,7 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
     setAllowPayOnDelivery(cfg.allowPayOnDelivery);
     setMaxInstallments(cfg.maxInstallments);
     setPixDiscountPercent(cfg.pixDiscountPercent);
+    setRecurringDiscountPercent(cfg.recurringDiscountPercent);
     setPixExpirationMinutes(cfg.pixExpirationMinutes);
     setBoletoDaysToExpire(cfg.boletoDaysToExpire);
     setFieldValues({
@@ -167,6 +169,7 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
         allowPayOnDelivery,
         maxInstallments,
         pixDiscountPercent,
+        recurringDiscountPercent,
         pixExpirationMinutes,
         boletoDaysToExpire,
         publicKey: fieldValues.publicKey || '',
@@ -503,6 +506,18 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
                 step={0.5}
                 value={pixDiscountPercent}
                 onChange={(e) => setPixDiscountPercent(Number(e.target.value))}
+                className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Desconto na compra recorrente (%)</label>
+              <input
+                type="number"
+                min={0}
+                max={25}
+                step={0.5}
+                value={recurringDiscountPercent}
+                onChange={(e) => setRecurringDiscountPercent(Number(e.target.value))}
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
               />
             </div>

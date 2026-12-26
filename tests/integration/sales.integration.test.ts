@@ -40,6 +40,7 @@ beforeEach(async () => {
     openedAt: new Date().toISOString(),
   });
   await seedVariant('item_a', { salePrice: 100 });
+  await h.db.doc(`${STORE}/customers/cli_01`).set({ name: 'Cliente Fiado', creditLimit: 0, creditBalance: 0 });
 });
 
 after(async () => {
@@ -306,4 +307,65 @@ test('PDV-09: NF-e do caixa leva a inscrição estadual e o endereço do cadastr
   };
   assert.equal(sent.destinatario?.ie, '110042490114', JSON.stringify(sent));
   assert.equal((sent.destinatario?.endereco as Record<string, unknown>)?.codigoMunicipio, '3550308');
+});
+
+const customer = async () => (await h.db.doc(`${STORE}/customers/cli_01`).get()).data() as Record<string, unknown>;
+const sellOnCredit = (body: Record<string, unknown> = {}) =>
+  sell({ paymentMethod: 'crediario', customerId: 'cli_01', customerName: 'Cliente Fiado', ...body });
+
+test('PDV-20: crediário respeita o limite somando o que o cliente já deve', async () => {
+  await h.db.doc(`${STORE}/customers/cli_01`).update({ creditLimit: 250 });
+  assert.equal((await sellOnCredit()).status, 201);
+  assert.equal((await sellOnCredit()).status, 201);
+  assert.equal((await customer()).creditBalance, 200);
+  const over = await sellOnCredit();
+  assert.equal(over.status, 422, over.text);
+  assert.equal(over.json?.error, 'CREDIT_LIMIT_EXCEEDED');
+  assert.match(String(over.json?.message), /50,00/);
+  assert.equal(await stockOf('item_a'), 18, 'venda recusada não baixa estoque');
+  assert.equal((await sell({ paymentMethod: 'dinheiro', customerId: 'cli_01' })).status, 201, 'à vista continua liberado');
+
+  const entry = (await h.db.collection(`${STORE}/financialEntries`).get()).docs[0];
+  await h.request('POST', `/api/financial/entries/${entry.id}/settle`, { token: SYNTHETIC_TOKENS.adminS1, body: { storeId: SYNTHETIC_STORE_1 } });
+  assert.equal((await customer()).creditBalance, 100, 'a baixa libera o limite');
+  assert.equal((await sellOnCredit()).status, 201);
+});
+
+test('PDV-21: sem limite definido o crediário continua livre; cliente fora do cadastro é recusado', async () => {
+  for (let i = 0; i < 3; i += 1) assert.equal((await sellOnCredit()).status, 201);
+  assert.equal((await customer()).creditBalance, 300);
+  const unknown = await sellOnCredit({ customerId: 'cli_inexistente' });
+  assert.equal(unknown.json?.error, 'CUSTOMER_NOT_FOUND', unknown.text);
+});
+
+test('PDV-22: venda feita sem internet acima do limite é gravada com aviso', async () => {
+  await h.db.doc(`${STORE}/customers/cli_01`).update({ creditLimit: 50 });
+  const res = await sellOnCredit({ createdOfflineAt: new Date().toISOString() });
+  assert.equal(res.status, 201, res.text);
+  assert.match(String(res.json?.creditWarning), /limite/);
+});
+
+test('PDV-23: item marcado como fora da nota fica registrado na auditoria', async () => {
+  await seedVariant('item_b', { salePrice: 30 });
+  await h.db.doc(`${STORE}/productVariants/item_b`).update({ excludeFromFiscal: true });
+  const res = await sell({ issueFiscalDoc: '65', items: [{ variantId: 'item_a', qty: 1 }, { variantId: 'item_b', qty: 2 }] });
+  assert.equal(res.status, 201, res.text);
+  const logs = (await h.db.collection(`${STORE}/auditLogs`).get()).docs.map((d) => d.data() as Record<string, unknown>);
+  const log = logs.find((l) => l.action === 'SALE_ITEMS_WITHOUT_INVOICE');
+  assert.equal(log?.entityId, orderOf(res).id);
+  assert.match(String(log?.summary), /60,00/);
+});
+
+test('VEN-20: a loja define o desconto do Pix e da recorrência, inclusive zero', async () => {
+  const discountOf = async (body: Record<string, unknown>) => {
+    const res = await createOrder({ paymentMethod: 'pix', items: [{ variantId: 'item_a', qty: 1 }], ...body });
+    assert.equal(res.status, 201, res.text);
+    return (orderOf(res) as unknown as { discountBrl: number }).discountBrl;
+  };
+  await h.db.doc(`${STORE}/settings/payments`).delete();
+  assert.deepEqual([await discountOf({}), await discountOf({ paymentMethod: 'cartao', isRecurring: true })], [5, 5], 'padrão');
+  await h.db.doc(`${STORE}/settings/payments`).set({ pixDiscountPercent: 0, recurringDiscountPercent: 3 });
+  assert.deepEqual([await discountOf({}), await discountOf({ isRecurring: true })], [0, 3]);
+  const subs = (await h.db.collection(`${STORE}/subscriptions`).get()).docs.map((d) => (d.data() as { discountPercent: number }).discountPercent);
+  assert.deepEqual(subs.sort(), [3, 5]);
 });

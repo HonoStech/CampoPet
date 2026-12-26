@@ -80,6 +80,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         enabledMethods?: PaymentMethodKey[];
         maxInstallments?: number;
         pixDiscountPercent?: number;
+        recurringDiscountPercent?: number;
         pixExpirationMinutes?: number;
         boletoDaysToExpire?: number;
         allowPayOnDelivery?: boolean;
@@ -101,6 +102,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         enabledMethods: body.enabledMethods,
         maxInstallments: body.maxInstallments,
         pixDiscountPercent: body.pixDiscountPercent,
+        recurringDiscountPercent: body.recurringDiscountPercent,
         pixExpirationMinutes: body.pixExpirationMinutes,
         boletoDaysToExpire: body.boletoDaysToExpire,
         allowPayOnDelivery: body.allowPayOnDelivery,

@@ -67,6 +67,9 @@ interface StockViewProps {
   onRefresh: () => Promise<void>;
 }
 
+const NON_FISCAL_NOTICE =
+  'Venda de mercadoria sem nota fiscal pode gerar multa. Marque só com orientação do contador: o item sai do estoque, fica fora da nota e a venda é registrada na auditoria.';
+
 export const StockView: React.FC<StockViewProps> = ({
   storeId,
   variants,
@@ -106,8 +109,8 @@ export const StockView: React.FC<StockViewProps> = ({
     supplierName: '',
     nfeNumber: '',
     customCost: '',
-    excludeFromFiscal: true,
-    markVariantNonFiscal: true,
+    excludeFromFiscal: false,
+    markVariantNonFiscal: false,
   });
 
   // Modal Fatoramento de Lote Existente (multiplos de 5: 5, 10 e 15)
@@ -162,8 +165,8 @@ export const StockView: React.FC<StockViewProps> = ({
       supplierName: '',
       nfeNumber: '',
       customCost: '',
-      excludeFromFiscal: true,
-      markVariantNonFiscal: true,
+      excludeFromFiscal: false,
+      markVariantNonFiscal: false,
     });
     setShowNewBatchModal(true);
   };
@@ -792,6 +795,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const handleToggleVariantNonFiscal = async (v: ProductVariant) => {
     const nextFlag = !v.excludeFromFiscal;
+    if (nextFlag && !window.confirm(`${NON_FISCAL_NOTICE}\n\nDeixar este item fora da nota?`)) return;
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -827,6 +831,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const handleToggleBatchNonFiscal = async (b: ProductBatch) => {
     const nextFlag = !b.excludeFromFiscal;
+    if (nextFlag && !window.confirm(`${NON_FISCAL_NOTICE}\n\nDeixar este item fora da nota?`)) return;
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -2241,7 +2246,7 @@ export const StockView: React.FC<StockViewProps> = ({
                       Item adicionado manualmente — não lançar na nota fiscal (NFC-e / NF-e)
                     </strong>
                     <span className="block mt-0.5 text-[11px] text-[#4E5C2E]">
-                      Ao vender este item no PDV, ele será baixado do estoque normalmente, mas ficará fora da emissão fiscal.
+                      {NON_FISCAL_NOTICE}
                     </span>
                   </span>
                 </label>

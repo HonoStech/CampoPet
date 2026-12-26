@@ -544,6 +544,7 @@ export interface SanitizedPaymentConfigDTO {
   integrationNotice?: string;
   maxInstallments: number;
   pixDiscountPercent: number;
+  recurringDiscountPercent: number;
   pixExpirationMinutes: number;
   boletoDaysToExpire: number;
   allowPayOnDelivery: boolean;
@@ -573,6 +574,7 @@ export interface StoreCheckoutOptionsDTO {
   methodsRequiringDocument?: PaymentMethodKey[];
   maxInstallments: number;
   pixDiscountPercent: number;
+  recurringDiscountPercent: number;
   pixExpirationMinutes: number;
   boletoDaysToExpire: number;
   allowPayOnDelivery: boolean;

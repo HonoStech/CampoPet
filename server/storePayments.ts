@@ -19,7 +19,7 @@ import type {
   UnifiedCheckoutIntentResponse,
 } from '../src/types/domain.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
-import { resolveOnlineDiscountPercent } from '../src/lib/orderDomain.ts';
+import { resolveOnlineDiscountPercent, resolveStoreDiscounts } from '../src/lib/orderDomain.ts';
 import {
   filterSupportedMethodsForProvider,
   getPaymentProviderSpec,
@@ -57,11 +57,6 @@ const MAX_CHARGE_BRL = 1_000_000;
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   const n = Number(value ?? fallback);
   return Math.max(min, Math.min(max, Number.isFinite(n) ? Math.trunc(n) : fallback));
-}
-
-function clampPercent(value: unknown, fallback: number, max: number): number {
-  const n = Number(value ?? fallback);
-  return Math.max(0, Math.min(max, Number.isFinite(n) ? roundBrl(n) : fallback));
 }
 
 /** O Firestore recusa gravação com `undefined`; os provedores devolvem campos opcionais. */
@@ -148,6 +143,7 @@ interface StoredPaymentSettingsDoc {
   enabledMethods?: PaymentMethodKey[];
   maxInstallments?: number;
   pixDiscountPercent?: number;
+  recurringDiscountPercent?: number;
   pixExpirationMinutes?: number;
   boletoDaysToExpire?: number;
   allowPayOnDelivery?: boolean;
@@ -333,7 +329,7 @@ export class PaymentOrchestrator {
           }
         : {}),
       maxInstallments: clampInt(stored.maxInstallments, 6, 1, 12),
-      pixDiscountPercent: clampPercent(stored.pixDiscountPercent, 0, 25),
+      ...resolveStoreDiscounts(stored),
       pixExpirationMinutes: runtime.pixExpirationMinutes,
       boletoDaysToExpire: runtime.boletoDaysToExpire,
       allowPayOnDelivery: stored.allowPayOnDelivery !== false,
@@ -359,6 +355,7 @@ export class PaymentOrchestrator {
     enabledMethods?: PaymentMethodKey[];
     maxInstallments?: number;
     pixDiscountPercent?: number;
+    recurringDiscountPercent?: number;
     pixExpirationMinutes?: number;
     boletoDaysToExpire?: number;
     allowPayOnDelivery?: boolean;
@@ -447,7 +444,10 @@ export class PaymentOrchestrator {
         environment,
         enabledMethods,
         maxInstallments: clampInt(input.maxInstallments ?? stored.maxInstallments, 6, 1, 12),
-        pixDiscountPercent: clampPercent(input.pixDiscountPercent ?? stored.pixDiscountPercent, 0, 25),
+        ...resolveStoreDiscounts({
+          pixDiscountPercent: input.pixDiscountPercent ?? stored.pixDiscountPercent,
+          recurringDiscountPercent: input.recurringDiscountPercent ?? stored.recurringDiscountPercent,
+        }),
         pixExpirationMinutes: clampInt(input.pixExpirationMinutes ?? stored.pixExpirationMinutes, 30, 5, 1440),
         boletoDaysToExpire: clampInt(input.boletoDaysToExpire ?? stored.boletoDaysToExpire, 3, 1, 30),
         allowPayOnDelivery,
@@ -513,7 +513,7 @@ export class PaymentOrchestrator {
       enabledMethods,
       methodsRequiringDocument: enabledMethods.filter((m) => adapter.requiresPayerDocument(runtime, m)),
       maxInstallments: clampInt(stored.maxInstallments, 6, 1, 12),
-      pixDiscountPercent: clampPercent(stored.pixDiscountPercent, 0, 25),
+      ...resolveStoreDiscounts(stored),
       pixExpirationMinutes: runtime.pixExpirationMinutes,
       boletoDaysToExpire: runtime.boletoDaysToExpire,
       allowPayOnDelivery: stored.allowPayOnDelivery !== false,
@@ -574,7 +574,8 @@ export class PaymentOrchestrator {
     const discountPercent = resolveOnlineDiscountPercent({
       isPix: input.method === 'pix',
       isRecurring: Boolean(order.isRecurring),
-      storePixDiscountPercent: clampPercent(stored.pixDiscountPercent, 0, 25),
+      storePixDiscountPercent: stored.pixDiscountPercent,
+      storeRecurringDiscountPercent: stored.recurringDiscountPercent,
     });
     const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
     const amountBrl = roundBrl(subtotalBrl - discountBrl);

@@ -349,7 +349,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
     setSyncingOutbox(true);
     let syncedCount = 0;
-    const fiscalWarnings: string[] = [];
+    const syncWarnings: string[] = [];
     for (const rec of pending) {
       const payload = buildOutboxSyncPayload(
         rec,
@@ -366,7 +366,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       try {
         await updateOfflineOutboxRecord(rec.clientTransactionId, { status: 'syncing' });
         const synced = await syncPdvSaleViaServer(payload);
-        if (synced.fiscalWarning) fiscalWarnings.push(`${synced.order.orderNumber}: ${synced.fiscalWarning}`);
+        for (const warning of [synced.fiscalWarning, synced.creditWarning]) {
+          if (warning) syncWarnings.push(`${synced.order.orderNumber}: ${warning}`);
+        }
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
           status: 'synced',
           syncedAtIso: new Date().toISOString(),
@@ -388,7 +390,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setFeedback(
         `${syncedCount} venda(s) offline sincronizada(s) com o servidor e estoque FEFO atualizado.`,
       );
-      if (fiscalWarnings.length > 0) setErrorMsg(fiscalWarnings.join(' '));
+      if (syncWarnings.length > 0) setErrorMsg(syncWarnings.join(' '));
       await onRefresh();
     }
   }, [activeSession?.id, loadOutbox, onRefresh, openSessions, publicDemo, readOnly, simulatedOffline, storeId]);
@@ -983,7 +985,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     try {
       const res = await syncPdvSaleViaServer(payload);
       setReceipt(
-        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning, false),
+        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning || res.creditWarning, false),
       );
       setCart([]);
       setCashReceived('');

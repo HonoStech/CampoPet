@@ -45,7 +45,7 @@ import { DynamicCheckoutModal } from './DynamicCheckoutModal.tsx';
 import { PAYMENT_METHOD_LABELS } from '../lib/paymentProvidersCatalog.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { maskEmail } from '../lib/masking.ts';
-import { resolveOnlineDiscountPercent } from '../lib/orderDomain.ts';
+import { resolveOnlineDiscountPercent, resolveStoreDiscounts } from '../lib/orderDomain.ts';
 import {
   clearGuestCartSnapshots,
   loadGuestCartSnapshots,
@@ -379,7 +379,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     isPix: paymentMethod === 'pix',
     isRecurring: makeRecurring,
     storePixDiscountPercent: checkoutOptions?.pixDiscountPercent,
+    storeRecurringDiscountPercent: checkoutOptions?.recurringDiscountPercent,
   });
+  const { recurringDiscountPercent } = resolveStoreDiscounts(checkoutOptions);
+  const recurringPercentLabel = `${String(recurringDiscountPercent).replace('.', ',')}%`;
   const pixOrRecurringDiscount = Number(((cartSubtotal * onlineDiscountPercent) / 100).toFixed(2));
   const cartTotal = Math.max(0, Number((cartSubtotal - pixOrRecurringDiscount).toFixed(2)));
 
@@ -990,7 +993,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   Tudo para seu pet, jardim e criação com entrega na região.
                 </h1>
                 <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#4E5C2E] sm:text-base">
-                  Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e ative a entrega recorrente com 5% de desconto.
+                  Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e ative a entrega recorrente{recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
                 </p>
                 <div className="mt-6 flex flex-wrap items-center gap-3">
                   <button
@@ -1009,7 +1012,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-4 py-2.5 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] transition-colors cursor-pointer whitespace-nowrap"
                   >
                     {livePublicStore && demoAnimals.length === 0
-                      ? 'Compra recorrente (5% off)'
+                      ? `Compra recorrente${recurringDiscountPercent > 0 ? ` (${recurringPercentLabel} off)` : ''}`
                       : `Ver assinatura de ${primaryPet.name}`}
                   </button>
                 </div>
@@ -1677,7 +1680,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 Compra Recorrente e Previsão de Consumo
               </h1>
               <p className="mt-1 text-sm text-[#4E5C2E]">
-                Ajuste a frequência, pause ou antecipe suas entregas programadas com 5% de desconto.
+                Ajuste a frequência, pause ou antecipe suas entregas programadas
+                {recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
               </p>
             </div>
 
@@ -2142,14 +2146,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       {(checkoutOptions?.enabledMethods || ['pix', 'pay_on_delivery']).map((m) => (
                         <option key={m} value={m}>
                           {PAYMENT_METHOD_LABELS[m]}
-                          {m === 'pix'
-                            ? ` (${String(
-                                resolveOnlineDiscountPercent({
-                                  isPix: true,
-                                  isRecurring: false,
-                                  storePixDiscountPercent: checkoutOptions?.pixDiscountPercent,
-                                }),
-                              ).replace('.', ',')}% OFF)`
+                          {m === 'pix' && resolveStoreDiscounts(checkoutOptions).pixDiscountPercent > 0
+                            ? ` (${String(resolveStoreDiscounts(checkoutOptions).pixDiscountPercent).replace('.', ',')}% OFF)`
                             : ''}
                         </option>
                       ))}
@@ -2201,7 +2199,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         className="mt-0.5 rounded border-[#DFD6BE]"
                       />
                       <span>
-                        Ativar <strong>Compra Recorrente</strong> (5% de desconto contínuo)
+                        Ativar <strong>Compra Recorrente</strong>
+                        {recurringDiscountPercent > 0 ? ` (${recurringPercentLabel} de desconto contínuo)` : ''}
                       </span>
                     </label>
                     {makeRecurring && (

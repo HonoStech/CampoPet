@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, type Transaction } from 'firebase-admin/firestore';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
 import { filterFiscalEligibleItems } from '../src/lib/fiscalAutomation.ts';
@@ -12,16 +12,19 @@ import {
   canTransitionOrderStatus,
   normalizeAndValidateOrderItems,
   OrderValidationError,
+  resolveStoreDiscounts,
   roundBrl,
   roundQty,
   type RequestedOrderItemInput,
 } from '../src/lib/orderDomain.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
+import { formatBRL } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
   BillingInvoice,
   CatalogCategory,
+  Customer,
   FinancialEntry,
   FiscalDocument,
   OrderLineItem,
@@ -122,6 +125,24 @@ function parseMoneyInput(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const value = Number(raw);
   return Number.isFinite(value) && Math.abs(value) <= 10_000_000 ? roundBrl(value) : null;
+}
+
+/** Cliente e soma do que ele ainda deve no crediário. Só lê, para poder ser chamada antes das gravações da transação. */
+async function readCustomerCredit(tx: Transaction, storeId: string, customerId: string) {
+  const customerRef = adminDb.doc(`stores/${storeId}/customers/${customerId}`);
+  const [customerSnap, entriesSnap] = await Promise.all([
+    tx.get(customerRef),
+    tx.get(adminDb.collection(`stores/${storeId}/financialEntries`).where('customerId', '==', customerId)),
+  ]);
+  const openBrl = entriesSnap.docs
+    .map((d) => d.data() as FinancialEntry)
+    .filter((e) => e.type === 'crediario' && e.status !== 'pago')
+    .reduce((sum, e) => roundBrl(sum + Number(e.amountBrl || 0)), 0);
+  return {
+    customerRef,
+    customer: customerSnap.exists ? (customerSnap.data() as Partial<Customer>) : null,
+    openBrl,
+  };
 }
 
 const PDV_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const;
@@ -1869,6 +1890,13 @@ export function createApiApp(): express.Express {
           );
         }
 
+        const credit = paymentMethod === 'crediario' ? await readCustomerCredit(tx, storeId, customerId) : null;
+        // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
+        const isOfflineReplay = Boolean(body.createdOfflineAt);
+        if (credit && !credit.customer && !isOfflineReplay) {
+          throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente do crediário não encontrado no cadastro.', 422);
+        }
+
         const variantsById = new Map<string, ProductVariant>();
         for (const s of variantSnaps) {
           if (s.exists) {
@@ -1986,6 +2014,26 @@ export function createApiApp(): express.Express {
 
         const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
         const totalBrl = roundBrl(Math.max(0, subtotalBrl - discountBrl));
+        let creditWarning: string | undefined;
+        const creditLimit = Number(credit?.customer?.creditLimit) || 0;
+        if (credit && creditLimit > 0 && roundBrl(credit.openBrl + totalBrl) > creditLimit) {
+          const available = roundBrl(Math.max(0, creditLimit - credit.openBrl));
+          const detail = `limite ${formatBRL(creditLimit)}, em aberto ${formatBRL(credit.openBrl)}, disponível ${formatBRL(available)}`;
+          if (!isOfflineReplay) {
+            throw new OrderValidationError(
+              'CREDIT_LIMIT_EXCEEDED',
+              `Venda acima do limite de crédito do cliente (${detail}). Receba parte da dívida, use outra forma de pagamento ou peça ao gerente para rever o limite.`,
+              422,
+            );
+          }
+          creditWarning = `Venda feita sem internet passou do limite de crédito do cliente (${detail}, venda ${formatBRL(totalBrl)}).`;
+        }
+        if (credit?.customer) {
+          tx.update(credit.customerRef, {
+            creditBalance: roundBrl(credit.openBrl + totalBrl),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
         const orderId = makeServerId('pdv');
         const orderNumber = makeOrderNumber('PDV', today);
         const itemsSummary = lineItems
@@ -2083,6 +2131,7 @@ export function createApiApp(): express.Express {
           idempotentReplay: false,
           order: { id: orderId, ...orderDoc },
           lineItems,
+          creditWarning,
         };
       });
 
@@ -2101,6 +2150,23 @@ export function createApiApp(): express.Express {
       // No reenvio, a emissão é retomada se a primeira tentativa não chegou a gerar a nota.
       if (!fiscalDoc && txRes.order && (body.issueFiscalDoc === '65' || body.issueFiscalDoc === '55')) {
         const fiscalSplit = filterFiscalEligibleItems(txRes.lineItems, discountPercent);
+        if (fiscalSplit.excludedManualItems.length > 0 && !txRes.idempotentReplay) {
+          const excludedBrl = roundBrl(
+            fiscalSplit.excludedManualItems.reduce((sum, it) => sum + it.qty * it.unitPrice, 0),
+          );
+          await adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`).set({
+            action: 'SALE_ITEMS_WITHOUT_INVOICE',
+            entityType: 'order',
+            entityId: txRes.order.id,
+            summary: `Venda ${txRes.order.orderNumber}: ${formatBRL(excludedBrl)} fora da nota (${fiscalSplit.excludedManualItems
+              .map((it) => it.productName)
+              .join(', ')})`.slice(0, 300),
+            actorUid: decoded.uid,
+            actorEmail: String(decoded.email || '').slice(0, 160),
+            actorRole: access.effectiveRole,
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
         if (fiscalSplit.allExcluded) {
           fiscalWarning =
             'Venda gravada sem emissão fiscal: todos os itens foram adicionados manualmente e marcados para não lançar em nota fiscal.';
@@ -2184,6 +2250,7 @@ export function createApiApp(): express.Express {
         order: txRes.order,
         fiscalDoc,
         fiscalWarning,
+        ...(txRes.creditWarning ? { creditWarning: txRes.creditWarning } : {}),
         correlationId,
       });
     } catch (err) {
@@ -2260,7 +2327,7 @@ export function createApiApp(): express.Express {
       const today = todayIsoSaoPaulo();
       const orderNumber = makeOrderNumber('PED', today);
       const paymentSettings = await adminDb.doc(`stores/${storeId}/settings/payments`).get();
-      const storePixDiscountPercent = Number(paymentSettings.data()?.pixDiscountPercent) || 0;
+      const { pixDiscountPercent, recurringDiscountPercent } = resolveStoreDiscounts(paymentSettings.data());
       const customerLabel =
         store.isDemo && !displayName.includes('Demo')
           ? `${displayName} (Cliente Demo)`
@@ -2331,7 +2398,13 @@ export function createApiApp(): express.Express {
           requestedItems,
           variantsById,
           productsById,
-          { fulfillmentType, paymentMethod, isRecurring, storePixDiscountPercent },
+          {
+            fulfillmentType,
+            paymentMethod,
+            isRecurring,
+            storePixDiscountPercent: pixDiscountPercent,
+            storeRecurringDiscountPercent: recurringDiscountPercent,
+          },
         );
 
         const orderId = makeServerId('ord');
@@ -2405,7 +2478,7 @@ export function createApiApp(): express.Express {
             variantLabel: first.label.slice(0, 60),
             quantity: first.qty,
             unitPriceBrl: first.unitPrice,
-            discountPercent: 5,
+            discountPercent: recurringDiscountPercent,
             frequencyDays,
             status: 'ativa',
             paymentMethod: paymentMethod === 'pix' ? 'pix_automatico' : 'cartao',
@@ -2668,11 +2741,21 @@ export function createApiApp(): express.Express {
               ? adminDb.doc(`stores/${storeId}/orders/${fresh.saleId}`)
               : null;
           const saleSnap = saleRef ? await tx.get(saleRef) : null;
+          const credit =
+            fresh.type === 'crediario' && VALID_ID_RE.test(fresh.customerId || '')
+              ? await readCustomerCredit(tx, storeId, String(fresh.customerId))
+              : null;
           tx.update(entryRef, {
             status: 'pago',
             paidAt: todayIsoSaoPaulo(),
             updatedAt: FieldValue.serverTimestamp(),
           });
+          if (credit?.customer) {
+            tx.update(credit.customerRef, {
+              creditBalance: roundBrl(Math.max(0, credit.openBrl - Number(fresh.amountBrl || 0))),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
           // Sem isto a venda no crediário ficava "pendente" para sempre, mesmo quitada.
           if (saleRef && saleSnap?.exists) {
             tx.update(saleRef, {
