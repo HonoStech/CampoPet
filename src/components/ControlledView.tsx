@@ -12,6 +12,7 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import {
   calculateRecipeExpiry,
+  describeBatchExpiry,
   formatDateBR,
   isBatchExpired,
   makeSafeId,
@@ -378,7 +379,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                 ) : (
                   availableBatches.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.batchCode} (Saldo {b.quantity} · Venc. {formatDateBR(b.expiresAt)})
+                      {b.batchCode} (Saldo {b.quantity} · {describeBatchExpiry(b.expiresAt)})
                     </option>
                   ))
                 )}

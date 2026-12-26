@@ -759,6 +759,8 @@ export function resolveOutboundSaleCfop(params: {
   storeUf?: string;
   customerUf?: string;
   isReturn?: boolean;
+  /** Devolução de uma venda da própria loja: a mercadoria volta a entrar. */
+  isEntry?: boolean;
 }): string {
   const cleanCfop = String(params.rawCfop || '').replace(/\D/g, '').slice(0, 4);
   const cleanCsosn = String(params.csosn || '').replace(/\D/g, '');
@@ -779,6 +781,10 @@ export function resolveOutboundSaleCfop(params: {
     cleanCfop === '5403' ||
     cleanCfop === '6403';
 
+  if (params.isReturn && params.isEntry) {
+    if (isInterstate) return isSt ? '2411' : '2202';
+    return isSt ? '1411' : '1202';
+  }
   if (params.isReturn) {
     if (isInterstate) return isSt ? '6411' : '6202';
     return isSt ? '5411' : '5202';

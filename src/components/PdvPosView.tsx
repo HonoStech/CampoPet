@@ -62,7 +62,7 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { formatBRL, formatDateBR, formatKg, makeSafeId, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
+import { describeBatchExpiry, formatBRL, formatKg, makeSafeId, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
   FeatureKey,
@@ -434,7 +434,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       }
       const firstBatch = fefo.allocations[0];
       const hint = firstBatch
-        ? `Lote ${firstBatch.batchCode} · val. ${formatDateBR(firstBatch.expiresAt)}`
+        ? `Lote ${firstBatch.batchCode} · ${describeBatchExpiry(firstBatch.expiresAt)}`
         : undefined;
 
       setCart((prev) => {

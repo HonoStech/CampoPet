@@ -20,6 +20,7 @@ import {
   splitTaxIncludedItems,
 } from '../src/lib/ibsCbsRates.ts';
 import { FiscalError } from './fiscalErrors.ts';
+import type { InboundDfeDocument } from '../src/types/domain.ts';
 import type { FiscalEmissionInput, FiscalRecipientAddress } from './fiscalProvider.ts';
 
 export const NOTAAS_PLATFORM_URL = 'https://platform.notaas.com.br';
@@ -230,7 +231,14 @@ export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<stri
         ? { cst: situation, ...(CST_REQUIRES_RATE.has(situation) ? { aliquotaIcms: it.icmsPercent } : {}) }
         : { csosn: situation }),
       ...pisCofins,
-      ...(isReturn ? { nfeReferenciada: { chaveAcesso: input.referenceAccessKey } } : {}),
+      ...(isReturn
+        ? {
+            nfeReferenciada: {
+              chaveAcesso: input.referenceAccessKey,
+              ...(it.originalItemNumber ? { nItem: it.originalItemNumber } : {}),
+            },
+          }
+        : {}),
       ...(regular && it.ibsCbs
         ? {
             ibscbs: {
@@ -249,6 +257,7 @@ export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<stri
   return {
     modelo: Number(input.model),
     finalidade: isReturn ? 4 : 1,
+    ...(input.isEntry ? { tipoOperacao: 0 } : {}),
     naturezaOperacao: input.operationNature || (isReturn ? 'DEVOLUCAO DE MERCADORIA' : 'VENDA DE MERCADORIA'),
     ...(recipient ? { dest: recipient } : {}),
     items,
@@ -260,5 +269,48 @@ export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<stri
         ...(paymentCode === '99' ? { descricaoPagamento: (input.paymentMethod || 'Outros').slice(0, 60) } : {}),
       },
     ],
+  };
+}
+
+/** Eventos da Manifestação do Destinatário. */
+export const MANIFEST_EVENT_CODES = {
+  confirmacao: '210200',
+  ciencia: '210210',
+  desconhecimento: '210220',
+  nao_realizada: '210240',
+} as const;
+
+function readManifestStatus(events: unknown): InboundDfeDocument['manifestStatus'] {
+  const registered = (Array.isArray(events) ? events : [])
+    .map((e) => e as Record<string, unknown>)
+    .filter((e) => e.registered === true && e.autor === 'destinatario')
+    .sort((a, b) => String(a.dhRegEvento || '').localeCompare(String(b.dhRegEvento || '')))
+    .map((e) => String(e.tpEvento));
+  // A ciência é provisória: qualquer evento conclusivo vale mais, e entre conclusivos vale o último.
+  const code = registered.filter((c) => c !== MANIFEST_EVENT_CODES.ciencia).pop() ?? registered.pop();
+  const found = Object.entries(MANIFEST_EVENT_CODES).find(([, value]) => value === code);
+  return (found?.[0] as InboundDfeDocument['manifestStatus']) ?? 'pendente';
+}
+
+/** Item de `GET /recebidas` → nota de entrada. Só interessam as NF-e em que a loja é a destinatária. */
+export function toNotaasInboundDocument(entry: unknown): Omit<InboundDfeDocument, 'issuerCnpjMasked'> & { issuerDocument: string } | null {
+  const r = (entry || {}) as Record<string, unknown>;
+  const accessKey = digitsOf(r.chaveAcesso);
+  if (r.tipo !== 'nfe' || r.papelEmpresa !== 'dest' || accessKey.length !== 44) return null;
+  const issuer = (r.emitente || {}) as Record<string, unknown>;
+  return {
+    id: `dfe_${accessKey.slice(-12)}`,
+    accessKey,
+    nsu: String(r.nsu || '0'),
+    issuerName: String(issuer.nome || 'Fornecedor'),
+    issuerDocument: String(issuer.documento || ''),
+    number: String(r.numero || Number(accessKey.slice(25, 34))),
+    serie: String(r.serie || Number(accessKey.slice(22, 25))),
+    issuedAt: String(r.dhEmissao || '').slice(0, 10),
+    totalBrl: Number(r.valorTotal || 0),
+    manifestStatus: readManifestStatus(r.eventos),
+    xmlAvailable: r.nivelDetalhe === 'completo',
+    importedToStock: false,
+    provider: 'notaas',
   };
 }

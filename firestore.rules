@@ -403,8 +403,9 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'variantId', 'productId', 'productName', 'variantLabel', 'batchCode',
           'expiresAt', 'quantity', 'initialQty', 'costPrice', 'supplierName',
-          'nfeNumber', 'manualEntry', 'excludeFromFiscal', 'status', 'createdAt', 'updatedAt'
+          'nfeNumber', 'nfeKey', 'manualEntry', 'excludeFromFiscal', 'status', 'createdAt', 'updatedAt'
         ])
+        && (!('nfeKey' in d) || strRange(d.nfeKey, 0, 60))
         && strRange(d.variantId, 1, 128)
         && strRange(d.productId, 1, 128)
         && strRange(d.productName, 2, 140)

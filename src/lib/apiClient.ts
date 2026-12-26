@@ -11,6 +11,8 @@ import type {
   FeatureKey,
   FinancialEntry,
   FiscalDocument,
+  FiscalDocumentItem,
+  FiscalReturnSource,
   FiscalDocumentStatus,
   FiscalEnvironment,
   FiscalProviderKey,
@@ -712,14 +714,16 @@ export function emitStoreFiscalDocViaServer(
     customerDocument?: string;
     customerStateRegistration?: string;
     paymentMethod: string;
-    totalBrl: number;
+    totalBrl?: number;
     operationNature?: string;
     isReturn?: boolean;
     referenceAccessKey?: string;
     customerUf?: string;
     customerAddress?: FiscalRecipientAddressInput;
     confirmResend?: boolean;
-    items: Array<{ name: string; ncm: string; cfop: string; unit: string; qty: number; unitPrice: number }>;
+    items: Array<
+      { name: string; ncm: string; cfop: string; unit: string; qty: number; unitPrice: number } & Partial<FiscalDocumentItem>
+    >;
   },
 ): Promise<{ ok: boolean; document: FiscalDocument }> {
   const path = model === '55' ? 'nfe/emit' : 'nfce/emit';
@@ -727,6 +731,15 @@ export function emitStoreFiscalDocViaServer(
     method: 'POST',
     timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
+  });
+}
+
+export function getFiscalReturnSourceViaServer(
+  storeId: string,
+  idOrKey: string,
+): Promise<{ ok: boolean; source: FiscalReturnSource }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/return-source/${encodeURIComponent(idOrKey)}`, {
+    method: 'GET',
   });
 }
 
@@ -878,6 +891,7 @@ export function autoIntegrateInboundDfeViaServer(
 ): Promise<{
   ok: boolean;
   integratedNotesCount: number;
+  waitingManualCount?: number;
   skippedAlreadyIntegratedCount: number;
   updatedTaxNotesCount: number;
   totalItemsIntegrated: number;

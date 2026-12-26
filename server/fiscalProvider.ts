@@ -10,9 +10,11 @@ import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import type {
   FiscalDocument,
+  FiscalDocumentItem,
   FiscalDocumentStatus,
   FiscalEnvironment,
   FiscalProviderKey,
+  FiscalReturnSource,
   InboundDfeDocument,
   InboundItemTaxAdjustment,
   OrderLineItem,
@@ -60,12 +62,18 @@ import {
 } from '../src/lib/fiscalIdentifiers.ts';
 import { maskApiKey, maskCnpj, maskDocument } from '../src/lib/masking.ts';
 import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
+import { NO_EXPIRY_DATE } from '../src/lib/utils.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { assertEntitlementForStore } from './entitlementGuard.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import { logStructured } from './logger.ts';
 import { FIRST_FULL_CBS_YEAR, resolveTaxYear } from '../src/lib/ibsCbsRates.ts';
-import { buildNotaasEmissionBody, resolveNotaasTarget } from './notaasPlatformContract.ts';
+import {
+  buildNotaasEmissionBody,
+  MANIFEST_EVENT_CODES,
+  resolveNotaasTarget,
+  toNotaasInboundDocument,
+} from './notaasPlatformContract.ts';
 import {
   decryptSecret,
   encryptSecret,
@@ -288,6 +296,8 @@ export interface FiscalEmissionItem {
   ibsCbsClass?: string;
   ibsCbs?: RegularRegimeIbsCbsItem;
   excludeFromFiscal?: boolean;
+  /** Na devolução: posição do item na nota original. */
+  originalItemNumber?: number;
 }
 
 export interface FiscalRecipientAddress {
@@ -321,6 +331,8 @@ export interface FiscalEmissionInput {
   ibsCbsTotal?: { vBC: number; vIBS: number; vCBS: number };
   operationNature?: string;
   isReturn?: boolean;
+  /** Nota de entrada (tpNF 0): devolução de venda da própria loja. */
+  isEntry?: boolean;
   referenceAccessKey?: string;
   items: FiscalEmissionItem[];
 }
@@ -441,6 +453,8 @@ export interface IFiscalProvider {
     maxNsu: string;
     documents: InboundDfeDocument[];
   }>;
+  /** Só nos contratos em que a lista de notas não traz o XML. */
+  downloadInboundXml?(accessKey: string): Promise<string>;
   manifestInboundDfe(input: {
     chave: string;
     eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
@@ -803,15 +817,22 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     return true;
   }
 
-  /** O contrato separa o preço de prateleira em produto + IBS/CBS, como a nota exige a partir de 2027. */
-  protected readonly supportsTaxExclusivePrices: boolean = false;
+  /** Contrato lido na documentação oficial: separa preço e IBS/CBS (2027) e emite nota de entrada. */
+  protected readonly hasConfirmedContract: boolean = false;
 
   assertReady(input?: FiscalEmissionInput): void {
     if (this.config.isDemo) return;
     this.assertLiveConfigured();
+    if (input?.isEntry && !this.hasConfirmedContract) {
+      throw new FiscalError(
+        422,
+        'FISCAL_RETURN_ENTRY_NOT_SUPPORTED',
+        `A nota de entrada por devolução de cliente só está disponível pela API oficial da Notaas; o contrato da ${this.providerKey.toUpperCase()} não foi confirmado.`,
+      );
+    }
     if (
       input?.taxRegime === 'regime_regular' &&
-      !this.supportsTaxExclusivePrices &&
+      !this.hasConfirmedContract &&
       resolveTaxYear(getCalendarDateSaoPaulo(), input.isReturn ? input.referenceAccessKey : undefined) >=
         FIRST_FULL_CBS_YEAR
     ) {
@@ -1717,6 +1738,52 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
   }
 }
 
+const REFUSED_MANIFEST = new Set<InboundDfeDocument['manifestStatus']>(['desconhecimento', 'nao_realizada']);
+
+/** Fornecedor e itens de uma compra, com os tributos que a devolução precisa repetir. */
+function parsePurchaseForReturn(xml: string): {
+  party: Omit<FiscalReturnSource, 'kind' | 'accessKey' | 'items'>;
+  items: FiscalDocumentItem[];
+} {
+  const parsed = parseNfeSupplierXml(xml);
+  const tag = (block: string, name: string) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(block)?.[1]?.trim() || '';
+  const rate = (block: string, name: string) => (tag(block, name) ? Number(tag(block, name)) : undefined);
+  const emit = /<emit>([\s\S]*?)<\/emit>/.exec(xml)?.[1] || '';
+  const details = [...xml.matchAll(/<det\b[^>]*>([\s\S]*?)<\/det>/g)].map((m) => m[1]);
+  return {
+    party: {
+      number: parsed.nfeNumber,
+      partyName: parsed.supplierName,
+      partyDocument: parsed.supplierCnpj,
+      partyStateRegistration: tag(emit, 'IE'),
+      partyAddress: {
+        logradouro: tag(emit, 'xLgr'),
+        numero: tag(emit, 'nro'),
+        bairro: tag(emit, 'xBairro'),
+        codigoMunicipio: tag(emit, 'cMun'),
+        cidade: tag(emit, 'xMun'),
+        uf: tag(emit, 'UF'),
+        cep: tag(emit, 'CEP'),
+      },
+    },
+    items: parsed.items.map((it, idx) =>
+      stripUndefined({
+        itemNumber: Number(it.itemNumber) || idx + 1,
+        name: it.name,
+        ncm: it.ncm,
+        unit: it.unit,
+        qty: it.quantity,
+        unitPrice: rate(details[idx] || '', 'vUnCom') ?? it.unitCost,
+        discountBrl: it.discountBrl,
+        icmsPercent: rate(details[idx] || '', 'pICMS'),
+        pisPercent: rate(details[idx] || '', 'pPIS'),
+        cofinsPercent: rate(details[idx] || '', 'pCOFINS'),
+        ibsCbsClass: tag(details[idx] || '', 'cClassTrib') || undefined,
+      }),
+    ),
+  };
+}
+
 /** `pedido` → `pedido-r2` → `pedido-r3`. */
 function nextReissueRef(ref: string): string {
   const match = /^(.*)-r(\d+)$/.exec(ref);
@@ -1752,7 +1819,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 /** API pública da Notaas. Empresa, certificado, CSC, série e ambiente pertencem ao projeto dono da chave. */
 export class NotaasPlatformAdapter extends NotaasFiscalAdapter {
   readonly endpoints: FiscalEndpointMap = NOTAAS_PLATFORM_ENDPOINTS;
-  protected readonly supportsTaxExclusivePrices = true;
+  protected readonly hasConfirmedContract = true;
 
   protected resolveAuthHeaders(): Record<string, string> {
     const apiKey = (this.config.apiKey || process.env.NOTAAS_ORG_API_KEY || '').trim();
@@ -1789,12 +1856,66 @@ export class NotaasPlatformAdapter extends NotaasFiscalAdapter {
     throw this.unsupported('O envio do certificado A1');
   }
 
-  async searchInboundDfe(): Promise<never> {
-    throw this.unsupported('A consulta de notas de entrada');
+  /**
+   * `GET /recebidas` pagina por cursor opaco, guardado com prefixo para não se confundir com um NSU de outro contrato.
+   * Cada consulta avança até 3 páginas; a seguinte continua do ponto em que esta parou.
+   */
+  async searchInboundDfe(input: { lastNsu?: string; cnpj: string }) {
+    const PREFIX = 'cursor:';
+    const PAGE_SIZE = 50;
+    let cursor = input.lastNsu?.startsWith(PREFIX) ? input.lastNsu.slice(PREFIX.length) : '';
+    const documents: InboundDfeDocument[] = [];
+    for (let page = 0; page < 3; page += 1) {
+      const params = new URLSearchParams({ tipo: 'nfe', limite: String(PAGE_SIZE), ...(cursor ? { cursor } : {}) });
+      const data = await this.requestJson<Record<string, unknown>>('GET', `/api/v1/recebidas?${params.toString()}`);
+      const entries = Array.isArray(data.items) ? data.items : [];
+      for (const entry of entries) {
+        const parsed = toNotaasInboundDocument(entry);
+        if (!parsed) continue;
+        const { issuerDocument, ...doc } = parsed;
+        documents.push({ ...doc, issuerCnpjMasked: maskCnpj(issuerDocument) });
+      }
+      const next = typeof data.nextCursor === 'string' ? data.nextCursor : '';
+      if (!next || next === cursor) break;
+      cursor = next;
+      if (entries.length < PAGE_SIZE) break;
+    }
+    const position = cursor ? `${PREFIX}${cursor}` : '0';
+    return { lastNsu: position, maxNsu: position, documents };
   }
 
-  async manifestInboundDfe(): Promise<never> {
-    throw this.unsupported('A manifestação do destinatário');
+  async downloadInboundXml(accessKey: string): Promise<string> {
+    const { buffer } = await this.requestBinary(`/api/v1/recebidas/nfe/${encodeURIComponent(accessKey)}/xml`, 'application/xml');
+    return buffer.toString('utf8');
+  }
+
+  async manifestInboundDfe(input: {
+    chave: string;
+    eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
+    justification?: string;
+  }) {
+    const data = await this.requestJson<Record<string, unknown>>(
+      'POST',
+      `/api/v1/recebidas/nfe/${encodeURIComponent(input.chave)}/eventos`,
+      {
+        tpEvento: MANIFEST_EVENT_CODES[input.eventType],
+        detEvento: input.eventType === 'nao_realizada' ? { xJust: input.justification } : {},
+      },
+    );
+    // 573: o mesmo evento já estava registrado para esta nota.
+    const event = assertEventAccepted(data, ['135', '136', '573'], 'FISCAL_MANIFEST_REJECTED', 'Manifestação rejeitada pela SEFAZ.');
+    if (!event.approvedByCode) {
+      return {
+        protocol: '',
+        status: 'pendente' as const,
+        message: 'Manifestação enviada. A SEFAZ ainda não respondeu: consulte as notas de novo em alguns minutos.',
+      };
+    }
+    return {
+      protocol: event.protocol,
+      status: input.eventType,
+      message: event.sefazCode === '573' ? 'Esta manifestação já estava registrada na SEFAZ.' : event.sefazMessage || 'Manifestação registrada na SEFAZ.',
+    };
   }
 
   async searchDocuments(): Promise<CanonicalFiscalDocument[]> {
@@ -1963,6 +2084,8 @@ interface StoredFiscalSettingsDoc {
   certificateThumbprint?: string;
   certificateInstalled?: boolean;
   lastInboundNsu?: string;
+  /** Primeiro dia em que as notas recebidas passaram a ser capturadas; as anteriores não entram sozinhas no estoque. */
+  inboundStartDate?: string;
   autoIntegrateInboundNfe?: boolean;
   taxAreaRules?: TaxAreaRule[];
   inutilizedRanges?: StoredInutilizedRange[];
@@ -2789,6 +2912,7 @@ export class FiscalService {
     customerUf?: string;
     taxRegime: TaxRegime;
     isReturn?: boolean;
+    isEntry?: boolean;
   }): Promise<FiscalEmissionItem[]> {
     const sourceItems = params.rawItems.filter((it) => !it.excludeFromFiscal);
 
@@ -2878,6 +3002,7 @@ export class FiscalService {
         storeUf: params.storeUf,
         customerUf: params.customerUf,
         isReturn: params.isReturn,
+        isEntry: params.isEntry,
       });
 
       const unit = String(raw.unit || product?.unit || 'UN').trim().toUpperCase().slice(0, 10) || 'UN';
@@ -2895,6 +3020,7 @@ export class FiscalService {
         qty: Number(raw.qty),
         unitPrice: Number(raw.unitPrice),
         discountBrl: raw.discountBrl,
+        originalItemNumber: raw.originalItemNumber,
         icmsSt: raw.icmsSt,
         icmsPercent: raw.icmsPercent ?? product?.icmsPercent,
         pisPercent: raw.pisPercent ?? product?.pisPercent,
@@ -2907,6 +3033,132 @@ export class FiscalService {
     }
 
     return resolved;
+  }
+
+  /** Nota que será devolvida, com o que ainda resta devolver de cada item. */
+  async getReturnSource(storeId: string, idOrKey: string, ignoreExternalRef?: string): Promise<FiscalReturnSource> {
+    const found = await this.findDocumentRef(storeId, idOrKey);
+    const key = normalizeNfeAccessKey(found?.doc.accessKey || idOrKey);
+    let source: Omit<FiscalReturnSource, 'items'>;
+    let items: FiscalDocumentItem[];
+    if (found) {
+      if (found.doc.status !== 'authorized' || found.doc.isReturn) {
+        throw new FiscalError(
+          409,
+          'FISCAL_RETURN_NOT_ALLOWED',
+          found.doc.isReturn ? 'Esta nota já é uma devolução.' : 'Só uma nota autorizada pode ser devolvida.',
+        );
+      }
+      items = found.doc.items?.length ? found.doc.items : await this.readItemsFromOrder(storeId, found.doc);
+      const order = found.doc.orderOrSaleId.includes('/')
+        ? null
+        : await adminDb.doc(`stores/${storeId}/orders/${found.doc.orderOrSaleId}`).get();
+      source = {
+        kind: 'sale',
+        accessKey: key,
+        number: String(found.doc.number),
+        partyName: found.doc.customerName,
+        // A nota guarda o documento mascarado; o pedido pode ter o número completo.
+        partyDocument: normalizeCpfOrCnpj(String(order?.data()?.customerDocument || '')),
+        partyStateRegistration: '',
+        partyAddress: null,
+      };
+    } else {
+      const snap = await adminDb.collection(`stores/${storeId}/fiscalInbound`).where('accessKey', '==', key).limit(1).get();
+      const note = snap.empty ? null : (snap.docs[0].data() as InboundDfeDocument);
+      if (!note) throw new FiscalError(404, 'FISCAL_RETURN_SOURCE_NOT_FOUND', 'Nota original não encontrada nesta loja.');
+      if (!note.xmlContent) {
+        throw new FiscalError(409, 'FISCAL_RETURN_XML_REQUIRED', 'O XML desta compra ainda não foi liberado. Registre a ciência e consulte de novo.');
+      }
+      const parsed = parsePurchaseForReturn(note.xmlContent);
+      items = parsed.items;
+      source = { kind: 'purchase', accessKey: key, ...parsed.party };
+    }
+
+    const returns = await adminDb.collection(`stores/${storeId}/fiscalDocuments`).where('referenceAccessKey', '==', key).get();
+    const returned = new Map<number, number>();
+    for (const snap of returns.docs) {
+      const doc = snap.data() as FiscalDocument;
+      if (!doc.isReturn || doc.externalRef === ignoreExternalRef) continue;
+      if (!['authorized', 'processing', 'pending_contingency'].includes(doc.status)) continue;
+      for (const it of doc.items || []) {
+        if (it.originalItemNumber) returned.set(it.originalItemNumber, (returned.get(it.originalItemNumber) || 0) + it.qty);
+      }
+    }
+    return {
+      ...source,
+      items: items.map((it) => ({
+        ...it,
+        availableQty: Math.max(0, Math.round((it.qty - (returned.get(it.itemNumber) || 0)) * 10_000) / 10_000),
+      })),
+    };
+  }
+
+  /** Notas emitidas antes de os itens serem guardados no documento. */
+  private async readItemsFromOrder(storeId: string, doc: FiscalDocument): Promise<FiscalDocumentItem[]> {
+    if (!doc.orderOrSaleId || doc.orderOrSaleId.includes('/')) return [];
+    const snap = await adminDb.doc(`stores/${storeId}/orders/${doc.orderOrSaleId}`).get();
+    if (!snap.exists) return [];
+    const order = this.readOrderForEmission(snap.data() as Record<string, unknown>);
+    const ctx = await this.loadStoreFiscalContext(storeId, `return_${doc.id}`);
+    const items = await this.resolveAndValidateEmissionItems({
+      storeId,
+      rawItems: order.items,
+      model: doc.model,
+      storeUf: ctx.uf,
+      taxRegime: ctx.taxRegime,
+    });
+    const totals = validateAndNormalizeFiscalTotals({ items, discountBrl: order.discountBrl });
+    return items.map((it, idx) =>
+      stripUndefined({
+        itemNumber: idx + 1,
+        productId: it.productId,
+        variantId: it.variantId,
+        name: it.name,
+        ncm: it.ncm,
+        unit: it.unit,
+        qty: it.qty,
+        unitPrice: it.unitPrice,
+        discountBrl: totals.items[idx].itemDiscountBrl,
+      }),
+    );
+  }
+
+  /** A SEFAZ aceita devolver mais do que foi vendido; quem precisa barrar é o sistema. */
+  private async assertReturnWithinBalance(
+    storeId: string,
+    accessKey: string,
+    externalRef: string,
+    items: FiscalEmissionItem[],
+  ): Promise<void> {
+    let source: FiscalReturnSource;
+    try {
+      source = await this.getReturnSource(storeId, accessKey, externalRef);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      // Nota emitida em outro sistema: não há saldo para conferir.
+      if (code === 'FISCAL_RETURN_SOURCE_NOT_FOUND' || code === 'FISCAL_RETURN_XML_REQUIRED') return;
+      throw err;
+    }
+    if (source.items.length === 0) return;
+    const requested = new Map<number, number>();
+    for (const it of items) {
+      const itemNumber = Number(it.originalItemNumber);
+      requested.set(itemNumber, (requested.get(itemNumber) || 0) + Number(it.qty));
+    }
+    for (const [itemNumber, qty] of requested) {
+      const original = source.items.find((it) => it.itemNumber === itemNumber);
+      if (!original) {
+        throw new FiscalError(400, 'FISCAL_RETURN_ITEM_REQUIRED', 'Informe a qual item da nota original corresponde cada item devolvido.');
+      }
+      if (qty > original.availableQty + 0.00005) {
+        throw new FiscalError(
+          409,
+          'FISCAL_RETURN_EXCEEDS_BALANCE',
+          `${original.name}: restam ${original.availableQty} ${original.unit} para devolver desta nota.`,
+        );
+      }
+    }
   }
 
   async emitDocument(input: {
@@ -2995,7 +3247,14 @@ export class FiscalService {
       throw new FiscalError(400, 'FISCAL_REFERENCE_KEY_INVALID', 'A chave de acesso da nota original é inválida. Confira os 44 dígitos.');
     }
 
+    // Posições 7 a 20 da chave: quem emitiu a nota original. Se foi a loja, a mercadoria está voltando para ela.
+    const isEntry =
+      Boolean(input.isReturn) &&
+      normalizeCnpj(referenceAccessKey?.slice(6, 20) || '') === normalizeCnpj(String(ctx.storeData.cnpj || ''));
     const requestedItems = Array.isArray(input.items) ? input.items : [];
+    if (input.isReturn && referenceAccessKey) {
+      await this.assertReturnWithinBalance(input.storeId, referenceAccessKey, externalRef, requestedItems);
+    }
     const order = requestedItems.length === 0 && orderData ? this.readOrderForEmission(orderData) : null;
     const discountBrl = input.discountBrl ?? order?.discountBrl;
 
@@ -3008,6 +3267,7 @@ export class FiscalService {
       customerUf: input.customerUf,
       taxRegime,
       isReturn: input.isReturn,
+      isEntry,
     });
 
     // F03: validação contábil rigorosa em centavos inteiros
@@ -3120,8 +3380,35 @@ export class FiscalService {
       ibsCbsTotal,
       operationNature: input.operationNature,
       isReturn: input.isReturn,
+      isEntry,
       referenceAccessKey,
       items: enrichedItems,
+    });
+    const noteContent = stripUndefined({
+      isReturn: input.isReturn || undefined,
+      referenceAccessKey,
+      items: enrichedItems.map((it, idx) =>
+        stripUndefined({
+          itemNumber: idx + 1,
+          originalItemNumber: it.originalItemNumber,
+          productId: it.productId,
+          variantId: it.variantId,
+          name: it.name,
+          ncm: it.ncm,
+          unit: it.unit,
+          qty: it.qty,
+          unitPrice: it.unitPrice,
+          discountBrl: it.discountBrl,
+          csosn: it.csosn,
+          icmsPercent: it.icmsPercent,
+          pisPercent: it.pisPercent,
+          cofinsPercent: it.cofinsPercent,
+          monofasicoPisCofins: it.monofasicoPisCofins,
+          ibsPercent: it.ibsPercent,
+          cbsPercent: it.cbsPercent,
+          ibsCbsClass: it.ibsCbsClass,
+        }),
+      ),
     });
     // Tudo que dá para recusar sem o provedor é recusado aqui, antes de consumir numeração.
     ctx.adapter.assertReady(buildEmissionInput(0));
@@ -3425,6 +3712,7 @@ export class FiscalService {
           freightBrl: accounting.freightBrl,
           additionsBrl: accounting.additionsBrl,
           totalBrl: accounting.totalBrl,
+          ...noteContent,
           xmlContent: '',
           danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${allocatedNumber} Série ${serie} · Pendente de contingência`,
           sefazCode: '',
@@ -3503,6 +3791,7 @@ export class FiscalService {
           freightBrl: accounting.freightBrl,
           additionsBrl: accounting.additionsBrl,
           totalBrl: accounting.totalBrl,
+          ...noteContent,
           xmlContent: '',
           danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${allocatedNumber} Série ${serie} · Rejeitada`,
           sefazCode,
@@ -3594,6 +3883,7 @@ export class FiscalService {
       freightBrl: accounting.freightBrl,
       additionsBrl: accounting.additionsBrl,
       totalBrl: accounting.totalBrl,
+      ...noteContent,
       xmlContent: emissionDoc.xmlContent || '',
       danfeSummary: emissionDoc.danfeSummary || '',
       ...(emissionDoc.sefazCode !== undefined ? { sefazCode: emissionDoc.sefazCode } : {}),
@@ -4286,7 +4576,8 @@ export class FiscalService {
     const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
     const cnpj = String(ctx.storeData.cnpj || '00000000000191');
     const res = await ctx.adapter.searchInboundDfe({
-      lastNsu: lastNsu || ctx.fiscalDoc.lastInboundNsu || '0',
+      // "0" é o valor inicial da tela, não um pedido para reler tudo (a SEFAZ bloqueia consultas repetidas: 656).
+      lastNsu: (lastNsu !== '0' && lastNsu) || ctx.fiscalDoc.lastInboundNsu || '0',
       cnpj,
     });
 
@@ -4313,12 +4604,19 @@ export class FiscalService {
     });
     batch.set(
       adminDb.doc(`stores/${storeId}/settings/fiscal`),
-      stripUndefined({ lastInboundNsu: res.lastNsu, updatedAt: FieldValue.serverTimestamp() }),
+      stripUndefined({
+        lastInboundNsu: res.lastNsu,
+        inboundStartDate: ctx.fiscalDoc.inboundStartDate || (ctx.adapter.downloadInboundXml ? getCalendarDateSaoPaulo() : undefined),
+        updatedAt: FieldValue.serverTimestamp(),
+      }),
       { merge: true },
     );
     await batch.commit();
 
-    const persisted = await this.listStoredInbound(storeId);
+    let persisted = await this.listStoredInbound(storeId);
+    if (await this.fillInboundXml(storeId, ctx.adapter, [...res.documents, ...persisted])) {
+      persisted = await this.listStoredInbound(storeId);
+    }
 
     return {
       lastNsu: res.lastNsu,
@@ -4326,6 +4624,33 @@ export class FiscalService {
       provider: ctx.provider,
       documents: persisted.length > 0 ? persisted : res.documents,
     };
+  }
+
+  /** O XML só é liberado depois da ciência; quem ainda não tem é tentado de novo a cada consulta. */
+  private async fillInboundXml(storeId: string, adapter: IFiscalProvider, notes: InboundDfeDocument[]): Promise<number> {
+    if (!adapter.downloadInboundXml) return 0;
+    const stored = new Set(notes.filter((n) => n.xmlContent).map((n) => n.id));
+    const pending = [...new Map(notes.map((n) => [n.id, n])).values()].filter(
+      (n) => !stored.has(n.id) && !REFUSED_MANIFEST.has(n.manifestStatus),
+    );
+    let filled = 0;
+    for (let i = 0; i < pending.length; i += 5) {
+      await Promise.all(
+        pending.slice(i, i + 5).map(async (note) => {
+          try {
+            const xmlContent = await adapter.downloadInboundXml!(note.accessKey);
+            if (!xmlContent.includes('<infNFe')) return;
+            await adminDb
+              .doc(`stores/${storeId}/fiscalInbound/${note.id}`)
+              .set({ xmlContent, xmlAvailable: true, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            filled += 1;
+          } catch {
+            // Nota ainda em resumo (HTTP 409) ou falha pontual: a próxima consulta tenta outra vez.
+          }
+        }),
+      );
+    }
+    return filled;
   }
 
   private async listStoredInbound(storeId: string): Promise<InboundDfeDocument[]> {
@@ -4367,7 +4692,7 @@ export class FiscalService {
       .where('accessKey', '==', normalizedChave)
       .limit(1)
       .get();
-    if (!snap.empty) {
+    if (!snap.empty && res.status !== 'pendente') {
       await snap.docs[0].ref.set(
         stripUndefined({
           manifestStatus: res.status,
@@ -4582,6 +4907,8 @@ export class FiscalService {
     correlationId: string;
   }): Promise<{
     integratedNotesCount: number;
+    /** Notas anteriores ao início da captura, à espera de lançamento manual. */
+    waitingManualCount: number;
     skippedAlreadyIntegratedCount: number;
     updatedTaxNotesCount: number;
     totalItemsIntegrated: number;
@@ -4632,18 +4959,27 @@ export class FiscalService {
       ? inboundNotes.filter((n) => normalizeNfeAccessKey(n.accessKey) === targetKeyNorm)
       : inboundNotes;
 
+    const captureStart =
+      ctx.fiscalDoc.inboundStartDate || (ctx.adapter.downloadInboundXml ? getCalendarDateSaoPaulo() : '');
     let integratedNotesCount = 0;
+    let waitingManualCount = 0;
     let skippedAlreadyIntegratedCount = 0;
     let updatedTaxNotesCount = 0;
     let totalItemsIntegrated = 0;
 
     const overridesList = Array.isArray(input.itemOverrides) ? input.itemOverrides : [];
     const actorName = String(input.actorName || 'Integração Automática NF-e').slice(0, 120);
-    const defaultExpiryIso = new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
 
     for (const note of candidateNotes) {
       // F19: tolera documento-resumo (resNFe) sem XML sem derrubar a integração
       if (!note.xmlContent || !String(note.xmlContent).trim()) continue;
+      // Nota que a loja recusou não é compra dela.
+      if (REFUSED_MANIFEST.has(note.manifestStatus)) continue;
+      // Compra anterior à captura já deve estar no estoque: só entra se o lojista pedir esta nota.
+      if (!targetKeyNorm && !note.importedToStock && note.issuedAt < captureStart) {
+        waitingManualCount += 1;
+        continue;
+      }
 
       let parsed;
       try {
@@ -4931,13 +5267,13 @@ export class FiscalService {
               ? item.batches.map((b) => ({
                   batchCode: (b.batchCode || `NFE-${parsed.nfeNumber || 'AUTO'}`).slice(0, 60),
                   quantity: Math.max(0.001, Math.round((Number(b.quantity) || 0) * 1000) / 1000),
-                  expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(b.expiresAt || '') ? b.expiresAt : defaultExpiryIso,
+                  expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(b.expiresAt || '') ? b.expiresAt : NO_EXPIRY_DATE,
                 }))
               : [
                   {
                     batchCode: (item.batchCode || `NFE-${parsed.nfeNumber || 'AUTO'}`).slice(0, 60),
                     quantity: qty,
-                    expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(item.expiresAt || '') ? item.expiresAt : defaultExpiryIso,
+                    expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(item.expiresAt || '') ? item.expiresAt : NO_EXPIRY_DATE,
                   },
                 ];
 
@@ -5047,6 +5383,7 @@ export class FiscalService {
     logStructured('info', 'fiscal.inbound.auto_integrated', input.correlationId, {
       storeId: input.storeId,
       integratedNotesCount,
+      waitingManualCount,
       updatedTaxNotesCount,
       skippedAlreadyIntegratedCount,
       totalItemsIntegrated,
@@ -5054,6 +5391,7 @@ export class FiscalService {
 
     return {
       integratedNotesCount,
+      waitingManualCount,
       skippedAlreadyIntegratedCount,
       updatedTaxNotesCount,
       totalItemsIntegrated,

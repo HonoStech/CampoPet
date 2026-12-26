@@ -609,3 +609,139 @@ test('FIS-34: nota cancelada pode ser reemitida para o mesmo pedido, com número
   await h.db.doc(`${S}/orders/ped34`).update({ status: 'cancelado' });
   assert.equal((await emit()).json?.error, 'FISCAL_ORDER_CANCELED');
 });
+
+test('FIS-35: item do fornecedor sem validade entra no estoque sem data inventada', async () => {
+  const accessKey = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8001 });
+  const xml = buildSupplierNfeXml({
+    accessKey, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number: 8001,
+    items: [
+      { code: 'SUP-COL', name: 'Coleira de Couro G', ncm: '42010090', cfop: '5102', qty: 3, unitPrice: 20 },
+      { code: 'SUP-VER', name: 'Vermífugo 10ml', ncm: '30049099', cfop: '5102', qty: 2, unitPrice: 15, rastros: [{ nLote: 'V1', qLote: 2, dVal: '2028-03-31' }] },
+    ],
+  });
+  stub({ 'GET /v1/dfe/inbound': () => ({ body: { lastNsu: '9', documents: [{ id: 'n8001', accessKey, nsu: '9', issuerName: 'Fornecedor', issuerCnpj: VALID_CNPJ, destinationCnpj: SYNTHETIC_STORE_1_CNPJ, totalBrl: 90, issuedAt: '2026-10-15T14:20:00.000Z', manifestStatus: 'ciencia', xml }] } }) });
+  const res = await post('/inbound/auto-integrate', {});
+  assert.equal(res.status, 200, res.text);
+  const lots = h.db.listEntries(`${S}/batches`, false).filter((b) => b.data.nfeKey === accessKey);
+  const expiry = Object.fromEntries(lots.map((b) => [String(b.data.productName), b.data.expiresAt]));
+  assert.deepEqual(expiry, { 'Coleira de Couro G': '9999-12-31', 'Vermífugo 10ml': '2028-03-31' });
+});
+
+// ----------------------------------------------------------------------------
+// Notas recebidas e devolução pela API oficial
+// ----------------------------------------------------------------------------
+
+function receivedNote(number: number, overrides: Json = {}): Json {
+  const chaveAcesso = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number });
+  return {
+    tipo: 'nfe', chaveAcesso, papelEmpresa: 'dest', emitente: { documento: VALID_CNPJ, nome: 'Fornecedor X' }, serie: '1', numero: String(number),
+    dhEmissao: '2026-12-20T09:00:00-03:00', valorTotal: 100, nsu: String(number), nivelDetalhe: 'completo', eventos: [], ...overrides,
+  };
+}
+
+test('FIS-36: notas recebidas pela Notaas — cursor, XML, compra antiga fora do estoque e nota recusada', async (t) => {
+  at(t, '2026-12-19T15:00:00Z');
+  process.env.NOTAAS_API_CONTRACT = 'platform';
+  const antiga = receivedNote(9001, { dhEmissao: '2026-11-02T09:00:00-03:00' });
+  const nova = receivedNote(9002);
+  const recusada = receivedNote(9003, { eventos: [{ registered: true, tpEvento: '210210', autor: 'destinatario', dhRegEvento: '2026-12-20' }, { registered: true, tpEvento: '210220', autor: 'destinatario', dhRegEvento: '2026-12-21' }] });
+  const resumo = receivedNote(9004, { nivelDetalhe: 'resumo' });
+  const transporte = receivedNote(9005, { papelEmpresa: 'transporta' });
+  const cursors: string[] = [];
+  let resumoLiberado = false;
+  h.mockNotaas.setHandler((req, res) => {
+    const json = (status: number, body: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (req.pathname === '/api/v1/recebidas') {
+      const cursor = new URL(req.url, 'http://x').searchParams.get('cursor') || '';
+      cursors.push(cursor);
+      return json(200, cursor ? { items: [], nextCursor: null } : { items: [antiga, nova, recusada, resumo, transporte], nextCursor: 'MTIzNDU' });
+    }
+    const chave = /\/recebidas\/nfe\/(\d{44})\/xml$/.exec(req.pathname)?.[1];
+    if (!chave || (chave === resumo.chaveAcesso && !resumoLiberado)) return json(409, { error: 'resumo' });
+    res.writeHead(200, { 'Content-Type': 'application/xml' });
+    res.end(buildSupplierNfeXml({ accessKey: chave, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number: Number(chave.slice(25, 34)), items: [{ code: `C${chave.slice(28, 34)}`, name: `Produto ${chave.slice(28, 34)}`, ncm: '42010090', cfop: '5102', qty: 2, unitPrice: 50 }] }));
+  });
+  const lots = () => h.db.listEntries(`${S}/batches`, false).map((b) => b.data.nfeKey).filter(Boolean);
+
+  const first = await post('/inbound/auto-integrate', {});
+  assert.equal(first.status, 200, first.text);
+  assert.deepEqual([first.json?.integratedNotesCount, first.json?.waitingManualCount], [1, 1]);
+  assert.deepEqual(lots(), [nova.chaveAcesso], 'só a compra feita depois da ativação entra sozinha');
+  const notes = first.json?.notes as Json[];
+  assert.equal(notes.length, 4, 'nota em que a loja é transportadora não aparece');
+  assert.equal(notes.find((n) => n.accessKey === recusada.chaveAcesso)?.manifestStatus, 'desconhecimento');
+  assert.deepEqual([(await settings()).lastInboundNsu, (await settings()).inboundStartDate], ['cursor:MTIzNDU', '2026-12-19']);
+
+  resumoLiberado = true;
+  const second = await post('/inbound/auto-integrate', { lastNsu: '0' });
+  assert.equal(second.json?.integratedNotesCount, 1, 'resumo entra quando o XML é liberado');
+  assert.deepEqual(cursors, ['', 'MTIzNDU'], 'a consulta continua do cursor guardado');
+
+  const manual = await post('/inbound/auto-integrate', { targetAccessKey: antiga.chaveAcesso });
+  assert.equal(manual.json?.integratedNotesCount, 1, 'a compra antiga entra quando o lojista pede');
+  assert.equal(lots().length, 3);
+});
+
+test('FIS-37: manifestação pela Notaas usa o código do evento e só muda a nota quando a SEFAZ responde', async () => {
+  process.env.NOTAAS_API_CONTRACT = 'platform';
+  const chave = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 60 });
+  await h.db.doc(`${S}/fiscalInbound/n60`).set({ id: 'n60', accessKey: chave, manifestStatus: 'ciencia', issuedAt: '2026-10-01' });
+  const path = `/api/v1/recebidas/nfe/${chave}/eventos`;
+  const status = async () => ((await h.db.doc(`${S}/fiscalInbound/n60`).get()).data() as Json).manifestStatus;
+  const reply = (body: unknown, code = 200) => stub({ [`POST ${path}`]: () => ({ status: code, body }) });
+
+  reply({ status: 'processando' }, 202);
+  const pendente = await post(`/inbound/${chave}/manifest`, { eventType: 'confirmacao' });
+  assert.deepEqual([pendente.status, pendente.json?.status, await status()], [200, 'pendente', 'ciencia']);
+  reply({ registered: false, cStat: '596', xMotivo: 'Fora do prazo' });
+  assert.equal((await post(`/inbound/${chave}/manifest`, { eventType: 'confirmacao' })).status, 422);
+  assert.equal(await status(), 'ciencia');
+  reply({ registered: true, cStat: '135', nProt: 'P1' });
+  const ok = await post(`/inbound/${chave}/manifest`, { eventType: 'nao_realizada', justification: 'Mercadoria recusada na entrega' });
+  assert.deepEqual([ok.json?.protocol, await status()], ['P1', 'nao_realizada']);
+  assert.deepEqual(sent(path).pop()?.body, { tpEvento: '210240', detEvento: { xJust: 'Mercadoria recusada na entrega' } });
+});
+
+test('FIS-38: devolução do cliente — nota de entrada, item original e saldo respeitado', async () => {
+  const chave = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 401 });
+  platform([{ status: 'issued', chaveAcesso: chave, codigoStatus: 100, nNf: 401 }, { status: 'issued', codigoStatus: 100 }]);
+  const venda = docOf(await nfce({ clientTransactionId: 'fis38', discountBrl: 30, items: [item({ name: 'Coleira', unitPrice: 50 }), item({ qty: 2, unitPrice: 125 })] }));
+  const open = async () => (await h.request('GET', `${API}/return-source/${String(venda.id)}`, { token: admin })).json?.source as Json;
+  const source = await open();
+  assert.equal(source.kind, 'sale');
+  const racao = (source.items as Json[])[1];
+  assert.deepEqual([racao.itemNumber, racao.qty, racao.availableQty, racao.discountBrl], [2, 2, 2, 25]);
+
+  const devolver = (id: string, qty: number, extra: Json = {}) =>
+    nfe({ clientTransactionId: id, customerAddress: ENDERECO, customerUf: 'SP', isReturn: true, referenceAccessKey: chave, items: [{ ...racao, cfop: '', qty, discountBrl: 12.5 * qty, originalItemNumber: 2, ...extra }] });
+  assert.equal((await devolver('dev-x', 1, { originalItemNumber: undefined })).json?.error, 'FISCAL_RETURN_ITEM_REQUIRED');
+  assert.equal((await devolver('dev-y', 3)).json?.error, 'FISCAL_RETURN_EXCEEDS_BALANCE');
+  const ok = await devolver('dev-1', 1);
+  assert.equal(ok.status, 201, ok.text);
+  const body = sent('/api/v1/nfe/emitir').pop()?.body as Json;
+  const line = (body.items as Json[])[0];
+  assert.deepEqual([body.finalidade, body.tipoOperacao, line.cfop, line.valorTotal, line.desconto], [4, 0, '1202', 125, 12.5]);
+  assert.deepEqual(line.nfeReferenciada, { chaveAcesso: chave, nItem: 2 });
+  assert.deepEqual(body.pagamentos, [{ tipoPagamento: '90', valor: 0 }]);
+  assert.equal(((await open()).items as Json[])[1].availableQty, 1);
+  assert.equal(docOf(await devolver('dev-1', 1)).id, docOf(ok).id, 'repetir o envio devolve a mesma nota');
+  assert.equal((await devolver('dev-2', 2)).json?.error, 'FISCAL_RETURN_EXCEEDS_BALANCE');
+  assert.equal((await h.request('GET', `${API}/return-source/${String(docOf(ok).id)}`, { token: admin })).status, 409, 'devolução não é devolvida');
+});
+
+test('FIS-39: devolução ao fornecedor traz endereço, tributos e itens do XML da compra', async () => {
+  const chave = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7100 });
+  const xml = buildSupplierNfeXml({ accessKey: chave, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number: 7100, items: [{ code: 'A', name: 'Ração Lote Ruim', ncm: '23091000', cfop: '5102', qty: 10, unitPrice: 12.345, icmsPct: 12 }] })
+    .replace('<enderEmit><UF>SP</UF></enderEmit>', '<enderEmit><xLgr>Rua B</xLgr><nro>5</nro><xBairro>Industrial</xBairro><cMun>3550308</cMun><xMun>São Paulo</xMun><UF>SP</UF><CEP>01001000</CEP></enderEmit><IE>123456789</IE>');
+  await h.db.doc(`${S}/fiscalInbound/n7100`).set({ id: 'n7100', accessKey: chave, issuedAt: '2026-10-15', xmlContent: xml, manifestStatus: 'confirmacao' });
+  const source = (await h.request('GET', `${API}/return-source/${chave}`, { token: admin })).json?.source as Json;
+  assert.deepEqual([source.kind, source.partyDocument, source.partyStateRegistration, (source.partyAddress as Json).codigoMunicipio], ['purchase', VALID_CNPJ, '123456789', '3550308']);
+  const original = (source.items as Json[])[0];
+  assert.deepEqual([original.availableQty, original.icmsPercent], [10, 12]);
+
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  const res = await nfe({ clientTransactionId: 'fis39', customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerAddress: source.partyAddress, customerUf: 'SP', isReturn: true, referenceAccessKey: chave, items: [{ ...original, cfop: '', qty: 4, originalItemNumber: 1 }] });
+  assert.equal(res.status, 201, res.text);
+  const body = sent('/api/v1/nfe/emitir')[0].body as Json;
+  assert.deepEqual([body.tipoOperacao, (body.items as Json[])[0].cfop], [undefined, '5202'], 'saída para o fornecedor');
+});

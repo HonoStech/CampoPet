@@ -12,6 +12,7 @@ import {
   doc,
   getDoc,
   serverTimestamp,
+  Timestamp,
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
@@ -413,5 +414,36 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
         updatedAt: serverTimestamp(),
       }),
     );
+  });
+
+  it('LOTE: lote criado pela nota do fornecedor (com nfeKey) aceita validade e baixa', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'stores', 'store_a', 'batches', 'lot_dfe_1'), {
+        variantId: 'v1',
+        productId: 'p1',
+        productName: 'Vacina V10',
+        variantLabel: 'Dose',
+        batchCode: 'NFE-7002',
+        expiresAt: '9999-12-31',
+        quantity: 10,
+        initialQty: 10,
+        costPrice: 35,
+        supplierName: 'Distribuidora',
+        nfeNumber: '7002',
+        nfeKey: '3'.repeat(44),
+        manualEntry: false,
+        excludeFromFiscal: false,
+        status: 'ativo',
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+    });
+    const as = (uid: string, email: string) =>
+      testEnv.authenticatedContext(uid, { email, email_verified: true }).firestore();
+    const lot = (db: ReturnType<typeof as>) => doc(db, 'stores', 'store_a', 'batches', 'lot_dfe_1');
+    const adminA = as('admin_a', 'admin@alpha.com');
+    await assertSucceeds(updateDoc(lot(adminA), { expiresAt: '2027-06-30', status: 'ativo', updatedAt: serverTimestamp() }));
+    await assertSucceeds(updateDoc(lot(adminA), { quantity: 0, status: 'vencido', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(lot(adminA), { expiresAt: 'sem data', updatedAt: serverTimestamp() }));
   });
 });

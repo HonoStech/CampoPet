@@ -357,6 +357,42 @@ export type FiscalDocumentStatus =
   | 'rejected'
   | 'inutilized';
 
+export interface FiscalDocumentItem {
+  /** Posição do item na nota (nItem). */
+  itemNumber: number;
+  /** Na devolução: posição do item na nota original. */
+  originalItemNumber?: number;
+  productId?: string;
+  variantId?: string;
+  name: string;
+  ncm: string;
+  unit: string;
+  qty: number;
+  unitPrice: number;
+  discountBrl?: number;
+  csosn?: string;
+  icmsPercent?: number;
+  pisPercent?: number;
+  cofinsPercent?: number;
+  monofasicoPisCofins?: boolean;
+  ibsPercent?: number;
+  cbsPercent?: number;
+  ibsCbsClass?: string;
+}
+
+/** Nota que pode ser devolvida, com o saldo de cada item. */
+export interface FiscalReturnSource {
+  /** `sale`: venda da loja, devolvida pelo cliente. `purchase`: compra, devolvida ao fornecedor. */
+  kind: 'sale' | 'purchase';
+  accessKey: string;
+  number: string;
+  partyName: string;
+  partyDocument: string;
+  partyStateRegistration: string;
+  partyAddress: { logradouro: string; numero: string; bairro: string; codigoMunicipio: string; cidade: string; uf: string; cep: string } | null;
+  items: Array<FiscalDocumentItem & { availableQty: number }>;
+}
+
 export interface FiscalDocument {
   id: string;
   organizationId: string;
@@ -390,6 +426,10 @@ export interface FiscalDocument {
   discountBrl?: number;
   freightBrl?: number;
   additionsBrl?: number;
+  /** Itens como foram enviados; servem de base para a devolução. */
+  items?: FiscalDocumentItem[];
+  isReturn?: boolean;
+  referenceAccessKey?: string;
   attemptsHistory?: Array<{
     attempt: number;
     number: number;

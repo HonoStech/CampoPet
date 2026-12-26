@@ -21,6 +21,7 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Undo2,
   Upload,
   X,
 } from 'lucide-react';
@@ -57,6 +58,7 @@ import {
   type InboundItemTaxOverrideInput,
 } from '../lib/fiscalAutomation.ts';
 import { maskCnpj, maskDocument } from '../lib/masking.ts';
+import { ReturnNoteModal } from './ReturnNoteModal.tsx';
 import { parseNfeSupplierXml, type ParsedNfeDocument } from '../lib/nfeXmlParser.ts';
 import { formatBRL, formatDateBR, lookupCep } from '../lib/utils.ts';
 import type {
@@ -200,6 +202,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   // Modais de Cancelamento e CC-e
   const [cancelTarget, setCancelTarget] = useState<FiscalDocument | null>(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [returnNoteId, setReturnNoteId] = useState<string | null>(null);
   const [cceTarget, setCceTarget] = useState<FiscalDocument | null>(null);
   const [cceText, setCceText] = useState('');
 
@@ -212,7 +215,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
   // Notas de Entrada (DistDF-e) + Integração Automática CNPJ & Alíquotas por Área/Item
   const [inboundNotes, setInboundNotes] = useState<InboundDfeDocument[]>([]);
-  const [inboundLastNsu, setInboundLastNsu] = useState('0');
+  const [inboundLastNsu, setInboundLastNsu] = useState('');
   const [parsedImportPreview, setParsedImportPreview] = useState<{
     note: InboundDfeDocument;
     parsed: ParsedNfeDocument;
@@ -649,10 +652,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const res = await searchInboundDfeViaServer(storeId, inboundLastNsu);
+      const res = await searchInboundDfeViaServer(storeId, inboundLastNsu || undefined);
       setInboundNotes(res.documents);
-      setInboundLastNsu(res.lastNsu);
-      setFeedback(`${res.documents.length} nota(s) destinada(s) encontrada(s) via ${res.provider.toUpperCase()} (NSU ${res.lastNsu}).`);
+      setInboundLastNsu('');
+      setFeedback(`${res.documents.length} nota(s) destinada(s) encontrada(s) via ${res.provider.toUpperCase()}.`);
     } catch (err) {
       handleApiError(err, 'Erro ao consultar notas de entrada (DistDF-e).');
     } finally {
@@ -669,7 +672,9 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     try {
       const res = await manifestInboundDfeViaServer(storeId, note.accessKey, eventType);
       setInboundNotes((prev) =>
-        prev.map((n) => (n.accessKey === note.accessKey ? { ...n, manifestStatus: res.status } : n)),
+        prev.map((n) =>
+          n.accessKey === note.accessKey && res.status !== 'pendente' ? { ...n, manifestStatus: res.status } : n,
+        ),
       );
       setFeedback(res.message);
     } catch (err) {
@@ -732,13 +737,38 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setFeedback(
         res.integratedNotesCount > 0
           ? `Integração CNPJ concluída: ${res.integratedNotesCount} NF-e (${res.totalItemsIntegrated} item(ns)) lançada(s) no estoque com alíquotas ajustadas por item e área.`
-          : `Nenhuma NF-e nova pendente (${res.skippedAlreadyIntegratedCount} já integrada(s) ao estoque).`,
+          : `Nenhuma NF-e nova pendente (${res.skippedAlreadyIntegratedCount} já integrada(s) ao estoque).${
+              res.waitingManualCount
+                ? ` ${res.waitingManualCount} nota(s) são de antes do início da captura: confira e use "Lançar no estoque" se a mercadoria ainda não entrou.`
+                : ''
+            }`,
       );
       if (res.integratedNotesCount > 0) {
         await onRefresh();
       }
     } catch (err) {
       handleApiError(err, 'Erro ao integrar notas fiscais destinadas ao CNPJ.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIntegrateNote = async (note: InboundDfeDocument) => {
+    if (!window.confirm(`Lançar os itens da NF-e ${note.number} (${note.issuerName}) no estoque? Confirme só se a mercadoria ainda não foi lançada.`)) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await autoIntegrateInboundDfeViaServer(storeId, { targetAccessKey: note.accessKey });
+      setInboundNotes(res.notes);
+      setFeedback(
+        res.integratedNotesCount > 0
+          ? `NF-e ${note.number} lançada no estoque (${res.totalItemsIntegrated} item(ns)).`
+          : `A NF-e ${note.number} não foi lançada: ela já está no estoque ou não é destinada a esta loja.`,
+      );
+      await onRefresh();
+    } catch (err) {
+      handleApiError(err, 'Erro ao lançar a nota no estoque.');
     } finally {
       setBusy(false);
     }
@@ -1146,6 +1176,16 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                             <FileText className="h-3 w-3" /> CC-e
                           </button>
                         )}
+                        {doc.status === 'authorized' && !doc.isReturn && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setReturnNoteId(doc.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2 py-1 text-[11px] font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
+                          >
+                            <Undo2 className="h-3 w-3" /> Devolução
+                          </button>
+                        )}
                         {doc.status === 'authorized' && (
                           <button
                             type="button"
@@ -1210,7 +1250,8 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 type="text"
                 value={inboundLastNsu}
                 onChange={(e) => setInboundLastNsu(e.target.value)}
-                placeholder="Último NSU"
+                placeholder="NSU (opcional)"
+                title="Em branco, a busca continua de onde parou."
                 className="w-32 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs font-mono text-[#2C3618] dark:text-[#F4F1E6]"
               />
               <button
@@ -1243,7 +1284,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                     Tabela de Alíquotas por Área (Aplicada na Integração Automática)
                   </h3>
                   <p className="text-[11px] text-[#5B673D] dark:text-[#A7B293]">
-                    Defina alíquotas padrão por segmento. Operações interestaduais ajustam CFOP e ICMS automaticamente.
+                    Defina alíquotas padrão por segmento. Operações interestaduais ajustam CFOP e ICMS automaticamente. No regime regular, IBS e CBS seguem a alíquota oficial do ano em 2026 e 2027, mesmo que a tabela tenha outro valor.
                   </p>
                 </div>
                 <button
@@ -1384,6 +1425,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           {inboundNotes.length === 0 ? (
             <p className="py-8 text-center text-xs text-[#5B673D] dark:text-[#A7B293]">
               Clique em &ldquo;Integrar CNPJ Agora&rdquo; para sincronizar e integrar automaticamente todas as NF-e destinadas ao CNPJ desta unidade.
+              Se o provedor não oferecer essa busca, importe o XML do fornecedor em Estoque.
             </p>
           ) : (
             <div className="space-y-3">
@@ -1457,6 +1499,26 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         >
                           <FileCode2 className="h-3 w-3" /> Ver XML
                         </button>
+                        {note.xmlAvailable && !note.importedToStock && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleIntegrateNote(note)}
+                            className="rounded-md border border-[#3D4C20]/40 px-2.5 py-1.5 text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] hover:bg-[#E6EED4] dark:hover:bg-[#232D19] cursor-pointer"
+                          >
+                            Lançar no estoque
+                          </button>
+                        )}
+                        {note.xmlAvailable && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setReturnNoteId(note.accessKey)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
+                          >
+                            <Undo2 className="h-3 w-3" /> Devolver ao fornecedor
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1729,8 +1791,14 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]"
                 >
                   <option value="notaas">Notaas (NFC-e / NF-e / DistDF-e)</option>
-                  <option value="nnotas">NNotas (NFC-e / NF-e / DistDF-e)</option>
+                  <option value="nnotas">NNotas (não homologado)</option>
                 </select>
+                {provider === 'nnotas' && (
+                  <p role="alert" className="mt-1 text-[11px] text-amber-800 dark:text-amber-200">
+                    O contrato da NNotas não foi confirmado em documentação oficial. Não use em produção antes de emitir e
+                    cancelar uma nota em homologação.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Ambiente SEFAZ</label>
@@ -2278,6 +2346,21 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             </button>
           </form>
         </div>
+      )}
+
+      {returnNoteId && (
+        <ReturnNoteModal
+          storeId={storeId}
+          noteId={returnNoteId}
+          onClose={() => setReturnNoteId(null)}
+          onEmitted={(doc) => {
+            setReturnNoteId(null);
+            setErrorMsg(null);
+            setFeedback(`Devolução: ${describeFiscalOutcome(doc)}`);
+            void loadDocuments();
+            void onRefresh();
+          }}
+        />
       )}
 
       {/* MODAL CANCELAMENTO */}

@@ -300,6 +300,19 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
+  // 7b. GET /api/stores/:storeId/fiscal/return-source/:idOrKey — nota original com o saldo a devolver de cada item
+  app.get('/api/stores/:storeId/fiscal/return-source/:idOrKey', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const source = await fiscalService.getReturnSource(storeId, String(req.params.idOrKey || '').trim());
+      res.status(200).json({ ok: true, source, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_RETURN_SOURCE_ERROR', 'Erro ao abrir a nota para devolução.', correlationId);
+    }
+  });
+
   // 8. GET /api/stores/:storeId/fiscal/documents — busca paginada + filtros + refresh=true
   app.get('/api/stores/:storeId/fiscal/documents', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();

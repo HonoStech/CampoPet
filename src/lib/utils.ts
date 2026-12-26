@@ -34,6 +34,13 @@ export function formatDateBR(isoDate: string): string {
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
+/** Validade ainda não informada. Fica no fim da fila FEFO e não conta como vencido nem a vencer. */
+export const NO_EXPIRY_DATE = '9999-12-31';
+
+export function describeBatchExpiry(expiresAt: string): string {
+  return !expiresAt || expiresAt === NO_EXPIRY_DATE ? 'Sem validade informada' : `Vence ${formatDateBR(expiresAt)}`;
+}
+
 export function todayIsoDate(): string {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Sao_Paulo',
