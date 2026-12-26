@@ -63,7 +63,7 @@ import {
   confirmSimulatedInvoice,
   createSaasCheckoutSession,
   processSaasWebhook,
-  toggleSubscriptionAddon,
+  changeSubscriptionAddon,
   verifySaasMercadoPagoWebhookSignature,
 } from './saasBilling.ts';
 
@@ -960,12 +960,15 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const subscription = await toggleSubscriptionAddon({
+      const result = await changeSubscriptionAddon({
         storeId,
+        store: access.store,
         addonId: body.addonId,
         delta: Number(body.delta ?? 1),
+        payerEmail: decoded.email || access.store.ownerEmail,
+        correlationId,
       });
-      res.status(200).json({ ok: true, subscription, correlationId });
+      res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'ADDON_ERROR', 'Falha ao atualizar add-on.', correlationId);
     }

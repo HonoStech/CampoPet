@@ -140,6 +140,12 @@ export interface OrganizationSubscription {
   paymentProvider?: 'mercadopago';
   mpPreapprovalId?: string;
   mpLastPaymentId?: string;
+  /** Situação da recorrência no cartão quando o Mercado Pago avisa que ela parou. */
+  recurrenceStatus?: 'paused' | 'cancelled';
+  /** Recorrências de planos anteriores que ainda precisam ser canceladas no Mercado Pago. */
+  preapprovalsToCancel?: string[];
+  /** O plano para de funcionar após o vencimento e a tolerância. Gravado quando um pagamento real é confirmado. */
+  expirationEnforced?: boolean;
   addons: Partial<Record<AddonId, number>>;
   monthlyRecurringBrl: number;
   updatedAt?: unknown;
@@ -165,7 +171,12 @@ export interface BillingInvoice {
   description: string;
   amountBrl: number;
   addons?: Partial<Record<AddonId, number>>;
-  status: 'pending' | 'paid' | 'failed' | 'canceled';
+  /** refund_required: o Mercado Pago cobrou uma recorrência que já tinha sido trocada por outro plano. */
+  status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required';
+  /** 'addon' cobra só um adicional pelo restante do período; o plano e o vencimento não mudam. */
+  kind?: 'plan' | 'addon';
+  /** Cobranças do Mercado Pago já contabilizadas nesta fatura. */
+  chargeIds?: string[];
   paymentMethod: 'pix' | 'cartao_recorrente';
   mpPaymentId?: string;
   mpPreapprovalId?: string;

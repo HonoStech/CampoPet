@@ -11,6 +11,8 @@ import {
   type FiscalIntegrationHarness,
 } from './harness.ts';
 import { installProviderStub, type ProviderStub } from './providerStub.ts';
+import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
+import { ADDON_CATALOG } from '../../src/lib/plans.ts';
 
 let h: FiscalIntegrationHarness;
 let stub: ProviderStub;
@@ -20,6 +22,7 @@ const ENV_KEYS = [
   'MERCADOPAGO_WEBHOOK_SECRET',
   'MERCADOPAGO_BASE_URL',
   'BILLING_SANDBOX_ENABLED',
+  'BILLING_ENFORCE_ALL_PLANS',
 ];
 const originalEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 
@@ -206,4 +209,214 @@ test('SAAS-13: add-on com quantidade ou nome inválido é recusado sem corromper
   assert.equal((await send({ addonId: 'addon_extra_register', delta: 'abc' })).status, 400);
   assert.equal((await send({ addonId: 'nao_existe', delta: 1 })).status, 400);
   assert.deepEqual((await subscription()).addons, {});
+});
+
+// ----------------------------------------------------------------------------
+// Vencimento, renovação, adicionais e troca de recorrência
+// ----------------------------------------------------------------------------
+
+const brDate = (offsetDays: number) =>
+  new Date(Date.now() - 3 * 3_600_000 + offsetDays * 86_400_000).toISOString().slice(0, 10);
+
+const patchSubscription = async (data: Record<string, unknown>) => {
+  await h.db.doc(SUB).update(data);
+  invalidateOrganizationEntitlementCache();
+};
+
+/** Recurso do plano Pro: com o plano vencido, responde SUBSCRIPTION_INACTIVE. */
+const usePaidFeature = () =>
+  h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
+    token: SYNTHETIC_TOKENS.cashierS1,
+    body: {
+      clientTransactionId: `saas_${Math.random().toString(36).slice(2)}`,
+      paymentMethod: 'dinheiro',
+      items: [{ productId: 'prod_racao_01', variantId: 'var_racao_01', name: 'Ração', ncm: '23091000', cfop: '5102', unit: 'UN', qty: 1, unitPrice: 150 }],
+    },
+  });
+
+const setAddon = (addonId: string, delta: number) =>
+  h.request('POST', '/api/billing/addons', { token: admin, body: { storeId: SYNTHETIC_STORE_1, addonId, delta } });
+
+const invoicesOf = async () =>
+  (await h.db.collection(`organizations/${SYNTHETIC_ORG_1}/invoices`).get()).docs.map((d) => d.data() as Record<string, unknown>);
+
+/** Simula o Mercado Pago: cria a recorrência `id`, responde às consultas e aceita alterações. */
+function mpCard(id: string, answers: Record<string, Record<string, unknown>> = {}, putStatus = 200) {
+  stub.handler = (c) => {
+    if (c.method === 'POST' && c.url.endsWith('/preapproval')) {
+      return { status: 201, body: { id, init_point: 'https://www.mercadopago.com.br/subscriptions/checkout?x=1' } };
+    }
+    if (c.method === 'PUT') return { status: putStatus, body: { ...c.body } };
+    const hit = Object.entries(answers).find(([path]) => c.url.endsWith(path));
+    return hit ? { status: 200, body: hit[1] } : undefined;
+  };
+}
+
+const event = (type: string, id: string | number) =>
+  h.request('POST', '/api/webhooks/mercadopago', { body: { type, data: { id } } });
+
+async function subscribeByCard(preapprovalId: string, planId = 'pro') {
+  mpCard(preapprovalId);
+  stub.calls = [];
+  const res = await checkout({ targetPlanId: planId, paymentMethod: 'cartao_recorrente' });
+  assert.equal(res.status, 200, res.text);
+  const invoice = res.json?.invoice as { id: string; amountBrl: number };
+  const reference = (stub.calls[0].body as { external_reference: string }).external_reference;
+  const authorized = { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: invoice.amountBrl } };
+  mpCard(preapprovalId, { [`/preapproval/${preapprovalId}`]: authorized });
+  stub.calls = [];
+  assert.equal((await event('subscription_preapproval', preapprovalId)).status, 200);
+  return { invoice, reference };
+}
+
+const payByPix = async (id: number, extra: Record<string, unknown> = {}) => {
+  stub.calls = [];
+  const { invoice, reference } = await createLiveInvoice(extra);
+  mpCard('', { [`/v1/payments/${id}`]: { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl } });
+  assert.equal((await webhook(id)).status, 200);
+  return invoice;
+};
+
+test('SAAS-14: plano pago vence, tem 5 dias de tolerância e depois bloqueia até renovar', async () => {
+  await payByPix(9101);
+  assert.equal((await usePaidFeature()).status, 201);
+  await patchSubscription({ currentPeriodEnd: brDate(-3) });
+  assert.equal((await usePaidFeature()).status, 201, 'dentro da tolerância');
+  await patchSubscription({ currentPeriodEnd: brDate(-7) });
+  const blocked = await usePaidFeature();
+  assert.equal(blocked.status, 403, blocked.text);
+  assert.equal(blocked.json?.error, 'SUBSCRIPTION_INACTIVE');
+  await payByPix(9102);
+  assert.equal((await usePaidFeature()).status, 201, 'renovação libera na hora');
+  assert.ok(String((await subscription()).currentPeriodEnd) > brDate(26));
+});
+
+test('SAAS-15: plano antigo sem pagamento registrado não é bloqueado na atualização', async () => {
+  await patchSubscription({ planId: 'pro', effectivePlanId: 'pro', status: 'active', currentPeriodEnd: '2026-01-10' });
+  assert.equal((await usePaidFeature()).status, 201);
+  process.env.BILLING_ENFORCE_ALL_PLANS = 'true';
+  invalidateOrganizationEntitlementCache();
+  assert.equal((await usePaidFeature()).json?.error, 'SUBSCRIPTION_INACTIVE');
+});
+
+test('SAAS-16: renovar antes do vencimento soma ao período em curso', async () => {
+  await payByPix(9103);
+  await patchSubscription({ currentPeriodEnd: brDate(10) });
+  await payByPix(9104);
+  const end = String((await subscription()).currentPeriodEnd);
+  assert.ok(end >= brDate(37) && end <= brDate(42), end);
+});
+
+test('SAAS-17: adicional só é liberado depois do Pix proporcional aos dias que faltam', async () => {
+  await payByPix(9105, { targetPlanId: 'starter' });
+  await patchSubscription({ currentPeriodEnd: brDate(14) });
+  const periodEnd = (await subscription()).currentPeriodEnd;
+  stub.reset();
+  mpCreatesPix(9106);
+  const res = await setAddon('addon_extra_register', 1);
+  assert.equal(res.status, 200, res.text);
+  const invoice = res.json?.invoice as { amountBrl: number };
+  const monthly = ADDON_CATALOG.addon_extra_register.monthlyPriceBrl;
+  assert.equal(invoice.amountBrl, Math.round(((monthly * 15) / 30) * 100) / 100);
+  assert.deepEqual((await subscription()).addons, {});
+  const reference = (stub.calls[0].body as { external_reference: string }).external_reference;
+  mpPayment({ status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl });
+  await webhook(9106);
+  await webhook(9106);
+  const sub = await subscription();
+  assert.deepEqual([sub.addons, sub.planId, sub.currentPeriodEnd], [{ addon_extra_register: 1 }, 'starter', periodEnd]);
+});
+
+test('SAAS-18: com cartão, ligar e desligar adicional muda o valor cobrado por mês', async () => {
+  const { invoice, reference } = await subscribeByCard('pre_card_18', 'starter');
+  mpCard('pre_card_18');
+  const send = stub.handler;
+  stub.handler = (c) =>
+    c.url.endsWith('/v1/payments') ? { status: 201, body: { id: 9118, point_of_interaction: { transaction_data: { qr_code: '0002' } } } } : send(c);
+  stub.calls = [];
+  const res = await setAddon('addon_extra_register', 1);
+  const addonInvoice = res.json?.invoice as { amountBrl: number };
+  const addonRef = (stub.calls[0].body as { external_reference: string }).external_reference;
+  mpCard('pre_card_18', { '/v1/payments/9118': { status: 'approved', external_reference: addonRef, transaction_amount: addonInvoice.amountBrl } });
+  stub.calls = [];
+  assert.equal((await event('payment', 9118)).status, 200);
+  const put = stub.calls.find((c) => c.method === 'PUT');
+  assert.equal(put?.url, 'https://api.mercadopago.com/preapproval/pre_card_18');
+  const monthly = ADDON_CATALOG.addon_extra_register.monthlyPriceBrl;
+  assert.deepEqual(put?.body, { auto_recurring: { transaction_amount: Math.round((invoice.amountBrl + monthly) * 100) / 100, currency_id: 'BRL' } });
+
+  mpCard('pre_card_18', {}, 500);
+  assert.equal((await setAddon('addon_extra_register', -1)).status, 502);
+  assert.deepEqual((await subscription()).addons, { addon_extra_register: 1 }, 'falha no Mercado Pago não retira o adicional');
+  mpCard('pre_card_18');
+  assert.equal((await setAddon('addon_extra_register', -1)).status, 200);
+  assert.deepEqual((await subscription()).addons, {});
+  assert.ok(reference);
+});
+
+test('SAAS-19: trocar de plano cancela a recorrência antiga e repete se o Mercado Pago falhar', async () => {
+  await subscribeByCard('pre_old', 'starter');
+  mpCard('pre_new');
+  stub.calls = [];
+  const res = await checkout({ targetPlanId: 'pro', paymentMethod: 'cartao_recorrente' });
+  const invoice = res.json?.invoice as { amountBrl: number };
+  const reference = (stub.calls[0].body as { external_reference: string }).external_reference;
+  const answers = {
+    '/preapproval/pre_new': { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: invoice.amountBrl } },
+  };
+  mpCard('pre_new', answers, 500);
+  assert.equal((await event('subscription_preapproval', 'pre_new')).status, 500, 'pede reenvio');
+  assert.deepEqual([(await subscription()).planId, (await subscription()).preapprovalsToCancel], ['pro', ['pre_old']]);
+  mpCard('pre_new', answers);
+  stub.calls = [];
+  assert.equal((await event('subscription_preapproval', 'pre_new')).status, 200);
+  const puts = stub.calls.filter((c) => c.method === 'PUT');
+  assert.deepEqual(puts.map((c) => [c.url, c.body]), [['https://api.mercadopago.com/preapproval/pre_old', { status: 'cancelled' }]]);
+  const sub = await subscription();
+  assert.deepEqual([sub.planId, sub.mpPreapprovalId, sub.preapprovalsToCancel], ['pro', 'pre_new', []]);
+});
+
+test('SAAS-20: cobrança mensal do cartão renova uma vez só, mesmo com dois avisos', async () => {
+  const { invoice, reference } = await subscribeByCard('pre_20');
+  const charge = (id: number) => ({
+    [`/authorized_payments/77${id}`]: { status: 'processed', external_reference: reference, transaction_amount: invoice.amountBrl, payment: { id, status: 'approved' } },
+    [`/v1/payments/${id}`]: { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl },
+  });
+  const end = async () => String((await subscription()).currentPeriodEnd);
+  const first = await end();
+  mpCard('pre_20', charge(201));
+  await event('subscription_authorized_payment', 77201);
+  await event('payment', 201);
+  assert.equal(await end(), first, 'a primeira cobrança é do período já liberado');
+  await patchSubscription({ currentPeriodEnd: brDate(0) });
+  mpCard('pre_20', charge(202));
+  await event('subscription_authorized_payment', 77202);
+  const renewed = await end();
+  assert.ok(renewed > brDate(26), renewed);
+  await event('payment', 202);
+  assert.equal(await end(), renewed);
+  assert.equal((await invoicesOf()).filter((i) => i.status === 'paid').length, 2);
+});
+
+test('SAAS-21: cobrança de recorrência já trocada não muda o plano e fica marcada para devolução', async () => {
+  const old = await subscribeByCard('pre_21', 'starter');
+  await payByPix(9121);
+  assert.equal((await subscription()).planId, 'pro');
+  assert.ok(stub.calls.some((c) => c.method === 'PUT' && c.url.endsWith('/preapproval/pre_21')), 'Pix encerra o cartão');
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/invoices/${old.invoice.id}`).update({ chargeIds: ['300'] });
+  mpCard('pre_21', { '/v1/payments/301': { status: 'approved', external_reference: old.reference, transaction_amount: old.invoice.amountBrl } });
+  assert.equal((await event('payment', 301)).status, 200);
+  assert.equal((await subscription()).planId, 'pro');
+  assert.deepEqual((await invoicesOf()).filter((i) => i.status === 'refund_required').map((i) => i.mpPaymentId), ['301']);
+});
+
+test('SAAS-22: recorrência cancelada no Mercado Pago mantém o período pago e fica registrada', async () => {
+  const { reference } = await subscribeByCard('pre_22');
+  mpCard('pre_22', { '/preapproval/pre_22': { status: 'cancelled', external_reference: reference } });
+  assert.equal((await event('subscription_preapproval', 'pre_22')).status, 200);
+  const sub = await subscription();
+  assert.deepEqual([sub.planId, sub.status, sub.recurrenceStatus], ['pro', 'active', 'cancelled']);
+  mpCard('pre_22', { '/preapproval/pre_22': { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: 9999 } } });
+  await event('subscription_preapproval', 'pre_22');
+  assert.equal((await subscription()).recurrenceStatus, undefined, 'recorrência reativada');
 });

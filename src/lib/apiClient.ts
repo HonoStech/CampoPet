@@ -329,7 +329,13 @@ export function toggleAddonViaServer(
   storeId: string,
   addonId: AddonId,
   delta: number,
-): Promise<{ ok: boolean; subscription: OrganizationSubscription }> {
+): Promise<{
+  ok: boolean;
+  subscription: OrganizationSubscription;
+  /** Presente quando ligar o adicional gerou uma cobrança; ele só vale depois de paga. */
+  invoice?: BillingInvoice;
+  checkoutMode?: 'mercadopago_live' | 'sandbox_simulation';
+}> {
   return apiFetch('/api/billing/addons', {
     method: 'POST',
     body: { storeId, addonId, delta },
