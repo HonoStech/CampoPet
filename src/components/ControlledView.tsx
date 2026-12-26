@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, serverTimestamp } from 'firebase/firestore';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,12 +7,16 @@ import {
   FileCheck2,
   ShieldAlert,
 } from 'lucide-react';
+import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import {
   calculateRecipeExpiry,
+  describeBatchExpiry,
   formatDateBR,
   isBatchExpired,
   makeSafeId,
+  sanitizeCsvCell,
   sortBatchesFefo,
   todayIsoDate,
 } from '../lib/utils.ts';
@@ -122,7 +126,6 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       return;
     }
 
-    const variant = variants.find((v) => v.id === chosenBatch.variantId);
     const qty = Math.max(1, Number(quantity) || 1);
     if (chosenBatch.quantity < qty) {
       setErrorMsg(`Saldo insuficiente no lote ${chosenBatch.batchCode}.`);
@@ -131,72 +134,108 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
 
     setSaving(true);
     try {
-      const batch = writeBatch(db);
-      const nextBatchQty = Number((chosenBatch.quantity - qty).toFixed(3));
+      const result = await trackedRunTransaction(
+        db,
+        async (tx) => {
+          const batchRef = doc(db, 'stores', storeId, 'batches', chosenBatch.id);
+          const freshBatchSnap = await tx.get(batchRef);
+          if (!freshBatchSnap.exists()) {
+            throw new Error(`Lote ${chosenBatch.batchCode} não encontrado.`);
+          }
+          const freshBatch = freshBatchSnap.data() as ProductBatch;
+          if (isBatchExpired(freshBatch.expiresAt)) {
+            throw new Error(`Bloqueado: o lote ${freshBatch.batchCode} está vencido.`);
+          }
+          if ((Number(freshBatch.quantity) || 0) < qty) {
+            throw new Error(
+              `Saldo insuficiente no lote ${freshBatch.batchCode}. Disponível: ${freshBatch.quantity}.`,
+            );
+          }
 
-      batch.set(doc(db, 'stores', storeId, 'controlledDispensing', makeSafeId('ctrl')), {
-        productId: prod.id,
-        productName: prod.name,
-        batchCode: chosenBatch.batchCode,
-        quantity: qty,
-        restrictionType: prod.restrictionType as
-          | 'controle_especial'
-          | 'prescricao_veterinaria'
-          | 'agrotoxico',
-        sipeagroNumber: sipeagroNumber.trim().slice(0, 60),
-        recipeNumber: recipeNumber.trim().slice(0, 60),
-        continuousUse,
-        recipeIssuedAt,
-        recipeExpiresAt,
-        professionalName: professionalName.trim().slice(0, 120),
-        professionalRegistry: professionalRegistry.trim().slice(0, 40),
-        customerId: customer.id,
-        customerName: customer.name,
-        customerDocument: customer.document,
-        actorUid,
-        createdAt: serverTimestamp(),
-      });
+          const variantRef = doc(db, 'stores', storeId, 'productVariants', freshBatch.variantId);
+          const freshVarSnap = await tx.get(variantRef);
+          const freshVar = freshVarSnap.exists()
+            ? (freshVarSnap.data() as ProductVariant)
+            : null;
 
-      batch.update(doc(db, 'stores', storeId, 'batches', chosenBatch.id), {
-        quantity: nextBatchQty,
-        status: nextBatchQty <= 0 ? 'esgotado' : 'ativo',
-        updatedAt: serverTimestamp(),
-      });
+          const nextBatchQty = Number((Number(freshBatch.quantity) - qty).toFixed(3));
+          tx.set(doc(db, 'stores', storeId, 'controlledDispensing', makeSafeId('ctrl')), {
+            productId: prod.id,
+            productName: prod.name,
+            batchCode: freshBatch.batchCode,
+            quantity: qty,
+            restrictionType: prod.restrictionType as
+              | 'controle_especial'
+              | 'prescricao_veterinaria'
+              | 'agrotoxico',
+            sipeagroNumber: sipeagroNumber.trim().slice(0, 60),
+            recipeNumber: recipeNumber.trim().slice(0, 60),
+            continuousUse,
+            recipeIssuedAt,
+            recipeExpiresAt,
+            professionalName: professionalName.trim().slice(0, 120),
+            professionalRegistry: professionalRegistry.trim().slice(0, 40),
+            customerId: customer.id,
+            customerName: customer.name,
+            customerDocument: customer.document,
+            actorUid,
+            createdAt: serverTimestamp(),
+          });
 
-      if (variant) {
-        const nextVarQty = Math.max(0, Number((variant.stockQty - qty).toFixed(3)));
-        batch.update(doc(db, 'stores', storeId, 'productVariants', variant.id), {
-          stockQty: nextVarQty,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-          variantId: variant.id,
-          productId: prod.id,
-          productName: prod.name,
-          variantLabel: variant.label,
-          batchId: chosenBatch.id,
-          batchCode: chosenBatch.batchCode,
-          movementType: 'venda_pdv',
-          quantityDelta: -qty,
-          previousQty: variant.stockQty,
-          newQty: nextVarQty,
-          reason: `Dispensação controlada · Receita ${recipeNumber.trim()} (${professionalRegistry.trim()})`,
-          nfeKey: sipeagroNumber.trim(),
-          actorUid,
-          actorName,
-          createdAt: serverTimestamp(),
-        });
-      }
+          tx.update(batchRef, {
+            quantity: nextBatchQty,
+            status: nextBatchQty <= 0 ? 'esgotado' : 'ativo',
+            updatedAt: serverTimestamp(),
+          });
 
-      await batch.commit();
+          if (freshVar) {
+            const prevVarQty = Number(freshVar.stockQty) || 0;
+            const nextVarQty = Math.max(0, Number((prevVarQty - qty).toFixed(3)));
+            tx.update(variantRef, {
+              stockQty: nextVarQty,
+              updatedAt: serverTimestamp(),
+            });
+            tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
+              variantId: freshBatch.variantId,
+              productId: prod.id,
+              productName: prod.name,
+              variantLabel: freshVar.label,
+              batchId: chosenBatch.id,
+              batchCode: freshBatch.batchCode,
+              movementType: 'venda_pdv',
+              quantityDelta: -qty,
+              previousQty: prevVarQty,
+              newQty: nextVarQty,
+              reason: `Dispensação controlada · Receita ${recipeNumber.trim()} (${professionalRegistry.trim()})`,
+              nfeKey: sipeagroNumber.trim(),
+              actorUid,
+              actorName,
+              createdAt: serverTimestamp(),
+            });
+          }
+
+          return { batchCode: freshBatch.batchCode };
+        },
+        {
+          module: 'ControlledView',
+          logicalPath: 'stores/{storeId}/controlledDispensing',
+          docsEstimate: 2,
+        },
+      );
+
+      invalidateStoreCatalogCache(storeId);
       setSipeagroNumber('');
       setRecipeNumber('');
       setFeedback(
-        `Retenção registrada e saldo do lote ${chosenBatch.batchCode} atualizado.`,
+        `Retenção registrada e saldo do lote ${result.batchCode} atualizado.`,
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'controlledDispensing');
+      if (err instanceof Error && (err.message.includes('Saldo insuficiente') || err.message.includes('vencido') || err.message.includes('não encontrado'))) {
+        setErrorMsg(err.message);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'controlledDispensing');
+      }
     } finally {
       setSaving(false);
     }
@@ -232,17 +271,18 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       r.customerDocument,
     ]);
     const csv = [headers, ...rows]
-      .map((line) =>
-        line.map((cell) => `"${String(cell || '').replace(/"/g, '""')}"`).join(';'),
-      )
+      .map((line) => line.map((cell) => sanitizeCsvCell(cell)).join(';'))
       .join('\n');
     const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `relatorio-controle-especial-${todayIsoDate()}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -339,7 +379,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                 ) : (
                   availableBatches.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.batchCode} (Saldo {b.quantity} · Venc. {formatDateBR(b.expiresAt)})
+                      {b.batchCode} (Saldo {b.quantity} · {describeBatchExpiry(b.expiresAt)})
                     </option>
                   ))
                 )}

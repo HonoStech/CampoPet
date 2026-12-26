@@ -6,6 +6,7 @@ import {
   isBatchExpired,
   isValidStoreId,
   normalizeEmail,
+  sanitizeCsvCell,
   sortBatchesFefo,
   storeSubpath,
   validateCpfOrCnpjFormat,
@@ -102,12 +103,22 @@ assert.equal(abc[1].abcClass, 'C');
 assert.equal(calculateRecipeExpiry('2026-12-01', false), '2026-12-31');
 assert.equal(calculateRecipeExpiry('2026-12-01', true), '2027-05-30');
 
-// 5. Teste formato CPF/CNPJ
-assert.equal(validateCpfOrCnpjFormat('389.412.778-20'), true);
-assert.equal(validateCpfOrCnpjFormat('45.821.390/0001-12'), true);
+// 5. Teste validacao real de digitos verificadores CPF/CNPJ
+assert.equal(validateCpfOrCnpjFormat(''), true);
+assert.equal(validateCpfOrCnpjFormat('529.982.247-25'), true);
+assert.equal(validateCpfOrCnpjFormat('11.222.333/0001-81'), true);
+assert.equal(validateCpfOrCnpjFormat('389.412.778-20'), false);
+assert.equal(validateCpfOrCnpjFormat('111.111.111-11'), false);
+assert.equal(validateCpfOrCnpjFormat('45.821.390/0001-12'), false);
 assert.equal(validateCpfOrCnpjFormat('12345'), false);
 
-// 6. Teste helpers de isolamento multi-loja
+// 6. Teste sanitizacao de formula CSV
+assert.equal(sanitizeCsvCell('=cmd()'), `"'=cmd()"`);
+assert.equal(sanitizeCsvCell('+1+1'), `"'+1+1"`);
+assert.equal(sanitizeCsvCell('@SUM(A1)'), `"'@SUM(A1)"`);
+assert.equal(sanitizeCsvCell('Produto "Premium"'), `"Produto ""Premium"""`);
+
+// 7. Teste helpers de isolamento multi-loja
 assert.equal(normalizeEmail('  Admin@Loja.COM.BR '), 'admin@loja.com.br');
 assert.equal(isValidStoreId('loja_centro_01'), true);
 assert.equal(isValidStoreId('../outra_loja'), false);

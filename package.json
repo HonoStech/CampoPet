@@ -1,24 +1,40 @@
 {
-  "name": "react-example",
+  "name": "campopet",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint firestore.rules && tsc --noEmit",
+    "lint:rules": "eslint firestore.rules",
+    "test": "npm run test:unit",
+    "test:unit": "tsx --test src/lib/__tests__/*.test.ts",
+    "test:integration": "tsx --test tests/integration/*.test.ts",
+    "test:rules": "firebase emulators:exec --only firestore --project demo-campopet 'tsx --test tests/firestore.rules.test.ts'",
+    "deploy:rules": "firebase deploy --only firestore:rules",
+    "audit:producao": "tsx scripts/auditoria-producao.ts",
+    "test:load:smoke": "mkdir -p tests/k6/results && K6_VUS=5 K6_DURATION=20s k6 run --summary-export=tests/k6/results/summary-smoke.json tests/k6/01-frontend-assets.js",
+    "test:load:frontend": "mkdir -p tests/k6/results && K6_VUS=1000 K6_DURATION=300s k6 run --summary-export=tests/k6/results/summary-frontend-1000vus.json tests/k6/01-frontend-assets.js",
+    "test:load:auth": "mkdir -p tests/k6/results && K6_VUS=1000 K6_DURATION=300s k6 run --summary-export=tests/k6/results/summary-auth-1000vus.json tests/k6/02-auth-homolog.js",
+    "test:load:firestore": "mkdir -p tests/k6/results && K6_VUS=1000 K6_DURATION=300s k6 run --summary-export=tests/k6/results/summary-firestore-1000vus.json tests/k6/03-firestore-authenticated.js",
+    "test:load:300vus": "mkdir -p tests/k6/results && K6_SCENARIO=load k6 run --summary-export=tests/k6/results/summary-300vus-15m.json tests/k6/load-300vus-15m.js"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   },
   "dependencies": {
-    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
-    "eslint": "^10.17.0",
     "express": "^4.21.2",
     "firebase": "^13.5.0",
+    "firebase-admin": "^14.7.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",
@@ -27,14 +43,20 @@
     "vite-plugin-pwa": "^2.0.0"
   },
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "@types/express": "^4.17.21",
+    "@types/k6": "^2.4.1",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "eslint": "^10.17.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "~6.0.3"
+  },
+  "overrides": {
+    "@babel/core": "^7.29.0"
   }
 }

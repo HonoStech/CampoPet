@@ -1,0 +1,124 @@
+/**
+ * Cofre de segredos AES-256-GCM do servidor CampoPet.
+ * Armazena credenciais fiscais, certificados A1 (.pfx) e chaves de gateways/bancos
+ * exclusivamente em `stores/{storeId}/private_secrets/{docId}` (bloqueado para clientes via firestore.rules).
+ */
+import crypto from 'node:crypto';
+import type { Firestore } from 'firebase-admin/firestore';
+import { FieldValue } from 'firebase-admin/firestore';
+import { isMaskedValue, maskApiKey } from '../src/lib/masking.ts';
+
+const ALGORITHM = 'aes-256-gcm';
+const IV_LENGTH = 12;
+const AUTH_TAG_LENGTH = 16;
+
+let ephemeralDevKey: Buffer | null = null;
+
+function resolveEncryptionKey(): Buffer {
+  const raw = (process.env.APP_ENCRYPTION_KEY || process.env.FISCAL_CERT_ENCRYPTION_KEY || '').trim();
+  if (raw) {
+    return crypto.createHash('sha256').update(raw, 'utf8').digest();
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'APP_ENCRYPTION_KEY obrigatoria em producao para criptografar ou descriptografar segredos da loja.',
+    );
+  }
+  if (!ephemeralDevKey) {
+    ephemeralDevKey = crypto.randomBytes(32);
+  }
+  return ephemeralDevKey;
+}
+
+export function encryptSecret(plaintext: string): string {
+  const clean = String(plaintext ?? '');
+  if (!clean) return '';
+  const key = resolveEncryptionKey();
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, encrypted]).toString('base64');
+}
+
+export function decryptSecret(ciphertext: string): string {
+  const clean = String(ciphertext ?? '').trim();
+  if (!clean) return '';
+  const raw = Buffer.from(clean, 'base64');
+  if (raw.length <= IV_LENGTH + AUTH_TAG_LENGTH) return '';
+  const key = resolveEncryptionKey();
+  const iv = raw.subarray(0, IV_LENGTH);
+  const tag = raw.subarray(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH);
+  const encrypted = raw.subarray(IV_LENGTH + AUTH_TAG_LENGTH);
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+}
+
+/**
+ * Preserva o segredo criptografado existente quando o frontend envia valor vazio ou mascarado
+ * (ex: "••••••••1234", "***"). Caso contrário, criptografa o novo valor informado.
+ */
+export function preserveSecretIfMasked(
+  incomingValue: unknown,
+  existingEncryptedValue?: string | null,
+): string {
+  if (incomingValue === undefined || incomingValue === null) {
+    return existingEncryptedValue || '';
+  }
+  const str = String(incomingValue).trim();
+  if (!str || isMaskedValue(str)) {
+    return existingEncryptedValue || '';
+  }
+  return encryptSecret(str);
+}
+
+export function maskSecretTail(plaintext: string | null | undefined, visibleTail = 4): string {
+  return maskApiKey(plaintext, visibleTail);
+}
+
+export async function readPrivateSecrets(
+  db: Firestore,
+  storeId: string,
+  docId: string,
+  legacySecretsDocId?: string,
+): Promise<Record<string, unknown>> {
+  const privateSnap = await db.doc(`stores/${storeId}/private_secrets/${docId}`).get();
+  if (privateSnap.exists) {
+    return (privateSnap.data() as Record<string, unknown>) || {};
+  }
+  if (legacySecretsDocId) {
+    const legacySnap = await db.doc(`stores/${storeId}/secrets/${legacySecretsDocId}`).get();
+    if (legacySnap.exists) {
+      return (legacySnap.data() as Record<string, unknown>) || {};
+    }
+  }
+  return {};
+}
+
+export async function writePrivateSecrets(
+  db: Firestore,
+  storeId: string,
+  docId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  await db.doc(`stores/${storeId}/private_secrets/${docId}`).set(
+    {
+      ...payload,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
+export async function deletePrivateSecrets(
+  db: Firestore,
+  storeId: string,
+  docId: string,
+  legacySecretsDocId?: string,
+): Promise<void> {
+  await db.doc(`stores/${storeId}/private_secrets/${docId}`).delete().catch(() => undefined);
+  if (legacySecretsDocId) {
+    await db.doc(`stores/${storeId}/secrets/${legacySecretsDocId}`).delete().catch(() => undefined);
+  }
+}

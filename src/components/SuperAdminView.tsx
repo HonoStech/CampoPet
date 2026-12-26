@@ -6,14 +6,21 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
+  Eye,
+  EyeOff,
+  Inbox,
+  KeyRound,
   MailPlus,
   PauseCircle,
   Pencil,
+  Phone,
   PlayCircle,
   Plus,
   Presentation,
+  RefreshCw,
   Search,
   ShieldCheck,
   ShoppingBag,
@@ -21,8 +28,17 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {
+  fetchSuperAdminLeads,
+  resetAllApiKeysViaServer,
+  updateSuperAdminLeadStatus,
+  type PlatformContactLead,
+} from '../lib/apiClient.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
-import { makeSafeId, normalizeEmail } from '../lib/utils.ts';
+import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
+import { PLAN_CATALOG } from '../lib/plans.ts';
+import { BrandLogo } from './BrandLogo.tsx';
+import { formatBRL, makeSafeId, normalizeEmail } from '../lib/utils.ts';
 import {
   DEMO_STORE_ID,
   ROLE_LABELS,
@@ -47,17 +63,17 @@ interface SuperAdminViewProps {
   openingDemo: boolean;
 }
 
-type SuperTab = 'stores' | 'access';
+type SuperTab = 'stores' | 'access' | 'campopet';
 
 const EMPTY_STORE_FORM = {
   name: '',
   cityUf: '',
-  status: 'active' as StoreStatus,
-  plan: 'pro' as StorePlan,
+  status: 'trial' as StoreStatus,
+  plan: 'essential' as StorePlan,
   ownerName: '',
   ownerEmail: '',
   contactPhone: '',
-  maxUsers: 10,
+  maxUsers: 5,
   autoInviteOwner: true,
 };
 
@@ -75,8 +91,29 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | StoreStatus>('ALL');
   const [saving, setSaving] = useState(false);
+  const [revealedStoreId, setRevealedStoreId] = useState<string | null>(null);
+
+  const handleRevealStorePii = (targetStoreId: string) => {
+    if (revealedStoreId === targetStoreId) {
+      setRevealedStoreId(null);
+      return;
+    }
+    setRevealedStoreId(targetStoreId);
+    window.setTimeout(() => {
+      setRevealedStoreId((curr) => (curr === targetStoreId ? null : curr));
+    }, 10_000);
+  };
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Aba CampoPet: contatos comerciais + reset de chaves de API
+  const [leads, setLeads] = useState<PlatformContactLead[]>([]);
+  const [contactEmail, setContactEmail] = useState('erik.honorato_rod@outlook.com');
+  const [loadingLeads, setLoadingLeads] = useState(false);
+  const [leadsLoaded, setLeadsLoaded] = useState(false);
+  const [updatingLeadId, setUpdatingLeadId] = useState<string | null>(null);
+  const [confirmResetStep, setConfirmResetStep] = useState(false);
+  const [resettingKeys, setResettingKeys] = useState(false);
 
   // Modal de criacao / edicao de loja
   const [showStoreModal, setShowStoreModal] = useState(false);
@@ -91,7 +128,9 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const [inviteStoreId, setInviteStoreId] = useState(
     realStores[0]?.id || stores[0]?.id || '',
   );
-  const [inviteRole, setInviteRole] = useState<'admin' | 'manager' | 'cashier' | 'customer'>('admin');
+  const [inviteRole, setInviteRole] = useState<
+    'admin' | 'manager' | 'cashier' | 'stockist' | 'customer'
+  >('admin');
 
   const storeUsers = usersList.filter((u) => u.role !== 'super_admin');
   const activeStoresCount = realStores.filter((s) => s.status === 'active').length;
@@ -144,7 +183,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     const ownerName = storeForm.ownerName.trim().slice(0, 120);
     const ownerEmail = normalizeEmail(storeForm.ownerEmail).slice(0, 160);
     const contactPhone = storeForm.contactPhone.trim().slice(0, 30);
-    const maxUsers = Math.min(500, Math.max(1, Number(storeForm.maxUsers) || 10));
+    const maxUsers = Math.min(500, Math.max(1, Number(storeForm.maxUsers) || 5));
 
     if (name.length < 2 || cityUf.length < 2) {
       setErrorMsg('Informe o nome da loja e a cidade/UF.');
@@ -330,13 +369,84 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setActiveTab('access');
   };
 
+  const loadLeads = async () => {
+    setLoadingLeads(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchSuperAdminLeads();
+      setLeads(res.leads);
+      if (res.contactEmail) setContactEmail(res.contactEmail);
+      setLeadsLoaded(true);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível carregar os contatos comerciais CampoPet.',
+      );
+    } finally {
+      setLoadingLeads(false);
+    }
+  };
+
+  const handleOpenCampoPetTab = () => {
+    setActiveTab('campopet');
+    if (!leadsLoaded) {
+      void loadLeads();
+    }
+  };
+
+  const handleLeadStatusChange = async (
+    leadId: string,
+    status: 'novo' | 'contatado' | 'fechado',
+  ) => {
+    setUpdatingLeadId(leadId);
+    setErrorMsg(null);
+    try {
+      await updateSuperAdminLeadStatus(leadId, status);
+      setLeads((prev) =>
+        prev.map((lead) => (lead.id === leadId ? { ...lead, status } : lead)),
+      );
+      setFeedback('Status do contato atualizado.');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Erro ao atualizar status do contato.',
+      );
+    } finally {
+      setUpdatingLeadId(null);
+    }
+  };
+
+  const handleResetAllApiKeys = async () => {
+    setResettingKeys(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const result = await resetAllApiKeysViaServer();
+      setConfirmResetStep(false);
+      setFeedback(
+        `Chaves resetadas com sucesso: ${result.clearedSecretsCount} credencial(is) Mercado Pago removida(s), ${result.resetIntegrationsCount} configuração(ões) limpa(s) e ${result.revokedApiKeysCount} chave(s) de API revogada(s).`,
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível resetar as chaves de API.',
+      );
+    } finally {
+      setResettingKeys(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-[#2C3618]">
-            Gestão das Lojas CampoPet
-          </h1>
+          <div className="flex items-center gap-3">
+            <BrandLogo size="sm" />
+            <h1 className="text-2xl font-bold text-[#2C3618]">
+              Gestão das Lojas
+            </h1>
+          </div>
           <p className="mt-1 text-sm text-[#4E5C2E]">
             Administração central de unidades assinantes e liberação de administradores de loja.
           </p>
@@ -357,10 +467,10 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
         <div>
           <p className="font-semibold text-[#3D4C20]">
-            Isolamento fiscal e operacional garantido
+            Isolamento operacional e de assinaturas garantido
           </p>
           <p className="mt-0.5 text-[#4E5C2E]">
-            O perfil de Administrador Geral gerencia exclusivamente o cadastro e o status das lojas usuárias. Dados fiscais (CNPJ, regime tributário, NF-e/NFC-e, chaves de API), estoque, lotes FEFO, clientes e vendas permanecem restritos e independentes dentro de cada unidade.
+            O perfil de Administrador Geral gerencia exclusivamente o cadastro e o status das lojas usuárias. Faturamento SaaS da plataforma, emissão fiscal Multi-CNPJ (Notaas), estoque, lotes FEFO, clientes e vendas permanecem isolados dentro de cada organização e unidade.
           </p>
         </div>
       </div>
@@ -488,6 +598,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           <Users className="h-3.5 w-3.5" />
           Administradores &amp; Convites
         </button>
+        <button
+          type="button"
+          onClick={handleOpenCampoPetTab}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'campopet'
+              ? 'bg-[#3D4C20] text-[#FFFDF7]'
+              : 'text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#2C3618]'
+          }`}
+        >
+          <Inbox className="h-3.5 w-3.5" />
+          CampoPet{leads.length > 0 ? ` (${leads.length})` : ''}
+        </button>
       </div>
 
       {/* ABA 1: Lojas usuarias */}
@@ -571,13 +693,32 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                             {store.ownerName}
                           </p>
                           <p className="truncate text-[#4E5C2E]">
-                            {store.ownerEmail}
+                            {revealedStoreId === store.id ? store.ownerEmail : maskEmail(store.ownerEmail)}
                           </p>
+                          {store.cnpj && (
+                            <p className="mt-0.5 font-mono text-[11px] text-[#4E5C2E]">
+                              CNPJ: {revealedStoreId === store.id ? store.cnpj : maskCnpj(store.cnpj)}
+                            </p>
+                          )}
                         </div>
                         <div>
-                          <p className="text-[#687745]">Contato &amp; Equipe</p>
+                          <div className="flex items-center justify-between gap-1">
+                            <p className="text-[#687745]">Contato &amp; Equipe</p>
+                            <button
+                              type="button"
+                              onClick={() => handleRevealStorePii(store.id)}
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#3D4C20] hover:underline cursor-pointer"
+                            >
+                              {revealedStoreId === store.id ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                              {revealedStoreId === store.id ? 'Ocultar' : 'Revelar 10s'}
+                            </button>
+                          </div>
                           <p className="font-medium text-[#2C3618]">
-                            {store.contactPhone || 'Sem telefone'}
+                            {store.contactPhone
+                              ? revealedStoreId === store.id
+                                ? store.contactPhone
+                                : maskPhone(store.contactPhone)
+                              : 'Sem telefone'}
                           </p>
                           <p className="text-[#4E5C2E] tabular-nums">
                             {linkedUsers} / {store.maxUsers} usuários
@@ -699,14 +840,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                   value={inviteRole}
                   onChange={(e) =>
                     setInviteRole(
-                      e.target.value as 'admin' | 'manager' | 'cashier' | 'customer',
+                      e.target.value as 'admin' | 'manager' | 'cashier' | 'stockist' | 'customer',
                     )
                   }
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-sm text-[#2C3618]"
                 >
-                  <option value="admin">Administrador da Loja</option>
+                  <option value="admin">Proprietário / Admin</option>
                   <option value="manager">Gerente</option>
-                  <option value="cashier">Vendedor / Caixa</option>
+                  <option value="cashier">Operador de Caixa</option>
+                  <option value="stockist">Estoquista</option>
                   <option value="customer">Cliente (Loja On-line)</option>
                 </select>
               </div>
@@ -748,7 +890,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     {invites.map((inv) => (
                       <tr key={inv.id}>
                         <td className="py-2.5 pr-3 font-medium text-[#2C3618]">
-                          {inv.email}
+                          {maskEmail(inv.email)}
                         </td>
                         <td className="py-2.5 pr-3 text-[#4E5C2E]">
                           {inv.storeName}
@@ -801,7 +943,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                           <p className="font-medium text-[#2C3618]">
                             {u.displayName}
                           </p>
-                          <p className="text-[#4E5C2E]">{u.email}</p>
+                          <p className="text-[#4E5C2E]">{maskEmail(u.email)}</p>
                         </td>
                         <td className="py-2.5 pr-3">
                           <select
@@ -833,9 +975,10 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                             }
                             className="rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2 py-1 text-xs text-[#2C3618]"
                           >
-                            <option value="admin">Administrador da Loja</option>
+                            <option value="admin">Proprietário / Admin</option>
                             <option value="manager">Gerente</option>
-                            <option value="cashier">Vendedor / Caixa</option>
+                            <option value="cashier">Operador de Caixa</option>
+                            <option value="stockist">Estoquista</option>
                             <option value="customer">Cliente</option>
                           </select>
                         </td>
@@ -857,6 +1000,196 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ABA 3: CampoPet (exclusiva da plataforma: contatos comerciais e reset de chaves de API) */}
+      {activeTab === 'campopet' && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 space-y-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-base font-bold text-[#2C3618]">
+                  Solicitações de Contato &amp; Interesse nos Planos
+                </h2>
+                <p className="mt-0.5 text-xs text-[#4E5C2E]">
+                  Contatos enviados pela página &ldquo;Saiba mais&rdquo; da tela de login. E-mail de destino configurado:{' '}
+                  <strong className="text-[#2C3618]">{contactEmail}</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingLeads}
+                onClick={() => void loadLeads()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-60 cursor-pointer self-start sm:self-auto"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingLeads ? 'animate-spin' : ''}`} />
+                Atualizar
+              </button>
+            </div>
+
+            {loadingLeads && !leadsLoaded ? (
+              <p className="py-8 text-center text-xs text-[#4E5C2E]">
+                Carregando contatos comerciais...
+              </p>
+            ) : leads.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[#DFD6BE] bg-[#FAF6EC] p-8 text-center">
+                <Inbox className="mx-auto h-7 w-7 text-[#687745]" />
+                <p className="mt-2 text-sm font-semibold text-[#2C3618]">
+                  Nenhum contato recebido ainda
+                </p>
+                <p className="mt-1 text-xs text-[#4E5C2E]">
+                  Quando visitantes preencherem nome e telefone na área &ldquo;Saiba mais&rdquo;, eles aparecerão aqui.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#DFD6BE] text-[#4E5C2E]">
+                    <tr>
+                      <th className="py-2 pr-3">Nome completo</th>
+                      <th className="py-2 pr-3">Telefone / WhatsApp</th>
+                      <th className="py-2 pr-3">Plano</th>
+                      <th className="py-2 pr-3">Recebido em</th>
+                      <th className="py-2 pr-3">E-mail</th>
+                      <th className="py-2 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DFD6BE]">
+                    {leads.map((lead) => {
+                      const planLabel =
+                        lead.interestedPlan === 'starter'
+                          ? 'Starter'
+                          : lead.interestedPlan === 'essential'
+                            ? 'Essential'
+                            : lead.interestedPlan === 'pro'
+                              ? 'Pro'
+                              : 'Indeciso';
+                      const createdLabel = lead.createdAtIso
+                        ? new Date(lead.createdAtIso).toLocaleString('pt-BR', {
+                            dateStyle: 'short',
+                            timeStyle: 'short',
+                          })
+                        : '—';
+                      return (
+                        <tr key={lead.id}>
+                          <td className="py-2.5 pr-3 font-medium text-[#2C3618]">
+                            {lead.fullName}
+                          </td>
+                          <td className="py-2.5 pr-3 text-[#2C3618] tabular-nums whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1">
+                              <Phone className="h-3 w-3 text-[#556B2F]" />
+                              {lead.phone}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 text-[#4E5C2E]">{planLabel}</td>
+                          <td className="py-2.5 pr-3 text-[#4E5C2E] whitespace-nowrap">
+                            {createdLabel}
+                          </td>
+                          <td className="py-2.5 pr-3 text-[#4E5C2E]">
+                            {lead.emailDelivered ? 'Encaminhado' : 'Salvo no painel'}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              {(['novo', 'contatado', 'fechado'] as const).map((st) => {
+                                const active = lead.status === st;
+                                const label =
+                                  st === 'novo'
+                                    ? 'Novo'
+                                    : st === 'contatado'
+                                      ? 'Contatado'
+                                      : 'Fechado';
+                                return (
+                                  <button
+                                    key={st}
+                                    type="button"
+                                    disabled={updatingLeadId === lead.id}
+                                    onClick={() => void handleLeadStatusChange(lead.id, st)}
+                                    className={`rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50 ${
+                                      active
+                                        ? st === 'fechado'
+                                          ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
+                                          : st === 'contatado'
+                                            ? 'border-[#556B2F] bg-[#EBF0DB] text-[#3D4C20]'
+                                            : 'border-[#964427] bg-[#F8E9DF] text-[#964427]'
+                                        : 'border-[#DFD6BE] bg-[#FFFDF7] text-[#4E5C2E] hover:bg-[#F1EBDB]'
+                                    }`}
+                                  >
+                                    {label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-[#B55835]/35 bg-[#FFFDF7] p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-[#964427]" />
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-[#964427]">
+                  Resetar Todas as Chaves de API
+                </h2>
+                <p className="text-xs text-[#4E5C2E] leading-relaxed">
+                  Remove imediatamente todas as credenciais Mercado Pago salvas nas lojas, limpa tokens/chaves públicas em{' '}
+                  <code className="rounded bg-[#FAF6EC] px-1 py-0.5 font-mono text-[11px]">
+                    settings/integrations
+                  </code>{' '}
+                  e revoga todas as chaves de API ativas das organizações para que você informe novas chaves de acesso.
+                </p>
+                <p className="text-[11px] text-[#687745]">
+                  Importante: após o reset interno, rotacione também os segredos externos nos painéis AI Studio Secrets, Mercado Pago e Notaas.
+                </p>
+              </div>
+            </div>
+
+            {!confirmResetStep ? (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetStep(true)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#B55835]/40 bg-[#F8E9DF] px-4 py-2 text-xs font-semibold text-[#964427] hover:bg-[#F2DAC9] cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Resetar chaves de API
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3 rounded-lg border border-[#B55835]/40 bg-[#F8E9DF] p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2 text-xs text-[#964427]">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <p>
+                    <strong>Confirmação final:</strong> esta ação desconecta todos os meios de pagamento e revoga todas as chaves de API armazenadas no banco agora.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={resettingKeys}
+                    onClick={() => setConfirmResetStep(false)}
+                    className="rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resettingKeys}
+                    onClick={() => void handleResetAllApiKeys()}
+                    className="rounded-lg bg-[#964427] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#7D381F] disabled:opacity-60 cursor-pointer"
+                  >
+                    {resettingKeys ? 'Resetando...' : 'Confirmar reset total'}
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -982,9 +1315,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     }
                     className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-sm text-[#2C3618]"
                   >
-                    <option value="starter">Essencial</option>
-                    <option value="pro">Profissional</option>
-                    <option value="enterprise">Multiunidade</option>
+                    <option value="starter">
+                      Starter · {formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)}/mês
+                    </option>
+                    <option value="essential">
+                      Essential · {formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)}/mês
+                    </option>
+                    <option value="pro">
+                      Pro · {formatBRL(PLAN_CATALOG.pro.monthlyPriceBrl)}/mês
+                    </option>
                   </select>
                 </div>
 
@@ -1002,8 +1341,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     }
                     className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-sm text-[#2C3618]"
                   >
+                    <option value="trial">Em teste (20 dias Essential)</option>
                     <option value="active">Ativa</option>
-                    <option value="trial">Em teste</option>
                     <option value="suspended">Suspensa</option>
                   </select>
                 </div>
@@ -1042,7 +1381,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     className="mt-0.5 rounded border-[#DFD6BE]"
                   />
                   <span>
-                    Liberar automaticamente o e-mail do responsável como <strong>Administrador da Loja</strong> (ele preencherá CNPJ, regime tributário e chaves fiscais dentro da própria unidade).
+                    Liberar automaticamente o e-mail do responsável como <strong>Proprietário / Admin</strong> com teste grátis de 20 dias (recursos Essential liberados sem cartão).
                   </span>
                 </label>
               )}

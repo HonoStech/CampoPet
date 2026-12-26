@@ -1,5 +1,17 @@
 import type { ProductBatch, ProductVariant } from '../types/domain.ts';
 
+/**
+ * Lê um valor em reais digitado no formato brasileiro ("1.250,00", "R$ 12,5") ou com ponto decimal ("12.50").
+ * Devolve `null` quando não dá para entender, para a tela avisar em vez de gravar outro valor.
+ */
+export function parseBrlInput(raw: string): number | null {
+  const clean = raw.replace(/R\$|\s/g, '');
+  const thousandsOnly = /^\d{1,3}(\.\d{3})+$/.test(clean);
+  const normalized = clean.includes(',') || thousandsOnly ? clean.replace(/\./g, '').replace(',', '.') : clean;
+  if (!/^\d+(\.\d+)?$/.test(normalized)) return null;
+  return Math.round((Number(normalized) + Number.EPSILON) * 100) / 100;
+}
+
 export function formatBRL(value: number): string {
   return new Intl.NumberFormat('pt-BR', {
     style: 'currency',
@@ -22,12 +34,20 @@ export function formatDateBR(isoDate: string): string {
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
+/** Validade ainda não informada. Fica no fim da fila FEFO e não conta como vencido nem a vencer. */
+export const NO_EXPIRY_DATE = '9999-12-31';
+
+export function describeBatchExpiry(expiresAt: string): string {
+  return !expiresAt || expiresAt === NO_EXPIRY_DATE ? 'Sem validade informada' : `Vence ${formatDateBR(expiresAt)}`;
+}
+
 export function todayIsoDate(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 }
 
 export function addDaysIsoDate(baseIso: string, days: number): string {
@@ -62,9 +82,12 @@ export function sanitizeSlug(input: string): string {
 }
 
 export function makeSafeId(prefix: string): string {
-  const random = Math.random().toString(36).slice(2, 8);
+  const uuid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : Date.now().toString(36);
   const stamp = Date.now().toString(36);
-  return `${prefix}_${stamp}_${random}`.replace(/[^a-zA-Z0-9_-]/g, '');
+  return `${prefix}_${stamp}_${uuid}`.replace(/[^a-zA-Z0-9_-]/g, '');
 }
 
 export function sortBatchesFefo(batches: ProductBatch[]): ProductBatch[] {
@@ -129,38 +152,108 @@ export interface CepAddressResult {
   neighborhood: string;
   city: string;
   state: string;
+  /** Código IBGE do município (7 dígitos), exigido no endereço da NF-e. */
+  ibgeCode: string;
 }
+
+const cepCache = new Map<string, CepAddressResult>();
+const CEP_TIMEOUT_MS = 8000;
 
 export async function lookupCep(rawCep: string): Promise<CepAddressResult> {
   const digits = rawCep.replace(/\D/g, '');
   if (digits.length !== 8) {
     throw new Error('Informe um CEP válido com 8 dígitos.');
   }
-  const response = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
-  if (!response.ok) {
-    throw new Error('Não foi possível consultar o CEP no momento.');
+  const cached = cepCache.get(digits);
+  if (cached) {
+    return cached;
   }
-  const data = (await response.json()) as {
-    erro?: boolean;
-    logradouro?: string;
-    bairro?: string;
-    localidade?: string;
-    uf?: string;
-  };
-  if (data.erro) {
-    throw new Error('CEP não encontrado na base dos Correios.');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CEP_TIMEOUT_MS);
+  try {
+    const response = await fetch(`https://viacep.com.br/ws/${digits}/json/`, {
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error('Não foi possível consultar o CEP no momento.');
+    }
+    const data = (await response.json()) as {
+      erro?: boolean;
+      logradouro?: string;
+      bairro?: string;
+      localidade?: string;
+      uf?: string;
+      ibge?: string;
+    };
+    if (data.erro) {
+      throw new Error('CEP não encontrado na base dos Correios.');
+    }
+    const result: CepAddressResult = {
+      street: data.logradouro ?? '',
+      neighborhood: data.bairro ?? '',
+      city: data.localidade ?? '',
+      state: data.uf ?? '',
+      ibgeCode: data.ibge ?? '',
+    };
+    cepCache.set(digits, result);
+    return result;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Consulta de CEP excedeu o tempo limite. Tente novamente.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return {
-    street: data.logradouro ?? '',
-    neighborhood: data.bairro ?? '',
-    city: data.localidade ?? '',
-    state: data.uf ?? '',
-  };
+}
+
+function isValidCpfDigits(digits: string): boolean {
+  if (digits.length !== 11 || /^(\d)\1{10}$/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += Number(digits[i]) * (10 - i);
+  let check = (sum * 10) % 11;
+  if (check === 10) check = 0;
+  if (check !== Number(digits[9])) return false;
+
+  sum = 0;
+  for (let i = 0; i < 10; i++) sum += Number(digits[i]) * (11 - i);
+  check = (sum * 10) % 11;
+  if (check === 10) check = 0;
+  return check === Number(digits[10]);
+}
+
+function isValidCnpjDigits(digits: string): boolean {
+  if (digits.length !== 14 || /^(\d)\1{13}$/.test(digits)) return false;
+  const weights1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+  const weights2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(digits[i]) * weights1[i];
+  let rem = sum % 11;
+  const d1 = rem < 2 ? 0 : 11 - rem;
+  if (d1 !== Number(digits[12])) return false;
+
+  sum = 0;
+  for (let i = 0; i < 13; i++) sum += Number(digits[i]) * weights2[i];
+  rem = sum % 11;
+  const d2 = rem < 2 ? 0 : 11 - rem;
+  return d2 === Number(digits[13]);
 }
 
 export function validateCpfOrCnpjFormat(raw: string): boolean {
   const digits = raw.replace(/\D/g, '');
-  return digits.length === 0 || digits.length === 11 || digits.length === 14;
+  if (digits.length === 0) return true;
+  if (digits.length === 11) return isValidCpfDigits(digits);
+  if (digits.length === 14) return isValidCnpjDigits(digits);
+  return false;
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  const raw = String(value ?? '');
+  const trimmedStart = raw.replace(/^\s+/, '');
+  const neutralized = /^[=+\-@\t\r]/.test(trimmedStart) ? `'${raw}` : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
 }
 
 export function calculateRecipeExpiry(issuedAtIso: string, continuousUse: boolean): string {
@@ -182,3 +275,46 @@ export function storeSubpath(storeId: string, subcollection: string): string {
   }
   return `stores/${storeId}/${subcollection}`;
 }
+
+const MERCADOPAGO_ALLOWED_DOMAINS = [
+  'mercadopago.com.br',
+  'mercadopago.com',
+  'mercadopago.com.ar',
+  'mercadopago.com.mx',
+  'mercadopago.cl',
+  'mercadopago.com.co',
+  'mercadopago.com.pe',
+  'mercadopago.com.uy',
+];
+
+export function isSafeMercadoPagoCheckoutUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return MERCADOPAGO_ALLOWED_DOMAINS.some(
+      (domain) => host === domain || host.endsWith(`.${domain}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function redirectToMercadoPagoCheckout(
+  rawUrl: string,
+): 'redirected' | 'iframe' | 'invalid' {
+  if (!isSafeMercadoPagoCheckoutUrl(rawUrl)) return 'invalid';
+  if (typeof window === 'undefined') return 'invalid';
+  const cleanUrl = new URL(rawUrl.trim()).toString();
+  try {
+    if (window.self !== window.top) {
+      return 'iframe';
+    }
+  } catch {
+    return 'iframe';
+  }
+  window.location.href = cleanUrl;
+  return 'redirected';
+}
+

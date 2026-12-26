@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { PRODUCT_IMAGES } from '../lib/seedData.ts';
 import {
@@ -89,7 +90,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     origin: '0',
     unit: 'UN',
     gtin: '',
-    ibsCbsClass: 'CST 01 · CClass 1001',
+    ibsCbsClass: '',
     active: true,
   });
 
@@ -198,6 +199,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         });
       }
       setShowCategoryModal(false);
+      invalidateStoreCatalogCache(storeId);
       await onRefresh();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'catalogCategories');
@@ -254,7 +256,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         origin: '0',
         unit: 'UN',
         gtin: '',
-        ibsCbsClass: 'CST 01 · CClass 1001',
+        ibsCbsClass: '',
         active: true,
       });
     }
@@ -314,6 +316,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         });
       }
       setShowProductModal(false);
+      invalidateStoreCatalogCache(storeId);
       await onRefresh();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'products');
@@ -371,7 +374,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       const sale = Math.max(0, Number(variantForm.salePrice) || 0);
       const marginPercent = computeMarginPercent(cost, sale);
 
-      const payload = {
+      const existingVariant = variantForm.id
+        ? variants.find((v) => v.id === variantForm.id)
+        : undefined;
+      const basePayload = {
         productId: variantProduct.id,
         productName: variantProduct.name,
         label: variantForm.label.trim().slice(0, 60),
@@ -387,24 +393,26 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         marginPercent,
         stockQty: Math.max(0, Number(variantForm.stockQty) || 0),
         minStock: Math.max(0, Number(variantForm.minStock) || 0),
-        reservedQty: 0,
-        active: true,
+        active: existingVariant ? existingVariant.active : true,
       };
 
       if (variantForm.id) {
+        // Preserve reservedQty on update so editing price/label never wipes active reservations.
         await updateDoc(doc(db, 'stores', storeId, 'productVariants', variantForm.id), {
-          ...payload,
+          ...basePayload,
           updatedAt: serverTimestamp(),
         });
       } else {
         const id = makeSafeId('var');
         await setDoc(doc(db, 'stores', storeId, 'productVariants', id), {
-          ...payload,
+          ...basePayload,
+          reservedQty: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
       setShowVariantModal(false);
+      invalidateStoreCatalogCache(storeId);
       await onRefresh();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'productVariants');
@@ -534,7 +542,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-          {filteredProducts.map((p) => {
+          {filteredProducts.map((p, idx) => {
             const prodVars = variants.filter((v) => v.productId === p.id);
             const isRestricted = p.restrictionType !== 'livre';
             return (
@@ -547,6 +555,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     <img
                       src={p.imageUrl}
                       alt={p.name}
+                      width={600}
+                      height={448}
+                      loading={idx < 3 ? 'eager' : 'lazy'}
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       className="h-full w-full object-cover"
                     />
@@ -1029,10 +1041,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs text-[#4E5C2E]">
-                      Classificação IBS/CBS
+                      Classificação IBS/CBS (cClassTrib, 6 dígitos)
                     </label>
                     <input
                       type="text"
+                      inputMode="numeric"
+                      placeholder="000001"
                       value={productForm.ibsCbsClass}
                       onChange={(e) =>
                         setProductForm({

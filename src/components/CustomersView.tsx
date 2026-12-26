@@ -1,9 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
   doc,
-  getDocs,
   limit,
   orderBy,
   query,
@@ -24,6 +23,8 @@ import {
   X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { maskDocument } from '../lib/masking.ts';
+import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import {
   formatBRL,
   formatDateBR,
@@ -109,6 +110,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [animals, setAnimals] = useState<CustomerAnimal[]>([]);
   const [properties, setProperties] = useState<RuralProperty[]>([]);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const detailsReqIdRef = useRef(0);
 
   const [showCustomerModal, setShowCustomerModal] = useState(false);
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
@@ -139,25 +141,35 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   });
 
   const loadCustomerDetails = async (customer: Customer) => {
+    const reqId = ++detailsReqIdRef.current;
     setSelectedCustomer(customer);
     setLoadingDetails(true);
     try {
       const [animalsSnap, propsSnap] = await Promise.all([
-        getDocs(
+        trackedGetDocs(
           query(
             collection(db, 'stores', storeId, 'customers', customer.id, 'animals'),
             orderBy('name'),
             limit(50),
           ),
+          {
+            module: 'CustomersView',
+            logicalPath: 'stores/{storeId}/customers/{id}/animals',
+          },
         ),
-        getDocs(
+        trackedGetDocs(
           query(
             collection(db, 'stores', storeId, 'customers', customer.id, 'ruralProperties'),
             orderBy('propertyName'),
             limit(50),
           ),
+          {
+            module: 'CustomersView',
+            logicalPath: 'stores/{storeId}/customers/{id}/ruralProperties',
+          },
         ),
       ]);
+      if (detailsReqIdRef.current !== reqId) return;
       setAnimals(
         animalsSnap.docs.map(
           (d) => ({ id: d.id, ...d.data() }) as CustomerAnimal,
@@ -169,13 +181,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         ),
       );
     } catch (err) {
+      if (detailsReqIdRef.current !== reqId) return;
       handleFirestoreError(
         err,
         OperationType.LIST,
         `customers/${customer.id}/details`,
       );
     } finally {
-      setLoadingDetails(false);
+      if (detailsReqIdRef.current === reqId) {
+        setLoadingDetails(false);
+      }
     }
   };
 
@@ -634,7 +649,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                             {formatBRL(c.creditBalance)}
                           </p>
                           <p className="text-xs text-[#4E5C2E]">
-                            Limite {formatBRL(c.creditLimit)}
+                            {c.creditLimit > 0 ? `Limite ${formatBRL(c.creditLimit)}` : 'Sem limite definido'}
                           </p>
                         </td>
                       </tr>
@@ -666,7 +681,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                     {selectedCustomer.name}
                   </h2>
                   <p className="mt-0.5 text-xs text-[#4E5C2E] tabular-nums">
-                    Doc: {selectedCustomer.document || 'Não informado'}
+                    Doc: {selectedCustomer.document ? maskDocument(selectedCustomer.document) : 'Não informado'}
                     {selectedCustomer.lastPurchaseAt
                       ? ` · Última compra: ${formatDateBR(selectedCustomer.lastPurchaseAt)}`
                       : ' · Sem compras ainda'}
@@ -1322,6 +1337,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                     }
                     className="mt-1 w-48 rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
                   />
+                  <p className="mt-1 text-xs text-[#4E5C2E]">
+                    O caixa recusa venda no crediário que passe deste valor, somado ao que o cliente já deve. Com 0, não há limite.
+                  </p>
                 </div>
               )}
 
