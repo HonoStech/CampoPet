@@ -140,6 +140,12 @@ export interface OrganizationSubscription {
   paymentProvider?: 'mercadopago';
   mpPreapprovalId?: string;
   mpLastPaymentId?: string;
+  /** Situação da recorrência no cartão quando o Mercado Pago avisa que ela parou. */
+  recurrenceStatus?: 'paused' | 'cancelled';
+  /** Recorrências de planos anteriores que ainda precisam ser canceladas no Mercado Pago. */
+  preapprovalsToCancel?: string[];
+  /** O plano para de funcionar após o vencimento e a tolerância. Gravado quando um pagamento real é confirmado. */
+  expirationEnforced?: boolean;
   addons: Partial<Record<AddonId, number>>;
   monthlyRecurringBrl: number;
   updatedAt?: unknown;
@@ -164,7 +170,13 @@ export interface BillingInvoice {
   billingCycle: BillingCycle;
   description: string;
   amountBrl: number;
-  status: 'pending' | 'paid' | 'failed' | 'canceled';
+  addons?: Partial<Record<AddonId, number>>;
+  /** refund_required: o Mercado Pago cobrou uma recorrência que já tinha sido trocada por outro plano. */
+  status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required';
+  /** 'addon' cobra só um adicional pelo restante do período; o plano e o vencimento não mudam. */
+  kind?: 'plan' | 'addon';
+  /** Cobranças do Mercado Pago já contabilizadas nesta fatura. */
+  chargeIds?: string[];
   paymentMethod: 'pix' | 'cartao_recorrente';
   mpPaymentId?: string;
   mpPreapprovalId?: string;
@@ -345,6 +357,42 @@ export type FiscalDocumentStatus =
   | 'rejected'
   | 'inutilized';
 
+export interface FiscalDocumentItem {
+  /** Posição do item na nota (nItem). */
+  itemNumber: number;
+  /** Na devolução: posição do item na nota original. */
+  originalItemNumber?: number;
+  productId?: string;
+  variantId?: string;
+  name: string;
+  ncm: string;
+  unit: string;
+  qty: number;
+  unitPrice: number;
+  discountBrl?: number;
+  csosn?: string;
+  icmsPercent?: number;
+  pisPercent?: number;
+  cofinsPercent?: number;
+  monofasicoPisCofins?: boolean;
+  ibsPercent?: number;
+  cbsPercent?: number;
+  ibsCbsClass?: string;
+}
+
+/** Nota que pode ser devolvida, com o saldo de cada item. */
+export interface FiscalReturnSource {
+  /** `sale`: venda da loja, devolvida pelo cliente. `purchase`: compra, devolvida ao fornecedor. */
+  kind: 'sale' | 'purchase';
+  accessKey: string;
+  number: string;
+  partyName: string;
+  partyDocument: string;
+  partyStateRegistration: string;
+  partyAddress: { logradouro: string; numero: string; bairro: string; codigoMunicipio: string; cidade: string; uf: string; cep: string } | null;
+  items: Array<FiscalDocumentItem & { availableQty: number }>;
+}
+
 export interface FiscalDocument {
   id: string;
   organizationId: string;
@@ -371,11 +419,17 @@ export interface FiscalDocument {
   cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string }>;
   cancellationReason?: string;
   cancellationProtocol?: string;
+  /** Cancelamento enviado ao provedor, ainda sem resposta da SEFAZ. */
+  cancellationRequestedAt?: string;
   lastCancellationError?: string;
   lastCancellationCode?: string;
   discountBrl?: number;
   freightBrl?: number;
   additionsBrl?: number;
+  /** Itens como foram enviados; servem de base para a devolução. */
+  items?: FiscalDocumentItem[];
+  isReturn?: boolean;
+  referenceAccessKey?: string;
   attemptsHistory?: Array<{
     attempt: number;
     number: number;
@@ -525,8 +579,12 @@ export interface SanitizedPaymentConfigDTO {
   activeProvider: PaymentProviderId;
   environment: 'sandbox' | 'production';
   enabledMethods: PaymentMethodKey[];
+  /** Subconjunto de `enabledMethods` que a loja consegue cobrar com a configuração atual. */
+  usableMethods: PaymentMethodKey[];
+  integrationNotice?: string;
   maxInstallments: number;
   pixDiscountPercent: number;
+  recurringDiscountPercent: number;
   pixExpirationMinutes: number;
   boletoDaysToExpire: number;
   allowPayOnDelivery: boolean;
@@ -552,8 +610,11 @@ export interface StoreCheckoutOptionsDTO {
   checkoutMode: PaymentCheckoutMode;
   environment: 'sandbox' | 'production';
   enabledMethods: PaymentMethodKey[];
+  /** Métodos em que a agência exige CPF/CNPJ de quem paga. */
+  methodsRequiringDocument?: PaymentMethodKey[];
   maxInstallments: number;
   pixDiscountPercent: number;
+  recurringDiscountPercent: number;
   pixExpirationMinutes: number;
   boletoDaysToExpire: number;
   allowPayOnDelivery: boolean;
@@ -569,7 +630,7 @@ export interface UnifiedCheckoutIntentResponse {
   providerName: string;
   method: PaymentMethodKey;
   mode: PaymentCheckoutMode;
-  status: 'pending' | 'paid' | 'failed' | 'expired' | 'canceled';
+  status: 'pending' | 'paid' | 'failed' | 'expired' | 'canceled' | 'refunded';
   amountBrl: number;
   originalAmountBrl: number;
   discountBrl: number;
@@ -881,6 +942,8 @@ export interface StoreOrder {
   mpQrCode?: string;
   mpQrCodeBase64?: string;
   mpPaymentStatusDetail?: string;
+  paymentProvider?: PaymentProviderId;
+  paymentIntentId?: string;
   idempotencyKey?: string;
   stockRestored?: boolean;
   paidAt?: unknown;

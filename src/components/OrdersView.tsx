@@ -11,7 +11,7 @@ import {
   Truck,
   XCircle,
 } from 'lucide-react';
-import { updateOrderStatusViaServer } from '../lib/apiClient.ts';
+import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { formatBRL, formatDateBR, formatKg } from '../lib/utils.ts';
 import {
@@ -30,9 +30,18 @@ interface OrdersViewProps {
   hasMoreOrders?: boolean;
   loadingMoreOrders?: boolean;
   onLoadMoreOrders?: () => Promise<void>;
-  onIssueFiscalForOrder?: (order: StoreOrder) => Promise<void>;
+  /** Devolve a situação da nota para o operador; null quando a ação foi tratada fora daqui. */
+  onIssueFiscalForOrder?: (order: StoreOrder) => Promise<string | null>;
   onRefresh: () => Promise<void>;
 }
+
+/** Situações de pagamento que pedem uma ação da loja. */
+const PAYMENT_ALERTS: Record<string, string | undefined> = {
+  refund_required: 'Pedido pago e cancelado: devolva o dinheiro',
+  paid_after_cancel: 'Pago depois do cancelamento: devolva o dinheiro',
+  duplicate_payment: 'Pago duas vezes: devolva uma das cobranças',
+  amount_mismatch: 'Valor recebido menor que o cobrado',
+};
 
 const FILTER_TABS: { id: 'ALL' | OrderStatus; label: string }[] = [
   { id: 'ALL', label: 'Todos' },
@@ -110,14 +119,33 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     }
   };
 
+  const handleCheckPix = async (order: StoreOrder) => {
+    if (!order.paymentIntentId) return;
+    setUpdatingId(order.id);
+    setFeedback(null);
+    setErrorMsg(null);
+    try {
+      const { status } = await pollCheckoutIntentStatusViaServer(storeId, order.paymentIntentId);
+      setFeedback(
+        status === 'paid'
+          ? `Pix do pedido ${order.orderNumber} confirmado.`
+          : `O Pix do pedido ${order.orderNumber} ainda não foi confirmado pela Efí.`,
+      );
+      if (status !== 'pending') await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : classifyError(err).userMessage);
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
   const handleIssueFiscal = async (order: StoreOrder) => {
     if (readOnly || !onIssueFiscalForOrder) return;
     setUpdatingId(order.id);
     setFeedback(null);
     setErrorMsg(null);
     try {
-      await onIssueFiscalForOrder(order);
-      setFeedback(`Documento fiscal NFC-e solicitado para o pedido ${order.orderNumber}.`);
+      setFeedback(await onIssueFiscalForOrder(order));
     } catch (err) {
       const classified = classifyError(err);
       setErrorMsg(err instanceof Error ? err.message : classified.userMessage);
@@ -312,6 +340,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   </div>
 
                   <div className="text-left sm:text-right shrink-0 space-y-1">
+                    {PAYMENT_ALERTS[ord.mpPaymentStatusDetail || ''] && (
+                      <p className="rounded bg-[#FBE9E2] px-2 py-1 text-[11px] font-bold text-[#8A2F12] dark:bg-[#3A1D13] dark:text-[#F0B09A]">
+                        {PAYMENT_ALERTS[ord.mpPaymentStatusDetail || '']}
+                      </p>
+                    )}
                     <p
                       className={`text-xs font-bold ${
                         ord.status === 'entregue' || ord.status === 'pronto_retirada'
@@ -330,6 +363,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     </p>
                     <p className="text-[11px] uppercase text-[#4E5C2E] dark:text-[#B4BEA3]">
                       Pagamento: {ord.paymentMethod}
+                      {ord.paymentStatus === 'paid' ? ' · pago' : ''}
                       {ord.fiscalDocId ? ` · NFC-e ${ord.fiscalDocId}` : ''}
                     </p>
                   </div>
@@ -418,7 +452,21 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           </button>
                         )}
 
-                        {canIssueFiscal && !ord.fiscalDocId && onIssueFiscalForOrder && (
+                        {ord.paymentProvider === 'efi' &&
+                          ord.paymentMethod === 'pix' &&
+                          ord.paymentIntentId &&
+                          ord.paymentStatus === 'pending' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleCheckPix(ord)}
+                              className="rounded-lg border border-[#3D4C20]/35 px-3 py-2 text-xs font-semibold text-[#3D4C20] dark:text-[#C8DDA2] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                            >
+                              Conferir Pix
+                            </button>
+                          )}
+
+                        {canIssueFiscal && onIssueFiscalForOrder && (
                           <button
                             type="button"
                             disabled={busy}
@@ -426,7 +474,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20]/35 bg-[#EBF0DB] dark:bg-[#232D1B] px-3 py-2 text-xs font-semibold text-[#3D4C20] dark:text-[#C8DDA2] hover:opacity-90 cursor-pointer whitespace-nowrap"
                           >
                             <FileSpreadsheet className="h-3.5 w-3.5" />
-                            Emitir NFC-e
+                            {ord.fiscalDocId ? 'Conferir / reenviar nota' : 'Emitir NFC-e'}
                           </button>
                         )}
                       </div>

@@ -658,7 +658,8 @@ test('F10: NF-e 55 exige CPF/CNPJ válido; NFC-e 65 aceita anônimo mas bloqueia
 // =============================================================================
 // F11 — Regime Regular IBS/CBS 2026 vs Simples Nacional
 // =============================================================================
-test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando configurado, e simples_nacional omite', async () => {
+test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando configurado, e simples_nacional omite', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-10T15:00:00Z') });
   // 1) Simples Nacional -> omite ibsCbs
   const snRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,

@@ -141,7 +141,8 @@ import {
   updateOrderStatusViaServer,
   type OrgBillingOverviewResponse,
 } from './lib/apiClient.ts';
-import { classifyError } from './lib/errorHandling.ts';
+import { AppOperationalError, classifyError } from './lib/errorHandling.ts';
+import { describeFiscalOutcome } from './lib/fiscalAutomation.ts';
 import {
   auth,
   db,
@@ -161,7 +162,6 @@ import {
   type AddonId,
   type BillingCycle,
   type FeatureKey,
-  type OrderLineItem,
   type PlanId,
   type StoreInvite,
   type StoreOrder,
@@ -1429,8 +1429,8 @@ export default function App() {
     { id: 'settings', label: 'Configurações', icon: Settings },
   ];
 
-  const handleIssueFiscalForOrder = async (ord: StoreOrder) => {
-    if (!activeStoreId || isDemoReadonly) return;
+  const handleIssueFiscalForOrder = async (ord: StoreOrder): Promise<string | null> => {
+    if (!activeStoreId || isDemoReadonly) return null;
     if (!hasFiscalFeature) {
       handleEntitlementError(
         new ApiEntitlementError({
@@ -1442,59 +1442,27 @@ export default function App() {
           addonId: 'addon_fiscal',
         }),
       );
-      return;
+      return null;
     }
-    let parsedItems: OrderLineItem[] = [];
-    try {
-      parsedItems = JSON.parse(ord.itemsPayload || '[]') as OrderLineItem[];
-    } catch {
-      parsedItems = [];
-    }
-    const productMap = new Map(products.map((p) => [p.id, p]));
-    const enrichedItems =
-      parsedItems.length > 0
-        ? parsedItems.map((it) => {
-            const prod = productMap.get(it.productId);
-            return {
-              ...it,
-              name: `${it.productName} ${it.label}`.trim(),
-              ncm: prod?.ncm || '',
-              cfop: prod?.cfop || '',
-              csosn: prod?.csosn || '',
-              unit: it.isBulk ? 'KG' : prod?.unit || 'UN',
-            };
-          })
-        : [
-            {
-              variantId: 'pedido',
-              productId: 'pedido',
-              productName: ord.itemsSummary || 'Pedido Loja',
-              label: 'Un',
-              name: ord.itemsSummary || 'Pedido Loja',
-              ncm: '23091000',
-              cfop: '5102',
-              csosn: '102',
-              unit: 'UN',
-              qty: 1,
-              unitPrice: ord.totalBrl,
-              isBulk: false,
-            },
-          ];
-    try {
-      const res = await issueFiscalDocViaServer({
+    const issue = (confirmResend: boolean) =>
+      issueFiscalDocViaServer({
         storeId: activeStoreId,
         model: '65',
         orderOrSaleId: ord.id,
-        clientTransactionId: ord.id,
         customerName: ord.customerName || 'Consumidor Final',
-        items: enrichedItems,
-        discountBrl: ord.discountBrl || 0,
-        totalBrl: ord.totalBrl,
         paymentMethod: ord.paymentMethod,
+        confirmResend,
       });
-      setDemoNotice(
-        `NFC-e nº ${res.document.number} emitida para o pedido ${ord.orderNumber}.`,
-      );
+    try {
+      let res: Awaited<ReturnType<typeof issue>>;
+      try {
+        res = await issue(false);
+      } catch (err) {
+        const needsConfirmation =
+          err instanceof AppOperationalError && err.code === 'FISCAL_RESEND_CONFIRMATION_REQUIRED';
+        if (!needsConfirmation || !window.confirm(`${err.userMessage}\n\nReenviar agora?`)) throw err;
+        res = await issue(true);
+      }
       await loadSectionOnDemand(
         'fiscal',
         activeStoreId,
@@ -1504,12 +1472,13 @@ export default function App() {
         currentStore?.organizationId,
       );
       await refreshActiveWorkspace();
+      return `${describeFiscalOutcome(res.document)} Pedido ${ord.orderNumber}.`;
     } catch (err) {
       if (err instanceof ApiEntitlementError) {
         handleEntitlementError(err);
-      } else {
-        setActionError(classifyError(err).userMessage);
+        return null;
       }
+      throw err;
     }
   };
 

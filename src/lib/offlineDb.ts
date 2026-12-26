@@ -28,6 +28,23 @@ export interface OfflineStoreSnapshot {
   updatedAtIso: string;
 }
 
+/**
+ * Monta o envio de uma venda guardada offline.
+ * O turno em que ela foi feita pode já ter fechado (ou nem existir): nesse caso entra no caixa aberto agora.
+ * A nota escolhida pelo operador é pedida só no envio, porque sem conexão ela não pode ser emitida.
+ */
+export function buildOutboxSyncPayload(
+  record: Pick<OutboxTransactionRecord, 'payload' | 'contingencyFiscalModel'>,
+  openSessionIds: string[],
+  activeSessionId: string | undefined,
+): PdvSalePayload | null {
+  const registerSessionId = openSessionIds.includes(record.payload.registerSessionId)
+    ? record.payload.registerSessionId
+    : activeSessionId;
+  if (!registerSessionId) return null;
+  return { ...record.payload, registerSessionId, issueFiscalDoc: record.contingencyFiscalModel };
+}
+
 const DB_NAME = 'campopet_offline_db';
 const DB_VERSION = 1;
 const SNAPSHOT_STORE = 'catalogSnapshots';

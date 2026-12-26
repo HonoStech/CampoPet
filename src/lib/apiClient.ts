@@ -11,11 +11,12 @@ import type {
   FeatureKey,
   FinancialEntry,
   FiscalDocument,
+  FiscalDocumentItem,
+  FiscalReturnSource,
   FiscalDocumentStatus,
   FiscalEnvironment,
   FiscalProviderKey,
   InboundDfeDocument,
-  OrderLineItem,
   OrderStatus,
   Organization,
   OrganizationApiKey,
@@ -39,7 +40,7 @@ import type { InboundItemTaxOverrideInput } from './fiscalAutomation.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
 
 export class ApiEntitlementError extends AppOperationalError {
-  readonly code: string;
+  declare readonly code: string;
   readonly upgradePlanId?: PlanId;
   readonly addonId?: AddonId;
   readonly current?: number;
@@ -76,7 +77,7 @@ export interface ServerOrderRequestPayload {
   fulfillmentType: 'entrega' | 'retirada';
   deliveryAddress: string;
   customerPhone: string;
-  paymentMethod: 'pix' | 'cartao' | 'dinheiro';
+  paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto';
   isRecurring: boolean;
   frequencyDays: number;
   idempotencyKey: string;
@@ -106,6 +107,9 @@ export interface OrgBillingOverviewResponse {
   apiKeys: OrganizationApiKey[];
   correlationId: string;
 }
+
+/** A emissão espera o provedor e a SEFAZ; desistir antes faria o operador reenviar uma nota já aceita. */
+const FISCAL_TIMEOUT_MS = 45_000;
 
 async function apiFetch<T>(
   url: string,
@@ -193,6 +197,7 @@ async function apiFetch<T>(
       category: classified.category,
       correlationId: serverCid,
       statusCode: response.status,
+      code: data.error,
     });
   }
 
@@ -326,7 +331,13 @@ export function toggleAddonViaServer(
   storeId: string,
   addonId: AddonId,
   delta: number,
-): Promise<{ ok: boolean; subscription: OrganizationSubscription }> {
+): Promise<{
+  ok: boolean;
+  subscription: OrganizationSubscription;
+  /** Presente quando ligar o adicional gerou uma cobrança; ele só vale depois de paga. */
+  invoice?: BillingInvoice;
+  checkoutMode?: 'mercadopago_live' | 'sandbox_simulation';
+}> {
   return apiFetch('/api/billing/addons', {
     method: 'POST',
     body: { storeId, addonId, delta },
@@ -402,9 +413,12 @@ export function syncPdvSaleViaServer(payload: PdvSalePayload): Promise<{
   order: StoreOrder;
   fiscalDoc?: FiscalDocument | null;
   fiscalWarning?: string;
+  /** Venda feita sem internet que passou do limite de crédito do cliente. */
+  creditWarning?: string;
 }> {
   return apiFetch('/api/pdv/sync-sale', {
     method: 'POST',
+    ...(payload.issueFiscalDoc && payload.issueFiscalDoc !== 'none' ? { timeoutMs: FISCAL_TIMEOUT_MS } : {}),
     body: payload as unknown as Record<string, unknown>,
   });
 }
@@ -437,71 +451,18 @@ export function onboardFiscalCompanyViaServer(payload: {
   });
 }
 
+/** Emite a NFC-e de um pedido; itens, desconto e total são lidos do pedido pelo servidor. */
 export function issueFiscalDocViaServer(payload: {
   storeId: string;
   model: '65' | '55';
-  orderOrSaleId?: string;
-  clientTransactionId?: string;
+  orderOrSaleId: string;
   customerName: string;
-  customerDocument?: string;
-  items: Array<
-    OrderLineItem & {
-      name?: string;
-      ncm?: string;
-      cfop?: string;
-      csosn?: string;
-      unit?: string;
-    }
-  >;
-  discountBrl?: number;
-  totalBrl: number;
   paymentMethod: string;
-  contingencyOffline?: boolean;
-}): Promise<{
-  ok: boolean;
-  document: FiscalDocument;
-  usageCount?: number;
-  quotaLimit?: number;
-  usageWarning80?: boolean;
-}> {
+  confirmResend?: boolean;
+}): Promise<{ ok: boolean; document: FiscalDocument }> {
   return apiFetch('/api/fiscal/issue', {
     method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export function cancelFiscalDocViaServer(
-  docId: string,
-  storeId: string,
-  reason: string,
-): Promise<{ ok: boolean; document: FiscalDocument }> {
-  return apiFetch(`/api/fiscal/${encodeURIComponent(docId)}/cancel`, {
-    method: 'POST',
-    body: { storeId, reason },
-  });
-}
-
-export function sendFiscalCceViaServer(
-  docId: string,
-  storeId: string,
-  correctionText: string,
-): Promise<{ ok: boolean; document: FiscalDocument }> {
-  return apiFetch(`/api/fiscal/${encodeURIComponent(docId)}/cce`, {
-    method: 'POST',
-    body: { storeId, correctionText },
-  });
-}
-
-export function inutilizeFiscalRangeViaServer(payload: {
-  storeId: string;
-  model: '65' | '55';
-  serie: string;
-  startNumber: number;
-  endNumber: number;
-  justification: string;
-}): Promise<{ ok: boolean; document: FiscalDocument }> {
-  return apiFetch('/api/fiscal/inutilizar', {
-    method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
   });
 }
@@ -581,92 +542,6 @@ export function createProApiKeyViaServer(payload: {
   return apiFetch('/api/pro/api-keys', {
     method: 'POST',
     body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export interface StoreMercadoPagoStatusResponse {
-  ok: boolean;
-  store: {
-    connected: boolean;
-    environment: 'sandbox' | 'production';
-    publicKey: string;
-    maskedAccessToken: string;
-    hasWebhookSecret: boolean;
-    webhookUrl: string;
-  };
-  saas: {
-    configured: boolean;
-    webhookSecretConfigured: boolean;
-    webhookUrl: string;
-  };
-}
-
-export function fetchStoreMercadoPagoStatus(
-  storeId: string,
-): Promise<StoreMercadoPagoStatusResponse> {
-  return apiFetch(
-    `/api/payments/mercadopago/status?storeId=${encodeURIComponent(storeId)}`,
-    { method: 'GET' },
-  );
-}
-
-export function saveStoreMercadoPagoCredentialsViaServer(payload: {
-  storeId: string;
-  publicKey: string;
-  accessToken: string;
-  webhookSecret?: string;
-  environment: 'sandbox' | 'production';
-  verifyWithApi?: boolean;
-}): Promise<{
-  ok: boolean;
-  maskedAccessToken: string;
-  publicKey: string;
-  environment: 'sandbox' | 'production';
-  validationMode: 'mercadopago_verified' | 'sandbox_local';
-  accountNickname?: string;
-}> {
-  return apiFetch('/api/payments/mercadopago/credentials', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export function disconnectStoreMercadoPagoViaServer(
-  storeId: string,
-): Promise<{ ok: boolean }> {
-  return apiFetch('/api/payments/mercadopago/disconnect', {
-    method: 'POST',
-    body: { storeId },
-  });
-}
-
-export function createStoreOrderMercadoPagoPaymentViaServer(payload: {
-  storeId: string;
-  orderId: string;
-  method: 'pix' | 'checkout_pro';
-}): Promise<{
-  ok: boolean;
-  checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
-  paymentId?: string;
-  preferenceId?: string;
-  qrCode?: string;
-  qrCodeBase64?: string;
-  checkoutUrl?: string;
-  order: StoreOrder;
-}> {
-  return apiFetch('/api/payments/mercadopago/create', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export function simulateStoreOrderPaidViaServer(
-  storeId: string,
-  orderId: string,
-): Promise<{ ok: boolean; orderStatus: OrderStatus }> {
-  return apiFetch('/api/payments/mercadopago/simulate-paid', {
-    method: 'POST',
-    body: { storeId, orderId },
   });
 }
 
@@ -819,6 +694,16 @@ export function testFiscalConnectionViaServer(storeId: string): Promise<{
   });
 }
 
+export interface FiscalRecipientAddressInput {
+  logradouro: string;
+  numero: string;
+  bairro: string;
+  codigoMunicipio: string;
+  cidade: string;
+  uf: string;
+  cep: string;
+}
+
 export function emitStoreFiscalDocViaServer(
   storeId: string,
   model: '55' | '65',
@@ -829,17 +714,32 @@ export function emitStoreFiscalDocViaServer(
     customerDocument?: string;
     customerStateRegistration?: string;
     paymentMethod: string;
-    totalBrl: number;
+    totalBrl?: number;
     operationNature?: string;
     isReturn?: boolean;
     referenceAccessKey?: string;
-    items: Array<{ name: string; ncm: string; cfop: string; unit: string; qty: number; unitPrice: number }>;
+    customerUf?: string;
+    customerAddress?: FiscalRecipientAddressInput;
+    confirmResend?: boolean;
+    items: Array<
+      { name: string; ncm: string; cfop: string; unit: string; qty: number; unitPrice: number } & Partial<FiscalDocumentItem>
+    >;
   },
 ): Promise<{ ok: boolean; document: FiscalDocument }> {
   const path = model === '55' ? 'nfe/emit' : 'nfce/emit';
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/${path}`, {
     method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
+  });
+}
+
+export function getFiscalReturnSourceViaServer(
+  storeId: string,
+  idOrKey: string,
+): Promise<{ ok: boolean; source: FiscalReturnSource }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/return-source/${encodeURIComponent(idOrKey)}`, {
+    method: 'GET',
   });
 }
 
@@ -909,7 +809,7 @@ export function cancelStoreFiscalDocViaServer(
 ): Promise<{ ok: boolean; protocol: string; message: string }> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(idOrKey)}/cancel`,
-    { method: 'POST', body: { reason } },
+    { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: { reason } },
   );
 }
 
@@ -991,6 +891,7 @@ export function autoIntegrateInboundDfeViaServer(
 ): Promise<{
   ok: boolean;
   integratedNotesCount: number;
+  waitingManualCount?: number;
   skippedAlreadyIntegratedCount: number;
   updatedTaxNotesCount: number;
   totalItemsIntegrated: number;
@@ -1035,6 +936,7 @@ export function saveStorePaymentConfigViaServer(
     enabledMethods?: PaymentMethodKey[];
     maxInstallments?: number;
     pixDiscountPercent?: number;
+    recurringDiscountPercent?: number;
     pixExpirationMinutes?: number;
     boletoDaysToExpire?: number;
     allowPayOnDelivery?: boolean;
@@ -1065,9 +967,16 @@ export function testStorePaymentConnectionViaServer(storeId: string): Promise<{
   });
 }
 
+export function registerPaymentWebhookViaServer(
+  storeId: string,
+  replace: boolean,
+): Promise<{ ok: boolean; status: 'registered' | 'conflict'; currentUrl?: string }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/payments/webhook`, { method: 'POST', body: { replace } });
+}
+
 export function createPdvDynamicPixViaServer(
   storeId: string,
-  payload: { amountBrl: number; reference: string; customerName?: string },
+  payload: { amountBrl: number; reference: string; customerName?: string; customerDocument?: string },
 ): Promise<{ ok: boolean; intent: UnifiedCheckoutIntentResponse }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/payments/pdv-pix`, {
     method: 'POST',
@@ -1099,7 +1008,6 @@ export function createDynamicCheckoutIntentViaServer(
     orderId: string;
     method: PaymentMethodKey;
     installments?: number;
-    cardToken?: string;
     payerName?: string;
     payerDocument?: string;
   },

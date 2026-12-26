@@ -30,6 +30,7 @@ import {
   ApiEntitlementError,
   closeRegisterSessionViaServer,
   createPdvDynamicPixViaServer,
+  pollCheckoutIntentStatusViaServer,
   openRegisterSessionViaServer,
   recordRegisterMovementViaServer,
   syncPdvSaleViaServer,
@@ -39,6 +40,7 @@ import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
 import { maskDocument } from '../lib/masking.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
+  buildOutboxSyncPayload,
   clearSyncedOutbox,
   enqueueOfflineTransaction,
   listOfflineOutbox,
@@ -60,7 +62,7 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { formatBRL, formatDateBR, formatKg, makeSafeId, todayIsoDate } from '../lib/utils.ts';
+import { describeBatchExpiry, formatBRL, formatKg, makeSafeId, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
   FeatureKey,
@@ -163,6 +165,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [pdvPixIntent, setPdvPixIntent] = useState<UnifiedCheckoutIntentResponse | null>(null);
   const [pdvPixBusy, setPdvPixBusy] = useState(false);
   const [pdvPixCopied, setPdvPixCopied] = useState(false);
+  const pdvPixIntentId = pdvPixIntent?.intentId;
+  const pdvPixStatus = pdvPixIntent?.status;
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [cashReceived, setCashReceived] = useState<string>('');
   const [fiscalMode, setFiscalMode] = useState<'none' | '65' | '55'>('none');
@@ -330,18 +334,41 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     setOutbox(list.filter((r) => r.status !== 'synced'));
   }, [publicDemo, storeId]);
 
+  const outboxSyncRunningRef = useRef(false);
   const syncOutboxNow = useCallback(async () => {
     if (!storeId || readOnly || publicDemo || !navigator.onLine || simulatedOffline) return;
+    if (outboxSyncRunningRef.current) return;
+    outboxSyncRunningRef.current = true;
     const list = await listOfflineOutbox(storeId);
-    const pending = list.filter((r) => r.status === 'pending' || r.status === 'error');
-    if (pending.length === 0) return;
+    // "syncing" aqui é envio interrompido (aba fechada no meio); o servidor ignora repetição.
+    const pending = list.filter((r) => r.status !== 'synced');
+    if (pending.length === 0) {
+      outboxSyncRunningRef.current = false;
+      return;
+    }
 
     setSyncingOutbox(true);
     let syncedCount = 0;
+    const syncWarnings: string[] = [];
     for (const rec of pending) {
+      const payload = buildOutboxSyncPayload(
+        rec,
+        openSessions.map((s) => s.id),
+        activeSession?.id,
+      );
+      if (!payload) {
+        await updateOfflineOutboxRecord(rec.clientTransactionId, {
+          status: 'pending',
+          lastError: 'Abra um caixa para enviar esta venda.',
+        });
+        continue;
+      }
       try {
         await updateOfflineOutboxRecord(rec.clientTransactionId, { status: 'syncing' });
-        await syncPdvSaleViaServer(rec.payload);
+        const synced = await syncPdvSaleViaServer(payload);
+        for (const warning of [synced.fiscalWarning, synced.creditWarning]) {
+          if (warning) syncWarnings.push(`${synced.order.orderNumber}: ${warning}`);
+        }
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
           status: 'synced',
           syncedAtIso: new Date().toISOString(),
@@ -357,14 +384,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
     await clearSyncedOutbox(storeId);
     await loadOutbox();
+    outboxSyncRunningRef.current = false;
     setSyncingOutbox(false);
     if (syncedCount > 0) {
       setFeedback(
         `${syncedCount} venda(s) offline sincronizada(s) com o servidor e estoque FEFO atualizado.`,
       );
+      if (syncWarnings.length > 0) setErrorMsg(syncWarnings.join(' '));
       await onRefresh();
     }
-  }, [loadOutbox, onRefresh, readOnly, simulatedOffline, storeId]);
+  }, [activeSession?.id, loadOutbox, onRefresh, openSessions, publicDemo, readOnly, simulatedOffline, storeId]);
 
   useEffect(() => {
     void loadOutbox();
@@ -405,7 +434,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       }
       const firstBatch = fefo.allocations[0];
       const hint = firstBatch
-        ? `Lote ${firstBatch.batchCode} · val. ${formatDateBR(firstBatch.expiresAt)}`
+        ? `Lote ${firstBatch.batchCode} · ${describeBatchExpiry(firstBatch.expiresAt)}`
         : undefined;
 
       setCart((prev) => {
@@ -787,7 +816,30 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     };
   }, [cart, discountPercent]);
 
-  const cashReceivedNum = Number(cashReceived.replace(',', '.')) || 0;
+  // O QR Code vale só para o total em que foi gerado: mudou o carrinho, o código some.
+  useEffect(() => {
+    setPdvPixIntent(null);
+  }, [totals.totalBrl, paymentMethod]);
+
+  useEffect(() => {
+    if (!pdvPixIntentId || pdvPixStatus !== 'pending') return undefined;
+    const timer = window.setInterval(() => {
+      void pollCheckoutIntentStatusViaServer(storeId, pdvPixIntentId)
+        .then((res) => {
+          if (res.status !== 'pending') {
+            setPdvPixIntent((prev) =>
+              prev && prev.intentId === pdvPixIntentId ? { ...prev, status: res.status } : prev,
+            );
+          }
+        })
+        .catch(() => {
+          // Falha de rede pontual: a próxima consulta tenta de novo.
+        });
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [pdvPixIntentId, pdvPixStatus, storeId]);
+
+  const cashReceivedNum = parseBrlInput(cashReceived) ?? 0;
   const changeBrl =
     paymentMethod === 'dinheiro' && cashReceivedNum > totals.totalBrl
       ? Math.round((cashReceivedNum - totals.totalBrl + Number.EPSILON) * 100) / 100
@@ -885,7 +937,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       cashReceivedBrl: paymentMethod === 'dinheiro' ? cashReceivedNum : undefined,
       changeBrl: paymentMethod === 'dinheiro' ? changeBrl : undefined,
       offlinePending,
-      fiscalDoc: fiscalDoc || null,
+      // Só nota autorizada pode sair impressa como DANFE.
+      fiscalDoc: fiscalDoc?.status === 'authorized' ? fiscalDoc : null,
       fiscalWarning,
     });
 
@@ -932,7 +985,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     try {
       const res = await syncPdvSaleViaServer(payload);
       setReceipt(
-        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning, false),
+        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning || res.creditWarning, false),
       );
       setCart([]);
       setCashReceived('');
@@ -1088,7 +1141,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     setCashBusy(true);
     setErrorMsg(null);
     try {
-      const openingFloatBrl = Math.max(0, Number(openingFloatStr.replace(',', '.')) || 0);
+      const openingFloatBrl = parseBrlInput(openingFloatStr || '0');
+      if (openingFloatBrl === null) {
+        setErrorMsg('Fundo de troco inválido. Use o formato 1.250,00.');
+        return;
+      }
       await openRegisterSessionViaServer({
         storeId,
         registerName: registerNameInput.trim() || 'Caixa 01 · Balcão',
@@ -1115,7 +1172,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     setCashBusy(true);
     setErrorMsg(null);
     try {
-      const amountBrl = Math.max(0.01, Number(movementAmountStr.replace(',', '.')) || 0);
+      const amountBrl = parseBrlInput(movementAmountStr);
+      if (!amountBrl) {
+        setErrorMsg('Informe um valor maior que zero, no formato 1.250,00.');
+        return;
+      }
       await recordRegisterMovementViaServer(activeSession.id, {
         storeId,
         type: movementType,
@@ -1141,7 +1202,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     setCashBusy(true);
     setErrorMsg(null);
     try {
-      const counted = Math.max(0, Number(closingCountedStr.replace(',', '.')) || 0);
+      const counted = parseBrlInput(closingCountedStr);
+      if (counted === null) {
+        setErrorMsg('Valor contado inválido. Use o formato 1.250,00.');
+        return;
+      }
       await closeRegisterSessionViaServer(activeSession.id, {
         storeId,
         closingCountedBrl: counted,
@@ -2389,6 +2454,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                           amountBrl: totals.totalBrl,
                           reference: `PDV${Date.now().toString().slice(-6)}`,
                           customerName: selectedCustomer?.name || 'Consumidor Balcão',
+                          customerDocument: selectedCustomer?.document || undefined,
                         });
                         setPdvPixIntent(res.intent);
                       } catch (err) {
@@ -2406,6 +2472,34 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                     {pdvPixBusy ? 'Gerando...' : 'Gerar QR Pix'}
                   </button>
                 </div>
+                {pdvPixIntent && (
+                  <p
+                    role="status"
+                    className={`rounded px-2 py-1 text-[11px] font-semibold ${
+                      pdvPixIntent.status === 'paid'
+                        ? 'bg-[#DDE8C4] text-[#2F3B18]'
+                        : 'bg-[#F6E7CF] text-[#6B4410]'
+                    }`}
+                  >
+                    {pdvPixIntent.status === 'paid'
+                      ? 'Pix recebido. Pode finalizar a venda.'
+                      : pdvPixIntent.status !== 'pending'
+                        ? 'Este Pix não vale mais. Gere outro QR Code.'
+                        : pdvPixIntent.pix?.isManual
+                          ? 'Confira o recebimento no aplicativo do banco antes de finalizar.'
+                          : 'Aguardando a confirmação do pagamento...'}
+                  </p>
+                )}
+                {pdvPixIntent && !pdvPixIntent.pix && pdvPixIntent.redirectUrl && (
+                  <a
+                    href={pdvPixIntent.redirectUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block w-full rounded-md border border-[#DFD6BE] py-1 text-center text-[11px] font-semibold text-[#2C3618] dark:border-[#323A27] dark:text-[#F4F1E6]"
+                  >
+                    Abrir cobrança em {pdvPixIntent.providerName}
+                  </a>
+                )}
                 {pdvPixIntent?.pix && (
                   <div className="space-y-1.5 border-t border-[#DFD6BE] dark:border-[#323A27] pt-2">
                     <p className="text-[10px] font-semibold text-[#4E5C2E] dark:text-[#A7B293]">

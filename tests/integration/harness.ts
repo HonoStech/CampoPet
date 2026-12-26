@@ -50,10 +50,21 @@ function extractIncrementDelta(val: unknown): number | null {
   return null;
 }
 
+/** `FieldValue.arrayUnion/arrayRemove` aplicados ao valor já gravado; null quando não é um deles. */
+function applyArrayTransform(val: unknown, existing: unknown): unknown[] | null {
+  const name = val && typeof val === 'object' ? val.constructor?.name : '';
+  if (name !== 'ArrayUnionTransform' && name !== 'ArrayRemoveTransform') return null;
+  const elements = (val as { elements: unknown[] }).elements;
+  const prev = Array.isArray(existing) ? existing : [];
+  return name === 'ArrayUnionTransform'
+    ? [...prev, ...elements.filter((e) => !prev.includes(e))]
+    : prev.filter((e) => !elements.includes(e));
+}
+
 function isSpecialFirestoreValue(val: unknown): boolean {
   if (val instanceof Date || Buffer.isBuffer(val)) return true;
   if (isServerTimestampSentinel(val) || isDeleteSentinel(val)) return true;
-  if (extractIncrementDelta(val) !== null) return true;
+  if (extractIncrementDelta(val) !== null || applyArrayTransform(val, []) !== null) return true;
   return false;
 }
 
@@ -120,7 +131,7 @@ function setFieldValue(target: Record<string, unknown>, fieldPath: string, value
     cur[lastKey] = prev + inc;
     return;
   }
-  cur[lastKey] = resolveSentinels(value, cur[lastKey]);
+  cur[lastKey] = applyArrayTransform(value, cur[lastKey]) ?? resolveSentinels(value, cur[lastKey]);
 }
 
 function resolveSentinels(value: unknown, existing?: unknown): unknown {
@@ -130,6 +141,8 @@ function resolveSentinels(value: unknown, existing?: unknown): unknown {
   if (isDeleteSentinel(value)) {
     return DELETE_SENTINEL;
   }
+  const array = applyArrayTransform(value, existing);
+  if (array) return array;
   const inc = extractIncrementDelta(value);
   if (inc !== null) {
     const prev = typeof existing === 'number' ? existing : 0;

@@ -16,7 +16,13 @@ import {
   toggleAddonViaServer,
   type OrgBillingOverviewResponse,
 } from '../lib/apiClient.ts';
-import { calculateRecurringMonthlyBrl, getTrialDaysRemaining } from '../lib/entitlements.ts';
+import {
+  calculateRecurringMonthlyBrl,
+  getDaysUntilPeriodEnd,
+  getSubscriptionPeriodState,
+  getTrialDaysRemaining,
+  SUBSCRIPTION_GRACE_DAYS,
+} from '../lib/entitlements.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../lib/plans.ts';
 import {
@@ -35,6 +41,12 @@ interface BillingPlanViewProps {
   onRefresh: () => Promise<void>;
   onUpdated?: () => Promise<void>;
 }
+
+const INVOICE_STATUS_LABEL: Partial<Record<BillingInvoice['status'], string>> = {
+  failed: 'Falhou',
+  canceled: 'Cancelada',
+  refund_required: 'Cobrada em dobro · peça a devolução ao suporte',
+};
 
 const PLAN_ORDER: PlanId[] = ['starter', 'essential', 'pro'];
 const ADDON_ORDER: AddonId[] = [
@@ -78,6 +90,17 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
 
   const { subscription, usage, quotas, invoices, organization } = overview;
   const trialDaysLeft = getTrialDaysRemaining(subscription);
+  const hasCardRecurrence = Boolean(subscription.mpPreapprovalId) && !subscription.recurrenceStatus;
+  const periodState = getSubscriptionPeriodState(subscription);
+  const daysToRenew = getDaysUntilPeriodEnd(subscription);
+  const renewalNotice =
+    periodState === 'expired'
+      ? `O plano venceu em ${formatDateBR(subscription.currentPeriodEnd)} e os recursos pagos estão bloqueados. Renove abaixo para liberar na hora da confirmação do pagamento.`
+      : periodState === 'grace'
+        ? `O plano venceu em ${formatDateBR(subscription.currentPeriodEnd)}. A loja segue funcionando por até ${SUBSCRIPTION_GRACE_DAYS} dias após o vencimento; renove abaixo para não parar.`
+        : subscription.expirationEnforced && !hasCardRecurrence && daysToRenew <= 7
+          ? `O plano vence em ${formatDateBR(subscription.currentPeriodEnd)}. Renove abaixo; os dias que faltam são somados ao novo período.`
+          : null;
 
   const reloadAll = async () => {
     await onRefresh();
@@ -111,7 +134,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       setFeedback(
         res.checkoutMode === 'mercadopago_live'
           ? `Cobrança Mercado Pago gerada para o plano ${PLAN_CATALOG[targetPlanId].name}.`
-          : `Fatura gerada em ambiente Sandbox para o plano ${PLAN_CATALOG[targetPlanId].name}. Conclua abaixo para ativar imediatamente.`,
+          : `Fatura de demonstração gerada para o plano ${PLAN_CATALOG[targetPlanId].name}. Conclua abaixo para ativar imediatamente.`,
       );
       await reloadAll();
     } catch (err) {
@@ -120,6 +143,9 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       setBusyKey(null);
     }
   };
+
+  const isSimulatedInvoice = (inv: BillingInvoice) =>
+    Boolean(inv.mpPaymentId?.startsWith('mp_sim_') || inv.mpPreapprovalId?.startsWith('pre_sim_'));
 
   const handleConfirmSandbox = async (invoiceId: string) => {
     setBusyKey(`confirm_${invoiceId}`);
@@ -141,8 +167,15 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     try {
-      await toggleAddonViaServer(storeId, addonId, delta);
-      setFeedback(`Módulo ${ADDON_CATALOG[addonId].name} atualizado na assinatura.`);
+      const res = await toggleAddonViaServer(storeId, addonId, delta);
+      if (res.invoice) {
+        setActiveInvoice(res.invoice);
+        setFeedback(
+          `Cobrança de ${formatBRL(res.invoice.amountBrl)} gerada para ${ADDON_CATALOG[addonId].name}. O módulo é liberado quando o pagamento for confirmado.`,
+        );
+      } else {
+        setFeedback(`Módulo ${ADDON_CATALOG[addonId].name} atualizado na assinatura.`);
+      }
       await reloadAll();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -212,8 +245,14 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
           <p className="mt-1 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
             {subscription.status === 'trialing'
               ? `Teste grátis de 20 dias sem cartão · restam ${trialDaysLeft} dia(s) com recursos Essential liberados.`
-              : `Status: ${subscription.status === 'active' ? 'Ativo' : subscription.status} · Ciclo ${subscription.billingCycle === 'annual' ? 'Anual' : 'Mensal'} · Recorrência atual ${formatBRL(subscription.monthlyRecurringBrl)}/mês`}
+              : `Status: ${subscription.status === 'active' ? 'Ativo' : subscription.status} · Ciclo ${subscription.billingCycle === 'annual' ? 'Anual' : 'Mensal'} · Recorrência atual ${formatBRL(subscription.monthlyRecurringBrl)}/mês${subscription.expirationEnforced ? ` · Pago até ${formatDateBR(subscription.currentPeriodEnd)}` : ''}`}
           </p>
+          {subscription.recurrenceStatus && (
+            <p className="mt-1 text-xs font-medium text-[#964427] dark:text-[#F0997B]">
+              A cobrança automática no cartão foi {subscription.recurrenceStatus === 'paused' ? 'pausada' : 'cancelada'} no
+              Mercado Pago. Assine de novo antes do vencimento para continuar.
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-2 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-1 dark:border-[#323A27] dark:bg-[#141710]">
@@ -277,6 +316,16 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
               </button>
             ))}
           </div>
+        </div>
+      )}
+
+      {renewalNotice && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-xl border border-[#964427]/40 bg-[#F8E9DF] px-4 py-3 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          {renewalNotice}
         </div>
       )}
 
@@ -419,15 +468,22 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                     Abrir checkout Mercado Pago
                   </a>
                 )}
-              <button
-                type="button"
-                disabled={busyKey !== null}
-                onClick={() => void handleConfirmSandbox(activeInvoice.id)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Confirmar pagamento Sandbox (Simulação)
-              </button>
+              {isSimulatedInvoice(activeInvoice) ? (
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleConfirmSandbox(activeInvoice.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Confirmar pagamento (simulação)
+                </button>
+              ) : (
+                <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  {activeInvoice.kind === 'addon' ? 'O módulo' : 'O plano'} é liberado assim que o Mercado Pago confirmar o
+                  pagamento.
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -437,8 +493,10 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       <div className="grid gap-4 lg:grid-cols-3">
         {PLAN_ORDER.map((pid) => {
           const plan = PLAN_CATALOG[pid];
+          const isSamePlan = subscription.status === 'active' && subscription.planId === pid;
+          // No Pix a renovação é manual; no cartão o Mercado Pago cobra sozinho.
           const isCurrent =
-            subscription.status === 'active' && subscription.planId === pid;
+            isSamePlan && subscription.billingCycle === billingCycle && (hasCardRecurrence || Boolean(isDemo));
           const displayPrice =
             billingCycle === 'annual'
               ? plan.annualMonthlyPriceBrl
@@ -506,7 +564,11 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                   ? 'Plano atual contratado'
                   : busyKey === `plan_${pid}`
                     ? 'Gerando cobrança...'
-                    : `Assinar ${plan.name}`}
+                    : isSamePlan && subscription.billingCycle === billingCycle
+                      ? `Renovar ${plan.name}`
+                      : isSamePlan
+                        ? `Mudar para o ciclo ${billingCycle === 'annual' ? 'anual' : 'mensal'}`
+                        : `Assinar ${plan.name}`}
               </button>
             </div>
           );
@@ -519,7 +581,8 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
           Módulos Adicionais (Add-ons)
         </h2>
         <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-          Expanda caixas PDV, CNPJs ou habilite emissão fiscal sem trocar de faixa de plano.
+          Expanda caixas PDV, CNPJs ou habilite emissão fiscal sem trocar de faixa de plano. Ao ativar, você paga por Pix os
+          dias que faltam do período; a partir da renovação, o valor entra na mensalidade.
         </p>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -640,16 +703,26 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                         <span className="font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
                           Pago
                         </span>
+                      ) : inv.status === 'pending' && !isSimulatedInvoice(inv) ? (
+                        <button
+                          type="button"
+                          onClick={() => setActiveInvoice(inv)}
+                          className="font-semibold text-[#964427] underline dark:text-[#F0997B] cursor-pointer"
+                        >
+                          Aguardando pagamento (ver cobrança)
+                        </button>
                       ) : inv.status === 'pending' ? (
                         <button
                           type="button"
                           onClick={() => void handleConfirmSandbox(inv.id)}
                           className="font-semibold text-[#964427] underline dark:text-[#F0997B] cursor-pointer"
                         >
-                          Pendente (Confirmar Sandbox)
+                          Pendente (confirmar simulação)
                         </button>
                       ) : (
-                        <span className="text-[#4E5C2E] dark:text-[#B4BEA3]">{inv.status}</span>
+                        <span className="text-[#4E5C2E] dark:text-[#B4BEA3]">
+                          {INVOICE_STATUS_LABEL[inv.status] || inv.status}
+                        </span>
                       )}
                     </td>
                   </tr>

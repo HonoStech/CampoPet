@@ -48,6 +48,15 @@ function currentMonthKey(): string {
   return isoToday().slice(0, 7);
 }
 
+/**
+ * O plano passa a vencer a partir do primeiro pagamento confirmado por esta versão, que grava a marca na assinatura.
+ * Cadastro antigo e cortesia têm data de vencimento que nunca foi mantida: só vencem com BILLING_ENFORCE_ALL_PLANS="true".
+ */
+export function isExpirationEnforced(organization: Organization, subscription: OrganizationSubscription): boolean {
+  if (organization.isDemo) return false;
+  return subscription.expirationEnforced === true || process.env.BILLING_ENFORCE_ALL_PLANS === 'true';
+}
+
 interface CachedOrgMeta {
   organization: Organization;
   subscription: OrganizationSubscription;
@@ -241,6 +250,7 @@ export async function ensureOrganizationStateForStore(
             };
           }
 
+          loadedSub.expirationEnforced = isExpirationEnforced(loadedOrg, loadedSub);
           cacheOrgMeta(orgId, startVersion, loadedOrg, loadedSub);
           return { organization: loadedOrg, subscription: loadedSub };
         } finally {

@@ -38,17 +38,20 @@ export function useDynamicCheckout(storeId: string) {
         storeId,
         storeName: 'Loja CampoPet',
         activeProvider: 'custom_pix_manual',
-        providerName: 'Pix Manual / Entrega',
+        providerName: 'Pagamento na entrega',
         checkoutMode: 'manual',
-        environment: 'sandbox',
-        enabledMethods: ['pix', 'pay_on_delivery'],
+        environment: 'production',
+        // Sem resposta do servidor não há como saber quais meios a loja aceita.
+        enabledMethods: ['pay_on_delivery'],
         maxInstallments: 1,
         pixDiscountPercent: 0,
+        recurringDiscountPercent: 0,
         pixExpirationMinutes: 30,
         boletoDaysToExpire: 3,
         allowPayOnDelivery: true,
         isDemo: false,
       });
+      setSelectedMethod('pay_on_delivery');
     } finally {
       setLoadingOptions(false);
     }
@@ -73,10 +76,10 @@ export function useDynamicCheckout(storeId: string) {
       stopPolling();
       if (intent.status === 'paid' || intent.method === 'pay_on_delivery') return;
       setPollingStatus(true);
-      let ticks = 0;
+      // O Pix pode ser pago até o vencimento do QR Code; os demais métodos, em três minutos na tela.
+      const stopAt = Math.max(Date.now() + 180_000, intent.pix ? new Date(intent.pix.expiresAt).getTime() + 60_000 : 0);
       pollTimerRef.current = window.setInterval(async () => {
-        ticks += 1;
-        if (ticks > 60) {
+        if (Date.now() > stopAt) {
           stopPolling();
           return;
         }
@@ -86,7 +89,7 @@ export function useDynamicCheckout(storeId: string) {
             setActiveIntent((prev) => (prev ? { ...prev, status: 'paid' } : prev));
             stopPolling();
             if (onPaid) onPaid();
-          } else if (res.status === 'failed' || res.status === 'canceled' || res.status === 'expired') {
+          } else if (res.status !== 'pending') {
             setActiveIntent((prev) => (prev ? { ...prev, status: res.status } : prev));
             stopPolling();
           }
@@ -104,7 +107,6 @@ export function useDynamicCheckout(storeId: string) {
         orderId: string;
         method?: PaymentMethodKey;
         installments?: number;
-        cardToken?: string;
         payerName?: string;
         payerDocument?: string;
       },
@@ -117,7 +119,6 @@ export function useDynamicCheckout(storeId: string) {
           orderId: params.orderId,
           method: params.method || selectedMethod,
           installments: params.installments || installments,
-          cardToken: params.cardToken,
           payerName: params.payerName,
           payerDocument: params.payerDocument,
         });
@@ -136,21 +137,25 @@ export function useDynamicCheckout(storeId: string) {
   );
 
   const simulateSandboxPaid = useCallback(
-    async (onPaid?: () => void) => {
-      if (!activeIntent) return;
+    async (onPaid?: () => void, targetIntent?: UnifiedCheckoutIntentResponse): Promise<boolean> => {
+      // Logo após criar a cobrança, `activeIntent` ainda é o valor da renderização anterior.
+      const intent = targetIntent || activeIntent;
+      if (!intent) return false;
       setCreatingIntent(true);
       setCheckoutError(null);
       try {
         await simulateDynamicCheckoutPaidViaServer(
           storeId,
-          activeIntent.intentId,
-          activeIntent.orderId,
+          intent.intentId,
+          intent.orderId,
         );
         setActiveIntent((prev) => (prev ? { ...prev, status: 'paid' } : prev));
         stopPolling();
         if (onPaid) onPaid();
+        return true;
       } catch (err) {
         setCheckoutError(err instanceof Error ? err.message : 'Erro ao simular confirmação.');
+        return false;
       } finally {
         setCreatingIntent(false);
       }

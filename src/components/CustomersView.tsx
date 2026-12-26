@@ -649,7 +649,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                             {formatBRL(c.creditBalance)}
                           </p>
                           <p className="text-xs text-[#4E5C2E]">
-                            Limite {formatBRL(c.creditLimit)}
+                            {c.creditLimit > 0 ? `Limite ${formatBRL(c.creditLimit)}` : 'Sem limite definido'}
                           </p>
                         </td>
                       </tr>
@@ -1337,6 +1337,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                     }
                     className="mt-1 w-48 rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
                   />
+                  <p className="mt-1 text-xs text-[#4E5C2E]">
+                    O caixa recusa venda no crediário que passe deste valor, somado ao que o cliente já deve. Com 0, não há limite.
+                  </p>
                 </div>
               )}
 

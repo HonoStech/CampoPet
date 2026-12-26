@@ -22,6 +22,8 @@ export class AppOperationalError extends Error {
   readonly operationType?: string;
   readonly path?: string | null;
   readonly userMessage: string;
+  /** Código de erro devolvido pela API (ex.: FISCAL_RESEND_CONFIRMATION_REQUIRED). */
+  readonly code?: string;
 
   constructor(params: {
     message: string;
@@ -31,6 +33,7 @@ export class AppOperationalError extends Error {
     statusCode?: number;
     operationType?: string;
     path?: string | null;
+    code?: string;
   }) {
     super(params.message);
     this.name = 'AppOperationalError';
@@ -40,6 +43,7 @@ export class AppOperationalError extends Error {
     this.operationType = params.operationType;
     this.path = params.path;
     this.userMessage = params.userMessage;
+    this.code = params.code;
   }
 }
 

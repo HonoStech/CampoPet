@@ -4,6 +4,7 @@
  */
 import type { Express, Response } from 'express';
 import {
+  apportionFiscalAdjustments,
   filterFiscalEligibleItems,
   type InboundItemTaxOverrideInput,
 } from '../../src/lib/fiscalAutomation.ts';
@@ -15,13 +16,44 @@ import type {
   TaxRegime,
 } from '../../src/types/domain.ts';
 import { verifyBearerToken } from '../firebaseAdmin.ts';
-import { fiscalService, type FiscalEmissionItem } from '../fiscalProvider.ts';
+import { FiscalError } from '../fiscalErrors.ts';
+import { fiscalService, type FiscalEmissionItem, type FiscalRecipientAddress } from '../fiscalProvider.ts';
 import { newCorrelationId } from '../logger.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
 function parseProviderParam(raw: unknown): FiscalProviderKey {
   const s = String(raw || '').trim().toLowerCase();
   return s === 'nnotas' ? 'nnotas' : 'notaas';
+}
+
+/**
+ * Itens marcados para ficar fora da nota levam junto sua parte de desconto, frete e acréscimos;
+ * sem exclusões, vale exatamente o que foi enviado.
+ */
+function resolveEmissionAmounts(body: Record<string, unknown>) {
+  const rawItems = Array.isArray(body.items) ? (body.items as FiscalEmissionItem[]) : [];
+  const split = filterFiscalEligibleItems(rawItems, 0);
+  if (split.allExcluded) {
+    throw new FiscalError(
+      400,
+      'FISCAL_ALL_ITEMS_EXCLUDED',
+      'Todos os itens foram adicionados manualmente e marcados para não lançar na nota fiscal.',
+    );
+  }
+  const optional = (value: unknown) => (value === undefined || value === null ? undefined : Number(value));
+  const informed = {
+    discountBrl: optional(body.discountBrl),
+    freightBrl: optional(body.freightBrl),
+    additionsBrl: optional(body.additionsBrl),
+  };
+  const excludedCount = split.excludedManualItems.length;
+  return {
+    items: split.fiscalItems,
+    excludedCount,
+    ...(excludedCount > 0
+      ? { ...apportionFiscalAdjustments({ allItems: rawItems, ...informed }), totalBrl: undefined }
+      : { ...informed, totalBrl: optional(body.totalBrl) }),
+  };
 }
 
 export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
@@ -171,24 +203,10 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         freightBrl?: number;
         additionsBrl?: number;
         totalBrl?: number;
+        confirmResend?: boolean;
         items?: FiscalEmissionItem[];
       };
-      const rawItems = Array.isArray(body.items) ? body.items : [];
-      const split = filterFiscalEligibleItems(rawItems, 0);
-      if (rawItems.length > 0 && split.allExcluded) {
-        const err = new Error(
-          'Todos os itens desta venda foram adicionados manualmente e marcados para não lançar na nota fiscal.',
-        );
-        (err as Error & { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      const effectiveItems = split.fiscalItems;
-      const effectiveTotal =
-        split.excludedManualItems.length > 0
-          ? split.fiscalTotalBrl
-          : body.totalBrl !== undefined
-            ? Number(body.totalBrl)
-            : undefined;
+      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
 
       const document = await fiscalService.emitDocument({
         storeId,
@@ -200,18 +218,19 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerDocument: body.customerDocument ? String(body.customerDocument) : '',
         customerUf: body.customerUf ? String(body.customerUf) : undefined,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
-        discountBrl: body.discountBrl !== undefined ? Number(body.discountBrl) : undefined,
-        freightBrl: body.freightBrl !== undefined ? Number(body.freightBrl) : undefined,
-        additionsBrl: body.additionsBrl !== undefined ? Number(body.additionsBrl) : undefined,
-        totalBrl: effectiveTotal,
-        items: effectiveItems,
+        discountBrl: amounts.discountBrl,
+        freightBrl: amounts.freightBrl,
+        additionsBrl: amounts.additionsBrl,
+        totalBrl: amounts.totalBrl,
+        confirmResend: body.confirmResend === true,
+        items: amounts.items,
         actorUid: decoded.uid,
         correlationId,
       });
       res.status(201).json({
         ok: true,
         document,
-        excludedManualItemsCount: split.excludedManualItems.length,
+        excludedManualItemsCount: amounts.excludedCount,
         correlationId,
       });
     } catch (err) {
@@ -240,24 +259,11 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         operationNature?: string;
         isReturn?: boolean;
         referenceAccessKey?: string;
+        customerAddress?: FiscalRecipientAddress;
+        confirmResend?: boolean;
         items?: FiscalEmissionItem[];
       };
-      const rawItems = Array.isArray(body.items) ? body.items : [];
-      const split = filterFiscalEligibleItems(rawItems, 0);
-      if (rawItems.length > 0 && split.allExcluded) {
-        const err = new Error(
-          'Todos os itens selecionados foram adicionados manualmente e marcados para não lançar na nota fiscal.',
-        );
-        (err as Error & { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      const effectiveItems = split.fiscalItems;
-      const effectiveTotal =
-        split.excludedManualItems.length > 0
-          ? split.fiscalTotalBrl
-          : body.totalBrl !== undefined
-            ? Number(body.totalBrl)
-            : undefined;
+      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
 
       const document = await fiscalService.emitDocument({
         storeId,
@@ -270,25 +276,40 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerStateRegistration: body.customerStateRegistration ? String(body.customerStateRegistration) : undefined,
         customerUf: body.customerUf ? String(body.customerUf) : undefined,
         paymentMethod: String(body.paymentMethod || 'boleto'),
-        discountBrl: body.discountBrl !== undefined ? Number(body.discountBrl) : undefined,
-        freightBrl: body.freightBrl !== undefined ? Number(body.freightBrl) : undefined,
-        additionsBrl: body.additionsBrl !== undefined ? Number(body.additionsBrl) : undefined,
-        totalBrl: effectiveTotal,
+        discountBrl: amounts.discountBrl,
+        freightBrl: amounts.freightBrl,
+        additionsBrl: amounts.additionsBrl,
+        totalBrl: amounts.totalBrl,
+        confirmResend: body.confirmResend === true,
         operationNature: body.operationNature ? String(body.operationNature) : undefined,
         isReturn: Boolean(body.isReturn),
         referenceAccessKey: body.referenceAccessKey ? String(body.referenceAccessKey) : undefined,
-        items: effectiveItems,
+        customerAddress: body.customerAddress && typeof body.customerAddress === 'object' ? body.customerAddress : undefined,
+        items: amounts.items,
         actorUid: decoded.uid,
         correlationId,
       });
       res.status(201).json({
         ok: true,
         document,
-        excludedManualItemsCount: split.excludedManualItems.length,
+        excludedManualItemsCount: amounts.excludedCount,
         correlationId,
       });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_NFE_EMIT_ERROR', 'Erro ao emitir NF-e.', correlationId);
+    }
+  });
+
+  // 7b. GET /api/stores/:storeId/fiscal/return-source/:idOrKey — nota original com o saldo a devolver de cada item
+  app.get('/api/stores/:storeId/fiscal/return-source/:idOrKey', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const source = await fiscalService.getReturnSource(storeId, String(req.params.idOrKey || '').trim());
+      res.status(200).json({ ok: true, source, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_RETURN_SOURCE_ERROR', 'Erro ao abrir a nota para devolução.', correlationId);
     }
   });
 
@@ -391,10 +412,10 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         eventType?: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
         justification?: string;
       };
-      const eventType =
-        body.eventType && ['ciencia', 'confirmacao', 'desconhecimento', 'nao_realizada'].includes(body.eventType)
-          ? body.eventType
-          : 'ciencia';
+      const eventType = body.eventType ?? 'ciencia';
+      if (!['ciencia', 'confirmacao', 'desconhecimento', 'nao_realizada'].includes(eventType)) {
+        throw new FiscalError(400, 'FISCAL_MANIFEST_EVENT_INVALID', 'Tipo de manifestação inválido.');
+      }
       const result = await fiscalService.manifestInboundDfe({
         storeId,
         chave,
@@ -523,7 +544,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         actorUid: decoded.uid,
         correlationId,
       });
-      res.status(200).json({ ok: true, ...result, correlationId });
+      res.status('pending' in result && result.pending ? 202 : 200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_CANCEL_ERROR', 'Erro ao cancelar documento fiscal.', correlationId);
     }
@@ -605,6 +626,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         req.header('x-signature') ||
         undefined;
       const deliveryIdHeader =
+        req.header('x-notaas-delivery') ||
         req.header('x-notaas-delivery-id') ||
         req.header('x-nnotas-delivery-id') ||
         req.header('x-webhook-delivery-id') ||
@@ -623,7 +645,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         payload: (req.body || {}) as Record<string, unknown>,
         correlationId,
       });
-      res.status(200).json({ ...result, correlationId });
+      res.status(result.unmatched ? 202 : 200).json({ ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_WEBHOOK_ERROR', 'Erro ao processar webhook fiscal.', correlationId);
     }
@@ -642,7 +664,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         environment: body.environment === 'production' || body.environment === 'producao' ? 'producao' : 'homologacao',
         cnpj: typeof body.cnpj === 'string' ? body.cnpj : undefined,
         stateRegistration: typeof body.ie === 'string' ? body.ie : undefined,
-        taxRegime: body.taxRegime === 'regime_regular' ? 'regime_regular' : 'simples_nacional',
+        taxRegime: body.taxRegime === 'regime_regular' || body.taxRegime === 'simples_nacional' ? body.taxRegime : undefined,
         cscId: typeof body.cscId === 'string' ? body.cscId : undefined,
         cscToken: typeof body.cscToken === 'string' ? body.cscToken : undefined,
         nfceSerie: typeof body.nfceSerie === 'string' ? body.nfceSerie : undefined,
@@ -677,22 +699,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const body = (req.body || {}) as Record<string, unknown>;
       const storeId = String(body.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
-      const rawItems = Array.isArray(body.items) ? (body.items as FiscalEmissionItem[]) : [];
-      const split = filterFiscalEligibleItems(rawItems, 0);
-      if (rawItems.length > 0 && split.allExcluded) {
-        const err = new Error(
-          'Todos os itens deste pedido foram adicionados manualmente e marcados para não lançar na nota fiscal.',
-        );
-        (err as Error & { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      const effectiveItems = split.fiscalItems;
-      const effectiveTotal =
-        split.excludedManualItems.length > 0
-          ? split.fiscalTotalBrl
-          : body.totalBrl !== undefined
-            ? Number(body.totalBrl)
-            : undefined;
+      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
       const doc = await fiscalService.emitDocument({
         storeId,
         organizationId: access.store.organizationId || `org_${storeId}`,
@@ -703,11 +710,12 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerDocument: typeof body.customerDocument === 'string' ? body.customerDocument : '',
         customerUf: typeof body.customerUf === 'string' ? body.customerUf : undefined,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
-        discountBrl: body.discountBrl !== undefined ? Number(body.discountBrl) : undefined,
-        freightBrl: body.freightBrl !== undefined ? Number(body.freightBrl) : undefined,
-        additionsBrl: body.additionsBrl !== undefined ? Number(body.additionsBrl) : undefined,
-        totalBrl: effectiveTotal,
-        items: effectiveItems,
+        discountBrl: amounts.discountBrl,
+        freightBrl: amounts.freightBrl,
+        additionsBrl: amounts.additionsBrl,
+        totalBrl: amounts.totalBrl,
+        confirmResend: body.confirmResend === true,
+        items: amounts.items,
         actorUid: decoded.uid,
         correlationId,
       });

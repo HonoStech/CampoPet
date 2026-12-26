@@ -48,6 +48,35 @@ export function getTrialDaysRemaining(sub: OrganizationSubscription, nowMs = Dat
   return Math.max(0, Math.ceil((endsMs - nowMs) / 86_400_000));
 }
 
+/** Dias de uso liberados depois do vencimento, para a loja não parar por um atraso curto. */
+export const SUBSCRIPTION_GRACE_DAYS = 5;
+
+export type SubscriptionPeriodState = 'current' | 'grace' | 'expired';
+
+const DAY_MS = 86_400_000;
+
+function endOfPeriodMs(sub: OrganizationSubscription): number {
+  // Fim do dia em São Paulo (UTC-3).
+  return new Date(`${String(sub.currentPeriodEnd || '').slice(0, 10)}T23:59:59-03:00`).getTime();
+}
+
+/** Situação do período pago. Teste grátis, demonstração e plano sem cobrança registrada seguem como 'current'. */
+export function getSubscriptionPeriodState(
+  sub: OrganizationSubscription,
+  nowMs = Date.now(),
+): SubscriptionPeriodState {
+  if (!sub.expirationEnforced || (sub.status !== 'active' && sub.status !== 'past_due')) return 'current';
+  const endsMs = endOfPeriodMs(sub);
+  if (!Number.isFinite(endsMs) || nowMs <= endsMs) return 'current';
+  return nowMs <= endsMs + SUBSCRIPTION_GRACE_DAYS * DAY_MS ? 'grace' : 'expired';
+}
+
+/** Dias inteiros até o vencimento; negativo quando já venceu. */
+export function getDaysUntilPeriodEnd(sub: OrganizationSubscription, nowMs = Date.now()): number {
+  const endsMs = endOfPeriodMs(sub);
+  return Number.isFinite(endsMs) ? Math.floor((endsMs - nowMs) / DAY_MS) : Number.POSITIVE_INFINITY;
+}
+
 export function resolveEffectivePlanId(sub: OrganizationSubscription): PlanId {
   if (sub.status === 'trialing') {
     return TRIAL_UNLOCKED_PLAN;
@@ -141,7 +170,8 @@ export function checkEntitlement(
   if (
     subscription.status === 'canceled' ||
     subscription.status === 'expired' ||
-    isTrialExpired(subscription, nowMs)
+    isTrialExpired(subscription, nowMs) ||
+    getSubscriptionPeriodState(subscription, nowMs) === 'expired'
   ) {
     return {
       allowed: false,

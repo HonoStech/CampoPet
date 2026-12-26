@@ -15,6 +15,7 @@ import {
 import {
   fetchStorePaymentProviders,
   saveStorePaymentConfigViaServer,
+  registerPaymentWebhookViaServer,
   testStorePaymentConnectionViaServer,
 } from '../lib/apiClient.ts';
 import {
@@ -51,6 +52,8 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [registeringWebhook, setRegisteringWebhook] = useState(false);
+  const [webhookConflict, setWebhookConflict] = useState<string | null>(null);
 
   const [providers, setProviders] = useState<PaymentProviderSpec[]>(PAYMENT_PROVIDERS_LIST);
   const [config, setConfig] = useState<SanitizedPaymentConfigDTO | null>(null);
@@ -61,7 +64,8 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
   const [enabledMethods, setEnabledMethods] = useState<PaymentMethodKey[]>(['pix', 'credit_card', 'pay_on_delivery']);
   const [allowPayOnDelivery, setAllowPayOnDelivery] = useState(true);
   const [maxInstallments, setMaxInstallments] = useState(6);
-  const [pixDiscountPercent, setPixDiscountPercent] = useState(0);
+  const [pixDiscountPercent, setPixDiscountPercent] = useState(5);
+  const [recurringDiscountPercent, setRecurringDiscountPercent] = useState(5);
   const [pixExpirationMinutes, setPixExpirationMinutes] = useState(30);
   const [boletoDaysToExpire, setBoletoDaysToExpire] = useState(3);
 
@@ -79,6 +83,7 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
     setAllowPayOnDelivery(cfg.allowPayOnDelivery);
     setMaxInstallments(cfg.maxInstallments);
     setPixDiscountPercent(cfg.pixDiscountPercent);
+    setRecurringDiscountPercent(cfg.recurringDiscountPercent);
     setPixExpirationMinutes(cfg.pixExpirationMinutes);
     setBoletoDaysToExpire(cfg.boletoDaysToExpire);
     setFieldValues({
@@ -118,6 +123,13 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
       filterSupportedMethodsForProvider(id, prev.length > 0 ? prev : spec.supportedMethods, allowPayOnDelivery),
     );
     setReplacingSecrets({});
+    // Client ID, handle e segredos digitados pertencem à agência anterior.
+    setFieldValues((prev) => ({
+      pixKey: prev.pixKey || '',
+      pixBeneficiaryName: prev.pixBeneficiaryName || '',
+      pixCity: prev.pixCity || '',
+      ...(config?.activeProvider === id ? { ...config.accountMetadata, publicKey: config.publicKey } : {}),
+    }));
   };
 
   const toggleMethod = (method: PaymentMethodKey) => {
@@ -160,6 +172,7 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
         allowPayOnDelivery,
         maxInstallments,
         pixDiscountPercent,
+        recurringDiscountPercent,
         pixExpirationMinutes,
         boletoDaysToExpire,
         publicKey: fieldValues.publicKey || '',
@@ -198,6 +211,22 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao testar conexão com a agência.');
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleRegisterWebhook = async () => {
+    const replace = webhookConflict !== null;
+    setRegisteringWebhook(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await registerPaymentWebhookViaServer(storeId, replace);
+      setWebhookConflict(res.status === 'conflict' ? res.currentUrl || '' : null);
+      if (res.ok) setFeedback('Aviso automático ativado na Efí. Os pagamentos Pix dão baixa mesmo com a tela do cliente fechada.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao ativar o aviso de pagamento.');
+    } finally {
+      setRegisteringWebhook(false);
     }
   };
 
@@ -500,6 +529,18 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
               />
             </div>
             <div>
+              <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Desconto na compra recorrente (%)</label>
+              <input
+                type="number"
+                min={0}
+                max={25}
+                step={0.5}
+                value={recurringDiscountPercent}
+                onChange={(e) => setRecurringDiscountPercent(Number(e.target.value))}
+                className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+              />
+            </div>
+            <div>
               <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Expiração Pix (min)</label>
               <input
                 type="number"
@@ -524,6 +565,15 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
           </div>
         </div>
 
+        {config?.integrationNotice && config.activeProvider === activeProvider && (
+          <p
+            role="status"
+            className="rounded-lg border border-[#C98A2B] bg-[#FDF4E3] px-3 py-2 text-[11px] text-[#6B4410] dark:bg-[#2A2112] dark:text-[#E9C98F]"
+          >
+            {config.integrationNotice}
+          </p>
+        )}
+
         {/* URL de Webhook */}
         {config?.webhookUrl && (
           <div className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-3 flex flex-wrap items-center justify-between gap-2">
@@ -542,6 +592,23 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
             >
               <Copy className="h-3 w-3" /> {copiedWebhook ? 'Copiado!' : 'Copiar URL'}
             </button>
+            {config.activeProvider === 'efi' && config.environment === 'production' && isAdmin && (
+              <div className="w-full border-t border-[#DFD6BE] dark:border-[#323A27] pt-2 space-y-2">
+                <p className="text-[11px] text-[#5B673D] dark:text-[#A7B293]">
+                  {webhookConflict === null
+                    ? 'O pagamento é conferido enquanto a tela do Pix está aberta. Ative o aviso para dar baixa também com a tela fechada.'
+                    : `Esta chave Pix já avisa outro endereço: ${webhookConflict}. A Efí aceita só um por chave; se trocar, o outro sistema deixa de receber.`}
+                </p>
+                <button
+                  type="button"
+                  disabled={registeringWebhook}
+                  onClick={handleRegisterWebhook}
+                  className="rounded-md border border-[#3D4C20] px-2.5 py-1.5 text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] disabled:opacity-50 cursor-pointer"
+                >
+                  {registeringWebhook ? 'Ativando…' : webhookConflict === null ? 'Ativar aviso automático' : 'Trocar para o CampoPet'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 

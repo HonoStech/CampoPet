@@ -1,4 +1,6 @@
+import { FIRST_FULL_CBS_YEAR, officialIbsCbsRates } from './ibsCbsRates.ts';
 import type {
+  FiscalDocument,
   InboundItemTaxAdjustment,
   TaxAreaKey,
   TaxAreaRule,
@@ -757,6 +759,8 @@ export function resolveOutboundSaleCfop(params: {
   storeUf?: string;
   customerUf?: string;
   isReturn?: boolean;
+  /** Devolução de uma venda da própria loja: a mercadoria volta a entrar. */
+  isEntry?: boolean;
 }): string {
   const cleanCfop = String(params.rawCfop || '').replace(/\D/g, '').slice(0, 4);
   const cleanCsosn = String(params.csosn || '').replace(/\D/g, '');
@@ -777,6 +781,10 @@ export function resolveOutboundSaleCfop(params: {
     cleanCfop === '5403' ||
     cleanCfop === '6403';
 
+  if (params.isReturn && params.isEntry) {
+    if (isInterstate) return isSt ? '2411' : '2202';
+    return isSt ? '1411' : '1202';
+  }
   if (params.isReturn) {
     if (isInterstate) return isSt ? '6411' : '6202';
     return isSt ? '5411' : '5202';
@@ -851,24 +859,33 @@ export function computeRegularRegimeIbsCbs(params: {
   storeIbsPercent?: number;
   storeCbsPercent?: number;
   ibsCbsClass?: string;
+  /** Ano da tributação. A alíquota oficial do ano, quando existe, vale mais que a do cadastro. */
+  taxYear?: number;
 }): RegularRegimeIbsCbsItem | undefined {
   if (params.taxRegime !== 'regime_regular') {
     return undefined;
   }
 
-  const pIBS =
+  const configuredIbs =
     typeof params.itemIbsPercent === 'number' && Number.isFinite(params.itemIbsPercent)
       ? params.itemIbsPercent
       : typeof params.storeIbsPercent === 'number' && Number.isFinite(params.storeIbsPercent)
         ? params.storeIbsPercent
         : undefined;
 
-  const pCBS =
+  const configuredCbs =
     typeof params.itemCbsPercent === 'number' && Number.isFinite(params.itemCbsPercent)
       ? params.itemCbsPercent
       : typeof params.storeCbsPercent === 'number' && Number.isFinite(params.storeCbsPercent)
         ? params.storeCbsPercent
         : undefined;
+
+  const isConfigured = configuredIbs !== undefined && configuredCbs !== undefined;
+  const official = isConfigured && params.taxYear ? officialIbsCbsRates(params.taxYear) : undefined;
+  // Depois do ano-teste, 0,9% no cadastro é sobra de 2026, não a alíquota do ano.
+  const isStaleTestRate = (params.taxYear ?? 0) >= FIRST_FULL_CBS_YEAR && Number(configuredCbs) <= 0.9;
+  const pIBS = official ? official.ibsState + official.ibsCity : configuredIbs;
+  const pCBS = official?.cbs ?? (isStaleTestRate ? undefined : configuredCbs);
 
   if (pIBS === undefined || pCBS === undefined || pIBS < 0 || pCBS < 0 || pIBS > 100 || pCBS > 100) {
     const err = new Error(
@@ -888,7 +905,7 @@ export function computeRegularRegimeIbsCbs(params: {
     vIBS: fromCents(vIbsCents),
     pCBS: Math.round(pCBS * 100) / 100,
     vCBS: fromCents(vCbsCents),
-    ...(params.ibsCbsClass ? { cClassTrib: params.ibsCbsClass } : {}),
+    ...(isValidCClassTrib(params.ibsCbsClass) ? { cClassTrib: String(params.ibsCbsClass).trim() } : {}),
   };
 }
 
@@ -954,3 +971,130 @@ export function getYearMonthSaoPaulo(issuedAt: string | Date | null | undefined)
   return '';
 }
 
+// =============================================================================
+// REGIME, UF E SITUAÇÃO TRIBUTÁRIA — fonte única usada na tela e na emissão
+// =============================================================================
+
+interface FiscalIdentitySource {
+  taxRegime?: unknown;
+  uf?: unknown;
+  cityUf?: unknown;
+}
+
+function parseTaxRegime(value: unknown): TaxRegime | undefined {
+  return value === 'regime_regular' || value === 'simples_nacional' ? value : undefined;
+}
+
+/** O Hub Fiscal manda; sem definição lá, vale o cadastro da loja. */
+export function resolveStoreTaxRegime(fiscal: FiscalIdentitySource, store: FiscalIdentitySource): TaxRegime {
+  return parseTaxRegime(fiscal.taxRegime) || parseTaxRegime(store.taxRegime) || 'simples_nacional';
+}
+
+/** UF do emitente; retorna '' quando não há como saber (a emissão não pode supor SP). */
+export function resolveStoreUf(fiscal: FiscalIdentitySource, store: FiscalIdentitySource): string {
+  const explicit = String(fiscal.uf || '').trim().toUpperCase().slice(0, 2);
+  if (/^[A-Z]{2}$/.test(explicit)) return explicit;
+  const match = String(store.cityUf || '').trim().match(/(?:^|[^A-Za-z])([A-Za-z]{2})$/);
+  return match ? match[1].toUpperCase() : '';
+}
+
+export function crtForRegime(regime: TaxRegime): '1' | '3' {
+  return regime === 'regime_regular' ? '3' : '1';
+}
+
+const CSOSN_TO_CST: Record<string, string> = {
+  '101': '00',
+  '102': '00',
+  '103': '40',
+  '201': '10',
+  '202': '10',
+  '203': '30',
+  '300': '41',
+  '400': '41',
+  '500': '60',
+  '900': '90',
+};
+
+const CST_TO_CSOSN: Record<string, string> = {
+  '00': '102',
+  '10': '202',
+  '20': '102',
+  '30': '203',
+  '40': '400',
+  '41': '400',
+  '50': '400',
+  '51': '900',
+  '60': '500',
+  '70': '202',
+  '90': '900',
+};
+
+/** CST (regime regular) e CSOSN (Simples) são exclusivos: converte o código do cadastro para o do regime. */
+export function resolveIcmsSituationCode(raw: unknown, regime: TaxRegime): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (regime === 'regime_regular') {
+    if (digits.length === 3) return CSOSN_TO_CST[digits] || '00';
+    return digits ? digits.padStart(2, '0') : '00';
+  }
+  if (digits.length === 3) return digits;
+  return digits ? CST_TO_CSOSN[digits.padStart(2, '0')] || '102' : '102';
+}
+
+/** cClassTrib da Reforma Tributária tem 6 dígitos; os 3 primeiros são o CST do IBS/CBS. */
+export function isValidCClassTrib(value: unknown): boolean {
+  return /^\d{6}$/.test(String(value ?? '').trim());
+}
+
+/**
+ * Quando parte dos itens fica fora da nota, desconto, frete e acréscimos acompanham os itens que ficaram.
+ */
+export function apportionFiscalAdjustments(params: {
+  allItems: Array<{ excludeFromFiscal?: boolean; qty: number; unitPrice: number }>;
+  discountBrl?: number;
+  freightBrl?: number;
+  additionsBrl?: number;
+}): { discountBrl: number; freightBrl: number; additionsBrl: number } {
+  let allCents = 0;
+  let fiscalCents = 0;
+  for (const it of params.allItems) {
+    const cents = computeFiscalItemTotalCents(Number(it.qty), Number(it.unitPrice));
+    allCents += cents;
+    if (!it.excludeFromFiscal) fiscalCents += cents;
+  }
+  const share = (value?: number) =>
+    allCents > 0 ? fromCents(Math.round((toCents(value ?? 0) * fiscalCents) / allCents)) : 0;
+  return {
+    discountBrl: share(params.discountBrl),
+    freightBrl: share(params.freightBrl),
+    additionsBrl: share(params.additionsBrl),
+  };
+}
+
+/** Data (AAAA-MM-DD) no fuso de São Paulo para um instante ISO. */
+export function getDateSaoPaulo(iso: string | null | undefined): string {
+  if (!iso) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? '' : getCalendarDateSaoPaulo(date);
+}
+
+/** Frase para o operador: "emitida" só quando a SEFAZ autorizou. */
+export function describeFiscalOutcome(
+  doc: Pick<FiscalDocument, 'model' | 'number' | 'status' | 'friendlyError'>,
+): string {
+  const label = `${doc.model === '65' ? 'NFC-e' : 'NF-e'} nº ${doc.number}`;
+  switch (doc.status) {
+    case 'authorized':
+      return `${label} autorizada pela SEFAZ.`;
+    case 'processing':
+      return `${label} enviada; aguardando a resposta da SEFAZ.`;
+    case 'pending_contingency':
+      return `${label} ainda não foi transmitida. Reenvie quando o provedor responder.`;
+    case 'canceled':
+      return `${label} está cancelada.`;
+    case 'inutilized':
+      return `${label} está inutilizada.`;
+    default:
+      return `${label} foi rejeitada: ${doc.friendlyError || 'confira os dados fiscais'}`;
+  }
+}

@@ -8,3 +8,4 @@ coverage/
 !.env.example
 tests/k6/results/
 
+auditoria-producao.csv

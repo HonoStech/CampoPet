@@ -36,16 +36,16 @@ import {
   type ParsedNfeDocument,
 } from '../lib/nfeXmlParser.ts';
 import {
-  addDaysIsoDate,
   calculateAbcCurve,
   daysUntil,
+  describeBatchExpiry,
   formatBRL,
   formatDateBR,
   formatKg,
   isBatchExpired,
   makeSafeId,
+  NO_EXPIRY_DATE,
   sortBatchesFefo,
-  todayIsoDate,
 } from '../lib/utils.ts';
 import type {
   ProductBatch,
@@ -66,6 +66,9 @@ interface StockViewProps {
   readOnly?: boolean;
   onRefresh: () => Promise<void>;
 }
+
+const NON_FISCAL_NOTICE =
+  'Venda de mercadoria sem nota fiscal pode gerar multa. Marque só com orientação do contador: o item sai do estoque, fica fora da nota e a venda é registrada na auditoria.';
 
 export const StockView: React.FC<StockViewProps> = ({
   storeId,
@@ -100,14 +103,14 @@ export const StockView: React.FC<StockViewProps> = ({
   const [newBatchForm, setNewBatchForm] = useState({
     variantId: variants[0]?.id || '',
     batchCode: '',
-    expiresAt: addDaysIsoDate(todayIsoDate(), 180),
+    expiresAt: '',
     quantity: 10,
     factor: 1 as ManualEntryFactor,
     supplierName: '',
     nfeNumber: '',
     customCost: '',
-    excludeFromFiscal: true,
-    markVariantNonFiscal: true,
+    excludeFromFiscal: false,
+    markVariantNonFiscal: false,
   });
 
   // Modal Fatoramento de Lote Existente (multiplos de 5: 5, 10 e 15)
@@ -156,14 +159,14 @@ export const StockView: React.FC<StockViewProps> = ({
     setNewBatchForm({
       variantId: variants[0]?.id || '',
       batchCode: '',
-      expiresAt: addDaysIsoDate(todayIsoDate(), 180),
+      expiresAt: '',
       quantity: defaultFactor > 1 ? 1 : 5,
       factor: defaultFactor,
       supplierName: '',
       nfeNumber: '',
       customCost: '',
-      excludeFromFiscal: true,
-      markVariantNonFiscal: true,
+      excludeFromFiscal: false,
+      markVariantNonFiscal: false,
     });
     setShowNewBatchModal(true);
   };
@@ -792,6 +795,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const handleToggleVariantNonFiscal = async (v: ProductVariant) => {
     const nextFlag = !v.excludeFromFiscal;
+    if (nextFlag && !window.confirm(`${NON_FISCAL_NOTICE}\n\nDeixar este item fora da nota?`)) return;
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -827,6 +831,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const handleToggleBatchNonFiscal = async (b: ProductBatch) => {
     const nextFlag = !b.excludeFromFiscal;
+    if (nextFlag && !window.confirm(`${NON_FISCAL_NOTICE}\n\nDeixar este item fora da nota?`)) return;
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -855,6 +860,41 @@ export const StockView: React.FC<StockViewProps> = ({
       await onRefresh();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'batches');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSetBatchExpiry = async (b: ProductBatch, expiresAt: string) => {
+    // Enquanto o ano é digitado, o campo de data devolve anos como 0002.
+    if (!/^20\d{2}-\d{2}-\d{2}$/.test(expiresAt)) return;
+    if (
+      isBatchExpired(expiresAt) &&
+      !window.confirm(
+        `${formatDateBR(expiresAt)} já passou. O lote ${b.batchCode} ficará vencido e com a venda bloqueada. Confirmar?`,
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      await trackedRunTransaction(
+        db,
+        async (tx) => {
+          tx.update(doc(db, 'stores', storeId, 'batches', b.id), {
+            expiresAt,
+            status: isBatchExpired(expiresAt) ? 'vencido' : 'ativo',
+            updatedAt: serverTimestamp(),
+          });
+        },
+        { module: 'StockView', logicalPath: 'stores/{storeId}/batches/expiry', docsEstimate: 1 },
+      );
+      invalidateStoreCatalogCache(storeId);
+      setFeedback(`Validade do lote ${b.batchCode} registrada: ${formatDateBR(expiresAt)}.`);
+      await onRefresh();
+    } catch {
+      setErrorMsg('Não foi possível salvar a validade. Só gerente ou administrador pode alterá-la.');
     } finally {
       setSaving(false);
     }
@@ -1030,8 +1070,7 @@ export const StockView: React.FC<StockViewProps> = ({
             runningQty.set(variant.id, nextQty);
 
             const batchId = makeSafeId('lot');
-            const expiresAt =
-              item.expiresAt || addDaysIsoDate(todayIsoDate(), 365);
+            const expiresAt = item.expiresAt || NO_EXPIRY_DATE;
 
             tx.set(doc(db, 'stores', storeId, 'batches', batchId), {
               variantId: variant.id,
@@ -1420,7 +1459,22 @@ export const StockView: React.FC<StockViewProps> = ({
                           </p>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-[#2C3618]">
-                          {formatDateBR(b.expiresAt)}
+                          {b.expiresAt === NO_EXPIRY_DATE ? (
+                            <div className="space-y-1 font-sans">
+                              <p className="text-[#8C5310]">Não informada</p>
+                              {!readOnly && b.quantity > 0 && (
+                                <input
+                                  type="date"
+                                  aria-label={`Informar validade do lote ${b.batchCode}`}
+                                  disabled={saving}
+                                  onBlur={(e) => void handleSetBatchExpiry(b, e.target.value)}
+                                  className="rounded-md border border-[#DFD6BE] bg-[#FFFDF7] px-2 py-1 text-xs text-[#2C3618]"
+                                />
+                              )}
+                            </div>
+                          ) : (
+                            formatDateBR(b.expiresAt)
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right font-semibold tabular-nums text-[#2C3618]">
                           {b.quantity}
@@ -1436,6 +1490,8 @@ export const StockView: React.FC<StockViewProps> = ({
                             <span className="font-semibold text-[#8C5310]">
                               Prioridade FEFO ({days}d)
                             </span>
+                          ) : b.expiresAt === NO_EXPIRY_DATE ? (
+                            <span className="text-[#8C5310]">Sem validade informada</span>
                           ) : (
                             <span className="text-[#556B2F]">
                               Válido ({days}d)
@@ -1586,7 +1642,7 @@ export const StockView: React.FC<StockViewProps> = ({
                           <p className="text-[#4E5C2E]">
                             {item.expiresAt
                               ? formatDateBR(item.expiresAt)
-                              : 'Sem validade no XML'}
+                              : 'Sem validade no XML: informe na aba de lotes'}
                           </p>
                         </td>
                         <td className="py-3 pr-3 text-right font-mono tabular-nums">
@@ -1842,7 +1898,7 @@ export const StockView: React.FC<StockViewProps> = ({
                         <option value="">Sem vínculo de lote específico</option>
                         {fefoBatches.map((b) => (
                           <option key={b.id} value={b.id}>
-                            Lote {b.batchCode} · Vence {formatDateBR(b.expiresAt)} · Saldo {b.quantity}
+                            Lote {b.batchCode} · {describeBatchExpiry(b.expiresAt)} · Saldo {b.quantity}
                           </option>
                         ))}
                       </select>
@@ -2027,16 +2083,27 @@ export const StockView: React.FC<StockViewProps> = ({
                   </label>
                   <input
                     type="date"
-                    required
-                    value={newBatchForm.expiresAt}
+                    required={newBatchForm.expiresAt !== NO_EXPIRY_DATE}
+                    disabled={newBatchForm.expiresAt === NO_EXPIRY_DATE}
+                    value={newBatchForm.expiresAt === NO_EXPIRY_DATE ? '' : newBatchForm.expiresAt}
                     onChange={(e) =>
                       setNewBatchForm({
                         ...newBatchForm,
                         expiresAt: e.target.value,
                       })
                     }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618] tabular-nums"
+                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618] tabular-nums disabled:opacity-60"
                   />
+                  <label className="mt-1 flex items-center gap-1.5 text-xs text-[#4E5C2E]">
+                    <input
+                      type="checkbox"
+                      checked={newBatchForm.expiresAt === NO_EXPIRY_DATE}
+                      onChange={(e) =>
+                        setNewBatchForm({ ...newBatchForm, expiresAt: e.target.checked ? NO_EXPIRY_DATE : '' })
+                      }
+                    />
+                    Produto sem validade
+                  </label>
                 </div>
               </div>
 
@@ -2241,7 +2308,7 @@ export const StockView: React.FC<StockViewProps> = ({
                       Item adicionado manualmente — não lançar na nota fiscal (NFC-e / NF-e)
                     </strong>
                     <span className="block mt-0.5 text-[11px] text-[#4E5C2E]">
-                      Ao vender este item no PDV, ele será baixado do estoque normalmente, mas ficará fora da emissão fiscal.
+                      {NON_FISCAL_NOTICE}
                     </span>
                   </span>
                 </label>
@@ -2372,7 +2439,7 @@ export const StockView: React.FC<StockViewProps> = ({
                         {factorableBatches.map((b) => (
                           <option key={b.id} value={b.id}>
                             {b.batchCode} · {b.productName} ({b.variantLabel}) · Saldo{' '}
-                            {b.quantity} · Vence {formatDateBR(b.expiresAt)}
+                            {b.quantity} · {describeBatchExpiry(b.expiresAt)}
                           </option>
                         ))}
                       </select>
@@ -2489,7 +2556,7 @@ export const StockView: React.FC<StockViewProps> = ({
                             Validade preservada / Custo unit.:
                           </span>
                           <span className="font-mono text-[#2C3618]">
-                            {formatDateBR(sourceBatch.expiresAt)} · {formatBRL(estFactoredCost)}
+                            {describeBatchExpiry(sourceBatch.expiresAt)} · {formatBRL(estFactoredCost)}
                           </span>
                         </div>
                       </div>

@@ -44,6 +44,43 @@ export function formatKgSafe(qty: number): string {
   return `${qty.toFixed(2).replace(/\.00$/, '').replace('.', ',')} kg`;
 }
 
+/** Desconto da vitrine para Pix e para compra recorrente enquanto a loja não define o dela. */
+export const DEFAULT_ONLINE_DISCOUNT_PERCENT = 5;
+export const MAX_ONLINE_DISCOUNT_PERCENT = 25;
+
+/** Percentual definido pela loja, inclusive zero; sem definição, vale o padrão. */
+function discountOrDefault(value: unknown): number {
+  const pct = value === null || value === undefined || value === '' ? NaN : Number(value);
+  return Number.isFinite(pct)
+    ? Math.min(MAX_ONLINE_DISCOUNT_PERCENT, Math.max(0, pct))
+    : DEFAULT_ONLINE_DISCOUNT_PERCENT;
+}
+
+export function resolveStoreDiscounts(
+  settings: { pixDiscountPercent?: unknown; recurringDiscountPercent?: unknown } | null | undefined,
+): { pixDiscountPercent: number; recurringDiscountPercent: number } {
+  return {
+    pixDiscountPercent: discountOrDefault(settings?.pixDiscountPercent),
+    recurringDiscountPercent: discountOrDefault(settings?.recurringDiscountPercent),
+  };
+}
+
+/**
+ * Percentual de desconto do pedido on-line. Os benefícios não se somam: vale o maior.
+ * Usado na sacola, na criação do pedido e na cobrança, para as três mostrarem o mesmo valor.
+ */
+export function resolveOnlineDiscountPercent(options: {
+  isPix: boolean;
+  isRecurring: boolean;
+  storePixDiscountPercent?: number;
+  storeRecurringDiscountPercent?: number;
+}): number {
+  return Math.max(
+    options.isPix ? discountOrDefault(options.storePixDiscountPercent) : 0,
+    options.isRecurring ? discountOrDefault(options.storeRecurringDiscountPercent) : 0,
+  );
+}
+
 export function normalizeAndValidateOrderItems(
   requestedItems: RequestedOrderItemInput[],
   variantsById: ReadonlyMap<string, ProductVariant>,
@@ -52,6 +89,8 @@ export function normalizeAndValidateOrderItems(
     fulfillmentType: 'entrega' | 'retirada';
     paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto';
     isRecurring: boolean;
+    storePixDiscountPercent?: number;
+    storeRecurringDiscountPercent?: number;
   },
 ): OrderPricingResult {
   if (!Array.isArray(requestedItems) || requestedItems.length === 0) {
@@ -174,9 +213,13 @@ export function normalizeAndValidateOrderItems(
     });
   }
 
-  const discountRate =
-    options.paymentMethod === 'pix' || options.isRecurring ? 0.05 : 0;
-  const discountBrl = roundBrl(subtotalBrl * discountRate);
+  const discountPercent = resolveOnlineDiscountPercent({
+    isPix: options.paymentMethod === 'pix',
+    isRecurring: options.isRecurring,
+    storePixDiscountPercent: options.storePixDiscountPercent,
+    storeRecurringDiscountPercent: options.storeRecurringDiscountPercent,
+  });
+  const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
   const totalBrl = roundBrl(Math.max(0, subtotalBrl - discountBrl));
 
   const itemsSummary = lineItems

@@ -31,7 +31,10 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 
 - `APP_URL`: Origem pública da aplicação.
 - `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
-- `NOTAAS_API_BASE_URL`, `NOTAAS_ORG_API_KEY`, `FISCAL_CERT_ENCRYPTION_KEY`: Emissão fiscal multi-CNPJ.
+- `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
+- `BILLING_ENFORCE_ALL_PLANS`: com `true`, planos antigos e de cortesia também vencem. Sem ela, só vence quem já teve um pagamento confirmado por esta versão. Há 5 dias de tolerância.
+- `NOTAAS_BASE_URL`, `NOTAAS_HOMOLOG_URL`, `NOTAAS_ORG_API_KEY`, `NOTAAS_API_CONTRACT`, `FISCAL_WEBHOOK_SECRET`: Emissão fiscal. Na API oficial da Notaas, empresa, certificado A1, CSC, série e ambiente são cadastrados no painel da Notaas, no projeto dono da chave.
+- `APP_ENCRYPTION_KEY`: Chave do cofre de credenciais fiscais e de pagamento (obrigatória em produção).
 - `WHATSAPP_CLOUD_TOKEN`, `WHATSAPP_APP_SECRET`: WhatsApp Business Cloud API.
 
 ## Política de Retenção e LGPD
@@ -47,11 +50,17 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
      ```bash
      npx tsx scripts/set-super-admin.ts <UID_DO_ADMIN>
      ```
+   - Saia e entre de novo com essa conta. `npm run audit:producao` informa quantas contas já têm a permissão.
    - Após confirmar o login com a claim ativa, remova o fallback `BOOTSTRAP_SUPER_ADMIN_EMAIL` de `firestore.rules`, `server/app.ts` e `src/App.tsx`.
 2. **Firebase App Check**: Ative **reCAPTCHA Enterprise** no Firebase Console (App Check) e restrinja a API Key web por *HTTP referrer* no Google Cloud Console.
 3. **Plano Blaze & Secret Manager** (se migrar de Express para Cloud Functions):
    - Migre segredos para o Google Secret Manager e publique `functions/` com `firebase deploy --only functions`.
 4. **Regras e Emulator**:
-   - Revise `firestore.rules` antes de publicar em produção e rode `npm run test:rules` em CI.
+   - Revise `firestore.rules`, rode `npm run test:rules` e publique com `npm run deploy:rules` junto com a versão do sistema: as regras antigas recusam os campos novos de cobrança, pedido e lote.
 5. **Dependências (`package.json` / `bun.lock`)**:
    - Este repositório usa `bun.lock`. Para migrar para `npm` puro ou atualizar `esbuild`/`vite`/Vitest, valide em uma branch separada para não quebrar o ambiente de build.
+6. **Conferência dos dados antigos**:
+   - `GOOGLE_APPLICATION_CREDENTIALS=/caminho/service-account.json npm run audit:producao` procura notas duplicadas, notas do regime regular emitidas como Simples, itens com NCM de ração sem confirmação, planos ativos sem fatura paga, pedidos com itens cortados e lotes com validade inventada. Só lê os dados e gera `auditoria-producao.csv`.
+7. **Pix dinâmico da Efí**:
+   - Na Efí, crie a aplicação com os escopos `cob.write`, `cob.read`, `webhook.write` e `webhook.read`, gere o certificado de produção e converta: `openssl pkcs12 -in certificado.p12 -out certificado.pem -nodes -password pass:`.
+   - Em Configurações > Pagamentos, cole o mesmo `.pem` nos campos de certificado e de chave privada, salve em produção, teste a conexão e ative o aviso automático.

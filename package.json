@@ -16,6 +16,8 @@
     "test:unit": "tsx --test src/lib/__tests__/*.test.ts",
     "test:integration": "tsx --test tests/integration/*.test.ts",
     "test:rules": "firebase emulators:exec --only firestore --project demo-campopet 'tsx --test tests/firestore.rules.test.ts'",
+    "deploy:rules": "firebase deploy --only firestore:rules",
+    "audit:producao": "tsx scripts/auditoria-producao.ts",
     "test:load:smoke": "mkdir -p tests/k6/results && K6_VUS=5 K6_DURATION=20s k6 run --summary-export=tests/k6/results/summary-smoke.json tests/k6/01-frontend-assets.js",
     "test:load:frontend": "mkdir -p tests/k6/results && K6_VUS=1000 K6_DURATION=300s k6 run --summary-export=tests/k6/results/summary-frontend-1000vus.json tests/k6/01-frontend-assets.js",
     "test:load:auth": "mkdir -p tests/k6/results && K6_VUS=1000 K6_DURATION=300s k6 run --summary-export=tests/k6/results/summary-auth-1000vus.json tests/k6/02-auth-homolog.js",
