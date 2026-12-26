@@ -782,6 +782,17 @@ export function refreshFiscalDocumentStatusViaServer(
   );
 }
 
+/** Nota como está gravada, sem consultar o provedor. */
+export function fetchStoredFiscalDocumentViaServer(
+  storeId: string,
+  idOrKey: string,
+): Promise<{ ok: boolean; document: FiscalDocument }> {
+  return apiFetch(
+    `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(idOrKey)}?refresh=false`,
+    { method: 'GET' },
+  );
+}
+
 export async function downloadFiscalArtifactBlob(
   storeId: string,
   idOrKey: string,

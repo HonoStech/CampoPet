@@ -2469,11 +2469,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                         });
                         if (pdvPixRequestRef.current === requestId) setPdvPixIntent(res.intent);
                       } catch (err) {
-                        setErrorMsg(
-                          err instanceof Error
-                            ? err.message
-                            : 'Erro ao gerar Pix dinâmico no PDV.',
-                        );
+                        if (pdvPixRequestRef.current === requestId) {
+                          setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar Pix dinâmico no PDV.');
+                        }
                       } finally {
                         setPdvPixBusy(false);
                       }

@@ -360,9 +360,9 @@ test('FIS-20: filtro por data usa o dia de São Paulo e o CPF não casa só pelo
 // Webhooks e notas de entrada
 // ----------------------------------------------------------------------------
 
-async function webhook(payload: Json, delivery: string) {
+async function webhook(payload: Json, delivery: string, provider = 'notaas') {
   const rawBody = JSON.stringify(payload);
-  return h.request('POST', '/api/webhooks/fiscal/notaas', { rawBody, headers: { 'x-notaas-signature': h.signWebhookBody(rawBody), 'x-notaas-delivery': delivery } });
+  return h.request('POST', `/api/webhooks/fiscal/${provider}`, { rawBody, headers: { 'x-notaas-signature': h.signWebhookBody(rawBody), 'x-notaas-delivery': delivery } });
 }
 
 test('FIS-21: aviso que chega antes da nota ser gravada é aplicado depois, sem se perder', async () => {
@@ -938,4 +938,41 @@ test('FIS-47: ao adotar uma série já usada pela loja, o contador passa do maio
     const cfg = await settings();
     assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['003', 81], via);
   }
+});
+
+test('FIS-48: nota que estava processando recebe a autorização recuperada na repetição', async () => {
+  const chave = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 1 });
+  const remote = (status: string, extra: Json = {}) => {
+    const { externalRef } = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfce')?.body as Json;
+    h.mockNotaas.documentsByRef.set(String(externalRef), { id: 'ext48', externalRef: String(externalRef), status, numero: 1, serie: '001', ...extra });
+  };
+  stub({ 'POST /v1/nfce': () => ({ status: 503, body: {} }) });
+  const failed = await nfce({ clientTransactionId: 'fis48' });
+  assert.equal(failed.status, 503);
+  const id = String(docOf(failed).id);
+  remote('processing');
+  await h.request('GET', `${API}/documents/${id}?refresh=true`, { token: admin });
+  const stored = async () => (await h.db.doc(`${S}/fiscalDocuments/${id}`).get()).data() as Json;
+  assert.equal((await stored()).status, 'processing');
+
+  remote('authorized', { accessKey: chave, protocol: 'AUT-48', cStat: '100' });
+  const recovered = docOf(await nfce({ clientTransactionId: 'fis48' }));
+  assert.deepEqual([recovered.id, recovered.status, recovered.accessKey], [id, 'authorized', chave]);
+  assert.deepEqual([(await stored()).status, (await stored()).accessKey], ['authorized', chave]);
+  assert.equal(sent('/v1/nfce').length, 1, 'não transmite de novo');
+});
+
+test('FIS-49: aviso de um provedor não altera nota emitida por outro', async () => {
+  platform([{ status: 'queued' }]);
+  const pending = docOf(await nfce({ clientTransactionId: 'fis49' }));
+  const event = { event: 'nfe.issued', data: { invoiceId: UUID, storeId: SYNTHETIC_STORE_1, cStat: '100', nProt: 'AUT-49', chaveAcesso: chaveSerie3(77) } };
+  const before = await settings();
+  const other = await webhook(event, 'd49a', 'nnotas');
+  assert.equal(other.json?.unmatched, true, other.text);
+  const stored = async () => (await h.db.doc(`${S}/fiscalDocuments/${String(pending.id)}`).get()).data() as Json;
+  assert.equal((await stored()).status, 'processing');
+  assert.deepEqual(await settings(), before);
+
+  await webhook(event, 'd49b');
+  assert.equal((await stored()).status, 'authorized');
 });

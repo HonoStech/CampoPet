@@ -3741,8 +3741,8 @@ export class FiscalService {
             },
             { merge: true },
           );
-          // A gravação anterior pode ter valido apesar do erro: o que mudou na nota depois dela não é desfeito.
-          if (existing && existing.status !== 'rejected' && existing.status !== 'pending_contingency') {
+          // A gravação anterior pode ter valido apesar do erro: nota já autorizada ou cancelada não volta atrás.
+          if (existing && !['rejected', 'pending_contingency', 'processing'].includes(existing.status)) {
             return { ...existing, id: document.id };
           }
           // Substitui o documento inteiro: o erro de uma tentativa rejeitada some junto.
@@ -3758,7 +3758,16 @@ export class FiscalService {
         });
       } catch (err) {
         const kept = await lockRef
-          .set({ state: 'failed_recoverable', transmitted: document, updatedAt: FieldValue.serverTimestamp() }, { merge: true })
+          .set(
+            {
+              state: 'failed_recoverable',
+              transmitted: document,
+              // Se o servidor voltar para uma versão que não lê `transmitted`, ela pede confirmação antes de reenviar.
+              unconfirmed: true,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          )
           .then(() => true, () => false);
         logStructured('error', 'fiscal.document.save_failed', input.correlationId, {
           storeId: input.storeId,
@@ -5637,8 +5646,9 @@ export class FiscalService {
         targetStatus: event.status || '',
         receivedAt: FieldValue.serverTimestamp(),
       };
-      if (!docRef || !docSnap?.exists) {
-        // Aviso adiantado (ou de nota emitida fora do CampoPet): fica guardado até a nota aparecer.
+      const owner = (docSnap?.data() as FiscalDocument | undefined)?.provider;
+      if (!docRef || !docSnap?.exists || (owner && owner !== provider)) {
+        // Aviso adiantado, de nota emitida fora do CampoPet ou por outro provedor: fica guardado até a nota aparecer.
         tx.set(
           eventDocRef,
           stripUndefined({ ...eventBase, status: 'unmatched', externalIndexId: indexRef?.id || '', event }),

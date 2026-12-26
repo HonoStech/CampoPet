@@ -1,4 +1,8 @@
-import { issueFiscalDocViaServer, refreshFiscalDocumentStatusViaServer } from './apiClient.ts';
+import {
+  fetchStoredFiscalDocumentViaServer,
+  issueFiscalDocViaServer,
+  refreshFiscalDocumentStatusViaServer,
+} from './apiClient.ts';
 import { AppOperationalError } from './errorHandling.ts';
 import type { FiscalDocument, StoreOrder } from '../types/domain.ts';
 
@@ -21,8 +25,14 @@ export async function issueOrResumeOrderNote(
   storeId: string,
   order: Pick<StoreOrder, 'id' | 'customerName' | 'paymentMethod' | 'fiscalDocId'>,
 ): Promise<FiscalDocument> {
-  if (order.fiscalDocId) {
-    const { document } = await refreshFiscalDocumentStatusViaServer(storeId, order.fiscalDocId);
+  const { fiscalDocId } = order;
+  if (fiscalDocId) {
+    const { document } = await refreshFiscalDocumentStatusViaServer(storeId, fiscalDocId).catch(async (err) => {
+      // Provedor fora do ar: a nota já autorizada continua acessível pelo que está gravado.
+      const stored = await fetchStoredFiscalDocumentViaServer(storeId, fiscalDocId).catch(() => null);
+      if (stored?.document.status !== 'authorized') throw err;
+      return stored;
+    });
     if (document.status === 'authorized' || document.status === 'processing') return document;
   }
   const { document } = await withResendConfirmation((confirmResend) =>
