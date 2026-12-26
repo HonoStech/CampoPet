@@ -358,6 +358,16 @@ class FakeQuery {
     );
   }
 
+  select(...fields: string[]): { get: () => Promise<FakeQuerySnapshot> } {
+    return {
+      get: async () => {
+        const { docs } = await this.get();
+        const pick = (data: Record<string, unknown> = {}) => Object.fromEntries(Object.entries(data).filter(([key]) => fields.includes(key)));
+        return new FakeQuerySnapshot(docs.map((d) => new FakeDocSnapshot(d.ref, pick(d.data()))));
+      },
+    };
+  }
+
   limit(n: number): FakeQuery {
     return new FakeQuery(
       this.db,

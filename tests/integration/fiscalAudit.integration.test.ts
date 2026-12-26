@@ -916,3 +916,26 @@ test('FIS-46: série e contador usados na nota são sempre do mesmo par', async 
   const cfg = await settings();
   assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['007', 1]);
 });
+
+test('FIS-47: ao adotar uma série já usada pela loja, o contador passa do maior número dela', async () => {
+  for (const via of ['emissão', 'aviso', 'consulta']) {
+    await h.resetAndSeed();
+    // Notas antigas: só a da mesma série e do mesmo ambiente conta.
+    const old = { model: '65', status: 'authorized', environment: 'homologation', storeId: SYNTHETIC_STORE_1 };
+    await h.db.doc(`${S}/fiscalDocuments/old_1`).set({ ...old, serie: '3', number: 80 });
+    await h.db.doc(`${S}/fiscalDocuments/old_2`).set({ ...old, serie: '003', number: 900, environment: 'production' });
+    await h.db.doc(`${S}/fiscalDocuments/old_3`).set({ ...old, serie: '001', number: 700 });
+    const issued = [{ status: 'issued', chaveAcesso: chaveSerie3(77), codigoStatus: 100 }];
+    platform(via === 'emissão' ? issued : [{ status: 'queued' }]);
+    const doc = docOf(await nfce({ clientTransactionId: 'fis47' }));
+    assert.equal(doc.environment, old.environment);
+    if (via === 'aviso') {
+      await webhook({ event: 'nfe.issued', data: { invoiceId: UUID, storeId: SYNTHETIC_STORE_1, cStat: '100', nProt: 'AUT-47', chaveAcesso: chaveSerie3(77) } }, 'd47');
+    } else if (via === 'consulta') {
+      platform(issued);
+      await h.request('GET', `${API}/documents/${String(doc.id)}?refresh=true`, { token: admin });
+    }
+    const cfg = await settings();
+    assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['003', 81], via);
+  }
+});

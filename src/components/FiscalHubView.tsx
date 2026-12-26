@@ -2399,6 +2399,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             void loadDocuments();
             void onRefresh();
           }}
+          onPreviousFound={() => {
+            void loadDocuments();
+            void onRefresh();
+          }}
         />
       )}
 

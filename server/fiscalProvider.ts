@@ -591,32 +591,6 @@ function issuedNumberingPatch(
   return remote.accessKey && !current.accessKey ? readIssuedNumbering(remote, current) : {};
 }
 
-/**
- * Quando é o provedor que numera, a série e o contador da loja acompanham o que ele usou. Sem isso, a busca por
- * número e a inutilização olhariam outra série. Devolve `null` quando a configuração não deve mudar.
- */
-function storeNumberingPatch(
-  settings: StoredFiscalSettingsDoc,
-  expected: { serie: string; number: number },
-  issued: Pick<FiscalDocument, 'model' | 'serie' | 'number' | 'environment' | 'provider'>,
-): Partial<StoredFiscalSettingsDoc> | null {
-  const issuedSerie = normalizeSerieKey(issued.serie);
-  const expectedSerie = normalizeSerieKey(expected.serie);
-  if (issuedSerie === expectedSerie && issued.number <= expected.number) return null;
-  // Homologação e produção têm numerações separadas: a nota atrasada de um ambiente não vale para o outro.
-  if (documentEnvironmentLabel(normalizeFiscalEnvironment(settings.environment), false) !== issued.environment) return null;
-
-  const [serieField, numberField] =
-    issued.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
-  const configuredSerie = normalizeSerieKey(settings[serieField] || expected.serie);
-  if (configuredSerie === issuedSerie) {
-    return Number(settings[numberField] || 0) <= issued.number ? { [numberField]: issued.number + 1 } : null;
-  }
-  // A série só é trocada se a loja ainda usa a que valia no envio; depois disso, vale a escolha do operador.
-  const unchanged = configuredSerie === expectedSerie && (!settings.provider || settings.provider === issued.provider);
-  return unchanged ? { [serieField]: issued.serie, [numberField]: issued.number + 1 } : null;
-}
-
 const REJECTED_EVENT_WORDS = new Set([
   'rejected', 'rejeitado', 'rejeitada', 'denied', 'denegado', 'error', 'failed', 'falha',
 ]);
@@ -2747,7 +2721,11 @@ export class FiscalService {
     serie: string,
     environment: FiscalDocument['environment'],
   ): Promise<number> {
-    const snap = await adminDb.collection(`stores/${storeId}/fiscalDocuments`).where('model', '==', model).get();
+    const snap = await adminDb
+      .collection(`stores/${storeId}/fiscalDocuments`)
+      .where('model', '==', model)
+      .select('serie', 'number', 'status', 'environment')
+      .get();
     return snap.docs
       .map((d) => d.data() as FiscalDocument)
       .filter((d) => d.environment === environment && normalizeSerieKey(d.serie) === normalizeSerieKey(serie) && holdsFiscalNumber(d.status))
@@ -2945,6 +2923,35 @@ export class FiscalService {
     return { items: filterFiscalEligibleItems(allItems).fiscalItems, ...adjustments };
   }
 
+  /**
+   * Quando é o provedor que numera, a série e o contador da loja acompanham o que ele usou. Sem isso, a busca por
+   * número e a inutilização olhariam outra série. Devolve `null` quando a configuração não deve mudar.
+   */
+  private async storeNumberingPatch(
+    settings: StoredFiscalSettingsDoc,
+    expected: { serie: string; number: number },
+    issued: Pick<FiscalDocument, 'storeId' | 'model' | 'serie' | 'number' | 'environment' | 'provider'>,
+  ): Promise<Partial<StoredFiscalSettingsDoc> | null> {
+    const issuedSerie = normalizeSerieKey(issued.serie);
+    const expectedSerie = normalizeSerieKey(expected.serie);
+    if (issuedSerie === expectedSerie && issued.number <= expected.number) return null;
+    // Homologação e produção têm numerações separadas: a nota atrasada de um ambiente não vale para o outro.
+    if (documentEnvironmentLabel(normalizeFiscalEnvironment(settings.environment), false) !== issued.environment) return null;
+
+    const [serieField, numberField] =
+      issued.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
+    const configuredSerie = normalizeSerieKey(settings[serieField] || expected.serie);
+    if (configuredSerie === issuedSerie) {
+      return Number(settings[numberField] || 0) <= issued.number ? { [numberField]: issued.number + 1 } : null;
+    }
+    // A série só é trocada se a loja ainda usa a que valia no envio; depois disso, vale a escolha do operador.
+    const unchanged = configuredSerie === expectedSerie && (!settings.provider || settings.provider === issued.provider);
+    if (!unchanged) return null;
+    // A loja pode já ter usado essa série: o contador não volta para um número gasto.
+    const highest = await this.highestIssuedNumber(issued.storeId, issued.model, issued.serie, issued.environment);
+    return { [serieField]: issued.serie, [numberField]: Math.max(issued.number, highest) + 1 };
+  }
+
   /** Grava a nota e a numeração da loja juntas: se uma falhar, nenhuma muda, e a repetição conclui as duas. */
   private async saveIssuedDocument(
     ref: FirebaseFirestore.DocumentReference,
@@ -2955,8 +2962,8 @@ export class FiscalService {
     const settingsRef = adminDb.doc(`stores/${issued.storeId}/settings/fiscal`);
     await adminDb.runTransaction(async (tx) => {
       const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
+      const numbering = await this.storeNumberingPatch(settings, expected, issued);
       tx.set(ref, data, { merge: true });
-      const numbering = storeNumberingPatch(settings, expected, issued);
       if (numbering) tx.set(settingsRef, numbering, { merge: true });
     });
   }
@@ -3744,7 +3751,8 @@ export class FiscalService {
             createdAt: existing?.createdAt || FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           });
-          const numbering = storeNumberingPatch((settingsSnap.data() || {}) as StoredFiscalSettingsDoc, expected, document);
+          const settings = (settingsSnap.data() || {}) as StoredFiscalSettingsDoc;
+          const numbering = await this.storeNumberingPatch(settings, expected, document);
           if (numbering) tx.set(fiscalSettingsRef, numbering, { merge: true });
           return document;
         });
@@ -5643,7 +5651,7 @@ export class FiscalService {
       const numbering = transitionAllowed ? issuedNumberingPatch(event, current) : {};
       const settingsRef = adminDb.doc(`stores/${current.storeId}/settings/fiscal`);
       const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
-      const storeNumbering = storeNumberingPatch(settings, current, { ...current, ...numbering });
+      const storeNumbering = await this.storeNumberingPatch(settings, current, { ...current, ...numbering });
       if (storeNumbering) tx.set(settingsRef, storeNumbering, { merge: true });
       const cancelRefused = !transitionAllowed && event.status === 'rejected' && Boolean(current.cancellationRequestedAt);
 

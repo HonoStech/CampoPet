@@ -6,6 +6,7 @@ import {
 } from '../lib/apiClient.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AppOperationalError } from '../lib/errorHandling.ts';
+import { describeFiscalOutcome } from '../lib/fiscalAutomation.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { formatBRL, lookupCep, mergeCepIntoAddress } from '../lib/utils.ts';
 import type { FiscalDocument, FiscalReturnSource } from '../types/domain.ts';
@@ -34,9 +35,11 @@ interface ReturnNoteModalProps {
   noteId: string;
   onClose: () => void;
   onEmitted: (doc: FiscalDocument) => void;
+  /** Uma nota enviada antes foi localizada; os dados que estão na tela ainda não foram enviados. */
+  onPreviousFound: () => void;
 }
 
-export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteId, onClose, onEmitted }) => {
+export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteId, onClose, onEmitted, onPreviousFound }) => {
   const [source, setSource] = useState<FiscalReturnSource | null>(null);
   const [quantities, setQuantities] = useState<Record<number, string>>({});
   const [name, setName] = useState('');
@@ -126,12 +129,20 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
     };
   };
 
-  const emitWith = async (action: () => Promise<FiscalDocument | null>) => {
+  const emitWith = async (action: () => Promise<FiscalDocument | null>, isPrevious = false) => {
     setBusy(true);
     setError(null);
     try {
       const doc = await action();
       if (!doc) return;
+      if (isPrevious) {
+        setError(`Envio anterior: ${describeFiscalOutcome(doc)} Os dados desta tela não foram enviados. Se ainda falta devolver, confira as quantidades e emita de novo.`);
+        onPreviousFound();
+        // O que já voltou naquela nota não pode ser devolvido outra vez.
+        const refreshed = await getFiscalReturnSourceViaServer(storeId, noteId).catch(() => null);
+        if (refreshed) setSource(refreshed.source);
+        return;
+      }
       if (doc.status === 'rejected') {
         setError(doc.friendlyError || doc.sefazMessage || 'A SEFAZ rejeitou a devolução.');
         return;
@@ -299,7 +310,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
         {emission.needsDecision && (
           <UnresolvedEmissionNotice
             busy={busy}
-            onResume={() => void emitWith(emission.resumePrevious)}
+            onResume={() => void emitWith(emission.resumePrevious, true)}
             onEmitAsNew={() => submitWith(emission.emitAsNew)}
           />
         )}
