@@ -816,8 +816,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     };
   }, [cart, discountPercent]);
 
-  // O QR Code vale só para o total em que foi gerado: mudou o carrinho, o código some.
+  // O QR Code vale só para o total em que foi gerado: mudou o carrinho, o código some, mesmo o que ainda está chegando.
+  const pdvPixRequestRef = useRef(0);
   useEffect(() => {
+    pdvPixRequestRef.current += 1;
     setPdvPixIntent(null);
   }, [totals.totalBrl, paymentMethod]);
 
@@ -2449,6 +2451,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                     onClick={async () => {
                       setPdvPixBusy(true);
                       setErrorMsg(null);
+                      const requestId = ++pdvPixRequestRef.current;
                       try {
                         const res = await createPdvDynamicPixViaServer(storeId, {
                           amountBrl: totals.totalBrl,
@@ -2456,7 +2459,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                           customerName: selectedCustomer?.name || 'Consumidor Balcão',
                           customerDocument: selectedCustomer?.document || undefined,
                         });
-                        setPdvPixIntent(res.intent);
+                        if (pdvPixRequestRef.current === requestId) setPdvPixIntent(res.intent);
                       } catch (err) {
                         setErrorMsg(
                           err instanceof Error

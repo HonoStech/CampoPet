@@ -420,3 +420,19 @@ test('SAAS-22: recorrência cancelada no Mercado Pago mantém o período pago e 
   await event('subscription_preapproval', 'pre_22');
   assert.equal((await subscription()).recurrenceStatus, undefined, 'recorrência reativada');
 });
+
+test('SAAS-23: se a cópia do plano para as lojas falhar, o reenvio do aviso conclui sem renovar de novo', async () => {
+  const { invoice, reference } = await createLiveInvoice();
+  mpPayment({ status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl });
+  const storePlan = async () => ((await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).get()).data() as Record<string, unknown>).plan;
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ plan: 'starter' });
+
+  h.db.failNextCommitPathSubstring = `stores/${SYNTHETIC_STORE_1}`;
+  assert.equal((await webhook(9001)).status, 500, 'o erro faz o Mercado Pago reenviar');
+  assert.equal(await storePlan(), 'starter');
+  const end = (await subscription()).currentPeriodEnd;
+
+  assert.equal((await webhook(9001)).status, 200);
+  assert.equal(await storePlan(), 'pro');
+  assert.equal((await subscription()).currentPeriodEnd, end, 'o mesmo pagamento não soma outro mês');
+});

@@ -1309,10 +1309,28 @@ class AsaasAdapter extends BaseAdapter {
     const chargeId = asText(charge.id);
     if (!chargeId) throwProviderRejection(this.name, 422, 'a cobrança não foi criada');
     const invoiceUrl = asText(charge.invoiceUrl);
+    // A cobrança já existe no Asaas: sem o QR Code ou a linha digitável, o cliente paga nela pela página do Asaas.
+    const readDetails = async (path: string, field: string): Promise<Json | null> => {
+      try {
+        const details = await this.call(cfg, 'GET', `/payments/${encodeURIComponent(chargeId)}/${path}`);
+        if (asText(details[field])) return details;
+        throwProviderRejection(this.name, 422, 'os dados de pagamento não foram gerados');
+      } catch (err) {
+        if (!invoiceUrl) throw err;
+      }
+      return null;
+    };
+    const hostedPage = () =>
+      baseIntent(cfg, input, {
+        mode: 'redirect',
+        externalChargeId: chargeId,
+        redirectUrl: invoiceUrl,
+        message: 'Conclua o pagamento na página segura do Asaas.',
+      });
 
     if (input.method === 'pix') {
-      const qr = await this.call(cfg, 'GET', `/payments/${encodeURIComponent(chargeId)}/pixQrCode`);
-      if (!asText(qr.payload)) throwProviderRejection(this.name, 422, 'o QR Code Pix não foi gerado');
+      const qr = await readDetails('pixQrCode', 'payload');
+      if (!qr) return hostedPage();
       const expiration = asText(qr.expirationDate);
       return baseIntent(cfg, input, {
         mode: 'transparent',
@@ -1328,7 +1346,8 @@ class AsaasAdapter extends BaseAdapter {
       });
     }
     if (input.method === 'boleto') {
-      const field = await this.call(cfg, 'GET', `/payments/${encodeURIComponent(chargeId)}/identificationField`);
+      const field = await readDetails('identificationField', 'identificationField');
+      if (!field) return hostedPage();
       const pdfUrl = asText(charge.bankSlipUrl) || invoiceUrl;
       return baseIntent(cfg, input, {
         mode: 'transparent',

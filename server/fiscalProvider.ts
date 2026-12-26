@@ -569,6 +569,28 @@ function readRemoteDocument(data: Record<string, unknown>) {
   };
 }
 
+/** Quem numera pode ser o provedor. A chave de acesso traz a série e o número com que a nota saiu de verdade. */
+function readIssuedNumbering(
+  remote: { accessKey?: string; number?: number },
+  local: { serie: string; number: number },
+): { serie: string; number: number } {
+  const key = remote.accessKey || '';
+  if (!isValidNfeAccessKey(key, { strictDv: true })) return { serie: local.serie, number: remote.number || local.number };
+  const serie = key.slice(22, 25);
+  return {
+    serie: normalizeSerieKey(serie) === normalizeSerieKey(local.serie) ? local.serie : serie,
+    number: Number(key.slice(25, 34)),
+  };
+}
+
+/** A nota em processamento guarda a numeração prevista; a definitiva chega junto com a chave. */
+function issuedNumberingPatch(
+  remote: { accessKey?: string; number?: number },
+  current: Pick<FiscalDocument, 'accessKey' | 'serie' | 'number'>,
+): Partial<Pick<FiscalDocument, 'serie' | 'number'>> {
+  return remote.accessKey && !current.accessKey ? readIssuedNumbering(remote, current) : {};
+}
+
 const REJECTED_EVENT_WORDS = new Set([
   'rejected', 'rejeitado', 'rejeitada', 'denied', 'denegado', 'error', 'failed', 'falha',
 ]);
@@ -1308,7 +1330,7 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
   protected toCanonicalDocument(input: FiscalEmissionInput, data: Record<string, unknown>): CanonicalFiscalDocument {
     const remote = readRemoteDocument(data);
     const status = remote.status || 'processing';
-    const number = remote.number || input.number;
+    const { serie, number } = readIssuedNumbering(remote, input);
     return {
       id: `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
       externalId: remote.externalId || input.externalRef,
@@ -1316,7 +1338,7 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
       provider: this.providerKey,
       environment: this.config.environment === 'producao' ? 'production' : 'homologation',
       model: input.model,
-      serie: input.serie,
+      serie,
       number,
       accessKey: remote.accessKey,
       protocol: remote.protocol,
@@ -1325,7 +1347,7 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
       sefazMessage: remote.sefazMessage,
       ...(status === 'rejected' ? { friendlyError: mapSefazRejection(remote.sefazCode, remote.sefazMessage) } : {}),
       xmlContent: remote.xmlContent,
-      danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${number} Série ${input.serie} · ${remote.accessKey || 'Processando'}`,
+      danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${number} Série ${serie} · ${remote.accessKey || 'Processando'}`,
       issuedAt: firstText(data.issuedAt, data.data_emissao) || new Date().toISOString(),
     };
   }
@@ -2895,6 +2917,32 @@ export class FiscalService {
     return { items: filterFiscalEligibleItems(allItems).fiscalItems, ...adjustments };
   }
 
+  /**
+   * Quando é o provedor que numera, a série e o contador da loja acompanham o que ele usou.
+   * Sem isso, a busca por número e a inutilização olhariam outra série.
+   */
+  private async followIssuedNumbering(
+    storeId: string,
+    expected: { serie: string; number: number },
+    issued: Pick<FiscalDocument, 'model' | 'serie' | 'number'>,
+  ): Promise<void> {
+    const serieChanged = normalizeSerieKey(issued.serie) !== normalizeSerieKey(expected.serie);
+    if (!serieChanged && issued.number <= expected.number) return;
+    const [serieField, numberField] =
+      issued.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
+    const settingsRef = adminDb.doc(`stores/${storeId}/settings/fiscal`);
+    await adminDb.runTransaction(async (tx) => {
+      const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
+      const configuredSerie = normalizeSerieKey(settings[serieField] || expected.serie);
+      // O contador pertence à série: numa série nova, vale o número que o provedor acabou de usar.
+      if (configuredSerie !== normalizeSerieKey(issued.serie)) {
+        tx.set(settingsRef, { [serieField]: issued.serie, [numberField]: issued.number + 1 }, { merge: true });
+      } else if (Number(settings[numberField] || 0) <= issued.number) {
+        tx.set(settingsRef, { [numberField]: issued.number + 1 }, { merge: true });
+      }
+    });
+  }
+
   /** Grava no pedido qual é a nota dele, qualquer que seja a tela de onde ela foi emitida. */
   private async linkOrderToDocument(orderRef: FirebaseFirestore.DocumentReference | null, docId: string): Promise<void> {
     if (orderRef) await orderRef.set({ fiscalDocId: docId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
@@ -3659,6 +3707,7 @@ export class FiscalService {
         const isOldRejection =
           remote?.status === 'rejected' && remote.number !== undefined && remote.number !== allocatedNumber;
         if (remote && remote.status && !isOldRejection) {
+          const issued = readIssuedNumbering(remote, { serie, number: allocatedNumber });
           emissionDoc = {
             id: docId,
             externalId: remote.externalId || externalRef,
@@ -3666,8 +3715,7 @@ export class FiscalService {
             provider: ctx.provider,
             environment: envLabel,
             model: input.model,
-            serie,
-            number: remote.number || allocatedNumber,
+            ...issued,
             accessKey: remote.accessKey || '',
             protocol: remote.protocol || '',
             status: remote.status,
@@ -3675,7 +3723,7 @@ export class FiscalService {
             sefazMessage: remote.sefazMessage || '',
             ...(remote.status === 'rejected' && remote.friendlyError ? { friendlyError: remote.friendlyError } : {}),
             xmlContent: remote.xmlContent || '',
-            danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${remote.number || allocatedNumber} Série ${serie} · ${remote.accessKey || 'Processando'}`,
+            danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${issued.number} Série ${issued.serie} · ${remote.accessKey || 'Processando'}`,
             issuedAt: new Date().toISOString(),
           };
         }
@@ -3867,7 +3915,7 @@ export class FiscalService {
       organizationId: input.organizationId,
       storeId: input.storeId,
       model: input.model,
-      serie,
+      serie: emissionDoc.serie || serie,
       number: emissionDoc.number || allocatedNumber,
       accessKey: emissionDoc.accessKey || '',
       protocol: emissionDoc.protocol || '',
@@ -3934,14 +3982,7 @@ export class FiscalService {
 
     await this.linkOrderToDocument(linkedOrderRef, docId);
 
-    // Quando é o provedor que numera, o contador da loja acompanha o número devolvido.
-    if (savedDoc.number > allocatedNumber) {
-      await adminDb.runTransaction(async (tx) => {
-        const snap = await tx.get(fiscalSettingsRef);
-        const current = Number((snap.data() as Record<string, unknown> | undefined)?.[numberField] || 0);
-        if (current <= savedDoc.number) tx.set(fiscalSettingsRef, { [numberField]: savedDoc.number + 1 }, { merge: true });
-      });
-    }
+    await this.followIssuedNumbering(input.storeId, { serie, number: allocatedNumber }, savedDoc);
 
     // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
     if (savedDoc.status === 'authorized') {
@@ -3989,9 +4030,11 @@ export class FiscalService {
             const existing = matchSnap.docs[0].data() as FiscalDocument;
             const allowStatus = canTransitionFiscalStatus(existing.status, r.status);
             const nextStatus = allowStatus ? r.status : existing.status;
+            const numbering = issuedNumberingPatch(r, existing);
             await matchSnap.docs[0].ref.set(
               stripUndefined({
                 status: nextStatus,
+                ...numbering,
                 protocol: r.protocol || existing.protocol || '',
                 accessKey: r.accessKey || existing.accessKey || '',
                 sefazCode: r.sefazCode || existing.sefazCode || '',
@@ -4000,6 +4043,7 @@ export class FiscalService {
               }),
               { merge: true },
             );
+            await this.followIssuedNumbering(storeId, existing, { ...existing, ...numbering });
             if (existing.status !== 'authorized' && nextStatus === 'authorized') {
               await this.recordFiscalQuotaOnce(
                 existing.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`),
@@ -4136,6 +4180,7 @@ export class FiscalService {
         const nextStatus = allowStatus && remote.status ? remote.status : current.status;
         const patchForState: Partial<FiscalDocument> = {
           status: nextStatus,
+          ...issuedNumberingPatch(remote, current),
           // O protocolo de autorização não é trocado pelo do cancelamento.
           protocol: nextStatus === 'canceled' && current.protocol ? current.protocol : remote.protocol || current.protocol,
           accessKey: remote.accessKey || current.accessKey,
@@ -4156,10 +4201,12 @@ export class FiscalService {
         await found.ref.set(writePayload, { merge: true });
 
         const previousStatus = current.status;
+        const expectedNumbering = { serie: current.serie, number: current.number };
         current = stripUndefined({
           ...current,
           ...patchForState,
         });
+        await this.followIssuedNumbering(storeId, expectedNumbering, current);
         if (nextStatus !== 'rejected') {
           delete current.friendlyError;
         }
@@ -5526,6 +5573,7 @@ export class FiscalService {
 
       const current = { ...(docSnap.data() as Omit<FiscalDocument, 'id'>), id: docSnap.id };
       const transitionAllowed = event.status ? canTransitionFiscalStatus(current.status, event.status) : true;
+      const numbering = transitionAllowed ? issuedNumberingPatch(event, current) : {};
       const cancelRefused = !transitionAllowed && event.status === 'rejected' && Boolean(current.cancellationRequestedAt);
 
       if (transitionAllowed && event.status) {
@@ -5538,6 +5586,7 @@ export class FiscalService {
             ...(event.protocol ? { [canceling ? 'cancellationProtocol' : 'protocol']: event.protocol } : {}),
             ...(canceling ? { cancellationRequestedAt: FieldValue.delete() } : {}),
             ...(event.accessKey ? { accessKey: event.accessKey } : {}),
+            ...numbering,
             ...(event.sefazCode ? { sefazCode: event.sefazCode } : {}),
             ...(event.sefazMessage ? { sefazMessage: event.sefazMessage } : {}),
             ...(event.status === 'rejected'
@@ -5591,9 +5640,14 @@ export class FiscalService {
           transitionAllowed && event.status === 'authorized' && current.status !== 'authorized'
             ? { organizationId: current.organizationId, issuedAt: current.issuedAt }
             : undefined,
+        renumbered: { storeId: current.storeId, expected: current, issued: { ...current, ...numbering } },
       };
     });
 
+    if ('renumbered' in outcome && outcome.renumbered) {
+      const { storeId, expected, issued } = outcome.renumbered;
+      await this.followIssuedNumbering(storeId, expected, issued);
+    }
     // F09: contabiliza a cota uma única vez quando o aviso confirma a autorização
     if ('authorized' in outcome && outcome.authorized?.organizationId && outcome.updatedDocId) {
       await this.recordFiscalQuotaOnce(outcome.authorized.organizationId, outcome.updatedDocId, outcome.authorized.issuedAt);

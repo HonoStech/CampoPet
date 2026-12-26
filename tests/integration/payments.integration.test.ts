@@ -582,3 +582,111 @@ test('PAG-26: opções públicas só oferecem métodos que a loja consegue cobra
   await configure('mercadopago', 'production');
   assert.deepEqual(await options(), ['pay_on_delivery']);
 });
+
+/** Pedido com duas cobranças em aberto: Pix de R$ 90 (10% de desconto) e, depois, cartão de R$ 100. */
+async function seedTwoCharges(orderId: string) {
+  await configure('mercadopago', 'production', {
+    credentials: { accessToken: 'APP_USR-synthetic', publicKey: 'pub' },
+    pixDiscountPercent: 10,
+  });
+  await seedOrder(orderId);
+  stub.handler = (c) =>
+    c.method === 'POST' && c.url.endsWith('/checkout/preferences')
+      ? { status: 201, body: { id: 'pref_1', init_point: 'https://www.mercadopago.com.br/checkout/1' } }
+      : mpPixOk(c);
+  const read = async (method: string) => {
+    const res = await createIntent(orderId, { method });
+    assert.equal(res.status, 201, res.text);
+    return res.json?.intent as { intentId: string; amountBrl: number };
+  };
+  const pix = await read('pix');
+  const card = await read('credit_card');
+  assert.deepEqual([pix.amountBrl, card.amountBrl], [90, 100]);
+  let paymentId = 880000;
+  const report = async (intent: { intentId: string; amountBrl: number }, status: string) => {
+    paymentId += 1;
+    stub.handler = () => ({
+      body: { id: paymentId, status, transaction_amount: intent.amountBrl, external_reference: intent.intentId },
+    });
+    const res = await mpWebhook(paymentId);
+    assert.equal(res.status, 200, res.text);
+  };
+  return { pix, card, report };
+}
+
+const summary = (orderId: string) => {
+  const o = getOrder(orderId);
+  return [o.paymentStatus, o.paymentMethod, o.discountBrl, o.totalBrl, o.mpPaymentStatusDetail];
+};
+
+test('PAG-27: o pedido fica com o valor e o meio da cobrança que foi paga, não da última gerada', async () => {
+  const { pix, report } = await seedTwoCharges('ord_antiga');
+  assert.deepEqual(summary('ord_antiga').slice(0, 4), ['pending', 'cartao', 0, 100]);
+  await report(pix, 'approved');
+  assert.deepEqual(summary('ord_antiga').slice(0, 4), ['paid', 'pix', 10, 90]);
+  assert.equal(getOrder('ord_antiga').paymentIntentId, pix.intentId);
+});
+
+test('PAG-28: devolver uma das duas cobranças pagas mantém o pedido pago pela outra', async () => {
+  const extra = await seedTwoCharges('ord_dupla_a');
+  await extra.report(extra.pix, 'approved');
+  await extra.report(extra.card, 'approved');
+  assert.equal(getOrder('ord_dupla_a').mpPaymentStatusDetail, 'duplicate_payment');
+  await extra.report(extra.card, 'refunded');
+  assert.deepEqual(summary('ord_dupla_a'), ['paid', 'pix', 10, 90, 'duplicate_refunded']);
+  await extra.report(extra.pix, 'refunded');
+  assert.equal(getOrder('ord_dupla_a').paymentStatus, 'refunded', 'sem outra cobrança paga, o pedido é estornado');
+
+  const main = await seedTwoCharges('ord_dupla_b');
+  await main.report(main.pix, 'approved');
+  await main.report(main.card, 'approved');
+  await main.report(main.pix, 'refunded');
+  assert.deepEqual(summary('ord_dupla_b'), ['paid', 'cartao', 0, 100, 'duplicate_refunded']);
+});
+
+test('PAG-29: aviso de pagamento atrasado não desfaz um estorno já registrado', async () => {
+  const { pix, report } = await seedTwoCharges('ord_atrasado');
+  await report(pix, 'approved');
+  await report(pix, 'refunded');
+  await report(pix, 'approved');
+  assert.equal(getOrder('ord_atrasado').paymentStatus, 'refunded');
+  const intent = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/paymentIntents/${pix.intentId}`) as Record<string, unknown>;
+  assert.equal(intent.status, 'refunded');
+});
+
+test('PAG-30: pagamento da InfinitePay é confirmado mesmo depois de a loja trocar de agência', async () => {
+  await configure('infinitepay', 'production', { credentials: { handle: '$lojaalpha' } });
+  await seedOrder('ord_inf_troca');
+  stub.handler = () => ({ body: { url: 'https://checkout.infinitepay.com.br/lojaalpha?lenc=1' } });
+  assert.equal((await createIntent('ord_inf_troca', { method: 'credit_card' })).status, 201);
+  const sent = stub.calls[0].body as Record<string, unknown>;
+
+  await configure('stone', 'production');
+  stub.handler = (c) => (c.url.endsWith('/payment_check') ? { body: { success: true, paid: true, amount: 10000, paid_amount: 10000 } } : undefined);
+  const res = await h.request('POST', `/api/webhooks/payments/infinitepay/${SYNTHETIC_STORE_1}`, {
+    body: { invoice_slug: 'abc', amount: 10000, paid_amount: 10000, transaction_nsu: 'nsu-9', order_nsu: sent.order_nsu, capture_method: 'credit_card' },
+  });
+  assert.equal(res.status, 200, res.text);
+  const check = stub.calls.find((c) => c.url.endsWith('/payment_check'));
+  assert.equal(check?.body?.handle, 'lojaalpha');
+  assert.equal(getOrder('ord_inf_troca').paymentStatus, 'paid');
+});
+
+test('PAG-31: cobrança criada no Asaas não se perde quando o QR Code ou a linha digitável falha', async () => {
+  await configure('asaas', 'production', { credentials: { apiKey: '$aact_synthetic' } });
+  for (const method of ['pix', 'boleto']) {
+    stub.reset();
+    await seedOrder(`ord_asaas_${method}`);
+    stub.handler = (c) => {
+      if (c.url.includes('/customers?')) return { body: { data: [{ id: 'cus_9' }] } };
+      if (c.method === 'POST' && c.url.endsWith('/payments')) return { body: { id: `pay_${method}`, invoiceUrl: 'https://www.asaas.com/i/9' } };
+      return { status: 500, body: {} };
+    };
+    const res = await createIntent(`ord_asaas_${method}`, { method, payerDocument: VALID_CPF });
+    assert.equal(res.status, 201, res.text);
+    const intent = res.json?.intent as Record<string, unknown>;
+    assert.deepEqual([intent.redirectUrl, intent.externalChargeId], ['https://www.asaas.com/i/9', `pay_${method}`]);
+    await createIntent(`ord_asaas_${method}`, { method, payerDocument: VALID_CPF });
+    assert.equal(stub.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/payments')).length, 1, 'a nova tentativa usa a mesma cobrança');
+  }
+});

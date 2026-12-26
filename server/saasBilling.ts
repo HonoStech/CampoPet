@@ -358,7 +358,10 @@ export async function confirmSimulatedInvoice(params: {
       'Pagamentos reais são liberados somente pela confirmação do Mercado Pago.',
     );
   }
-  if (invoice.status === 'paid') return subscription;
+  if (invoice.status === 'paid') {
+    await syncStoresWithSubscription(organization.id, subscription);
+    return subscription;
+  }
   if (invoice.kind === 'addon') return applyAddonInvoice(organization.id, params.invoiceId, `sim_${params.invoiceId}`);
   return activateOrganizationSubscription({
     organizationId: organization.id,
@@ -455,6 +458,7 @@ export async function processSaasWebhook(params: {
 
   // Se o cancelamento falhar, o erro faz o Mercado Pago reenviar o aviso; a cobrança já contada não conta de novo.
   const current = (await subRef.get()).data() as OrganizationSubscription | undefined;
+  if (reason && current) await syncStoresWithSubscription(organizationId, current);
   await cancelSupersededPreapprovals(organizationId, current?.preapprovalsToCancel || [], params.correlationId);
 
   await eventRef.set({
@@ -587,7 +591,7 @@ async function applyAddonInvoice(
     });
     return { ...sub, addons, monthlyRecurringBrl };
   });
-  invalidateOrganizationEntitlementCache(organizationId);
+  await syncStoresWithSubscription(organizationId, updated);
   return updated;
 }
 
@@ -685,27 +689,30 @@ export async function activateOrganizationSubscription(params: {
     return nextSub;
   });
 
-  // Sincroniza o plano nas unidades pertencentes a organizacao
-  const storesSnap = await adminDb
-    .collection('stores')
-    .where('organizationId', '==', params.organizationId)
-    .get();
-  const quotas = computeEffectiveQuotas(updated);
-  if (!storesSnap.empty) {
-    const batch = adminDb.batch();
-    for (const s of storesSnap.docs) {
-      batch.update(s.ref, {
-        plan: params.targetPlanId,
-        status: 'active',
-        maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  }
-
-  invalidateOrganizationEntitlementCache(params.organizationId);
+  await syncStoresWithSubscription(params.organizationId, updated);
   return updated;
+}
+
+/**
+ * Copia o plano para as lojas da organização. Roda de novo quando o aviso de uma fatura já paga se repete:
+ * se a primeira vez parou depois de marcar a fatura, a repetição conclui.
+ */
+async function syncStoresWithSubscription(organizationId: string, subscription: OrganizationSubscription): Promise<void> {
+  invalidateOrganizationEntitlementCache(organizationId);
+  if (subscription.status !== 'active') return;
+  const storesSnap = await adminDb.collection('stores').where('organizationId', '==', organizationId).get();
+  if (storesSnap.empty) return;
+  const quotas = computeEffectiveQuotas(subscription);
+  const batch = adminDb.batch();
+  for (const s of storesSnap.docs) {
+    batch.update(s.ref, {
+      plan: subscription.planId,
+      status: 'active',
+      maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
+  await batch.commit();
 }
 
 /**

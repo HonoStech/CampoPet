@@ -745,3 +745,52 @@ test('FIS-39: devolução ao fornecedor traz endereço, tributos e itens do XML 
   const body = sent('/api/v1/nfe/emitir')[0].body as Json;
   assert.deepEqual([body.tipoOperacao, (body.items as Json[])[0].cfop], [undefined, '5202'], 'saída para o fornecedor');
 });
+
+const chaveSerie3 = (number: number) => makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', serie: '003', number });
+
+test('FIS-40: série e número da nota vêm da chave, e a loja passa a usar a série do provedor', async () => {
+  await setFiscal({ nfceSerie: '001', nfceNextNumber: 50 });
+  platform([{ status: 'issued', chaveAcesso: chaveSerie3(12), codigoStatus: 100, nNf: 12 }]);
+  const doc = docOf(await nfce({ clientTransactionId: 'fis40' }));
+  assert.deepEqual([doc.serie, doc.number], ['003', 12]);
+  const after = await settings();
+  assert.deepEqual([after.nfceSerie, after.nfceNextNumber], ['003', 13]);
+});
+
+test('FIS-41: emissão avulsa no regime regular aceita os tributos digitados na tela, sem produto do cadastro', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/settings/main`).set({ ibsRatePercent: 0.1, cbsRatePercent: 0.9 }, { merge: true });
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  const avulso = { name: 'Coleira ajustável', ncm: '42010090', cfop: '', unit: 'UN', qty: 1, unitPrice: 40 };
+  const emitir = (id: string, tributos: Json) => nfce({ clientTransactionId: id, items: [{ ...avulso, ...tributos }] });
+  assert.equal((await emitir('fis41a', {})).json?.error, 'FISCAL_ICMS_RATE_REQUIRED');
+  const tributada = await emitir('fis41b', { csosn: '00', icmsPercent: 18, ibsCbsClass: '000001' });
+  assert.equal(tributada.status, 201, tributada.text);
+  const comSt = await emitir('fis41c', { csosn: '60', ibsCbsClass: '000001' });
+  assert.equal(comSt.status, 201, comSt.text);
+  const lines = sent('/api/v1/nfe/emitir').map((r) => ((r.body as Json).items as Json[])[0]);
+  assert.deepEqual(lines.map((l) => [l.cst, l.aliquotaIcms, l.cfop, (l.ibscbs as Json).cClassTrib]), [
+    ['00', 18, '5102', '000001'],
+    ['60', undefined, '5405', '000001'],
+  ]);
+});
+
+test('FIS-42: nota em processamento recebe a numeração definitiva pelo aviso ou pela consulta', async () => {
+  for (const via of ['aviso', 'consulta']) {
+    await h.resetAndSeed();
+    platform([{ status: 'queued' }]);
+    const pending = docOf(await nfce({ clientTransactionId: `fis42_${via}` }));
+    assert.deepEqual([pending.status, pending.serie, pending.number], ['processing', '001', 1]);
+    if (via === 'aviso') {
+      await webhook({ event: 'nfe.issued', data: { invoiceId: UUID, storeId: SYNTHETIC_STORE_1, cStat: '100', nProt: 'AUT-42', chaveAcesso: chaveSerie3(77) } }, 'd42');
+    } else {
+      platform([{ status: 'issued', chaveAcesso: chaveSerie3(77), codigoStatus: 100 }]);
+      await h.request('GET', `${API}/documents/${String(pending.id)}?refresh=true`, { token: admin });
+    }
+    const saved = (await h.db.doc(`${S}/fiscalDocuments/${String(pending.id)}`).get()).data() as Json;
+    assert.deepEqual([saved.status, saved.serie, saved.number], ['authorized', '003', 77], via);
+    const cfg = await settings();
+    assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['003', 78], via);
+  }
+});

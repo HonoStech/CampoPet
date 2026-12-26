@@ -117,6 +117,8 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
   }, [loadProviders]);
 
   const handleSelectProvider = (id: PaymentProviderId) => {
+    // Clicar na agência já escolhida não pode apagar o que foi digitado.
+    if (id === activeProvider) return;
     setActiveProvider(id);
     const spec = getPaymentProviderSpec(id);
     setEnabledMethods((prev) =>

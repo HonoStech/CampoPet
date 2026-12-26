@@ -620,6 +620,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                         <button
                           type="button"
                           disabled={count <= 0 || busyKey !== null}
+                          aria-label={`Remover ${addon.name}`}
                           onClick={() => void handleToggleAddon(aid, -1)}
                           className="rounded border border-[#DFD6BE] p-1 text-[#2C3618] disabled:opacity-40 dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
                         >
@@ -631,6 +632,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                         <button
                           type="button"
                           disabled={busyKey !== null}
+                          aria-label={`Adicionar ${addon.name}`}
                           onClick={() => void handleToggleAddon(aid, 1)}
                           className="rounded border border-[#DFD6BE] p-1 text-[#2C3618] disabled:opacity-40 dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
                         >
