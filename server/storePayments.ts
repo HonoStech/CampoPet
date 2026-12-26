@@ -38,6 +38,7 @@ import {
   type NormalizedChargeStatus,
   type NormalizedPaymentWebhookEvent,
   type PaymentAdapterRuntimeConfig,
+  type WebhookRegistration,
 } from './paymentAdapters.ts';
 import { normalizePixKey } from './pixBrCode.ts';
 import {
@@ -758,7 +759,8 @@ export class PaymentOrchestrator {
     if (!caller.isStaff && data.customerUid !== caller.uid) {
       throw new PaymentError(403, 'FORBIDDEN', 'Você não tem permissão para consultar esta cobrança.');
     }
-    const result = { intentId, orderId: data.orderId, provider: data.provider, status: data.status };
+    const status = data.status === 'pending' && (await this.confirmPendingCharge(storeId, data)) ? 'paid' : data.status;
+    const result = { intentId, orderId: data.orderId, provider: data.provider, status };
     if (data.source === 'pdv' || !DOC_ID_RE.test(data.orderId || '')) return result;
     const orderSnap = await adminDb.doc(`stores/${storeId}/orders/${data.orderId}`).get();
     if (!orderSnap.exists) return result;
@@ -766,9 +768,55 @@ export class PaymentOrchestrator {
     return {
       ...result,
       // O lojista pode ter dado baixa manual no pedido.
-      status: order.paymentStatus === 'paid' ? 'paid' : data.status,
+      status: order.paymentStatus === 'paid' ? 'paid' : status,
       orderStatus: order.status,
     };
+  }
+
+  private readonly lastPollMs = new Map<string, number>();
+
+  /** Pergunta ao provedor se a cobrança aberta já foi paga e dá a baixa. Falha não derruba a consulta da tela. */
+  private async confirmPendingCharge(storeId: string, intent: StoredPaymentIntent): Promise<boolean> {
+    if (intent.environment !== 'production' || !createPaymentAdapter(intent.provider).confirmsByPolling) return false;
+    if (Date.now() - (this.lastPollMs.get(intent.intentId) || 0) < 8_000) return false;
+    if (this.lastPollMs.size > 5_000) this.lastPollMs.clear();
+    this.lastPollMs.set(intent.intentId, Date.now());
+    try {
+      const { runtime } = await this.loadRuntimeConfig(storeId, '', intent.provider);
+      if (!createPaymentAdapter(intent.provider).canLookup(runtime)) return false;
+      const { status } = await this.processWebhookEvent(
+        storeId,
+        runtime,
+        true,
+        {
+          eventId: intent.intentId,
+          provider: intent.provider,
+          reference: intent.intentId,
+          externalChargeId: intent.externalChargeId,
+          status: 'pending',
+        },
+        intent.intentId,
+      );
+      return status === 'paid';
+    } catch (err) {
+      logStructured('warn', 'payments.poll.failed', intent.intentId, {
+        storeId,
+        provider: intent.provider,
+        code: err instanceof PaymentError ? err.code : 'UNKNOWN',
+      });
+      return false;
+    }
+  }
+
+  async registerWebhook(storeId: string, originUrl: string, replace: boolean, correlationId: string): Promise<WebhookRegistration> {
+    const { runtime } = await this.loadRuntimeConfig(storeId, originUrl);
+    const adapter = createPaymentAdapter(runtime.providerId);
+    if (!adapter.registerWebhook) {
+      throw new PaymentError(409, 'WEBHOOK_REGISTRATION_UNSUPPORTED', 'Cadastre o endereço do aviso no painel da agência pagadora.');
+    }
+    const result = await adapter.registerWebhook(runtime, buildWebhookUrl(originUrl, runtime.providerId, storeId), replace);
+    logStructured('info', 'payments.webhook.registration', correlationId, { storeId, provider: runtime.providerId, status: result.status, replace });
+    return result;
   }
 
   /**

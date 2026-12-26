@@ -7,6 +7,7 @@
  * - A baixa em produção depende da consulta à API do provedor (`lookupCharge`), nunca só do corpo do webhook.
  */
 import crypto from 'node:crypto';
+import https from 'node:https';
 import type {
   PaymentCheckoutMode,
   PaymentMethodKey,
@@ -14,6 +15,7 @@ import type {
   UnifiedCheckoutIntentResponse,
 } from '../src/types/domain.ts';
 import { getPaymentProviderSpec } from '../src/lib/paymentProvidersCatalog.ts';
+import { logStructured } from './logger.ts';
 import { buildPixTxid, generatePixEmvBrCode } from './pixBrCode.ts';
 
 export function roundBrl(n: number): number {
@@ -136,7 +138,13 @@ export interface IPaymentGatewayAdapter {
     cfg: PaymentAdapterRuntimeConfig,
     event: NormalizedPaymentWebhookEvent,
   ): Promise<ChargeLookupResult | null>;
+  /** A consulta de status da tela também confirma o pagamento no provedor, sem depender do aviso automático. */
+  readonly confirmsByPolling?: boolean;
+  /** Cadastra no provedor o endereço que recebe os avisos de pagamento. */
+  registerWebhook?(cfg: PaymentAdapterRuntimeConfig, webhookUrl: string, replace: boolean): Promise<WebhookRegistration>;
 }
+
+export type WebhookRegistration = { status: 'registered' } | { status: 'conflict'; currentUrl: string };
 
 // ---------------------------------------------------------------------------
 // Utilitários
@@ -203,6 +211,70 @@ async function providerRequest(
   }
   const data = asObject(await res.json().catch(() => ({})));
   return { status: res.status, ok: res.ok, data };
+}
+
+/** Requisição com certificado de cliente (mTLS), exigido pela API Pix dos bancos. O `fetch` não o envia. */
+function mtlsRequest(
+  providerName: string,
+  method: 'GET' | 'POST' | 'PUT',
+  url: string,
+  certificate: { cert: string; key: string },
+  headers: Record<string, string>,
+  body?: unknown,
+): Promise<{ status: number; ok: boolean; data: Json }> {
+  return new Promise((resolve, reject) => {
+    const unavailable = (timedOut: boolean) =>
+      new PaymentError(
+        timedOut ? 504 : 502,
+        'PAYMENT_PROVIDER_UNAVAILABLE',
+        `${providerName} não respondeu${timedOut ? ' no tempo esperado' : ''}. Tente novamente em instantes.`,
+      );
+    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    let req: ReturnType<typeof https.request>;
+    try {
+      req = https.request(
+        url,
+        {
+          method,
+          ...certificate,
+          minVersion: 'TLSv1.2',
+          signal: AbortSignal.timeout(15_000),
+          headers: {
+            Accept: 'application/json',
+            ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.length) } : {}),
+            ...headers,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('error', () => reject(unavailable(false)));
+          res.on('end', () => {
+            let data: Json = {};
+            try {
+              data = asObject(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+            } catch {
+              // Resposta vazia ou fora do formato: vale só o código HTTP.
+            }
+            const status = res.statusCode || 0;
+            resolve({ status, ok: status >= 200 && status < 300, data });
+          });
+        },
+      );
+    } catch {
+      // O Node recusa certificado ou chave ilegível antes de abrir a conexão.
+      reject(
+        new PaymentError(
+          422,
+          'PAYMENT_CERTIFICATE_INVALID',
+          `O certificado ou a chave privada de ${providerName} não pôde ser lido. Cole o conteúdo em formato PEM, sem senha.`,
+        ),
+      );
+      return;
+    }
+    req.on('error', (err) => reject(unavailable(err.name === 'TimeoutError' || err.name === 'AbortError')));
+    req.end(payload);
+  });
 }
 
 function throwProviderRejection(providerName: string, status: number, detail: string): never {
@@ -1320,7 +1392,7 @@ class AsaasAdapter extends BaseAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// 6..14. Efí e bancos com API própria (Inter, C6, Sicoob, Sicredi, BB, Itaú, Bradesco, Santander)
+// 7..14. Bancos com API própria (Inter, C6, Sicoob, Sicredi, BB, Itaú, Bradesco, Santander)
 //
 // O CampoPet ainda não chama a API desses bancos. Em produção eles funcionam somente com Pix
 // estático na chave da loja; boleto e cartão são recusados em vez de simulados.
@@ -1337,7 +1409,7 @@ class BankStaticPixAdapter extends BaseAdapter {
     return Boolean(cfg.pixKey);
   }
 
-  protected async probe() {
+  protected async probe(_cfg: PaymentAdapterRuntimeConfig) {
     return {
       ok: true,
       message:
@@ -1355,8 +1427,163 @@ class BankStaticPixAdapter extends BaseAdapter {
     return staticPixIntent(cfg, input);
   }
 
-  canLookup(): boolean {
+  canLookup(_cfg: PaymentAdapterRuntimeConfig): boolean {
     return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Efí Bank — Pix dinâmico pela API Pix (OAuth2 + certificado de cliente)
+//
+// Sem as credenciais completas continua no Pix estático. Boleto e cartão usam outra API da Efí,
+// que o CampoPet não chama.
+// ---------------------------------------------------------------------------
+const EFI_TXID_RE = /^[a-zA-Z0-9]{26,35}$/;
+const efiSessions = new Map<string, { token: string; scope: string; expiresAtMs: number }>();
+
+class EfiPixAdapter extends BankStaticPixAdapter {
+  readonly confirmsByPolling = true;
+
+  constructor() {
+    super('efi');
+  }
+
+  private hasApi(cfg: PaymentAdapterRuntimeConfig): boolean {
+    const { clientSecret, certificatePem, privateKeyPem } = cfg.secrets;
+    return Boolean(cfg.pixKey && cfg.accountMetadata.clientId && clientSecret && certificatePem && privateKeyPem);
+  }
+
+  private request(cfg: PaymentAdapterRuntimeConfig, method: 'GET' | 'POST' | 'PUT', path: string, headers: Record<string, string>, body?: unknown) {
+    const host = cfg.environment === 'production' ? 'https://pix.api.efipay.com.br' : 'https://pix-h.api.efipay.com.br';
+    return mtlsRequest(this.name, method, `${host}${path}`, { cert: cfg.secrets.certificatePem, key: cfg.secrets.privateKeyPem }, headers, body);
+  }
+
+  /** O token vale uma hora e é reaproveitado; `renew` descarta o que a Efí recusou. */
+  private async session(cfg: PaymentAdapterRuntimeConfig, renew = false) {
+    const basic = Buffer.from(`${cfg.accountMetadata.clientId}:${cfg.secrets.clientSecret}`).toString('base64');
+    const cacheKey = crypto.createHash('sha256').update(`${cfg.environment}|${basic}|${cfg.secrets.certificatePem}`).digest('hex');
+    const cached = efiSessions.get(cacheKey);
+    if (cached && !renew && cached.expiresAtMs > Date.now()) return cached;
+    const auth = await this.request(cfg, 'POST', '/oauth/token', { Authorization: `Basic ${basic}` }, { grant_type: 'client_credentials' });
+    const token = asText(auth.data.access_token);
+    if (!auth.ok || !token) throwProviderRejection(this.name, auth.ok ? 401 : auth.status, this.detail(auth.data));
+    const session = {
+      token,
+      scope: asText(auth.data.scope),
+      expiresAtMs: Date.now() + (Number(auth.data.expires_in) || 300) * 1000 - 60_000,
+    };
+    efiSessions.set(cacheKey, session);
+    return session;
+  }
+
+  private async call(cfg: PaymentAdapterRuntimeConfig, method: 'GET' | 'PUT', path: string, body?: unknown, headers: Record<string, string> = {}) {
+    const send = async (renew: boolean) =>
+      this.request(cfg, method, path, { ...headers, Authorization: `Bearer ${(await this.session(cfg, renew)).token}` }, body);
+    const res = await send(false);
+    return res.status === 401 ? send(true) : res;
+  }
+
+  private detail(data: Json): string {
+    return asText(data.mensagem) || asText(data.detail) || asText(data.error_description);
+  }
+
+  protected async probe(cfg: PaymentAdapterRuntimeConfig) {
+    if (!this.hasApi(cfg)) return super.probe(cfg);
+    const { scope } = await this.session(cfg, true);
+    const missing = ['cob.write', 'cob.read'].filter((s) => !scope.split(/\s+/).includes(s));
+    return missing.length > 0
+      ? { ok: false, message: `A Efí aceitou o acesso, mas falta liberar ${missing.join(' e ')} na aplicação (API > Aplicações).` }
+      : { ok: true, message: 'Conexão Efí validada. O Pix sai com QR Code dinâmico e baixa automática.' };
+  }
+
+  protected async liveCharge(cfg: PaymentAdapterRuntimeConfig, input: ChargeCreateInput): Promise<UnifiedCheckoutIntentResponse> {
+    if (!this.hasApi(cfg)) return super.liveCharge(cfg, input);
+    try {
+      return await this.dynamicCharge(cfg, input);
+    } catch (err) {
+      if (!(err instanceof PaymentError)) throw err;
+      // A venda não para: o Pix sai na mesma chave da loja, com conferência manual.
+      logStructured('warn', 'payments.efi.static_fallback', input.intentId, { storeId: cfg.storeId, code: err.code });
+      return super.liveCharge(cfg, input);
+    }
+  }
+
+  private async dynamicCharge(cfg: PaymentAdapterRuntimeConfig, input: ChargeCreateInput): Promise<UnifiedCheckoutIntentResponse> {
+    const txid = crypto.createHash('sha256').update(`${cfg.storeId}|${input.intentId}`).digest('hex').slice(0, 32);
+    const document = input.payerDocument || '';
+    const res = await this.call(cfg, 'PUT', `/v2/cob/${txid}`, {
+      calendario: { expiracao: cfg.pixExpirationMinutes * 60 },
+      ...(document ? { devedor: { [document.length === 14 ? 'cnpj' : 'cpf']: document, nome: input.payerName.slice(0, 200) } } : {}),
+      valor: { original: input.amountBrl.toFixed(2) },
+      chave: cfg.pixKey,
+      solicitacaoPagador: input.description.slice(0, 140),
+    });
+    if (!res.ok) throwProviderRejection(this.name, res.status, this.detail(res.data));
+    const qrCodeText = asText(res.data.pixCopiaECola);
+    if (!qrCodeText) throwProviderRejection(this.name, 422, 'o QR Code Pix não foi gerado');
+    return baseIntent(cfg, input, {
+      mode: 'transparent',
+      externalChargeId: txid,
+      pix: { qrCodeText, expiresAt: new Date(Date.now() + cfg.pixExpirationMinutes * 60_000).toISOString() },
+    });
+  }
+
+  /** O aviso da Efí não traz assinatura: cada pagamento é conferido na API antes da baixa. */
+  verifyWebhook(cfg: PaymentAdapterRuntimeConfig, input: WebhookInput): WebhookSignatureResult {
+    return this.canLookup(cfg) ? 'unsigned' : verifySharedSecret(cfg, input.headers);
+  }
+
+  parseWebhook(input: WebhookInput): NormalizedPaymentWebhookEvent[] {
+    return genericWebhookParser(this.providerId, input).filter((e) => EFI_TXID_RE.test(e.externalChargeId || ''));
+  }
+
+  canLookup(cfg: PaymentAdapterRuntimeConfig): boolean {
+    return !isSimulatedRuntime(cfg) && this.hasApi(cfg);
+  }
+
+  async lookupCharge(cfg: PaymentAdapterRuntimeConfig, event: NormalizedPaymentWebhookEvent): Promise<ChargeLookupResult | null> {
+    const txid = event.externalChargeId || '';
+    // Pix estático gerado antes das credenciais usa outro formato e não existe na API.
+    if (!EFI_TXID_RE.test(txid)) return null;
+    const res = await this.call(cfg, 'GET', `/v2/cob/${txid}`);
+    if (res.status === 404 || asText(res.data.nome) === 'cobranca_nao_encontrada') return null;
+    if (!res.ok) throwLookupFailure(this.name, res.status);
+    const status = asText(res.data.status).toUpperCase();
+    if (status.startsWith('REMOVIDA')) return { status: 'canceled', statusDetail: status.toLowerCase(), externalChargeId: txid };
+    if (status !== 'CONCLUIDA') return { status: 'pending', statusDetail: status.toLowerCase(), externalChargeId: txid };
+    const received = asArray(res.data.pix);
+    const amount = received.reduce((sum, p) => sum + Number(p.valor || 0), 0) || Number(asObject(res.data.valor).original);
+    const returned = received
+      .flatMap((p) => asArray(p.devolucoes))
+      .filter((d) => asText(d.status).toUpperCase() === 'DEVOLVIDO')
+      .reduce((sum, d) => sum + Number(d.valor || 0), 0);
+    const refunded = returned > 0 && roundBrl(returned) >= roundBrl(amount);
+    return {
+      status: refunded ? 'refunded' : 'paid',
+      statusDetail: refunded ? 'pix_devolvido' : 'pix_recebido',
+      externalChargeId: txid,
+      amountBrl: roundBrl(amount),
+    };
+  }
+
+  /** Cada chave Pix aceita um único endereço de aviso: o de outro sistema só é trocado com confirmação. */
+  async registerWebhook(cfg: PaymentAdapterRuntimeConfig, webhookUrl: string, replace: boolean): Promise<WebhookRegistration> {
+    if (!this.canLookup(cfg)) {
+      throw new PaymentError(409, 'PAYMENT_CREDENTIALS_MISSING', `Salve ${this.name} em produção com todas as credenciais antes de ativar o aviso.`);
+    }
+    const path = `/v2/webhook/${encodeURIComponent(cfg.pixKey)}`;
+    // `ignorar=` evita que a Efí acrescente "/pix" ao caminho.
+    const target = `${webhookUrl}?ignorar=`;
+    const current = await this.call(cfg, 'GET', path);
+    if (!current.ok && current.status !== 404 && !asText(current.data.nome).includes('nao_encontrad')) {
+      throwProviderRejection(this.name, current.status, this.detail(current.data) || 'libere os escopos webhook.read e webhook.write');
+    }
+    const currentUrl = current.ok ? asText(current.data.webhookUrl) : '';
+    if (currentUrl === target) return { status: 'registered' };
+    if (currentUrl && !replace) return { status: 'conflict', currentUrl };
+    const res = await this.call(cfg, 'PUT', path, { webhookUrl: target }, { 'x-skip-mtls-checking': 'true' });
+    if (!res.ok) throwProviderRejection(this.name, res.status, this.detail(res.data));
+    return { status: 'registered' };
   }
 }
 
@@ -1410,6 +1637,7 @@ export function createPaymentAdapter(providerId: PaymentProviderId): IPaymentGat
     case 'asaas':
       return new AsaasAdapter();
     case 'efi':
+      return new EfiPixAdapter();
     case 'banco_inter':
     case 'c6_bank':
     case 'sicoob':

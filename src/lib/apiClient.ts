@@ -967,6 +967,13 @@ export function testStorePaymentConnectionViaServer(storeId: string): Promise<{
   });
 }
 
+export function registerPaymentWebhookViaServer(
+  storeId: string,
+  replace: boolean,
+): Promise<{ ok: boolean; status: 'registered' | 'conflict'; currentUrl?: string }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/payments/webhook`, { method: 'POST', body: { replace } });
+}
+
 export function createPdvDynamicPixViaServer(
   storeId: string,
   payload: { amountBrl: number; reference: string; customerName?: string; customerDocument?: string },

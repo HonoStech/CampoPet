@@ -11,7 +11,7 @@ import {
   Truck,
   XCircle,
 } from 'lucide-react';
-import { updateOrderStatusViaServer } from '../lib/apiClient.ts';
+import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { formatBRL, formatDateBR, formatKg } from '../lib/utils.ts';
 import {
@@ -114,6 +114,26 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     } catch (err) {
       const classified = classifyError(err);
       setErrorMsg(err instanceof Error ? err.message : classified.userMessage);
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
+  const handleCheckPix = async (order: StoreOrder) => {
+    if (!order.paymentIntentId) return;
+    setUpdatingId(order.id);
+    setFeedback(null);
+    setErrorMsg(null);
+    try {
+      const { status } = await pollCheckoutIntentStatusViaServer(storeId, order.paymentIntentId);
+      setFeedback(
+        status === 'paid'
+          ? `Pix do pedido ${order.orderNumber} confirmado.`
+          : `O Pix do pedido ${order.orderNumber} ainda não foi confirmado pela Efí.`,
+      );
+      if (status !== 'pending') await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : classifyError(err).userMessage);
     } finally {
       setUpdatingId(null);
     }
@@ -343,6 +363,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     </p>
                     <p className="text-[11px] uppercase text-[#4E5C2E] dark:text-[#B4BEA3]">
                       Pagamento: {ord.paymentMethod}
+                      {ord.paymentStatus === 'paid' ? ' · pago' : ''}
                       {ord.fiscalDocId ? ` · NFC-e ${ord.fiscalDocId}` : ''}
                     </p>
                   </div>
@@ -430,6 +451,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             Confirmar entrega / retirada
                           </button>
                         )}
+
+                        {ord.paymentProvider === 'efi' &&
+                          ord.paymentMethod === 'pix' &&
+                          ord.paymentIntentId &&
+                          ord.paymentStatus === 'pending' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleCheckPix(ord)}
+                              className="rounded-lg border border-[#3D4C20]/35 px-3 py-2 text-xs font-semibold text-[#3D4C20] dark:text-[#C8DDA2] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                            >
+                              Conferir Pix
+                            </button>
+                          )}
 
                         {canIssueFiscal && onIssueFiscalForOrder && (
                           <button

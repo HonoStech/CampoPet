@@ -144,6 +144,29 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
+  // 3a. POST /api/stores/:storeId/payments/webhook — cadastra na agência o endereço do aviso de pagamento
+  app.post('/api/stores/:storeId/payments/webhook', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      if (!ctx.validIdRe.test(storeId)) {
+        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
+        return;
+      }
+      const decoded = await verifyBearerToken(req.headers.authorization);
+      const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId);
+      if (access.effectiveRole !== 'admin') {
+        res.status(403).json({ error: 'FORBIDDEN', correlationId });
+        return;
+      }
+      const replace = (req.body as { replace?: unknown } | undefined)?.replace === true;
+      const result = await paymentOrchestrator.registerWebhook(storeId, ctx.extractRequestOrigin(req), replace, correlationId);
+      res.status(200).json({ ok: result.status === 'registered', ...result, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'PAYMENTS_WEBHOOK_REGISTER_ERROR', 'Erro ao ativar o aviso de pagamento.', correlationId);
+    }
+  });
+
   // 3b. POST /api/stores/:storeId/payments/pdv-pix — gera Pix dinâmico no PDV usando agência ativa da loja
   app.post('/api/stores/:storeId/payments/pdv-pix', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();

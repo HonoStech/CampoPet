@@ -15,6 +15,7 @@ import {
 import {
   fetchStorePaymentProviders,
   saveStorePaymentConfigViaServer,
+  registerPaymentWebhookViaServer,
   testStorePaymentConnectionViaServer,
 } from '../lib/apiClient.ts';
 import {
@@ -51,6 +52,8 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [registeringWebhook, setRegisteringWebhook] = useState(false);
+  const [webhookConflict, setWebhookConflict] = useState<string | null>(null);
 
   const [providers, setProviders] = useState<PaymentProviderSpec[]>(PAYMENT_PROVIDERS_LIST);
   const [config, setConfig] = useState<SanitizedPaymentConfigDTO | null>(null);
@@ -208,6 +211,22 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao testar conexão com a agência.');
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleRegisterWebhook = async () => {
+    const replace = webhookConflict !== null;
+    setRegisteringWebhook(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await registerPaymentWebhookViaServer(storeId, replace);
+      setWebhookConflict(res.status === 'conflict' ? res.currentUrl || '' : null);
+      if (res.ok) setFeedback('Aviso automático ativado na Efí. Os pagamentos Pix dão baixa mesmo com a tela do cliente fechada.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao ativar o aviso de pagamento.');
+    } finally {
+      setRegisteringWebhook(false);
     }
   };
 
@@ -573,6 +592,23 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
             >
               <Copy className="h-3 w-3" /> {copiedWebhook ? 'Copiado!' : 'Copiar URL'}
             </button>
+            {config.activeProvider === 'efi' && config.environment === 'production' && isAdmin && (
+              <div className="w-full border-t border-[#DFD6BE] dark:border-[#323A27] pt-2 space-y-2">
+                <p className="text-[11px] text-[#5B673D] dark:text-[#A7B293]">
+                  {webhookConflict === null
+                    ? 'O pagamento é conferido enquanto a tela do Pix está aberta. Ative o aviso para dar baixa também com a tela fechada.'
+                    : `Esta chave Pix já avisa outro endereço: ${webhookConflict}. A Efí aceita só um por chave; se trocar, o outro sistema deixa de receber.`}
+                </p>
+                <button
+                  type="button"
+                  disabled={registeringWebhook}
+                  onClick={handleRegisterWebhook}
+                  className="rounded-md border border-[#3D4C20] px-2.5 py-1.5 text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] disabled:opacity-50 cursor-pointer"
+                >
+                  {registeringWebhook ? 'Ativando…' : webhookConflict === null ? 'Ativar aviso automático' : 'Trocar para o CampoPet'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 

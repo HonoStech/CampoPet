@@ -76,10 +76,10 @@ export function useDynamicCheckout(storeId: string) {
       stopPolling();
       if (intent.status === 'paid' || intent.method === 'pay_on_delivery') return;
       setPollingStatus(true);
-      let ticks = 0;
+      // O Pix pode ser pago até o vencimento do QR Code; os demais métodos, em três minutos na tela.
+      const stopAt = Math.max(Date.now() + 180_000, intent.pix ? new Date(intent.pix.expiresAt).getTime() + 60_000 : 0);
       pollTimerRef.current = window.setInterval(async () => {
-        ticks += 1;
-        if (ticks > 60) {
+        if (Date.now() > stopAt) {
           stopPolling();
           return;
         }
