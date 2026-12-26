@@ -28,9 +28,9 @@ export async function issueOrResumeOrderNote(
   const { fiscalDocId } = order;
   if (fiscalDocId) {
     const { document } = await refreshFiscalDocumentStatusViaServer(storeId, fiscalDocId).catch(async (err) => {
-      // Provedor fora do ar: a nota já autorizada continua acessível pelo que está gravado.
+      // Provedor fora do ar: a nota autorizada ou em processamento continua acessível pelo que está gravado.
       const stored = await fetchStoredFiscalDocumentViaServer(storeId, fiscalDocId).catch(() => null);
-      if (stored?.document.status !== 'authorized') throw err;
+      if (stored?.document.status !== 'authorized' && stored?.document.status !== 'processing') throw err;
       return stored;
     });
     if (document.status === 'authorized' || document.status === 'processing') return document;

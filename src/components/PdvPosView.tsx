@@ -816,12 +816,12 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     };
   }, [cart, discountPercent]);
 
-  // O QR Code vale só para o total em que foi gerado: mudou o carrinho, o código some, mesmo o que ainda está chegando.
+  // O QR Code vale só para a loja e o total em que foi gerado: mudou o carrinho, o código some, mesmo o que ainda está chegando.
   const pdvPixRequestRef = useRef(0);
   useEffect(() => {
     pdvPixRequestRef.current += 1;
     setPdvPixIntent(null);
-  }, [totals.totalBrl, paymentMethod]);
+  }, [storeId, totals.totalBrl, paymentMethod]);
 
   useEffect(() => {
     if (!pdvPixIntentId || pdvPixStatus !== 'pending') return undefined;

@@ -887,7 +887,7 @@ test('FIS-45: nota transmitida que não pôde ser gravada é guardada, e a repet
     h.db.applyAtomicOps = apply;
     throw new Error('DEADLINE_EXCEEDED');
   };
-  assert.equal((await nfce({ clientTransactionId: 'fis45a' })).status, 503);
+  assert.equal((await nfce({ clientTransactionId: 'fis45a' })).status, 201);
   const [written] = (await h.db.collection(`${S}/fiscalDocuments`).get()).docs;
   await written.ref.update({ status: 'canceled' });
   const kept = docOf(await nfce({ clientTransactionId: 'fis45a' }));
@@ -975,4 +975,111 @@ test('FIS-49: aviso de um provedor não altera nota emitida por outro', async ()
 
   await webhook(event, 'd49b');
   assert.equal((await stored()).status, 'authorized');
+});
+
+/** Emite uma nota que o provedor aceitou, mas que falhou ao ser gravada: fica guardada na trava. */
+async function emitWithoutSaving(body: Json) {
+  h.db.failNextCommitPathSubstring = `${S}/fiscalDocuments/`;
+  const failed = await nfce(body);
+  assert.deepEqual([failed.status, failed.json?.error], [503, 'FISCAL_SAVE_FAILED'], failed.text);
+}
+const lockRef = async () => (await h.db.collection(`${S}/fiscalEmissionLocks`).get()).docs[0].ref;
+
+test('FIS-50: nota já transmitida é gravada na repetição mesmo sem cota, com pedido cancelado ou provedor desligado', async () => {
+  const usage = `organizations/${SYNTHETIC_ORG_1}/usageMeters/current`;
+  const obstacles: Array<[string, () => unknown]> = [
+    ['cota do mês', () => h.db.doc(usage).set({ fiscalDocumentsCount: 1_000_000 }, { merge: true })],
+    ['pedido cancelado', () => h.db.doc(`${S}/orders/ped50`).update({ status: 'cancelado' })],
+    ['provedor sem chave', () => h.db.doc(`${S}/private_secrets/fiscal`).set({ apiKeyEncrypted: '' })],
+    ['produto sem NCM', () => h.db.doc(`${S}/products/prod_racao_01`).update({ ncm: '' })],
+  ];
+  const refused: string[] = [];
+  for (const [caso, block] of obstacles) {
+    await h.resetAndSeed();
+    h.mockNotaas.requests.length = 0;
+    await h.db.doc(`${S}/orders/ped50`).set({ orderNumber: 'PED-50', status: 'entregue', totalBrl: 150 });
+    platform([{ status: 'issued', chaveAcesso: chaveSerie3(12), codigoStatus: 100 }]);
+    const body = { orderOrSaleId: 'ped50', items: [item({ ncm: undefined })] };
+    await emitWithoutSaving(body);
+    await block();
+    const res = await nfce(body);
+    if (res.status !== 201) {
+      refused.push(`${caso}: ${String(res.json?.error)}`);
+      continue;
+    }
+    assert.deepEqual([docOf(res).status, docOf(res).number], ['authorized', 12], caso);
+    assert.equal(((await h.db.doc(`${S}/orders/ped50`).get()).data() as Json).fiscalDocId, docOf(res).id, caso);
+    assert.equal(sent('/api/v1/nfe/emitir').length, 1, caso);
+  }
+  assert.deepEqual(refused, []);
+});
+
+test('FIS-51: a repetição não apaga a chave que chegou depois do envio, e erro após gravar não vira falha', async () => {
+  platform([{ status: 'queued' }]);
+  await emitWithoutSaving({ clientTransactionId: 'fis51' });
+  const lock = (await (await lockRef()).get()).data() as Json;
+  const id = String(lock.docId);
+  // A gravação tinha valido e um aviso já trouxe a chave e o número definitivos.
+  await h.db.doc(`${S}/fiscalDocuments/${id}`).set({ ...(lock.transmitted as Json), serie: '003', number: 77, accessKey: chaveSerie3(77) });
+  const doc = docOf(await nfce({ clientTransactionId: 'fis51' }));
+  assert.deepEqual([doc.status, doc.serie, doc.number, doc.accessKey], ['processing', '003', 77, chaveSerie3(77)]);
+
+  // O banco gravou, mas respondeu com erro: a venda segue como gravada, com pedido ligado e cota contada.
+  await h.resetAndSeed();
+  await h.db.doc(`${S}/orders/ped51`).set({ orderNumber: 'PED-51', status: 'entregue', totalBrl: 150 });
+  platform([{ status: 'issued', chaveAcesso: chaveSerie3(14), codigoStatus: 100 }]);
+  const apply = h.db.applyAtomicOps.bind(h.db);
+  h.db.applyAtomicOps = (ops) => {
+    apply(ops);
+    if (!ops.some((op) => op.path.startsWith(`${S}/fiscalDocuments/`))) return;
+    h.db.applyAtomicOps = apply;
+    throw new Error('DEADLINE_EXCEEDED');
+  };
+  const res = await nfce({ orderOrSaleId: 'ped51' });
+  assert.deepEqual([res.status, docOf(res)?.status], [201, 'authorized'], res.text);
+  assert.equal(((await h.db.doc(`${S}/orders/ped51`).get()).data() as Json).fiscalDocId, docOf(res).id);
+  assert.equal(h.db.dumpDoc(`organizations/${SYNTHETIC_ORG_1}/usageMeters/current`)?.fiscalDocumentsCount, 1);
+});
+
+test('FIS-52: repetição atrasada não toma a venda de uma tentativa mais nova', async () => {
+  for (const saveFails of [false, true]) {
+    await h.resetAndSeed();
+    platform([{ status: 'rejected', codigoStatus: 778, mensagem: 'NCM inexistente' }]);
+    await emitWithoutSaving({ clientTransactionId: 'fis52' });
+    const ref = await lockRef();
+    const lock = (await ref.get()).data() as Json;
+    const docPath = `${S}/fiscalDocuments/${String(lock.docId)}`;
+    // Depois que a repetição leu a nota guardada, a outra terminou e a correção já foi enviada.
+    const { transmitted, ...rest } = lock;
+    const corrected = { ...rest, state: 'in_flight', attemptCount: 2, unconfirmed: false, startedAtMs: Date.now() };
+    const run = h.db.runTransaction.bind(h.db);
+    h.db.runTransaction = (fn) => {
+      h.db.runTransaction = run;
+      h.db.writeDoc(ref.path, 'set', corrected, false);
+      h.db.writeDoc(docPath, 'set', { ...(transmitted as Json), status: 'processing', number: 2 }, false);
+      if (saveFails) h.db.failNextCommitPathSubstring = `${S}/`;
+      return run(fn);
+    };
+    await nfce({ clientTransactionId: 'fis52' });
+    const after = (await ref.get()).data() as Json;
+    assert.deepEqual([after.state, after.attemptCount, after.transmitted], ['in_flight', 2, undefined], `falha ao gravar: ${saveFails}`);
+    assert.deepEqual([h.db.dumpDoc(docPath)?.status, h.db.dumpDoc(docPath)?.number], ['processing', 2]);
+  }
+});
+
+test('FIS-53: depois de trocar de provedor, consultar uma nota antiga não a mistura com nota do novo', async () => {
+  platform([{ status: 'queued' }]);
+  const pending = docOf(await nfce({ clientTransactionId: 'fis53' }));
+  const path = `${S}/fiscalDocuments/${String(pending.id)}`;
+  await h.db.doc(path).update({ provider: 'nnotas' });
+  const before = [h.db.dumpDoc(path)?.status, h.db.dumpDoc(path)?.number, await settings()];
+  platform([{ status: 'issued', chaveAcesso: chaveSerie3(77), codigoStatus: 100 }]);
+  const detail = await h.request('GET', `${API}/documents/${String(pending.id)}?refresh=true`, { token: admin });
+  assert.deepEqual([detail.status, docOf(detail).status], [200, 'processing'], detail.text);
+  await h.request('GET', `${API}/documents?refresh=true`, { token: admin });
+  assert.deepEqual([h.db.dumpDoc(path)?.status, h.db.dumpDoc(path)?.number, await settings()], before);
+
+  await h.db.doc(path).update({ provider: 'notaas' });
+  await h.request('GET', `${API}/documents/${String(pending.id)}?refresh=true`, { token: admin });
+  assert.equal(h.db.dumpDoc(path)?.status, 'authorized');
 });

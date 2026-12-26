@@ -3259,8 +3259,7 @@ export class FiscalService {
     actorUid: string;
     correlationId: string;
   }): Promise<FiscalDocument> {
-    await assertStoreEntitlement(input.storeId, 'fiscal', { checkQuota: true });
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    await assertStoreEntitlement(input.storeId, 'fiscal');
     // O caixa e a tela de Pedidos precisam chegar à mesma referência: a do pedido. Devolução é outra nota.
     const orderRef =
       !input.isReturn && input.orderOrSaleId && !input.orderOrSaleId.includes('/')
@@ -3273,9 +3272,6 @@ export class FiscalService {
         ? await this.findDocumentRef(input.storeId, orderData.fiscalDocId)
         : null;
     const linkedOrderRef = orderData ? orderRef : null;
-    if (orderData?.status === 'cancelado') {
-      throw new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
-    }
     // Nota cancelada ou número inutilizado são definitivos: a nova emissão do pedido usa outra referência e outro número.
     const isLinkedDocVoid = linkedDoc?.doc.status === 'canceled' || linkedDoc?.doc.status === 'inutilized';
     const linkedRef = linkedDoc?.doc.externalRef || input.orderOrSaleId;
@@ -3284,6 +3280,158 @@ export class FiscalService {
       (orderData ? input.orderOrSaleId : input.clientTransactionId || input.orderOrSaleId) ||
       `ref_${crypto.randomUUID()}`
     ).trim();
+    const lockKey = crypto
+      .createHash('sha256')
+      .update(`${input.storeId}::${input.model}::${externalRef}`)
+      .digest('hex')
+      .slice(0, 32);
+    const lockRef = adminDb.doc(`stores/${input.storeId}/fiscalEmissionLocks/${lockKey}`);
+    const fiscalSettingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
+
+    // Grava juntas a nota, a numeração da loja e a conclusão da venda. Se falhar, a nota transmitida fica guardada na trava.
+    const saveTransmitted = async (
+      document: FiscalDocument,
+      sent: { serie: string; number: number; attempt: number },
+    ): Promise<FiscalDocument> => {
+      const isCurrentAttempt = (lock?: StoredEmissionLockDoc) => (lock?.attemptCount || 1) === sent.attempt;
+      const docRef = adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${document.id}`);
+      let saved: FiscalDocument;
+      try {
+        saved = await adminDb.runTransaction(async (tx) => {
+          const [lockSnap, existingSnap, settingsSnap] = await Promise.all([
+            tx.get(lockRef),
+            tx.get(docRef),
+            tx.get(fiscalSettingsRef),
+          ]);
+          const existing = existingSnap.data() as (FiscalDocument & { createdAt?: unknown }) | undefined;
+          // Se a venda já está em outra tentativa, a trava é dela: esta só pode acrescentar uma autorização.
+          const isCurrent = isCurrentAttempt(lockSnap.data() as StoredEmissionLockDoc | undefined);
+          if (isCurrent) {
+            tx.set(
+              lockRef,
+              {
+                state: 'completed',
+                docId: document.id,
+                allocatedNumber: document.number,
+                status: document.status,
+                transmitted: FieldValue.delete(),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+          }
+          // Nota já autorizada ou cancelada não volta atrás, e a que está processando não perde a chave que já chegou.
+          const isSettled = existing && !['rejected', 'pending_contingency', 'processing'].includes(existing.status);
+          const isMoreComplete =
+            existing?.status === 'processing' && document.status === 'processing' && existing.accessKey && !document.accessKey;
+          if (existing && (isSettled || isMoreComplete || (!isCurrent && document.status !== 'authorized'))) {
+            return { ...existing, id: document.id };
+          }
+          // Substitui o documento inteiro: o erro de uma tentativa rejeitada some junto.
+          tx.set(docRef, {
+            ...document,
+            createdAt: existing?.createdAt || FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          const settings = (settingsSnap.data() || {}) as StoredFiscalSettingsDoc;
+          const numbering = await this.storeNumberingPatch(settings, sent, document);
+          if (numbering) tx.set(fiscalSettingsRef, numbering, { merge: true });
+          return document;
+        });
+      } catch (err) {
+        const outcome = await adminDb
+          .runTransaction(async (tx) => {
+            const [lockSnap, docSnap] = await Promise.all([tx.get(lockRef), tx.get(docRef)]);
+            const lock = lockSnap.data() as StoredEmissionLockDoc | undefined;
+            if (!isCurrentAttempt(lock)) return { kept: false };
+            // O banco pode ter gravado e respondido com erro: aí a venda segue como gravada.
+            if (lock?.state === 'completed' && docSnap.exists) {
+              return { kept: true, stored: { ...(docSnap.data() as FiscalDocument), id: document.id } };
+            }
+            tx.set(
+              lockRef,
+              {
+                state: 'failed_recoverable',
+                transmitted: document,
+                // Se o servidor voltar para uma versão que não lê `transmitted`, ela pede confirmação antes de reenviar.
+                unconfirmed: true,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+            return { kept: true };
+          })
+          .catch((): { kept: boolean; stored?: FiscalDocument } => ({ kept: false }));
+        logStructured('error', 'fiscal.document.save_failed', input.correlationId, {
+          storeId: input.storeId,
+          docId: document.id,
+          number: document.number,
+          status: document.status,
+          kept: outcome.kept,
+          alreadyStored: Boolean(outcome.stored),
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (!outcome.stored) {
+          throw new FiscalError(
+            503,
+            'FISCAL_SAVE_FAILED',
+            outcome.kept
+              ? 'A nota foi enviada, mas não pôde ser gravada agora. Tente de novo: a mesma nota será gravada, sem emitir outra.'
+              : 'A nota foi enviada, mas não pôde ser gravada. Confira no painel do provedor antes de emitir outra.',
+            { recoverable: true },
+          );
+        }
+        saved = outcome.stored;
+      }
+
+      await adminDb.doc(`stores/${input.storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set(
+        stripUndefined({
+          action: input.model === '65' ? 'fiscal.nfce.emit' : 'fiscal.nfe.emit',
+          entityType: 'fiscalDocument',
+          entityId: saved.id,
+          summary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${saved.number} (${saved.provider.toUpperCase()}) · ${saved.status}`,
+          actorUid: input.actorUid,
+          actorEmail: '',
+          actorRole: 'staff',
+          createdAt: FieldValue.serverTimestamp(),
+        }),
+      );
+
+      await this.linkOrderToDocument(linkedOrderRef, saved.id);
+
+      // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
+      if (saved.status === 'authorized') {
+        await this.recordFiscalQuotaOnce(input.organizationId, saved.id, saved.issuedAt);
+      }
+
+      const replayed = await this.linkExternalDocument(saved.provider, input.storeId, saved, input.correlationId);
+
+      logStructured('info', 'fiscal.document.emitted', input.correlationId, {
+        storeId: input.storeId,
+        provider: saved.provider,
+        model: input.model,
+        number: saved.number,
+        status: (replayed || saved).status,
+      });
+
+      return replayed || saved;
+    };
+
+    // Nota já transmitida só precisa ser gravada: cota, pedido, provedor e cadastro valem para emissão nova.
+    const pendingLock = (await lockRef.get()).data() as StoredEmissionLockDoc | undefined;
+    if (pendingLock?.transmitted) {
+      return saveTransmitted(pendingLock.transmitted, {
+        serie: pendingLock.serie,
+        number: pendingLock.allocatedNumber,
+        attempt: pendingLock.attemptCount || 1,
+      });
+    }
+
+    await assertStoreEntitlement(input.storeId, 'fiscal', { checkQuota: true });
+    if (orderData?.status === 'cancelado') {
+      throw new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
+    }
+    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
     const storeUf = ctx.uf;
     const taxRegime = ctx.taxRegime;
     if (!storeUf) {
@@ -3482,13 +3630,6 @@ export class FiscalService {
     ctx.adapter.assertReady(buildEmissionInput('1', 0));
 
     // F01b + F06 + F07 + F08 + F13: lock atômico no banco + alocação transacional pulando faixas inutilizadas
-    const lockKey = crypto
-      .createHash('sha256')
-      .update(`${input.storeId}::${input.model}::${externalRef}`)
-      .digest('hex')
-      .slice(0, 32);
-    const lockRef = adminDb.doc(`stores/${input.storeId}/fiscalEmissionLocks/${lockKey}`);
-    const fiscalSettingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
     const [serieField, numberField] =
       input.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
     const fallbackNextNumber = Number(ctx.storeData[numberField] || 1);
@@ -3496,7 +3637,7 @@ export class FiscalService {
     type LockDecision =
       | { action: 'return_existing'; existingDoc: FiscalDocument }
       | { action: 'wait_in_flight' }
-      | { action: 'save_transmitted'; document: FiscalDocument; serie: string; allocatedNumber: number }
+      | { action: 'save_transmitted'; document: FiscalDocument; serie: string; allocatedNumber: number; attemptNumber: number }
       | {
           action: 'emit' | 'recover_or_emit';
           docId: string;
@@ -3517,8 +3658,13 @@ export class FiscalService {
         const lock = lockSnap.data() as StoredEmissionLockDoc;
 
         if (lock.transmitted) {
-          const { serie: sentSerie, allocatedNumber } = lock;
-          return { action: 'save_transmitted', document: lock.transmitted, serie: sentSerie, allocatedNumber };
+          return {
+            action: 'save_transmitted',
+            document: lock.transmitted,
+            serie: lock.serie,
+            allocatedNumber: lock.allocatedNumber,
+            attemptNumber: lock.attemptCount || 1,
+          };
         }
 
         if (lock.state === 'completed' && lock.docId) {
@@ -3718,110 +3864,12 @@ export class FiscalService {
       throw err;
     }
 
-    // Grava juntas a nota, a numeração da loja e a conclusão da venda. Se falhar, a nota transmitida fica guardada na trava.
-    const saveTransmitted = async (
-      document: FiscalDocument,
-      expected: { serie: string; number: number },
-    ): Promise<FiscalDocument> => {
-      const docRef = adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${document.id}`);
-      let saved: FiscalDocument;
-      try {
-        saved = await adminDb.runTransaction(async (tx) => {
-          const [existingSnap, settingsSnap] = await Promise.all([tx.get(docRef), tx.get(fiscalSettingsRef)]);
-          const existing = existingSnap.data() as (FiscalDocument & { createdAt?: unknown }) | undefined;
-          tx.set(
-            lockRef,
-            {
-              state: 'completed',
-              docId: document.id,
-              allocatedNumber: document.number,
-              status: document.status,
-              transmitted: FieldValue.delete(),
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-          // A gravação anterior pode ter valido apesar do erro: nota já autorizada ou cancelada não volta atrás.
-          if (existing && !['rejected', 'pending_contingency', 'processing'].includes(existing.status)) {
-            return { ...existing, id: document.id };
-          }
-          // Substitui o documento inteiro: o erro de uma tentativa rejeitada some junto.
-          tx.set(docRef, {
-            ...document,
-            createdAt: existing?.createdAt || FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-          const settings = (settingsSnap.data() || {}) as StoredFiscalSettingsDoc;
-          const numbering = await this.storeNumberingPatch(settings, expected, document);
-          if (numbering) tx.set(fiscalSettingsRef, numbering, { merge: true });
-          return document;
-        });
-      } catch (err) {
-        const kept = await lockRef
-          .set(
-            {
-              state: 'failed_recoverable',
-              transmitted: document,
-              // Se o servidor voltar para uma versão que não lê `transmitted`, ela pede confirmação antes de reenviar.
-              unconfirmed: true,
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          )
-          .then(() => true, () => false);
-        logStructured('error', 'fiscal.document.save_failed', input.correlationId, {
-          storeId: input.storeId,
-          docId: document.id,
-          number: document.number,
-          status: document.status,
-          kept,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        throw new FiscalError(
-          503,
-          'FISCAL_SAVE_FAILED',
-          kept
-            ? 'A nota foi enviada, mas não pôde ser gravada agora. Tente de novo: a mesma nota será gravada, sem emitir outra.'
-            : 'A nota foi enviada, mas não pôde ser gravada. Confira no painel do provedor antes de emitir outra.',
-          { recoverable: true },
-        );
-      }
-
-      await adminDb.doc(`stores/${input.storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set(
-        stripUndefined({
-          action: input.model === '65' ? 'fiscal.nfce.emit' : 'fiscal.nfe.emit',
-          entityType: 'fiscalDocument',
-          entityId: saved.id,
-          summary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${saved.number} (${saved.provider.toUpperCase()}) · ${saved.status}`,
-          actorUid: input.actorUid,
-          actorEmail: '',
-          actorRole: 'staff',
-          createdAt: FieldValue.serverTimestamp(),
-        }),
-      );
-
-      await this.linkOrderToDocument(linkedOrderRef, saved.id);
-
-      // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
-      if (saved.status === 'authorized') {
-        await this.recordFiscalQuotaOnce(input.organizationId, saved.id, saved.issuedAt);
-      }
-
-      const replayed = await this.linkExternalDocument(saved.provider, input.storeId, saved, input.correlationId);
-
-      logStructured('info', 'fiscal.document.emitted', input.correlationId, {
-        storeId: input.storeId,
-        provider: saved.provider,
-        model: input.model,
-        number: saved.number,
-        status: (replayed || saved).status,
-      });
-
-      return replayed || saved;
-    };
-
     if (decision.action === 'save_transmitted') {
-      return saveTransmitted(decision.document, { serie: decision.serie, number: decision.allocatedNumber });
+      return saveTransmitted(decision.document, {
+        serie: decision.serie,
+        number: decision.allocatedNumber,
+        attempt: decision.attemptNumber,
+      });
     }
 
     const { docId, serie, allocatedNumber, attemptNumber, previousDoc } = decision;
@@ -4087,7 +4135,7 @@ export class FiscalService {
       issuedAt: emissionDoc.issuedAt || new Date().toISOString(),
     });
 
-    return saveTransmitted(savedDoc, { serie, number: allocatedNumber });
+    return saveTransmitted(savedDoc, { serie, number: allocatedNumber, attempt: attemptNumber });
   }
 
   async listDocuments(storeId: string, filters: FiscalSearchFilters, correlationId: string): Promise<{
@@ -4116,6 +4164,7 @@ export class FiscalService {
             .get();
           if (!matchSnap.empty) {
             const existing = matchSnap.docs[0].data() as FiscalDocument;
+            if (existing.provider && existing.provider !== ctx.provider) continue;
             const allowStatus = canTransitionFiscalStatus(existing.status, r.status);
             const nextStatus = allowStatus ? r.status : existing.status;
             const numbering = issuedNumberingPatch(r, existing);
@@ -4263,7 +4312,11 @@ export class FiscalService {
     let current = found.doc;
     if (refresh) {
       const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-      const remote = await ctx.adapter.getDocumentStatus(current.externalId || current.accessKey || current.id);
+      // O provedor atual não responde por nota emitida em outro: vale o que está gravado.
+      const isOwnNote = !current.provider || current.provider === ctx.provider;
+      const remote = isOwnNote
+        ? await ctx.adapter.getDocumentStatus(current.externalId || current.accessKey || current.id)
+        : null;
       if (remote) {
         const allowStatus = canTransitionFiscalStatus(current.status, remote.status);
         const nextStatus = allowStatus && remote.status ? remote.status : current.status;
