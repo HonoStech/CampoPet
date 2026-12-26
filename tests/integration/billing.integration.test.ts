@@ -436,3 +436,58 @@ test('SAAS-23: se a cópia do plano para as lojas falhar, o reenvio do aviso con
   assert.equal(await storePlan(), 'pro');
   assert.equal((await subscription()).currentPeriodEnd, end, 'o mesmo pagamento não soma outro mês');
 });
+
+test('SAAS-24: renovação, adicional e aviso repetido não reativam loja suspensa; contratar um plano reativa', async () => {
+  const store = async () => ((await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).get()).data() as Record<string, unknown>).status;
+  const { invoice, reference } = await subscribeByCard('pre_card_24', 'starter');
+  mpCard('pre_card_24', { '/v1/payments/9124': { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl } });
+  await event('subscription_preapproval', 'pre_card_24');
+  const suspend = () => h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ status: 'suspended' });
+
+  await suspend();
+  await event('subscription_preapproval', 'pre_card_24');
+  await event('payment', 9124);
+  assert.equal(await store(), 'suspended', 'o aviso repetido só completa o que faltou');
+
+  const end = (await subscription()).currentPeriodEnd;
+  mpCard('pre_card_24', { '/v1/payments/9128': { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl } });
+  await event('payment', 9128);
+  assert.notEqual((await subscription()).currentPeriodEnd, end, 'a mensalidade do cartão renova o período');
+  assert.equal(await store(), 'suspended');
+
+  const addon = { id: 'inv_addon24', kind: 'addon', planId: 'starter', billingCycle: 'monthly', addons: { addon_extra_register: 1 }, amountBrl: 10, status: 'pending', issuedAt: '2026-01-01' };
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/invoices/inv_addon24`).set({ ...addon, organizationId: SYNTHETIC_ORG_1, description: 'Adicional', paymentMethod: 'pix' });
+  mpCard('pre_card_24', { '/v1/payments/9125': { status: 'approved', external_reference: `${SYNTHETIC_ORG_1}::inv_addon24`, transaction_amount: 10 } });
+  assert.equal((await event('payment', 9125)).status, 200);
+  assert.deepEqual((await subscription()).addons, { addon_extra_register: 1 });
+  assert.equal(await store(), 'suspended');
+
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ status: 'active' });
+  stub.reset();
+  const pro = await createLiveInvoice();
+  await suspend();
+  mpPayment({ status: 'approved', external_reference: pro.reference, transaction_amount: pro.invoice.amountBrl });
+  await webhook(9001);
+  assert.equal(await store(), 'active');
+});
+
+test('SAAS-25: adicional pago junto com a troca de plano não devolve a loja ao plano antigo', async () => {
+  await payByPix(9126, { targetPlanId: 'starter' });
+  const addon = { id: 'inv_addon25', organizationId: SYNTHETIC_ORG_1, kind: 'addon', planId: 'starter', billingCycle: 'monthly', addons: { addon_extra_register: 1 }, description: 'Adicional', amountBrl: 10, status: 'pending', paymentMethod: 'pix', issuedAt: '2026-01-01' };
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/invoices/inv_addon25`).set(addon);
+  mpPayment({ status: 'approved', external_reference: `${SYNTHETIC_ORG_1}::inv_addon25`, transaction_amount: 10 });
+  // A troca para o Pro termina enquanto a cópia do adicional lê as lojas.
+  const listEntries = h.db.listEntries.bind(h.db);
+  h.db.listEntries = (path, isGroup) => {
+    const found = listEntries(path, isGroup);
+    if (path === 'stores') {
+      h.db.listEntries = listEntries;
+      h.db.writeDoc(SUB, 'set', { planId: 'pro', effectivePlanId: 'pro' }, true);
+      h.db.writeDoc(`stores/${SYNTHETIC_STORE_1}`, 'set', { plan: 'pro' }, true);
+    }
+    return found;
+  };
+  assert.equal((await webhook(9127)).status, 200);
+  assert.equal(((await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).get()).data() as Record<string, unknown>).plan, 'pro');
+  assert.deepEqual((await subscription()).addons, { addon_extra_register: 1 });
+});

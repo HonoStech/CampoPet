@@ -359,7 +359,7 @@ export async function confirmSimulatedInvoice(params: {
     );
   }
   if (invoice.status === 'paid') {
-    await syncStoresWithSubscription(organization.id, subscription);
+    await syncStoresWithSubscription(organization.id);
     return subscription;
   }
   if (invoice.kind === 'addon') return applyAddonInvoice(organization.id, params.invoiceId, `sim_${params.invoiceId}`);
@@ -458,7 +458,7 @@ export async function processSaasWebhook(params: {
 
   // Se o cancelamento falhar, o erro faz o Mercado Pago reenviar o aviso; a cobrança já contada não conta de novo.
   const current = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  if (reason && current) await syncStoresWithSubscription(organizationId, current);
+  if (reason) await syncStoresWithSubscription(organizationId);
   await cancelSupersededPreapprovals(organizationId, current?.preapprovalsToCancel || [], params.correlationId);
 
   await eventRef.set({
@@ -553,6 +553,7 @@ async function settlePlanCharge(params: {
       chargeId,
       mpPaymentId: chargeId,
       mpPreapprovalId: invoice.mpPreapprovalId,
+      automaticRenewal: true,
     });
   } else {
     await invoiceRef.update({ chargeIds: FieldValue.arrayUnion(chargeId) });
@@ -591,7 +592,7 @@ async function applyAddonInvoice(
     });
     return { ...sub, addons, monthlyRecurringBrl };
   });
-  await syncStoresWithSubscription(organizationId, updated);
+  await syncStoresWithSubscription(organizationId);
   return updated;
 }
 
@@ -604,6 +605,8 @@ export async function activateOrganizationSubscription(params: {
   chargeId?: string;
   mpPaymentId?: string;
   mpPreapprovalId?: string;
+  /** Cobrança mensal do cartão: renova o período, mas não tira a suspensão que o operador colocou. */
+  automaticRenewal?: boolean;
 }): Promise<OrganizationSubscription> {
   const today = isoToday();
   const subRef = adminDb.doc(`organizations/${params.organizationId}/subscriptions/current`);
@@ -662,6 +665,7 @@ export async function activateOrganizationSubscription(params: {
         ...nextSub,
         ...(params.mpPreapprovalId ? {} : { mpPreapprovalId: FieldValue.delete() }),
         recurrenceStatus: FieldValue.delete(),
+        ...(params.automaticRenewal ? {} : { reactivateStoresPending: true }),
         expirationEnforced: isRealCharge,
         ...(supersededPreapproval ? { preapprovalsToCancel: FieldValue.arrayUnion(supersededPreapproval) } : {}),
         // `merge` juntaria os adicionais antigos aos novos; a lista gravada precisa ser a da fatura.
@@ -689,30 +693,35 @@ export async function activateOrganizationSubscription(params: {
     return nextSub;
   });
 
-  await syncStoresWithSubscription(params.organizationId, updated);
+  await syncStoresWithSubscription(params.organizationId);
   return updated;
 }
 
 /**
  * Copia o plano para as lojas da organização. Roda de novo quando o aviso de uma fatura já paga se repete:
  * se a primeira vez parou depois de marcar a fatura, a repetição conclui.
+ * Lê a assinatura na mesma transação, para uma cópia atrasada não gravar um plano que já foi trocado.
  */
-async function syncStoresWithSubscription(organizationId: string, subscription: OrganizationSubscription): Promise<void> {
+async function syncStoresWithSubscription(organizationId: string): Promise<void> {
   invalidateOrganizationEntitlementCache(organizationId);
-  if (subscription.status !== 'active') return;
-  const storesSnap = await adminDb.collection('stores').where('organizationId', '==', organizationId).get();
-  if (storesSnap.empty) return;
-  const quotas = computeEffectiveQuotas(subscription);
-  const batch = adminDb.batch();
-  for (const s of storesSnap.docs) {
-    batch.update(s.ref, {
-      plan: subscription.planId,
-      status: 'active',
-      maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-  }
-  await batch.commit();
+  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
+  await adminDb.runTransaction(async (tx) => {
+    const subscription = (await tx.get(subRef)).data() as OrganizationSubscription | undefined;
+    if (subscription?.status !== 'active') return;
+    const storesSnap = await tx.get(adminDb.collection('stores').where('organizationId', '==', organizationId));
+    const quotas = computeEffectiveQuotas(subscription);
+    for (const s of storesSnap.docs) {
+      // Só a contratação de um plano tira a suspensão; renovação, adicional e aviso repetido respeitam o operador.
+      const keepSuspended = (s.data() as StoreTenant).status === 'suspended' && !subscription.reactivateStoresPending;
+      tx.update(s.ref, {
+        plan: subscription.planId,
+        ...(keepSuspended ? {} : { status: 'active' }),
+        maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    if (subscription.reactivateStoresPending) tx.update(subRef, { reactivateStoresPending: FieldValue.delete() });
+  });
 }
 
 /**

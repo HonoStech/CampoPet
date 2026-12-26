@@ -842,6 +842,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   }, [pdvPixIntentId, pdvPixStatus, storeId]);
 
   const cashReceivedNum = parseBrlInput(cashReceived) ?? 0;
+  const cashReceivedInvalid =
+    paymentMethod === 'dinheiro' && cashReceived.trim() !== '' && parseBrlInput(cashReceived) === null;
   const changeBrl =
     paymentMethod === 'dinheiro' && cashReceivedNum > totals.totalBrl
       ? Math.round((cashReceivedNum - totals.totalBrl + Number.EPSILON) * 100) / 100
@@ -892,6 +894,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
     if (paymentMethod === 'crediario' && !selectedCustomer) {
       setErrorMsg('Selecione um cliente cadastrado para lançar no Crediário / Fiado.');
+      return;
+    }
+    if (cashReceivedInvalid) {
+      setErrorMsg('Valor recebido inválido. Digite como 1.250,00.');
       return;
     }
 
@@ -1013,6 +1019,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   }, [
     activeSession,
     cart,
+    cashReceivedInvalid,
     cashReceivedNum,
     changeBrl,
     discountPercent,
@@ -2542,15 +2549,22 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                     value={cashReceived}
                     onChange={(e) => setCashReceived(e.target.value)}
                     placeholder={totals.totalBrl.toFixed(2)}
+                    aria-label="Valor recebido (R$)"
+                    aria-invalid={cashReceivedInvalid}
                     className="mt-1 w-full rounded border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]"
                   />
                 </div>
                 <div className="flex flex-col justify-center text-right">
                   <span className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Troco</span>
                   <span className="tabular-nums text-base font-bold text-[#3D4C20] dark:text-[#A9BD78]">
-                    {formatBRL(changeBrl)}
+                    {cashReceivedInvalid ? '—' : formatBRL(changeBrl)}
                   </span>
                 </div>
+                {cashReceivedInvalid && (
+                  <p role="alert" className="col-span-2 text-[11px] text-[#964427] dark:text-[#F0997B]">
+                    Valor recebido inválido. Digite como 1.250,00.
+                  </p>
+                )}
               </div>
             )}
 
@@ -2629,7 +2643,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 type="button"
                 disabled={submitting || cart.length === 0 || readOnly}
                 onClick={() => {
-                  setPaymentModalOpen(false);
+                  if (!cashReceivedInvalid) setPaymentModalOpen(false);
                   void handleFinalizeSale();
                 }}
                 className="rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-bold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer"

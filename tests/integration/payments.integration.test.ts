@@ -690,3 +690,27 @@ test('PAG-31: cobrança criada no Asaas não se perde quando o QR Code ou a linh
     assert.equal(stub.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/payments')).length, 1, 'a nova tentativa usa a mesma cobrança');
   }
 });
+
+test('PAG-32: pedido cancelado com dinheiro a devolver mantém o aviso até o último estorno', async () => {
+  const cancel = async (orderId: string) => {
+    const res = await h.request('POST', `/api/orders/${orderId}/status`, {
+      token: SYNTHETIC_TOKENS.adminS1,
+      body: { storeId: SYNTHETIC_STORE_1, nextStatus: 'cancelado' },
+    });
+    assert.equal(res.status, 200, res.text);
+  };
+  const both = await seedTwoCharges('ord_cancel_a');
+  await both.report(both.pix, 'approved');
+  await both.report(both.card, 'approved');
+  await cancel('ord_cancel_a');
+  await both.report(both.card, 'refunded');
+  assert.deepEqual(summary('ord_cancel_a'), ['paid', 'pix', 10, 90, 'refund_required'], 'o Pix ainda está com a loja');
+  await both.report(both.pix, 'refunded');
+  assert.equal(getOrder('ord_cancel_a').paymentStatus, 'refunded');
+
+  const late = await seedTwoCharges('ord_cancel_b');
+  await late.report(late.pix, 'approved');
+  await cancel('ord_cancel_b');
+  await late.report(late.card, 'approved');
+  assert.equal(getOrder('ord_cancel_b').mpPaymentStatusDetail, 'refund_required', 'as duas cobranças precisam ser devolvidas');
+});

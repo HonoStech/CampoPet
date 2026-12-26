@@ -778,7 +778,7 @@ export class PaymentOrchestrator {
     if (!caller.isStaff && data.customerUid !== caller.uid) {
       throw new PaymentError(403, 'FORBIDDEN', 'Você não tem permissão para consultar esta cobrança.');
     }
-    const status = data.status === 'pending' && (await this.confirmPendingCharge(storeId, data)) ? 'paid' : data.status;
+    const status = data.status === 'pending' ? await this.refreshPendingCharge(storeId, data) : data.status;
     const result = { intentId, orderId: data.orderId, provider: data.provider, status };
     if (data.source === 'pdv' || !DOC_ID_RE.test(data.orderId || '')) return result;
     const orderSnap = await adminDb.doc(`stores/${storeId}/orders/${data.orderId}`).get();
@@ -795,14 +795,14 @@ export class PaymentOrchestrator {
   private readonly lastPollMs = new Map<string, number>();
 
   /** Pergunta ao provedor se a cobrança aberta já foi paga e dá a baixa. Falha não derruba a consulta da tela. */
-  private async confirmPendingCharge(storeId: string, intent: StoredPaymentIntent): Promise<boolean> {
-    if (intent.environment !== 'production' || !createPaymentAdapter(intent.provider).confirmsByPolling) return false;
-    if (Date.now() - (this.lastPollMs.get(intent.intentId) || 0) < 8_000) return false;
+  private async refreshPendingCharge(storeId: string, intent: StoredPaymentIntent): Promise<StoredPaymentIntent['status']> {
+    if (intent.environment !== 'production' || !createPaymentAdapter(intent.provider).confirmsByPolling) return intent.status;
+    if (Date.now() - (this.lastPollMs.get(intent.intentId) || 0) < 8_000) return intent.status;
     if (this.lastPollMs.size > 5_000) this.lastPollMs.clear();
     this.lastPollMs.set(intent.intentId, Date.now());
     try {
       const { runtime } = await this.loadRuntimeConfig(storeId, '', intent.provider);
-      if (!createPaymentAdapter(intent.provider).canLookup(runtime)) return false;
+      if (!createPaymentAdapter(intent.provider).canLookup(runtime)) return intent.status;
       const { status } = await this.processWebhookEvent(
         storeId,
         runtime,
@@ -816,14 +816,17 @@ export class PaymentOrchestrator {
         },
         intent.intentId,
       );
-      return status === 'paid';
+      if (status === 'pending') return intent.status;
+      // Vale o que ficou gravado: um estorno registrado durante a consulta não pode aparecer como pago.
+      const saved = await adminDb.doc(`stores/${storeId}/paymentIntents/${intent.intentId}`).get();
+      return (saved.data() as StoredPaymentIntent).status;
     } catch (err) {
       logStructured('warn', 'payments.poll.failed', intent.intentId, {
         storeId,
         provider: intent.provider,
         code: err instanceof PaymentError ? err.code : 'UNKNOWN',
       });
-      return false;
+      return intent.status;
     }
   }
 
@@ -918,7 +921,8 @@ export class PaymentOrchestrator {
           // Duas cobranças diferentes pagas para o mesmo pedido: a loja precisa devolver uma.
           if (intent && !intentWasPaid) {
             patchOrder({
-              mpPaymentStatusDetail: 'duplicate_payment',
+              // No pedido cancelado, a loja devolve tudo, e não só uma das cobranças.
+              mpPaymentStatusDetail: order.status === 'cancelado' ? 'refund_required' : 'duplicate_payment',
               extraPaidIntentIds: FieldValue.arrayUnion(intent.intentId),
             });
             return { outcome: 'duplicate_payment' as const, orderStatus: order.status };
@@ -949,10 +953,11 @@ export class PaymentOrchestrator {
         if (settledOrder && otherPaidIntent) {
           // Pagou duas vezes e uma foi devolvida: o pedido segue pago pela outra.
           const remaining = extraPaidIds.filter((id) => id !== input.intentId && id !== otherPaidIntent.intentId);
+          const duplicateDetail = remaining.length > 0 ? 'duplicate_payment' : 'duplicate_refunded';
           patchOrder({
             ...settledBy(otherPaidIntent),
             extraPaidIntentIds: remaining,
-            mpPaymentStatusDetail: remaining.length > 0 ? 'duplicate_payment' : 'duplicate_refunded',
+            mpPaymentStatusDetail: order.status === 'cancelado' ? 'refund_required' : duplicateDetail,
           });
         } else if (settledOrder) {
           patchOrder({ paymentStatus: 'refunded', mpPaymentStatusDetail: input.detail.slice(0, 120) });

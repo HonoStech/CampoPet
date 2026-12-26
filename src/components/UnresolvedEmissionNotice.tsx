@@ -26,7 +26,10 @@ export default function UnresolvedEmissionNotice({
         <button
           type="button"
           disabled={busy}
-          onClick={onEmitAsNew}
+          // Este botão não envia o formulário, então a conferência dos campos é pedida aqui.
+          onClick={(e) => {
+            if (e.currentTarget.form?.reportValidity() ?? true) onEmitAsNew();
+          }}
           className="rounded-lg border border-[#6B4410]/40 px-3 py-1.5 font-semibold disabled:opacity-60 cursor-pointer"
         >
           É outra nota, emitir

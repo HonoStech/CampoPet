@@ -794,3 +794,42 @@ test('FIS-42: nota em processamento recebe a numeração definitiva pelo aviso o
     assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['003', 78], via);
   }
 });
+
+test('FIS-43: nota atrasada não mexe na numeração de outro ambiente nem desfaz a série trocada pelo operador', async () => {
+  const issued = { event: 'nfe.issued', data: { invoiceId: UUID, storeId: SYNTHETIC_STORE_1, cStat: '100', nProt: 'AUT-43', chaveAcesso: chaveSerie3(77) } };
+  for (const [caso, troca, esperado] of [
+    ['outro ambiente', { environment: 'producao', nfceSerie: '001', nfceNextNumber: 900 }, ['001', 900]],
+    ['outro ambiente, mesma série', { environment: 'producao', nfceSerie: '003', nfceNextNumber: 5 }, ['003', 5]],
+    ['série trocada', { nfceSerie: '005', nfceNextNumber: 101 }, ['005', 101]],
+  ] as Array<[string, Json, unknown[]]>) {
+    await h.resetAndSeed();
+    platform([{ status: 'queued' }]);
+    const pending = docOf(await nfce({ clientTransactionId: 'fis43' }));
+    await setFiscal(troca);
+    await webhook(issued, 'd43');
+    const saved = (await h.db.doc(`${S}/fiscalDocuments/${String(pending.id)}`).get()).data() as Json;
+    assert.deepEqual([saved.status, saved.serie, saved.number], ['authorized', '003', 77], caso);
+    const cfg = await settings();
+    assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], esperado, caso);
+  }
+});
+
+test('FIS-44: se a numeração da loja não puder ser gravada, a nota também não muda e a repetição conclui as duas', async () => {
+  for (const via of ['aviso', 'consulta', 'lista']) {
+    await h.resetAndSeed();
+    platform([{ status: 'queued' }]);
+    const pending = docOf(await nfce({ clientTransactionId: `fis44_${via}` }));
+    platform([{ status: 'issued', chaveAcesso: chaveSerie3(77), codigoStatus: 100 }]);
+    const repeat = () =>
+      via === 'aviso'
+        ? webhook({ event: 'nfe.issued', data: { invoiceId: UUID, storeId: SYNTHETIC_STORE_1, cStat: '100', nProt: 'AUT-44', chaveAcesso: chaveSerie3(77) } }, 'd44')
+        : h.request('GET', `${API}/documents${via === 'lista' ? '' : `/${String(pending.id)}`}?refresh=true`, { token: admin });
+    h.db.failNextCommitPathSubstring = `${S}/settings/fiscal`;
+    await repeat();
+    await repeat();
+    const saved = (await h.db.doc(`${S}/fiscalDocuments/${String(pending.id)}`).get()).data() as Json;
+    assert.deepEqual([saved.status, saved.serie, saved.number], ['authorized', '003', 77], via);
+    const cfg = await settings();
+    assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['003', 78], via);
+  }
+});

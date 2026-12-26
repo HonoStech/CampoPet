@@ -211,3 +211,18 @@ test('EFI-05: cadastro do aviso não troca o endereço de outro sistema sem conf
   await register(false);
   assert.equal(calls.filter((c) => c.method === 'PUT').length, 1, 'endereço já cadastrado não é regravado');
 });
+
+test('EFI-06: consulta que cruza com um estorno mostra a cobrança estornada, não paga', async () => {
+  await configure();
+  reply = (c) => (c.url.startsWith('/v2/cob/') ? { status: 201, body: cob() } : undefined);
+  const intentId = String((await order('o6')).intentId);
+  reply = (c) => {
+    if (!c.url.startsWith('/v2/cob/')) return undefined;
+    // O estorno é gravado enquanto a consulta ainda traz a resposta antiga.
+    h.db.writeDoc(`stores/${SYNTHETIC_STORE_1}/paymentIntents/${intentId}`, 'set', { status: 'refunded' }, true);
+    h.db.writeDoc(`stores/${SYNTHETIC_STORE_1}/orders/o6`, 'set', { paymentStatus: 'refunded' }, true);
+    return { body: cob({ status: 'CONCLUIDA', pix: [{ valor: '100.00' }] }) };
+  };
+  assert.equal((await status(intentId)).status, 'refunded');
+  assert.equal((await readOrder('o6')).paymentStatus, 'refunded');
+});

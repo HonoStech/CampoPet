@@ -79,12 +79,25 @@ function assertNoUndefined(value: unknown, pathLabel = ''): void {
   }
   if (Array.isArray(value)) {
     value.forEach((item, idx) => {
+      if (Array.isArray(item)) throw new Error(`Nested arrays are not supported (found in field "${pathLabel}[${idx}]").`);
       assertNoUndefined(item, `${pathLabel}[${idx}]`);
     });
     return;
   }
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     assertNoUndefined(v, pathLabel ? `${pathLabel}.${k}` : k);
+  }
+}
+
+/** Como no Firestore real: FieldValue.delete() só vale em update() ou em set() com merge. */
+function assertValidSet(data: Record<string, unknown>, merge?: boolean): void {
+  assertNoUndefined(data);
+  if (merge) return;
+  const field = Object.keys(data).find((k) => isDeleteSentinel(data[k]));
+  if (field) {
+    throw new Error(
+      `Value for argument "data" is not a valid Firestore document. FieldValue.delete() must appear at the top-level and can only be used in update() or set() with {merge:true} (found in field "${field}").`,
+    );
   }
 }
 
@@ -280,7 +293,7 @@ class FakeDocRef {
   }
 
   async set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<void> {
-    assertNoUndefined(data);
+    assertValidSet(data, options?.merge);
     this.db.writeDoc(this.path, 'set', data, options?.merge);
   }
 
@@ -461,7 +474,7 @@ class FakeWriteBatch {
   }
 
   set(ref: FakeDocRef, data: Record<string, unknown>, options?: { merge?: boolean }): this {
-    assertNoUndefined(data);
+    assertValidSet(data, options?.merge);
     this.ops.push({ path: ref.path, kind: 'set', data: cloneValuePreserveSentinels(data), merge: options?.merge });
     return this;
   }
@@ -503,6 +516,9 @@ class FakeTransaction {
   }
 
   async get(refOrQuery: FakeDocRef | FakeQuery): Promise<FakeDocSnapshot | FakeQuerySnapshot> {
+    if (this.ops.length > 0) {
+      throw new Error('Firestore transactions require all reads to be executed before all writes.');
+    }
     if (refOrQuery instanceof FakeDocRef) {
       const rec = this.db.getRaw(refOrQuery.path);
       if (!this.readVersions.has(refOrQuery.path)) {
@@ -529,7 +545,7 @@ class FakeTransaction {
   }
 
   set(ref: FakeDocRef, data: Record<string, unknown>, options?: { merge?: boolean }): this {
-    assertNoUndefined(data);
+    assertValidSet(data, options?.merge);
     this.ops.push({ path: ref.path, kind: 'set', data: cloneValuePreserveSentinels(data), merge: options?.merge });
     return this;
   }

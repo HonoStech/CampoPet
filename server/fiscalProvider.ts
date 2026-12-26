@@ -591,6 +591,32 @@ function issuedNumberingPatch(
   return remote.accessKey && !current.accessKey ? readIssuedNumbering(remote, current) : {};
 }
 
+/**
+ * Quando é o provedor que numera, a série e o contador da loja acompanham o que ele usou. Sem isso, a busca por
+ * número e a inutilização olhariam outra série. Devolve `null` quando a configuração não deve mudar.
+ */
+function storeNumberingPatch(
+  settings: StoredFiscalSettingsDoc,
+  expected: { serie: string; number: number },
+  issued: Pick<FiscalDocument, 'model' | 'serie' | 'number' | 'environment' | 'provider'>,
+): Partial<StoredFiscalSettingsDoc> | null {
+  const issuedSerie = normalizeSerieKey(issued.serie);
+  const expectedSerie = normalizeSerieKey(expected.serie);
+  if (issuedSerie === expectedSerie && issued.number <= expected.number) return null;
+  // Homologação e produção têm numerações separadas: a nota atrasada de um ambiente não vale para o outro.
+  if (documentEnvironmentLabel(normalizeFiscalEnvironment(settings.environment), false) !== issued.environment) return null;
+
+  const [serieField, numberField] =
+    issued.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
+  const configuredSerie = normalizeSerieKey(settings[serieField] || expected.serie);
+  if (configuredSerie === issuedSerie) {
+    return Number(settings[numberField] || 0) <= issued.number ? { [numberField]: issued.number + 1 } : null;
+  }
+  // A série só é trocada se a loja ainda usa a que valia no envio; depois disso, vale a escolha do operador.
+  const unchanged = configuredSerie === expectedSerie && (!settings.provider || settings.provider === issued.provider);
+  return unchanged ? { [serieField]: issued.serie, [numberField]: issued.number + 1 } : null;
+}
+
 const REJECTED_EVENT_WORDS = new Set([
   'rejected', 'rejeitado', 'rejeitada', 'denied', 'denegado', 'error', 'failed', 'falha',
 ]);
@@ -2917,29 +2943,20 @@ export class FiscalService {
     return { items: filterFiscalEligibleItems(allItems).fiscalItems, ...adjustments };
   }
 
-  /**
-   * Quando é o provedor que numera, a série e o contador da loja acompanham o que ele usou.
-   * Sem isso, a busca por número e a inutilização olhariam outra série.
-   */
-  private async followIssuedNumbering(
-    storeId: string,
+  /** Grava a nota e a numeração da loja juntas: se uma falhar, nenhuma muda, e a repetição conclui as duas. */
+  private async saveIssuedDocument(
+    ref: FirebaseFirestore.DocumentReference,
+    data: Record<string, unknown>,
     expected: { serie: string; number: number },
-    issued: Pick<FiscalDocument, 'model' | 'serie' | 'number'>,
+    issued: FiscalDocument,
+    options: { merge: boolean },
   ): Promise<void> {
-    const serieChanged = normalizeSerieKey(issued.serie) !== normalizeSerieKey(expected.serie);
-    if (!serieChanged && issued.number <= expected.number) return;
-    const [serieField, numberField] =
-      issued.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
-    const settingsRef = adminDb.doc(`stores/${storeId}/settings/fiscal`);
+    const settingsRef = adminDb.doc(`stores/${issued.storeId}/settings/fiscal`);
     await adminDb.runTransaction(async (tx) => {
       const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
-      const configuredSerie = normalizeSerieKey(settings[serieField] || expected.serie);
-      // O contador pertence à série: numa série nova, vale o número que o provedor acabou de usar.
-      if (configuredSerie !== normalizeSerieKey(issued.serie)) {
-        tx.set(settingsRef, { [serieField]: issued.serie, [numberField]: issued.number + 1 }, { merge: true });
-      } else if (Number(settings[numberField] || 0) <= issued.number) {
-        tx.set(settingsRef, { [numberField]: issued.number + 1 }, { merge: true });
-      }
+      tx.set(ref, data, options);
+      const numbering = storeNumberingPatch(settings, expected, issued);
+      if (numbering) tx.set(settingsRef, numbering, { merge: true });
     });
   }
 
@@ -3945,15 +3962,17 @@ export class FiscalService {
     });
 
     await Promise.all([
-      adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set(
+      // Substitui o documento inteiro: o erro de uma tentativa rejeitada some junto.
+      this.saveIssuedDocument(
+        adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`),
         stripUndefined({
           ...savedDoc,
-          ...(savedDoc.status !== 'rejected' && previousDoc?.friendlyError
-            ? { friendlyError: FieldValue.delete() }
-            : {}),
           createdAt: previousDoc?.createdAt || FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         }),
+        { serie, number: allocatedNumber },
+        savedDoc,
+        { merge: false },
       ),
       lockRef.set(
         stripUndefined({
@@ -3981,8 +4000,6 @@ export class FiscalService {
     ]);
 
     await this.linkOrderToDocument(linkedOrderRef, docId);
-
-    await this.followIssuedNumbering(input.storeId, { serie, number: allocatedNumber }, savedDoc);
 
     // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
     if (savedDoc.status === 'authorized') {
@@ -4031,7 +4048,8 @@ export class FiscalService {
             const allowStatus = canTransitionFiscalStatus(existing.status, r.status);
             const nextStatus = allowStatus ? r.status : existing.status;
             const numbering = issuedNumberingPatch(r, existing);
-            await matchSnap.docs[0].ref.set(
+            await this.saveIssuedDocument(
+              matchSnap.docs[0].ref,
               stripUndefined({
                 status: nextStatus,
                 ...numbering,
@@ -4041,9 +4059,10 @@ export class FiscalService {
                 sefazMessage: r.sefazMessage || existing.sefazMessage || '',
                 updatedAt: FieldValue.serverTimestamp(),
               }),
+              existing,
+              { ...existing, storeId, ...numbering },
               { merge: true },
             );
-            await this.followIssuedNumbering(storeId, existing, { ...existing, ...numbering });
             if (existing.status !== 'authorized' && nextStatus === 'authorized') {
               await this.recordFiscalQuotaOnce(
                 existing.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`),
@@ -4198,15 +4217,10 @@ export class FiscalService {
           ...(nextStatus !== 'rejected' && current.friendlyError ? { friendlyError: FieldValue.delete() } : {}),
           updatedAt: FieldValue.serverTimestamp(),
         });
-        await found.ref.set(writePayload, { merge: true });
-
         const previousStatus = current.status;
-        const expectedNumbering = { serie: current.serie, number: current.number };
-        current = stripUndefined({
-          ...current,
-          ...patchForState,
-        });
-        await this.followIssuedNumbering(storeId, expectedNumbering, current);
+        const updated: FiscalDocument = stripUndefined({ ...current, storeId, ...patchForState });
+        await this.saveIssuedDocument(found.ref, writePayload, current, updated, { merge: true });
+        current = updated;
         if (nextStatus !== 'rejected') {
           delete current.friendlyError;
         }
@@ -5574,6 +5588,10 @@ export class FiscalService {
       const current = { ...(docSnap.data() as Omit<FiscalDocument, 'id'>), id: docSnap.id };
       const transitionAllowed = event.status ? canTransitionFiscalStatus(current.status, event.status) : true;
       const numbering = transitionAllowed ? issuedNumberingPatch(event, current) : {};
+      const settingsRef = adminDb.doc(`stores/${current.storeId}/settings/fiscal`);
+      const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
+      const storeNumbering = storeNumberingPatch(settings, current, { ...current, ...numbering });
+      if (storeNumbering) tx.set(settingsRef, storeNumbering, { merge: true });
       const cancelRefused = !transitionAllowed && event.status === 'rejected' && Boolean(current.cancellationRequestedAt);
 
       if (transitionAllowed && event.status) {
@@ -5640,14 +5658,9 @@ export class FiscalService {
           transitionAllowed && event.status === 'authorized' && current.status !== 'authorized'
             ? { organizationId: current.organizationId, issuedAt: current.issuedAt }
             : undefined,
-        renumbered: { storeId: current.storeId, expected: current, issued: { ...current, ...numbering } },
       };
     });
 
-    if ('renumbered' in outcome && outcome.renumbered) {
-      const { storeId, expected, issued } = outcome.renumbered;
-      await this.followIssuedNumbering(storeId, expected, issued);
-    }
     // F09: contabiliza a cota uma única vez quando o aviso confirma a autorização
     if ('authorized' in outcome && outcome.authorized?.organizationId && outcome.updatedDocId) {
       await this.recordFiscalQuotaOnce(outcome.authorized.organizationId, outcome.updatedDocId, outcome.authorized.issuedAt);
