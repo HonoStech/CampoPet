@@ -1120,7 +1120,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       } else if (e.key === 'F10') {
         e.preventDefault();
         if (!submitting && cart.length > 0) {
-          setPaymentModalOpen(false);
+          if (!cashReceivedInvalid) setPaymentModalOpen(false);
           void handleFinalizeSale();
         }
       } else if (e.key === 'F12') {
@@ -1139,6 +1139,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   }, [
     activeSession,
     cart.length,
+    cashReceivedInvalid,
     handleCancelSelectedItem,
     handleFinalizeSale,
     handleOpenQtyModal,

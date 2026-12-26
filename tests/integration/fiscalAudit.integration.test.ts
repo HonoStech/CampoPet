@@ -833,3 +833,86 @@ test('FIS-44: se a numeração da loja não puder ser gravada, a nota também n�
     assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['003', 78], via);
   }
 });
+
+test('FIS-45: nota transmitida que não pôde ser gravada é guardada, e a repetição grava a mesma sem emitir outra', async () => {
+  const emissions = () => sent('/api/v1/nfe/emitir').length;
+  const numbering = async () => [(await settings()).nfceSerie, (await settings()).nfceNextNumber];
+  for (const blocked of ['fiscalDocuments/', 'settings/fiscal']) {
+    await h.resetAndSeed();
+    h.mockNotaas.requests.length = 0;
+    platform([{ status: 'issued', chaveAcesso: chaveSerie3(12), codigoStatus: 100 }]);
+    if (blocked === 'fiscalDocuments/') h.db.failNextCommitPathSubstring = `${S}/${blocked}`;
+    else {
+      // A primeira gravação da configuração reserva o número; a que falha é a do fim da emissão.
+      const apply = h.db.applyAtomicOps.bind(h.db);
+      h.db.applyAtomicOps = (ops) => {
+        const isFinal = ops.some((op) => op.path === `${S}/${blocked}` && op.data?.nfceSerie === '003');
+        if (!isFinal) return apply(ops);
+        h.db.applyAtomicOps = apply;
+        throw new Error('SIMULATED_TX_COMMIT_FAILURE');
+      };
+    }
+    const failed = await nfce({ clientTransactionId: 'fis45' });
+    assert.deepEqual([failed.status, failed.json?.recoverable], [503, true], failed.text);
+    assert.equal((await h.db.collection(`${S}/fiscalDocuments`).get()).size, 0);
+    const saved = docOf(await nfce({ clientTransactionId: 'fis45' }));
+    assert.deepEqual([saved.status, saved.serie, saved.number], ['authorized', '003', 12], blocked);
+    assert.equal(emissions(), 1, 'a nota já existe: não transmite de novo');
+    assert.deepEqual(await numbering(), ['003', 13]);
+    assert.equal(docOf(await nfce({ clientTransactionId: 'fis45' })).id, saved.id);
+  }
+
+  // Nota rejeitada e corrigida: a repetição não pode voltar a mostrar a rejeição antiga.
+  await h.resetAndSeed();
+  h.mockNotaas.requests.length = 0;
+  platform([{ status: 'rejected', codigoStatus: 778, mensagem: 'NCM inexistente' }]);
+  const rejected = await nfce({ clientTransactionId: 'fis45r' });
+  assert.equal(docOf(rejected).status, 'rejected', rejected.text);
+  platform([{ status: 'issued', chaveAcesso: chaveSerie3(13), codigoStatus: 100 }]);
+  const fixed = { clientTransactionId: 'fis45r', items: [item({ unitPrice: 151 })] };
+  h.db.failNextCommitPathSubstring = `${S}/fiscalDocuments/`;
+  assert.equal((await nfce(fixed)).status, 503);
+  const saved = docOf(await nfce(fixed));
+  assert.deepEqual([saved.id, saved.status, (saved.attemptsHistory as Json[]).length], [docOf(rejected).id, 'authorized', 2]);
+  assert.equal(emissions(), 2);
+
+  // O banco gravou, mas respondeu com erro: a repetição não desfaz o que aconteceu com a nota depois disso.
+  await h.resetAndSeed();
+  h.mockNotaas.requests.length = 0;
+  platform([{ status: 'issued', chaveAcesso: chaveSerie3(14), codigoStatus: 100 }]);
+  const apply = h.db.applyAtomicOps.bind(h.db);
+  h.db.applyAtomicOps = (ops) => {
+    apply(ops);
+    if (!ops.some((op) => op.path.startsWith(`${S}/fiscalDocuments/`))) return;
+    h.db.applyAtomicOps = apply;
+    throw new Error('DEADLINE_EXCEEDED');
+  };
+  assert.equal((await nfce({ clientTransactionId: 'fis45a' })).status, 503);
+  const [written] = (await h.db.collection(`${S}/fiscalDocuments`).get()).docs;
+  await written.ref.update({ status: 'canceled' });
+  const kept = docOf(await nfce({ clientTransactionId: 'fis45a' }));
+  assert.deepEqual([kept.id, kept.status, emissions()], [written.id, 'canceled', 1]);
+});
+
+test('FIS-46: série e contador usados na nota são sempre do mesmo par', async () => {
+  // A série da loja muda depois de a emissão ler a configuração e antes de reservar o número.
+  const run = h.db.runTransaction.bind(h.db);
+  h.db.runTransaction = (fn) => {
+    h.db.runTransaction = run;
+    h.db.writeDoc(`${S}/settings/fiscal`, 'set', { nfceSerie: '005', nfceNextNumber: 101 }, true);
+    return run(fn);
+  };
+  const doc = docOf(await nfce({ clientTransactionId: 'fis46' }));
+  assert.deepEqual([doc.serie, doc.number], ['005', 101]);
+  assert.equal((await settings()).nfceNextNumber, 102);
+
+  // Reenvio de nota que ficou pendente: usa o número reservado na série em que ele foi reservado.
+  stub({ 'POST /v1/nfce': () => ({ status: 503, body: {} }) });
+  assert.equal((await nfce({ clientTransactionId: 'fis46b' })).status, 503);
+  await setFiscal({ nfceSerie: '007', nfceNextNumber: 1 });
+  h.mockNotaas.setHandler(null);
+  const resent = docOf(await nfce({ clientTransactionId: 'fis46b' }));
+  assert.deepEqual([resent.serie, resent.number], ['005', 102]);
+  const cfg = await settings();
+  assert.deepEqual([cfg.nfceSerie, cfg.nfceNextNumber], ['007', 1]);
+});

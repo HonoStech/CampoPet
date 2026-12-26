@@ -146,8 +146,6 @@ export interface OrganizationSubscription {
   preapprovalsToCancel?: string[];
   /** O plano para de funcionar após o vencimento e a tolerância. Gravado quando um pagamento real é confirmado. */
   expirationEnforced?: boolean;
-  /** Plano contratado e pago, ainda não copiado para as lojas: a cópia também tira a suspensão. */
-  reactivateStoresPending?: boolean;
   addons: Partial<Record<AddonId, number>>;
   monthlyRecurringBrl: number;
   updatedAt?: unknown;

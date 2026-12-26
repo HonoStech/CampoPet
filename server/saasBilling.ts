@@ -358,10 +358,7 @@ export async function confirmSimulatedInvoice(params: {
       'Pagamentos reais são liberados somente pela confirmação do Mercado Pago.',
     );
   }
-  if (invoice.status === 'paid') {
-    await syncStoresWithSubscription(organization.id);
-    return subscription;
-  }
+  if (invoice.status === 'paid') return subscription;
   if (invoice.kind === 'addon') return applyAddonInvoice(organization.id, params.invoiceId, `sim_${params.invoiceId}`);
   return activateOrganizationSubscription({
     organizationId: organization.id,
@@ -458,7 +455,6 @@ export async function processSaasWebhook(params: {
 
   // Se o cancelamento falhar, o erro faz o Mercado Pago reenviar o aviso; a cobrança já contada não conta de novo.
   const current = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  if (reason) await syncStoresWithSubscription(organizationId);
   await cancelSupersededPreapprovals(organizationId, current?.preapprovalsToCancel || [], params.correlationId);
 
   await eventRef.set({
@@ -574,7 +570,11 @@ async function applyAddonInvoice(
   const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
   const invoiceRef = adminDb.doc(`organizations/${organizationId}/invoices/${invoiceId}`);
   const updated = await adminDb.runTransaction(async (tx) => {
-    const [subSnap, invoiceSnap] = await Promise.all([tx.get(subRef), tx.get(invoiceRef)]);
+    const [subSnap, invoiceSnap, storesSnap] = await Promise.all([
+      tx.get(subRef),
+      tx.get(invoiceRef),
+      tx.get(organizationStores(organizationId)),
+    ]);
     const sub = subSnap.data() as OrganizationSubscription;
     const invoice = invoiceSnap.data() as BillingInvoice;
     if (invoice.status === 'paid') return sub;
@@ -590,9 +590,11 @@ async function applyAddonInvoice(
       chargeIds: FieldValue.arrayUnion(chargeId),
       updatedAt: FieldValue.serverTimestamp(),
     });
-    return { ...sub, addons, monthlyRecurringBrl };
+    const next = { ...sub, addons, monthlyRecurringBrl };
+    copyPlanToStores(tx, storesSnap, next, { reactivate: false });
+    return next;
   });
-  await syncStoresWithSubscription(organizationId);
+  invalidateOrganizationEntitlementCache(organizationId);
   return updated;
 }
 
@@ -612,7 +614,7 @@ export async function activateOrganizationSubscription(params: {
   const subRef = adminDb.doc(`organizations/${params.organizationId}/subscriptions/current`);
 
   const updated = await adminDb.runTransaction(async (tx) => {
-    const subSnap = await tx.get(subRef);
+    const [subSnap, storesSnap] = await Promise.all([tx.get(subRef), tx.get(organizationStores(params.organizationId))]);
     const existing = subSnap.exists
       ? (subSnap.data() as OrganizationSubscription)
       : undefined;
@@ -665,7 +667,6 @@ export async function activateOrganizationSubscription(params: {
         ...nextSub,
         ...(params.mpPreapprovalId ? {} : { mpPreapprovalId: FieldValue.delete() }),
         recurrenceStatus: FieldValue.delete(),
-        ...(params.automaticRenewal ? {} : { reactivateStoresPending: true }),
         expirationEnforced: isRealCharge,
         ...(supersededPreapproval ? { preapprovalsToCancel: FieldValue.arrayUnion(supersededPreapproval) } : {}),
         // `merge` juntaria os adicionais antigos aos novos; a lista gravada precisa ser a da fatura.
@@ -690,38 +691,39 @@ export async function activateOrganizationSubscription(params: {
       );
     }
 
+    copyPlanToStores(tx, storesSnap, nextSub, { reactivate: !params.automaticRenewal });
     return nextSub;
   });
 
-  await syncStoresWithSubscription(params.organizationId);
+  invalidateOrganizationEntitlementCache(params.organizationId);
   return updated;
 }
 
+function organizationStores(organizationId: string): FirebaseFirestore.Query {
+  return adminDb.collection('stores').where('organizationId', '==', organizationId);
+}
+
 /**
- * Copia o plano para as lojas da organização. Roda de novo quando o aviso de uma fatura já paga se repete:
- * se a primeira vez parou depois de marcar a fatura, a repetição conclui.
- * Lê a assinatura na mesma transação, para uma cópia atrasada não gravar um plano que já foi trocado.
+ * Copia o plano para as lojas na mesma transação que muda a assinatura: ou tudo muda, ou o reenvio do aviso refaz tudo.
+ * Só a contratação de um plano tira a suspensão que o operador colocou; renovação e adicional não.
  */
-async function syncStoresWithSubscription(organizationId: string): Promise<void> {
-  invalidateOrganizationEntitlementCache(organizationId);
-  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
-  await adminDb.runTransaction(async (tx) => {
-    const subscription = (await tx.get(subRef)).data() as OrganizationSubscription | undefined;
-    if (subscription?.status !== 'active') return;
-    const storesSnap = await tx.get(adminDb.collection('stores').where('organizationId', '==', organizationId));
-    const quotas = computeEffectiveQuotas(subscription);
-    for (const s of storesSnap.docs) {
-      // Só a contratação de um plano tira a suspensão; renovação, adicional e aviso repetido respeitam o operador.
-      const keepSuspended = (s.data() as StoreTenant).status === 'suspended' && !subscription.reactivateStoresPending;
-      tx.update(s.ref, {
-        plan: subscription.planId,
-        ...(keepSuspended ? {} : { status: 'active' }),
-        maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    }
-    if (subscription.reactivateStoresPending) tx.update(subRef, { reactivateStoresPending: FieldValue.delete() });
-  });
+function copyPlanToStores(
+  tx: FirebaseFirestore.Transaction,
+  stores: FirebaseFirestore.QuerySnapshot,
+  subscription: OrganizationSubscription,
+  options: { reactivate: boolean },
+): void {
+  if (subscription.status !== 'active') return;
+  const quotas = computeEffectiveQuotas(subscription);
+  for (const s of stores.docs) {
+    const keepSuspended = (s.data() as StoreTenant).status === 'suspended' && !options.reactivate;
+    tx.update(s.ref, {
+      plan: subscription.planId,
+      ...(keepSuspended ? {} : { status: 'active' }),
+      maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
 }
 
 /**

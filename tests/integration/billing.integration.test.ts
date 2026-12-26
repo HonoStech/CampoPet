@@ -421,37 +421,44 @@ test('SAAS-22: recorrência cancelada no Mercado Pago mantém o período pago e 
   assert.equal((await subscription()).recurrenceStatus, undefined, 'recorrência reativada');
 });
 
-test('SAAS-23: se a cópia do plano para as lojas falhar, o reenvio do aviso conclui sem renovar de novo', async () => {
+test('SAAS-23: se a cópia do plano para as lojas falhar, nada é ativado e o reenvio do aviso conclui uma vez só', async () => {
   const { invoice, reference } = await createLiveInvoice();
   mpPayment({ status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl });
   const storePlan = async () => ((await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).get()).data() as Record<string, unknown>).plan;
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ plan: 'starter' });
+  const before = await subscription();
 
   h.db.failNextCommitPathSubstring = `stores/${SYNTHETIC_STORE_1}`;
   assert.equal((await webhook(9001)).status, 500, 'o erro faz o Mercado Pago reenviar');
   assert.equal(await storePlan(), 'starter');
-  const end = (await subscription()).currentPeriodEnd;
+  assert.deepEqual(await subscription(), before, 'assinatura e lojas mudam juntas');
 
   assert.equal((await webhook(9001)).status, 200);
-  assert.equal(await storePlan(), 'pro');
+  assert.deepEqual([await storePlan(), (await subscription()).planId], ['pro', 'pro']);
+  const end = (await subscription()).currentPeriodEnd;
+  await webhook(9001);
   assert.equal((await subscription()).currentPeriodEnd, end, 'o mesmo pagamento não soma outro mês');
 });
 
 test('SAAS-24: renovação, adicional e aviso repetido não reativam loja suspensa; contratar um plano reativa', async () => {
   const store = async () => ((await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).get()).data() as Record<string, unknown>).status;
   const { invoice, reference } = await subscribeByCard('pre_card_24', 'starter');
-  mpCard('pre_card_24', { '/v1/payments/9124': { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl } });
-  await event('subscription_preapproval', 'pre_card_24');
+  const charge = { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl };
+  mpCard('pre_card_24', {
+    '/preapproval/pre_card_24': { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: invoice.amountBrl } },
+    '/v1/payments/9124': charge,
+    '/v1/payments/9128': charge,
+  });
   const suspend = () => h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ status: 'suspended' });
 
   await suspend();
-  await event('subscription_preapproval', 'pre_card_24');
-  await event('payment', 9124);
-  assert.equal(await store(), 'suspended', 'o aviso repetido só completa o que faltou');
+  const replay = await event('subscription_preapproval', 'pre_card_24');
+  assert.deepEqual([replay.status, replay.json?.reason], [200, 'already_active'], replay.text);
+  assert.equal((await event('payment', 9124)).status, 200);
+  assert.equal(await store(), 'suspended', 'o aviso repetido não muda a loja');
 
   const end = (await subscription()).currentPeriodEnd;
-  mpCard('pre_card_24', { '/v1/payments/9128': { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl } });
-  await event('payment', 9128);
+  assert.equal((await event('payment', 9128)).status, 200);
   assert.notEqual((await subscription()).currentPeriodEnd, end, 'a mensalidade do cartão renova o período');
   assert.equal(await store(), 'suspended');
 
