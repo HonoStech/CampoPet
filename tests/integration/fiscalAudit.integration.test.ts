@@ -3,7 +3,7 @@
  * webhooks, notas de entrada, devolução e contrato oficial da Notaas (platform.notaas.com.br).
  */
 import assert from 'node:assert/strict';
-import test, { after, before, beforeEach } from 'node:test';
+import test, { after, before, beforeEach, type TestContext } from 'node:test';
 import {
   buildSupplierNfeXml,
   makeValidAccessKey,
@@ -62,6 +62,14 @@ function stub(routes: Record<string, (r: RecordedNotaasRequest) => { status?: nu
   });
 }
 
+/** Data em que valem as alíquotas de teste de IBS/CBS (0,1% e 0,9%). */
+const ANO_TESTE = '2026-12-10T15:00:00Z';
+
+/** Congela só a data; temporizadores e rede seguem normais. */
+function at(t: TestContext, iso: string) {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(iso) });
+}
+
 async function seedDoc(id: string, overrides: Json = {}) {
   await h.db.doc(`${S}/fiscalDocuments/${id}`).set({
     id, organizationId: SYNTHETIC_ORG_1, storeId: SYNTHETIC_STORE_1, orderOrSaleId: `sale_${id}`, model: '55', serie: '001', number: 40,
@@ -75,7 +83,8 @@ async function seedDoc(id: string, overrides: Json = {}) {
 // Regime tributário, UF e tributos
 // ----------------------------------------------------------------------------
 
-test('FIS-01: regime e UF da nota são os mesmos exibidos na configuração', async () => {
+test('FIS-01: regime e UF da nota são os mesmos exibidos na configuração', async (t) => {
+  at(t, ANO_TESTE);
   await setFiscal({ taxRegime: '', crt: '', uf: '' });
   await h.db.doc(S).update({ taxRegime: 'regime_regular', cityUf: 'Uberlândia / MG' });
   await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '00', icmsPercent: 18 });
@@ -98,7 +107,8 @@ test('FIS-01: regime e UF da nota são os mesmos exibidos na configuração', as
   assert.equal(company.crt, '3');
 });
 
-test('FIS-02: regime regular converte CSOSN do cadastro em CST e envia a alíquota de ICMS', async () => {
+test('FIS-02: regime regular converte CSOSN do cadastro em CST e envia a alíquota de ICMS', async (t) => {
+  at(t, ANO_TESTE);
   await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
   await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '500', icmsPercent: 18 });
   const st = await nfce({ clientTransactionId: 'fis02a', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9 })] });
@@ -123,7 +133,8 @@ test('FIS-03: Simples Nacional nunca envia CST do regime regular nem CRT 3', asy
   assert.equal((res.json?.config as Json).crt, '1');
 });
 
-test('FIS-04: cClassTrib só vai na nota quando é um código válido de 6 dígitos', async () => {
+test('FIS-04: cClassTrib só vai na nota quando é um código válido de 6 dígitos', async (t) => {
+  at(t, ANO_TESTE);
   await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
   await nfce({ clientTransactionId: 'fis04a', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: 'racao_nutricao' })] });
   await nfce({ clientTransactionId: 'fis04b', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' })] });
@@ -430,7 +441,8 @@ test('FIS-24: contrato oficial — NFC-e com campos, cabeçalho e consulta de si
   assert.equal((await settings()).nfceNextNumber, 319, 'contador acompanha o número devolvido');
 });
 
-test('FIS-25: contrato oficial — NF-e exige endereço, regime regular envia tributos completos e devolução referencia o item', async () => {
+test('FIS-25: contrato oficial — NF-e exige endereço, regime regular envia tributos completos e devolução referencia o item', async (t) => {
+  at(t, ANO_TESTE);
   platform([{ status: 'issued', codigoStatus: 100 }]);
   const semEndereco = await nfe({ clientTransactionId: 'fis25a' });
   assert.equal(semEndereco.status, 400);
@@ -518,4 +530,82 @@ test('FIS-29: contrato oficial — 502 deixa dúvida e exige confirmação; 503 
   assert.equal((await nfce({ clientTransactionId: 'fis29b' })).status, 503);
   platform([{ status: 'issued', codigoStatus: 100 }]);
   assert.equal((await nfce({ clientTransactionId: 'fis29b' })).status, 201);
+});
+
+// ----------------------------------------------------------------------------
+// Virada de 2027 e reemissão
+// ----------------------------------------------------------------------------
+
+test('FIS-30: em 2027 a nota do regime regular usa a CBS oficial e o total bate com o valor pago', async (t) => {
+  at(t, '2027-01-04T15:00:00Z');
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  // Cadastro ainda com as alíquotas de teste de 2026.
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, pisPercent: 1.65, cofinsPercent: 7.6, ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' });
+  const res = await nfce({ clientTransactionId: 'fis30', items: [item({ qty: 2 })] });
+  assert.equal(res.status, 201, res.text);
+  const body = sent('/api/v1/nfe/emitir')[0].body as Json;
+  const line = (body.items as Json[])[0];
+  const ibs = line.ibscbs as Json;
+  assert.deepEqual([ibs.aliquotaIbsEstadual, ibs.aliquotaIbsMunicipal, ibs.aliquotaCbs], [0.05, 0.05, 10.4]);
+  assert.deepEqual([line.cstPis, line.cstCofins, line.aliquotaPis], ['08', '08', undefined]);
+  const r2 = (n: number) => Math.round((n + 1e-9) * 100) / 100;
+  const product = Number(line.valorTotal);
+  const taxable = r2(product - r2(product * 0.18));
+  const total = r2(product + 2 * r2(taxable * 0.0005) + r2(taxable * 0.104));
+  assert.ok(total <= 300 && total >= 299.98, `total da nota ${total}`);
+  assert.equal(line.baseCalculoIcms, product);
+  assert.ok(Math.abs(Number(line.valorUnitario) * 2 - product) < 0.005);
+  assert.deepEqual(body.pagamentos, [{ tipoPagamento: '17', valor: 300 }]);
+  assert.equal(docOf(res).totalBrl, 300);
+});
+
+test('FIS-31: em 2027 classificação sem redução conferida é recusada antes de consumir número', async (t) => {
+  at(t, '2027-01-04T15:00:00Z');
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const res = await nfce({ clientTransactionId: 'fis31', items: [item({ icmsPercent: 18, ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '200999' })] });
+  assert.equal(res.json?.error, 'FISCAL_CCLASSTRIB_NOT_SUPPORTED', res.text);
+  assert.equal((await settings()).nfceNextNumber, 1);
+});
+
+test('FIS-32: em 2027 devolução de nota de 2026 mantém os tributos da nota original', async (t) => {
+  at(t, '2027-01-04T15:00:00Z');
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, pisPercent: 1.65, cofinsPercent: 7.6 });
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7 });
+  assert.equal(key.slice(2, 4), '26');
+  const res = await nfe({ clientTransactionId: 'fis32', customerAddress: ENDERECO, isReturn: true, referenceAccessKey: key, items: [item({ ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' })] });
+  assert.equal(res.status, 201, res.text);
+  const line = ((sent('/api/v1/nfe/emitir')[0].body as Json).items as Json[])[0];
+  assert.deepEqual([line.valorTotal, line.cstPis, (line.ibscbs as Json).aliquotaCbs, (line.ibscbs as Json).aliquotaIbsEstadual], [150, '01', 0.9, 0.1]);
+});
+
+test('FIS-33: provedor sem contrato confirmado não emite nota do regime regular em 2027; Simples continua', async (t) => {
+  at(t, '2027-01-04T15:00:00Z');
+  assert.equal((await nfce({ clientTransactionId: 'fis33a' })).status, 201, 'Simples Nacional');
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const res = await nfce({ clientTransactionId: 'fis33b', items: [item({ icmsPercent: 18, ibsPercent: 0.1, cbsPercent: 0.9 })] });
+  assert.equal(res.json?.error, 'FISCAL_REGULAR_2027_NOT_SUPPORTED', res.text);
+});
+
+test('FIS-34: nota cancelada pode ser reemitida para o mesmo pedido, com número novo e uma vez só', async () => {
+  const items = [{ productId: 'prod_racao_01', variantId: 'var_racao_01', productName: 'Ração', label: '15kg', qty: 1, unitPrice: 150 }];
+  await h.db.doc(`${S}/orders/ped34`).set({ orderNumber: 'PED-34', status: 'entregue', itemsPayload: JSON.stringify(items), subtotalBrl: 150, discountBrl: 0, totalBrl: 150 });
+  const emit = () => post('/nfce/emit', { orderOrSaleId: 'ped34', paymentMethod: 'pix', items: [] });
+  const first = docOf(await emit());
+  assert.equal(docOf(await emit()).id, first.id, 'nota válida não é repetida');
+  await h.db.doc(`${S}/fiscalDocuments/${String(first.id)}`).update({ status: 'canceled' });
+  const again = await emit();
+  assert.equal(again.status, 201, again.text);
+  const second = docOf(again);
+  assert.notEqual(second.id, first.id);
+  assert.deepEqual([second.number, second.externalRef], [2, 'ped34-r2']);
+  assert.equal(docOf(await emit()).id, second.id);
+  await h.db.doc(`${S}/fiscalDocuments/${String(second.id)}`).update({ status: 'canceled' });
+  assert.equal(docOf(await emit()).externalRef, 'ped34-r3');
+  assert.equal(sent('/v1/nfce').length, 3);
+  await h.db.doc(`${S}/orders/ped34`).update({ status: 'cancelado' });
+  assert.equal((await emit()).json?.error, 'FISCAL_ORDER_CANCELED');
 });

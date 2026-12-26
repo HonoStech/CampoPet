@@ -13,6 +13,12 @@ import {
   toCents,
 } from '../src/lib/fiscalAutomation.ts';
 import { normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
+import {
+  FIRST_FULL_CBS_YEAR,
+  ibsCbsReductionPercent,
+  resolveTaxYear,
+  splitTaxIncludedItems,
+} from '../src/lib/ibsCbsRates.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import type { FiscalEmissionInput, FiscalRecipientAddress } from './fiscalProvider.ts';
 
@@ -118,17 +124,51 @@ export function allocateByWeight(amountBrl: number, weights: number[]): number[]
 /** CST de ICMS que a Notaas só aceita acompanhado de alíquota. */
 const CST_REQUIRES_RATE = new Set(['00', '10', '20']);
 
+/** De 2027 em diante, no regime regular: preço de prateleira → valores da nota sem IBS/CBS. */
+function toTaxExclusiveItems(input: FiscalEmissionInput, year: number, additions: number[], weights: number[]) {
+  const freight = allocateByWeight(input.freightBrl || 0, weights);
+  const cbs = input.items.find((it) => it.ibsCbs)?.ibsCbs?.pCBS ?? 0;
+  const ibs = splitIbsRate(input.items.find((it) => it.ibsCbs)?.ibsCbs?.pIBS ?? 0, year);
+  return splitTaxIncludedItems(
+    input.items.map((it, idx) => {
+      const classTrib = String(it.ibsCbsClass || '').trim();
+      const reductionPercent = ibsCbsReductionPercent(classTrib);
+      if (isValidCClassTrib(classTrib) && reductionPercent === undefined) {
+        throw new FiscalError(
+          422,
+          'FISCAL_CCLASSTRIB_NOT_SUPPORTED',
+          `O CampoPet ainda não calcula a redução de IBS/CBS da classificação ${classTrib} (item #${idx + 1}, ${it.name}). Emita esta nota no painel da Notaas ou confirme com o contador se o código é este.`,
+        );
+      }
+      const situation = it.csosn || '00';
+      return {
+        grossCents: toCents(it.itemTotalBrl ?? 0),
+        discountCents: toCents(it.discountBrl || 0),
+        freightCents: toCents(freight[idx]),
+        additionsCents: toCents(additions[idx]),
+        icmsPercent: CST_REQUIRES_RATE.has(situation) ? it.icmsPercent || 0 : 0,
+        reductionPercent: reductionPercent ?? 0,
+      };
+    }),
+    { ibsState: ibs.state, ibsCity: ibs.city, cbs },
+  );
+}
+
 export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<string, unknown> {
   const regular = input.taxRegime === 'regime_regular';
   const isReturn = Boolean(input.isReturn);
   const paymentCode = isReturn ? '90' : mapPaymentMethodToSefazCode(input.paymentMethod);
 
-  const year = Number(getCalendarDateSaoPaulo().slice(0, 4));
+  const year = resolveTaxYear(getCalendarDateSaoPaulo(), isReturn ? input.referenceAccessKey : undefined);
+  const weights = input.items.map((it) => it.itemTotalBrl ?? 0);
   // A API só aceita "outras despesas" por item.
-  const additions = allocateByWeight(input.additionsBrl || 0, input.items.map((it) => it.itemTotalBrl ?? 0));
+  const additions = allocateByWeight(input.additionsBrl || 0, weights);
+  const taxExclusive =
+    regular && year >= FIRST_FULL_CBS_YEAR ? toTaxExclusiveItems(input, year, additions, weights) : null;
 
   const items = input.items.map((it, idx) => {
     const label = `item #${idx + 1} (${it.name})`;
+    const net = taxExclusive?.[idx];
     const situation = it.csosn || (regular ? '00' : '102');
     if (regular && CST_REQUIRES_RATE.has(situation) && typeof it.icmsPercent !== 'number') {
       throw new FiscalError(
@@ -146,10 +186,16 @@ export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<stri
     }
     const ibs = splitIbsRate(it.ibsCbs?.pIBS ?? 0, year);
     const classTrib = String(it.ibsCbsClass || '').trim();
+    // PIS/COFINS foi extinto em 2027 (LC 214/2025, art. 542). Sem o CST 08, a API assume alíquota de 0,65% e 3%.
+    const isPisCofinsExtinct = year >= FIRST_FULL_CBS_YEAR;
     // Monofásico: PIS/COFINS já recolhidos na indústria (CST 04, sem alíquota).
-    const pisCofins = it.monofasicoPisCofins
-      ? { cstPis: '04', cstCofins: '04' }
-      : regular
+    const pisCofins = isPisCofinsExtinct
+      ? regular
+        ? { cstPis: '08', cstCofins: '08' }
+        : {}
+      : it.monofasicoPisCofins
+        ? { cstPis: '04', cstCofins: '04' }
+        : regular
         ? {
             cstPis: '01',
             cstCofins: '01',
@@ -165,10 +211,21 @@ export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<stri
       cfop: it.cfop,
       unidade: it.unit,
       quantidade: it.qty,
-      valorUnitario: it.unitPrice,
-      valorTotal: it.itemTotalBrl,
-      ...(it.discountBrl ? { desconto: it.discountBrl } : {}),
-      ...(additions[idx] ? { outrasDespesas: additions[idx] } : {}),
+      ...(net
+        ? {
+            valorUnitario: Number((fromCents(net.productCents) / it.qty).toFixed(10)),
+            valorTotal: fromCents(net.productCents),
+            ...(net.discountCents ? { desconto: fromCents(net.discountCents) } : {}),
+            ...(net.additionsCents ? { outrasDespesas: fromCents(net.additionsCents) } : {}),
+            ...(net.freightCents ? { valorFrete: fromCents(net.freightCents) } : {}),
+            ...(CST_REQUIRES_RATE.has(situation) ? { baseCalculoIcms: fromCents(net.baseCents) } : {}),
+          }
+        : {
+            valorUnitario: it.unitPrice,
+            valorTotal: it.itemTotalBrl,
+            ...(it.discountBrl ? { desconto: it.discountBrl } : {}),
+            ...(additions[idx] ? { outrasDespesas: additions[idx] } : {}),
+          }),
       ...(regular
         ? { cst: situation, ...(CST_REQUIRES_RATE.has(situation) ? { aliquotaIcms: it.icmsPercent } : {}) }
         : { csosn: situation }),
@@ -195,7 +252,7 @@ export function buildNotaasEmissionBody(input: FiscalEmissionInput): Record<stri
     naturezaOperacao: input.operationNature || (isReturn ? 'DEVOLUCAO DE MERCADORIA' : 'VENDA DE MERCADORIA'),
     ...(recipient ? { dest: recipient } : {}),
     items,
-    ...(input.freightBrl ? { valorFrete: input.freightBrl } : {}),
+    ...(input.freightBrl && !taxExclusive ? { valorFrete: input.freightBrl } : {}),
     pagamentos: [
       {
         tipoPagamento: paymentCode,

@@ -46,6 +46,7 @@ import {
   validateAndNormalizeFiscalTotals,
   type InboundItemTaxOverrideInput,
   type RegularRegimeIbsCbsItem,
+  getCalendarDateSaoPaulo,
 } from '../src/lib/fiscalAutomation.ts';
 import {
   computeNfeAccessKeyDv,
@@ -63,6 +64,7 @@ import { adminDb } from './firebaseAdmin.ts';
 import { assertEntitlementForStore } from './entitlementGuard.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import { logStructured } from './logger.ts';
+import { FIRST_FULL_CBS_YEAR, resolveTaxYear } from '../src/lib/ibsCbsRates.ts';
 import { buildNotaasEmissionBody, resolveNotaasTarget } from './notaasPlatformContract.ts';
 import {
   decryptSecret,
@@ -801,8 +803,24 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
     return true;
   }
 
-  assertReady(_input?: FiscalEmissionInput): void {
-    if (!this.config.isDemo) this.assertLiveConfigured();
+  /** O contrato separa o preço de prateleira em produto + IBS/CBS, como a nota exige a partir de 2027. */
+  protected readonly supportsTaxExclusivePrices: boolean = false;
+
+  assertReady(input?: FiscalEmissionInput): void {
+    if (this.config.isDemo) return;
+    this.assertLiveConfigured();
+    if (
+      input?.taxRegime === 'regime_regular' &&
+      !this.supportsTaxExclusivePrices &&
+      resolveTaxYear(getCalendarDateSaoPaulo(), input.isReturn ? input.referenceAccessKey : undefined) >=
+        FIRST_FULL_CBS_YEAR
+    ) {
+      throw new FiscalError(
+        422,
+        'FISCAL_REGULAR_2027_NOT_SUPPORTED',
+        `A partir de ${FIRST_FULL_CBS_YEAR}, a nota do regime regular soma IBS e CBS ao total, e o contrato da ${this.providerKey.toUpperCase()} para isso não foi confirmado. Use a API oficial da Notaas no Hub Fiscal.`,
+      );
+    }
   }
 
   /** Chave recusada é problema de configuração da loja, nunca rejeição da SEFAZ. */
@@ -1699,6 +1717,12 @@ abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
   }
 }
 
+/** `pedido` → `pedido-r2` → `pedido-r3`. */
+function nextReissueRef(ref: string): string {
+  const match = /^(.*)-r(\d+)$/.exec(ref);
+  return match ? `${match[1]}-r${Number(match[2]) + 1}` : `${ref}-r2`;
+}
+
 export class NotaasFiscalAdapter extends BaseHttpFiscalAdapter {
   readonly providerKey: FiscalProviderKey = 'notaas';
   readonly endpoints: FiscalEndpointMap = NOTAAS_ENDPOINTS;
@@ -1728,6 +1752,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 /** API pública da Notaas. Empresa, certificado, CSC, série e ambiente pertencem ao projeto dono da chave. */
 export class NotaasPlatformAdapter extends NotaasFiscalAdapter {
   readonly endpoints: FiscalEndpointMap = NOTAAS_PLATFORM_ENDPOINTS;
+  protected readonly supportsTaxExclusivePrices = true;
 
   protected resolveAuthHeaders(): Record<string, string> {
     const apiKey = (this.config.apiKey || process.env.NOTAAS_ORG_API_KEY || '').trim();
@@ -2923,8 +2948,14 @@ export class FiscalService {
         ? await this.findDocumentRef(input.storeId, orderData.fiscalDocId)
         : null;
     const linkedOrderRef = orderData ? orderRef : null;
+    if (orderData?.status === 'cancelado') {
+      throw new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
+    }
+    // Nota cancelada ou número inutilizado são definitivos: a nova emissão do pedido usa outra referência e outro número.
+    const isLinkedDocVoid = linkedDoc?.doc.status === 'canceled' || linkedDoc?.doc.status === 'inutilized';
+    const linkedRef = linkedDoc?.doc.externalRef || input.orderOrSaleId;
     const externalRef = (
-      linkedDoc?.doc.externalRef ||
+      (isLinkedDocVoid ? nextReissueRef(linkedRef) : linkedDoc?.doc.externalRef) ||
       (orderData ? input.orderOrSaleId : input.clientTransactionId || input.orderOrSaleId) ||
       `ref_${crypto.randomUUID()}`
     ).trim();
@@ -2993,7 +3024,8 @@ export class FiscalService {
       additionsBrl: input.additionsBrl,
     });
 
-    // F11: cálculo parametrizado de IBS/CBS exclusivamente no Regime Regular (sem inventar alíquotas)
+    // F11: IBS/CBS exclusivamente no Regime Regular, com a alíquota oficial do ano (sem inventar alíquotas)
+    const taxYear = resolveTaxYear(getCalendarDateSaoPaulo(), input.isReturn ? referenceAccessKey : undefined);
     let storeIbsPercent: number | undefined;
     let storeCbsPercent: number | undefined;
     if (taxRegime === 'regime_regular') {
@@ -3018,6 +3050,7 @@ export class FiscalService {
         storeIbsPercent,
         storeCbsPercent,
         ibsCbsClass: it.ibsCbsClass,
+        taxYear,
       });
       if (ibsCbs) {
         sumIbsBcCents += toCents(ibsCbs.vBC);

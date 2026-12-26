@@ -1,3 +1,4 @@
+import { FIRST_FULL_CBS_YEAR, officialIbsCbsRates } from './ibsCbsRates.ts';
 import type {
   FiscalDocument,
   InboundItemTaxAdjustment,
@@ -852,24 +853,33 @@ export function computeRegularRegimeIbsCbs(params: {
   storeIbsPercent?: number;
   storeCbsPercent?: number;
   ibsCbsClass?: string;
+  /** Ano da tributação. A alíquota oficial do ano, quando existe, vale mais que a do cadastro. */
+  taxYear?: number;
 }): RegularRegimeIbsCbsItem | undefined {
   if (params.taxRegime !== 'regime_regular') {
     return undefined;
   }
 
-  const pIBS =
+  const configuredIbs =
     typeof params.itemIbsPercent === 'number' && Number.isFinite(params.itemIbsPercent)
       ? params.itemIbsPercent
       : typeof params.storeIbsPercent === 'number' && Number.isFinite(params.storeIbsPercent)
         ? params.storeIbsPercent
         : undefined;
 
-  const pCBS =
+  const configuredCbs =
     typeof params.itemCbsPercent === 'number' && Number.isFinite(params.itemCbsPercent)
       ? params.itemCbsPercent
       : typeof params.storeCbsPercent === 'number' && Number.isFinite(params.storeCbsPercent)
         ? params.storeCbsPercent
         : undefined;
+
+  const isConfigured = configuredIbs !== undefined && configuredCbs !== undefined;
+  const official = isConfigured && params.taxYear ? officialIbsCbsRates(params.taxYear) : undefined;
+  // Depois do ano-teste, 0,9% no cadastro é sobra de 2026, não a alíquota do ano.
+  const isStaleTestRate = (params.taxYear ?? 0) >= FIRST_FULL_CBS_YEAR && Number(configuredCbs) <= 0.9;
+  const pIBS = official ? official.ibsState + official.ibsCity : configuredIbs;
+  const pCBS = official?.cbs ?? (isStaleTestRate ? undefined : configuredCbs);
 
   if (pIBS === undefined || pCBS === undefined || pIBS < 0 || pCBS < 0 || pIBS > 100 || pCBS > 100) {
     const err = new Error(
