@@ -164,6 +164,7 @@ export interface BillingInvoice {
   billingCycle: BillingCycle;
   description: string;
   amountBrl: number;
+  addons?: Partial<Record<AddonId, number>>;
   status: 'pending' | 'paid' | 'failed' | 'canceled';
   paymentMethod: 'pix' | 'cartao_recorrente';
   mpPaymentId?: string;
@@ -371,6 +372,8 @@ export interface FiscalDocument {
   cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string }>;
   cancellationReason?: string;
   cancellationProtocol?: string;
+  /** Cancelamento enviado ao provedor, ainda sem resposta da SEFAZ. */
+  cancellationRequestedAt?: string;
   lastCancellationError?: string;
   lastCancellationCode?: string;
   discountBrl?: number;
@@ -525,6 +528,9 @@ export interface SanitizedPaymentConfigDTO {
   activeProvider: PaymentProviderId;
   environment: 'sandbox' | 'production';
   enabledMethods: PaymentMethodKey[];
+  /** Subconjunto de `enabledMethods` que a loja consegue cobrar com a configuração atual. */
+  usableMethods: PaymentMethodKey[];
+  integrationNotice?: string;
   maxInstallments: number;
   pixDiscountPercent: number;
   pixExpirationMinutes: number;
@@ -552,6 +558,8 @@ export interface StoreCheckoutOptionsDTO {
   checkoutMode: PaymentCheckoutMode;
   environment: 'sandbox' | 'production';
   enabledMethods: PaymentMethodKey[];
+  /** Métodos em que a agência exige CPF/CNPJ de quem paga. */
+  methodsRequiringDocument?: PaymentMethodKey[];
   maxInstallments: number;
   pixDiscountPercent: number;
   pixExpirationMinutes: number;
@@ -569,7 +577,7 @@ export interface UnifiedCheckoutIntentResponse {
   providerName: string;
   method: PaymentMethodKey;
   mode: PaymentCheckoutMode;
-  status: 'pending' | 'paid' | 'failed' | 'expired' | 'canceled';
+  status: 'pending' | 'paid' | 'failed' | 'expired' | 'canceled' | 'refunded';
   amountBrl: number;
   originalAmountBrl: number;
   discountBrl: number;
@@ -881,6 +889,8 @@ export interface StoreOrder {
   mpQrCode?: string;
   mpQrCodeBase64?: string;
   mpPaymentStatusDetail?: string;
+  paymentProvider?: PaymentProviderId;
+  paymentIntentId?: string;
   idempotencyKey?: string;
   stockRestored?: boolean;
   paidAt?: unknown;

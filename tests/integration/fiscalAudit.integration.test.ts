@@ -1,0 +1,521 @@
+/**
+ * Auditoria fiscal: regime/UF, CST x CSOSN, numeração, credencial recusada, eventos SEFAZ,
+ * webhooks, notas de entrada, devolução e contrato oficial da Notaas (platform.notaas.com.br).
+ */
+import assert from 'node:assert/strict';
+import test, { after, before, beforeEach } from 'node:test';
+import {
+  buildSupplierNfeXml,
+  makeValidAccessKey,
+  startFiscalIntegrationHarness,
+  SYNTHETIC_ORG_1,
+  SYNTHETIC_STORE_1,
+  SYNTHETIC_STORE_1_CNPJ,
+  SYNTHETIC_TOKENS,
+  type FiscalIntegrationHarness,
+  type RecordedNotaasRequest,
+} from './harness.ts';
+
+import { splitIbsRate } from '../../server/notaasPlatformContract.ts';
+
+type Json = Record<string, unknown>;
+
+let h: FiscalIntegrationHarness;
+const S = `stores/${SYNTHETIC_STORE_1}`;
+const API = `/api/stores/${SYNTHETIC_STORE_1}/fiscal`;
+const VALID_CPF = '52998224725';
+const VALID_CNPJ = '45997418000153';
+
+before(async () => {
+  h = await startFiscalIntegrationHarness();
+});
+beforeEach(async () => {
+  delete process.env.NOTAAS_API_CONTRACT;
+  process.env.FISCAL_EMIT_POLL_INTERVAL_MS = '1';
+  await h.resetAndSeed();
+});
+after(async () => {
+  delete process.env.NOTAAS_API_CONTRACT;
+  delete process.env.FISCAL_EMIT_POLL_INTERVAL_MS;
+  await h.close();
+});
+
+function item(overrides: Json = {}): Json {
+  return { productId: 'prod_racao_01', variantId: 'var_racao_01', name: 'Ração Premium 15kg', ncm: '23091000', cfop: '5102', unit: 'UN', qty: 1, unitPrice: 150, ...overrides };
+}
+const admin = SYNTHETIC_TOKENS.adminS1;
+const post = (path: string, body: Json, token: string = admin) => h.request('POST', `${API}${path}`, { token, body });
+const nfce = (body: Json) => post('/nfce/emit', { paymentMethod: 'pix', items: [item()], ...body });
+const nfe = (body: Json) => post('/nfe/emit', { paymentMethod: 'boleto', customerName: 'Cliente Teste', customerDocument: VALID_CPF, items: [item()], ...body });
+const sent = (pathname: string) => h.mockNotaas.requests.filter((r) => r.method === 'POST' && r.pathname === pathname);
+const settings = async () => (await h.db.doc(`${S}/settings/fiscal`).get()).data() as Json;
+const setFiscal = (patch: Json) => h.db.doc(`${S}/settings/fiscal`).update(patch);
+const docOf = (res: { json: Json | null }) => res.json?.document as Json;
+
+/** Responde JSON para as rotas informadas e deixa o restante com o mock padrão. */
+function stub(routes: Record<string, (r: RecordedNotaasRequest) => { status?: number; body: unknown } | null>) {
+  h.mockNotaas.setHandler((req, res, next) => {
+    const out = routes[`${req.method} ${req.pathname}`]?.(req);
+    if (!out) return next();
+    res.writeHead(out.status ?? 200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(out.body));
+  });
+}
+
+async function seedDoc(id: string, overrides: Json = {}) {
+  await h.db.doc(`${S}/fiscalDocuments/${id}`).set({
+    id, organizationId: SYNTHETIC_ORG_1, storeId: SYNTHETIC_STORE_1, orderOrSaleId: `sale_${id}`, model: '55', serie: '001', number: 40,
+    accessKey: makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '55', number: 40 }), protocol: '135260000000040', status: 'authorized',
+    environment: 'homologation', provider: 'notaas', externalId: `ext_${id}`, externalRef: `ref_${id}`, customerName: 'Cliente', customerDocument: '',
+    totalBrl: 100, xmlContent: '', danfeSummary: '', issuedAt: '2026-10-10T12:00:00.000Z', ...overrides,
+  });
+}
+
+// ----------------------------------------------------------------------------
+// Regime tributário, UF e tributos
+// ----------------------------------------------------------------------------
+
+test('FIS-01: regime e UF da nota são os mesmos exibidos na configuração', async () => {
+  await setFiscal({ taxRegime: '', crt: '', uf: '' });
+  await h.db.doc(S).update({ taxRegime: 'regime_regular', cityUf: 'Uberlândia / MG' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '00', icmsPercent: 18 });
+
+  const cfg = (await h.request('GET', `${API}/config`, { token: admin })).json?.config as Json;
+  assert.equal(cfg.taxRegime, 'regime_regular');
+  assert.equal(cfg.uf, 'MG');
+
+  const res = await nfe({ clientTransactionId: 'fis01', customerUf: 'MG', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9 })] });
+  assert.equal(res.status, 201, res.text);
+  const line = (sent('/v1/nfe')[0].body?.itens as Json[])[0];
+  assert.equal(line.cst, '00', 'regime regular usa CST');
+  assert.equal(line.csosn, undefined);
+  assert.equal(line.cfop, '5102', 'operação dentro de MG é interna');
+
+  await post('/companies/sync', {});
+  const company = sent('/v1/companies')[0].body as Json;
+  assert.equal(company.uf, 'MG');
+  assert.equal(company.taxRegime, 'regime_regular');
+  assert.equal(company.crt, '3');
+});
+
+test('FIS-02: regime regular converte CSOSN do cadastro em CST e envia a alíquota de ICMS', async () => {
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '500', icmsPercent: 18 });
+  const st = await nfce({ clientTransactionId: 'fis02a', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9 })] });
+  assert.equal(st.status, 201, st.text);
+  assert.equal((sent('/v1/nfce')[0].body?.itens as Json[])[0].cst, '60', 'CSOSN 500 equivale a CST 60');
+
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '102' });
+  await nfce({ clientTransactionId: 'fis02b', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9 })] });
+  const line = (sent('/v1/nfce')[1].body?.itens as Json[])[0];
+  assert.equal(line.cst, '00');
+  assert.equal(line.aliquotaIcms, 18);
+});
+
+test('FIS-03: Simples Nacional nunca envia CST do regime regular nem CRT 3', async () => {
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '60' });
+  await nfce({ clientTransactionId: 'fis03' });
+  const line = (sent('/v1/nfce')[0].body?.itens as Json[])[0];
+  assert.equal(line.csosn, '500');
+  assert.equal(line.cst, undefined);
+
+  const res = await h.request('PUT', `${API}/config`, { token: admin, body: { taxRegime: 'simples_nacional', crt: '3' } });
+  assert.equal((res.json?.config as Json).crt, '1');
+});
+
+test('FIS-04: cClassTrib só vai na nota quando é um código válido de 6 dígitos', async () => {
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await nfce({ clientTransactionId: 'fis04a', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: 'racao_nutricao' })] });
+  await nfce({ clientTransactionId: 'fis04b', items: [item({ ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' })] });
+  const group = (i: number) => ((sent('/v1/nfce')[i].body?.itens as Json[])[0].impostos as Json).ibsCbs as Json;
+  assert.equal(group(0).cClassTrib, undefined);
+  assert.equal(group(1).cClassTrib, '000001');
+});
+
+// ----------------------------------------------------------------------------
+// Numeração, credenciais e idempotência
+// ----------------------------------------------------------------------------
+
+test('FIS-05: credencial recusada (401) não vira rejeição da SEFAZ e preserva o número', async () => {
+  stub({ 'POST /v1/nfce': () => ({ status: 401, body: { error: 'invalid api key' } }) });
+  const bad = await nfce({ clientTransactionId: 'fis05' });
+  assert.equal(bad.status, 503);
+  assert.equal(bad.json?.error, 'FISCAL_PROVIDER_AUTH');
+  assert.match(String(bad.json?.message), /chave|credencial/i);
+  assert.doesNotMatch(String(bad.json?.message), /SEFAZ \[/);
+  const docs = (await h.db.collection(`${S}/fiscalDocuments`).get()).docs.map((d) => d.data() as Json);
+  assert.deepEqual(docs.map((d) => [d.status, d.number]), [['pending_contingency', 1]]);
+
+  h.mockNotaas.setHandler(null);
+  const ok = await nfce({ clientTransactionId: 'fis05' });
+  assert.equal(ok.status, 201, ok.text);
+  assert.equal(docOf(ok).number, 1, 'mesma venda, mesmo número');
+});
+
+test('FIS-06: sem chave de API nenhuma numeração é consumida', async () => {
+  await h.db.doc(`${S}/private_secrets/fiscal`).set({ apiKeyEncrypted: '' });
+  for (let i = 0; i < 3; i += 1) {
+    const res = await nfce({ clientTransactionId: 'fis06' });
+    assert.equal(res.status, 400);
+    assert.equal(res.json?.error, 'FISCAL_CREDENTIALS_MISSING');
+  }
+  assert.equal((await settings()).nfceNextNumber, 1);
+  assert.equal(h.mockNotaas.requests.length, 0);
+});
+
+test('FIS-07: reenvio corrigido usa outra chave de idempotência e ignora a rejeição antiga', async () => {
+  let calls = 0;
+  stub({
+    'POST /v1/nfce': (r) => {
+      calls += 1;
+      if (calls === 1) return { status: 422, body: { cStat: '778', xMotivo: 'NCM inexistente' } };
+      if (calls === 2) return { status: 503, body: { message: 'indisponível' } };
+      void r;
+      return null;
+    },
+    // O provedor ainda devolve, para a mesma referência, a tentativa rejeitada nº 1.
+    'GET /v1/documents/fis07': () => ({ body: { id: 'old', status: 'rejected', cStat: '778', xMotivo: 'NCM inexistente', numero: 1 } }),
+  });
+  assert.equal((await nfce({ clientTransactionId: 'fis07' })).status, 422);
+  const fixed = { clientTransactionId: 'fis07', items: [item({ ncm: '23099090' })] };
+  assert.equal((await nfce(fixed)).status, 503);
+  const done = await nfce(fixed);
+  assert.equal(done.status, 201, done.text);
+  assert.equal(docOf(done).status, 'authorized');
+  assert.equal(docOf(done).number, 2);
+  const keys = sent('/v1/nfce').map((r) => String(r.headers['idempotency-key']));
+  assert.notEqual(keys[0], keys[1], 'payload corrigido não pode reutilizar a chave da nota rejeitada');
+  assert.equal(keys[1], keys[2], 'mesma tentativa mantém a chave');
+});
+
+test('FIS-08: salvar a configuração com número antigo não faz a numeração retroceder', async () => {
+  for (const id of ['a', 'b', 'c']) await nfce({ clientTransactionId: `fis08_${id}` });
+  assert.equal((await settings()).nfceNextNumber, 4);
+  const res = await h.request('PUT', `${API}/config`, { token: admin, body: { razaoSocial: 'Loja Nova Ltda', nfceNextNumber: 1, nfeNextNumber: 1 } });
+  assert.equal(res.status, 200, res.text);
+  assert.equal((await settings()).nfceNextNumber, 4);
+  const next = await nfce({ clientTransactionId: 'fis08_d' });
+  assert.equal(docOf(next).number, 4);
+  // Avançar e trocar de série continuam permitidos.
+  await h.request('PUT', `${API}/config`, { token: admin, body: { nfceNextNumber: 90 } });
+  assert.equal((await settings()).nfceNextNumber, 90);
+  await h.request('PUT', `${API}/config`, { token: admin, body: { nfceSerie: '2', nfceNextNumber: 1 } });
+  assert.equal((await settings()).nfceNextNumber, 1);
+});
+
+test('FIS-09: trocar de provedor não envia a chave do provedor anterior e a restaura na volta', async () => {
+  const put = (body: Json) => h.request('PUT', `${API}/config`, { token: admin, body });
+  const toNnotas = await put({ provider: 'nnotas' });
+  assert.equal((toNnotas.json?.config as Json).hasApiKey, false);
+  const back = await put({ provider: 'notaas' });
+  assert.equal((back.json?.config as Json).hasApiKey, true);
+});
+
+test('FIS-10: inutilização ignora documentos de outro ambiente e não pula números livres', async () => {
+  await seedDoc('hml', { model: '65', number: 10, environment: 'homologation' });
+  await setFiscal({ environment: 'producao', nfceNextNumber: 3 });
+  const res = await post('/inutilize', { model: '65', serie: '1', startNumber: 10, endNumber: 12, reason: 'Falha no salto da numeração' });
+  assert.equal(res.status, 200, res.text);
+  assert.equal((await settings()).nfceNextNumber, 3, 'os números 3 a 9 continuam livres');
+  const logs = (await h.db.collection(`${S}/auditLogs`).get()).docs.map((d) => (d.data() as Json).action);
+  assert.ok(logs.includes('fiscal.inutilize'));
+});
+
+// ----------------------------------------------------------------------------
+// Itens, descontos e devolução
+// ----------------------------------------------------------------------------
+
+test('FIS-11: item fora da nota leva junto sua parte do desconto e do frete', async () => {
+  const res = await nfce({
+    clientTransactionId: 'fis11', discountBrl: 20, totalBrl: 180,
+    items: [item(), item({ name: 'Avulso', unitPrice: 50, excludeFromFiscal: true })],
+  });
+  assert.equal(res.status, 201, res.text);
+  const body = sent('/v1/nfce')[0].body as Json;
+  assert.equal(body.valorDesconto, 15);
+  assert.equal(body.valorTotal, 135);
+});
+
+test('FIS-12: emissão a partir do pedido lê o itemsPayload gravado e o desconto do pedido', async () => {
+  await h.db.doc(`${S}/orders/ord_fis12`).set({
+    itemsPayload: JSON.stringify([{ productId: 'prod_racao_01', variantId: 'var_racao_01', productName: 'Ração Premium', label: '15kg', qty: 2, unitPrice: 150 }]),
+    subtotalBrl: 300, discountBrl: 15, totalBrl: 285, status: 'em_preparo',
+  });
+  const res = await nfce({ orderOrSaleId: 'ord_fis12', clientTransactionId: 'ord_fis12', items: [] });
+  assert.equal(res.status, 201, res.text);
+  const body = sent('/v1/nfce')[0].body as Json;
+  assert.equal(body.valorTotal, 285);
+  assert.equal(body.valorDesconto, 15);
+});
+
+test('FIS-13: NF-e de devolução exige a chave da nota original e sai sem pagamento', async () => {
+  const semChave = await nfe({ clientTransactionId: 'fis13a', isReturn: true });
+  assert.equal(semChave.status, 400);
+  assert.equal(semChave.json?.error, 'FISCAL_REFERENCE_KEY_REQUIRED');
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7 });
+  const res = await nfe({ clientTransactionId: 'fis13b', isReturn: true, referenceAccessKey: key });
+  assert.equal(res.status, 201, res.text);
+  const body = sent('/v1/nfe')[0].body as Json;
+  assert.equal(body.finalidade, 4);
+  assert.equal(body.chaveReferenciada, key);
+  const pay = (body.pagamentos as Json[])[0];
+  assert.deepEqual([pay.forma, pay.valor], ['90', 0]);
+});
+
+// ----------------------------------------------------------------------------
+// Eventos e situação na SEFAZ
+// ----------------------------------------------------------------------------
+
+test('FIS-14: carta de correção recusada em HTTP 200 não entra no histórico', async () => {
+  await seedDoc('cce');
+  stub({ 'POST /v1/nfe/ext_cce/cce': () => ({ body: { cStat: '594', xMotivo: 'Sequência de evento inválida' } }) });
+  const res = await post('/nfe/cce/cce', { text: 'Corrige o endereço de entrega do cliente' });
+  assert.equal(res.status, 422);
+  assert.equal(res.json?.error, 'FISCAL_CCE_REJECTED');
+  assert.equal(((await h.db.doc(`${S}/fiscalDocuments/cce`).get()).data() as Json).cceHistory, undefined);
+
+  h.mockNotaas.setHandler(null);
+  const longa = await post('/nfe/cce/cce', { text: 'x'.repeat(1001) });
+  assert.equal(longa.status, 400);
+  await h.db.doc(`${S}/fiscalDocuments/cce`).update({ cceHistory: Array.from({ length: 20 }, (_, i) => ({ seq: i + 1, text: 't', protocol: 'p', createdAt: '' })) });
+  assert.equal((await post('/nfe/cce/cce', { text: 'Vigésima primeira correção da nota' })).status, 409);
+});
+
+test('FIS-15: manifestação recusada não altera a nota e "não realizada" exige justificativa', async () => {
+  const chave = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 55 });
+  await h.db.doc(`${S}/fiscalInbound/n55`).set({ id: 'n55', accessKey: chave, manifestStatus: 'pendente', issuedAt: '2026-10-01' });
+  stub({ [`POST /v1/dfe/inbound/${chave}/manifest`]: () => ({ body: { cStat: '596', xMotivo: 'Evento fora do prazo' } }) });
+  const res = await post(`/inbound/${chave}/manifest`, { eventType: 'confirmacao' });
+  assert.equal(res.status, 422);
+  assert.equal(((await h.db.doc(`${S}/fiscalInbound/n55`).get()).data() as Json).manifestStatus, 'pendente');
+  const curta = await post(`/inbound/${chave}/manifest`, { eventType: 'nao_realizada', justification: 'curta' });
+  assert.equal(curta.status, 400);
+  const invalido = await post(`/inbound/${chave}/manifest`, { eventType: 'inventado' });
+  assert.equal(invalido.status, 400, 'evento desconhecido não pode virar ciência');
+});
+
+test('FIS-16: situação é deduzida do cStat e denegação não fica "processando"', async () => {
+  const cases: Array<[Json, string]> = [
+    [{ cStat: '100' }, 'authorized'],
+    [{ cStat: '150' }, 'authorized'],
+    [{ cStat: '302', xMotivo: 'Denegado' }, 'rejected'],
+    [{ status: 'issued' }, 'authorized'],
+    [{ status: 'error', cStat: '778' }, 'rejected'],
+    [{ status: 'queued' }, 'processing'],
+  ];
+  for (const [i, [remote, expected]] of cases.entries()) {
+    await seedDoc(`s${i}`, { status: 'processing', externalId: `ext_s${i}` });
+    h.mockNotaas.documentsByRef.set(`ext_s${i}`, { id: `ext_s${i}`, ...remote });
+    const res = await h.request('GET', `${API}/documents/s${i}`, { token: admin });
+    assert.equal(docOf(res).status, expected, JSON.stringify(remote));
+  }
+});
+
+test('FIS-17: teste de conexão sem confirmação da SEFAZ não informa "em operação"', async () => {
+  stub({ 'GET /v1/sefaz/status': () => ({ body: {} }) });
+  const res = await post('/test-connection', {});
+  assert.equal(res.json?.ok, false);
+  assert.notEqual(res.json?.cStat, '107');
+});
+
+test('FIS-18: certificado usa a validade informada pelo provedor e não inventa vencimento', async () => {
+  stub({ 'POST /v1/companies/comp_store_alpha/certificate': () => ({ body: { validUntil: '2020-01-31', subject: 'CN=Loja' } }) });
+  const vencido = await post('/certificate', { pfxBase64: 'AAAA', password: 'x', validUntil: '2030-01-01' });
+  assert.equal((vencido.json?.certificate as Json).status, 'expired');
+  stub({ 'POST /v1/companies/comp_store_alpha/certificate': () => ({ body: { ok: true } }) });
+  const semData = await post('/certificate', { pfxBase64: 'AAAA', password: 'x' });
+  assert.equal((semData.json?.certificate as Json).validUntil, '');
+});
+
+test('FIS-19: DANFE só existe para nota autorizada e falha do provedor não gera PDF falso', async () => {
+  await seedDoc('rej', { status: 'rejected', accessKey: '' });
+  assert.equal((await h.request('GET', `${API}/documents/rej/pdf`, { token: admin })).status, 404);
+  await seedDoc('aut');
+  stub({ 'GET /v1/documents/ext_aut/pdf': () => ({ status: 500, body: {} }) });
+  const res = await h.request('GET', `${API}/documents/aut/pdf`, { token: admin });
+  assert.equal(res.status, 502);
+  assert.doesNotMatch(res.text, /%PDF/);
+});
+
+test('FIS-20: filtro por data usa o dia de São Paulo e o CPF não casa só pelos 2 últimos dígitos', async () => {
+  // 01/11 00:30 UTC ainda é 31/10 em São Paulo.
+  await seedDoc('virada', { issuedAt: '2026-11-01T00:30:00.000Z', customerDocument: '•••.•••.•••-25' });
+  const list = async (qs: string) => ((await h.request('GET', `${API}/documents?${qs}`, { token: admin })).json?.items as Json[]).map((d) => d.id);
+  assert.deepEqual(await list('startDate=2026-10-31&endDate=2026-10-31'), ['virada']);
+  assert.deepEqual(await list('startDate=2026-11-01&endDate=2026-11-01'), []);
+});
+
+// ----------------------------------------------------------------------------
+// Webhooks e notas de entrada
+// ----------------------------------------------------------------------------
+
+async function webhook(payload: Json, delivery: string) {
+  const rawBody = JSON.stringify(payload);
+  return h.request('POST', '/api/webhooks/fiscal/notaas', { rawBody, headers: { 'x-notaas-signature': h.signWebhookBody(rawBody), 'x-notaas-delivery': delivery } });
+}
+
+test('FIS-21: aviso que chega antes da nota ser gravada é aplicado depois, sem se perder', async () => {
+  stub({ 'POST /v1/nfce': () => ({ status: 202, body: { id: 'inv_21', status: 'processing' } }) });
+  const early = await webhook({ event: 'nfe.issued', data: { invoiceId: 'inv_21', cStat: '100', nProt: '135260000000021', chaveAcesso: makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 1 }) } }, 'd21');
+  assert.equal(early.status, 202, early.text);
+  const res = await nfce({ clientTransactionId: 'fis21' });
+  assert.equal(res.status, 201, res.text);
+  assert.equal(docOf(res).status, 'authorized');
+  assert.equal(docOf(res).protocol, '135260000000021');
+  const again = await webhook({ event: 'nfe.issued', data: { invoiceId: 'inv_21', cStat: '100' } }, 'd21');
+  assert.equal(again.json?.duplicate, true);
+});
+
+test('FIS-22: aviso sem storeId localiza a loja e o cancelamento não apaga o protocolo de autorização', async () => {
+  stub({ 'POST /v1/nfce': () => ({ status: 202, body: { id: 'inv_22', status: 'processing' } }) });
+  const res = await nfce({ clientTransactionId: 'fis22' });
+  const id = String(docOf(res).id);
+  const read = async () => (await h.db.doc(`${S}/fiscalDocuments/${id}`).get()).data() as Json;
+  await webhook({ event: 'nfe.issued', data: { invoiceId: 'inv_22', cStat: '100', nProt: 'AUT-1' } }, 'd22a');
+  assert.equal((await read()).status, 'authorized');
+  await webhook({ event: 'nfe.cancelled', data: { invoiceId: 'inv_22', cStat: '135', nProt: 'CAN-1' } }, 'd22b');
+  const final = await read();
+  assert.deepEqual([final.status, final.protocol, final.cancellationProtocol], ['canceled', 'AUT-1', 'CAN-1']);
+});
+
+test('FIS-23: nova consulta de notas de entrada não desfaz importação nem manifestação', async () => {
+  const accessKey = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 4001 });
+  const xml = buildSupplierNfeXml({ accessKey, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, items: [{ code: 'R1', name: 'Ração', ncm: '23091000', cfop: '5102', qty: 1, unitPrice: 10 }] });
+  stub({ 'GET /v1/dfe/inbound': () => ({ body: { lastNsu: '9', documents: [{ accessKey, nsu: '9', xml, totalBrl: 10, issuedAt: '2026-10-15' }] } }) });
+  await h.request('GET', `${API}/inbound/search`, { token: admin });
+  const id = `dfe_${accessKey.slice(-12)}`;
+  await h.db.doc(`${S}/fiscalInbound/${id}`).update({ importedToStock: true, manifestStatus: 'confirmacao' });
+  await h.request('GET', `${API}/inbound/search`, { token: admin });
+  const saved = (await h.db.doc(`${S}/fiscalInbound/${id}`).get()).data() as Json;
+  assert.deepEqual([saved.importedToStock, saved.manifestStatus], [true, 'confirmacao']);
+});
+
+// ----------------------------------------------------------------------------
+// Contrato oficial da Notaas
+// ----------------------------------------------------------------------------
+
+const UUID = '3f2b8c1e-5a77-4c0a-9d1e-0b6f3a2c4d5e';
+const ENDERECO = { logradouro: 'Rua A', numero: '10', bairro: 'Centro', codigoMunicipio: '3543402', cidade: 'Ribeirão Preto', uf: 'SP', cep: '14010-000' };
+
+function platform(statusBodies: Json[]) {
+  process.env.NOTAAS_API_CONTRACT = 'platform';
+  let i = 0;
+  stub({
+    'POST /api/v1/nfe/emitir': () => ({ status: 202, body: { invoiceId: UUID, pollUrl: `/api/v1/nfe/invoices/${UUID}/status` } }),
+    [`GET /api/v1/nfe/invoices/${UUID}/status`]: () => ({ body: statusBodies[Math.min(i++, statusBodies.length - 1)] }),
+    'POST /api/v1/nfe/cancelar': () => ({ status: 202, body: { invoiceId: UUID, status: 'processing' } }),
+    'POST /api/v1/nfe/inutilizar': () => ({ body: { cStat: '102', nProt: 'INUT-1', xMotivo: 'Inutilização homologada' } }),
+    [`POST /api/v1/nfe/invoices/${UUID}/correcao`]: () => ({ body: { cStat: '135', nProt: 'CCE-1' } }),
+    'GET /api/v1/webhooks/endpoints': () => ({ body: { endpoints: [] } }),
+  });
+}
+
+test('FIS-24: contrato oficial — NFC-e com campos, cabeçalho e consulta de situação corretos', async () => {
+  const chave = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 318 });
+  platform([{ status: 'queued' }, { status: 'issued', chaveAcesso: chave, protocolo: '135000000000318', codigoStatus: 100, nNf: 318 }]);
+  const res = await nfce({ clientTransactionId: 'fis24', discountBrl: 10 });
+  assert.equal(res.status, 201, res.text);
+  const doc = docOf(res);
+  assert.deepEqual([doc.status, doc.accessKey, doc.protocol, doc.number, doc.externalId], ['authorized', chave, '135000000000318', 318, UUID]);
+  const req = sent('/api/v1/nfe/emitir')[0];
+  assert.ok(String(req.headers['x-api-key']).length > 0);
+  assert.equal(req.headers.authorization, undefined);
+  const body = req.body as Json;
+  assert.equal(body.modelo, 65);
+  assert.equal(body.finalidade, 1);
+  assert.equal(body.dest, undefined, 'consumidor não identificado');
+  const line = (body.items as Json[])[0];
+  assert.deepEqual([line.quantidade, line.valorUnitario, line.valorTotal, line.desconto, line.csosn, line.cst], [1, 150, 150, 10, '102', undefined]);
+  assert.deepEqual(body.pagamentos, [{ tipoPagamento: '17', valor: 140 }]);
+  assert.equal((await settings()).nfceNextNumber, 319, 'contador acompanha o número devolvido');
+});
+
+test('FIS-25: contrato oficial — NF-e exige endereço, regime regular envia tributos completos e devolução referencia o item', async () => {
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  const semEndereco = await nfe({ clientTransactionId: 'fis25a' });
+  assert.equal(semEndereco.status, 400);
+  assert.equal(semEndereco.json?.error, 'FISCAL_RECIPIENT_ADDRESS_REQUIRED');
+  assert.equal((await settings()).nfeNextNumber, 1, 'validação acontece antes de numerar');
+
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const regular = { ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' };
+  const semIcms = await nfe({ clientTransactionId: 'fis25b', customerAddress: ENDERECO, items: [item(regular)] });
+  assert.equal(semIcms.json?.error, 'FISCAL_ICMS_RATE_REQUIRED');
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, pisPercent: 1.65, cofinsPercent: 7.6 });
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7 });
+  const res = await nfe({ clientTransactionId: 'fis25c', customerAddress: ENDERECO, isReturn: true, referenceAccessKey: key, items: [item(regular)] });
+  assert.equal(res.status, 201, res.text);
+  const body = sent('/api/v1/nfe/emitir')[0].body as Json;
+  assert.equal(body.finalidade, 4);
+  assert.deepEqual((body.dest as Json).endereco, { ...ENDERECO, cep: '14010000' });
+  assert.equal((body.dest as Json).cpf, VALID_CPF);
+  const line = (body.items as Json[])[0];
+  assert.deepEqual([line.cst, line.aliquotaIcms, line.cstPis, line.aliquotaPis, line.aliquotaCofins], ['00', 18, '01', 1.65, 7.6]);
+  assert.deepEqual(line.nfeReferenciada, { chaveAcesso: key });
+  const ibs = line.ibscbs as Json;
+  assert.deepEqual([ibs.cst, ibs.cClassTrib, ibs.aliquotaCbs], ['000', '000001', 0.9]);
+  assert.equal(Number(ibs.aliquotaIbsEstadual) + Number(ibs.aliquotaIbsMunicipal), 0.1);
+  assert.deepEqual([splitIbsRate(0.1, 2026), splitIbsRate(0.1, 2027)], [{ state: 0.1, city: 0 }, { state: 0.05, city: 0.05 }]);
+  assert.deepEqual(body.pagamentos, [{ tipoPagamento: '90', valor: 0 }]);
+});
+
+test('FIS-26: contrato oficial — cancelamento só conclui quando a SEFAZ confirma', async () => {
+  platform([{ status: 'issued' }]);
+  await seedDoc('p26', { externalId: UUID });
+  const res = await post('/documents/p26/cancel', { reason: 'Cliente desistiu da compra na hora' });
+  assert.equal(res.status, 202, res.text);
+  const read = async () => (await h.db.doc(`${S}/fiscalDocuments/p26`).get()).data() as Json;
+  assert.equal((await read()).status, 'authorized');
+  assert.ok((await read()).cancellationRequestedAt);
+  assert.deepEqual(sent('/api/v1/nfe/cancelar')[0].body, { invoiceId: UUID, motivo: 'Cliente desistiu da compra na hora' });
+  await webhook({ event: 'nfe.cancelled', data: { invoiceId: UUID, storeId: SYNTHETIC_STORE_1, cStat: '135', nProt: 'CAN-26' } }, 'd26');
+  assert.deepEqual([(await read()).status, (await read()).cancellationProtocol], ['canceled', 'CAN-26']);
+});
+
+test('FIS-27: contrato oficial — carta de correção, inutilização e teste da chave', async () => {
+  platform([{ status: 'issued' }]);
+  await seedDoc('p27', { externalId: UUID });
+  assert.equal((await post('/nfe/p27/cce', { text: 'Corrige o transportador da nota' })).status, 200);
+  assert.deepEqual(sent(`/api/v1/nfe/invoices/${UUID}/correcao`)[0].body, { correcao: 'Corrige o transportador da nota' });
+  assert.equal((await post('/inutilize', { model: '65', serie: '001', startNumber: 5, endNumber: 6, reason: 'Quebra de sequência no caixa' })).status, 200);
+  const inut = sent('/api/v1/nfe/inutilizar')[0].body as Json;
+  assert.deepEqual([inut.modelo, inut.serie, inut.nNFIni, inut.nNFFin], [65, 1, 5, 6]);
+  const conn = await post('/test-connection', {});
+  assert.equal(conn.json?.ok, true);
+  assert.notEqual(conn.json?.cStat, '107', 'a Notaas não informa a situação da SEFAZ neste teste');
+  const sync = await post('/companies/sync', {});
+  assert.equal(sync.status, 422);
+  assert.equal(sync.json?.error, 'FISCAL_OPERATION_NOT_SUPPORTED');
+});
+
+test('FIS-28: contrato oficial — envio sem resposta não é repetido às cegas', async () => {
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  process.env.FISCAL_HTTP_TIMEOUT_MS = '250';
+  h.mockNotaas.setHandler(() => undefined); // aceita a conexão e nunca responde
+  const timeout = await nfce({ clientTransactionId: 'fis28' });
+  assert.equal(timeout.status, 503);
+  delete process.env.FISCAL_HTTP_TIMEOUT_MS;
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  const blind = await nfce({ clientTransactionId: 'fis28' });
+  assert.equal(blind.status, 409);
+  assert.equal(blind.json?.error, 'FISCAL_RESEND_CONFIRMATION_REQUIRED');
+  const confirmed = await nfce({ clientTransactionId: 'fis28', confirmResend: true });
+  assert.equal(confirmed.status, 201, confirmed.text);
+  assert.equal(docOf(confirmed).number, 1);
+});
+
+test('FIS-29: contrato oficial — 502 deixa dúvida e exige confirmação; 503 permite reenviar direto', async () => {
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  const failOnce = (status: number) => stub({ 'POST /api/v1/nfe/emitir': () => ({ status, body: { message: 'fora do ar' } }) });
+  failOnce(502);
+  assert.equal((await nfce({ clientTransactionId: 'fis29a' })).status, 503);
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  const blind = await nfce({ clientTransactionId: 'fis29a' });
+  assert.equal(blind.status, 409, blind.text);
+  assert.equal(blind.json?.error, 'FISCAL_RESEND_CONFIRMATION_REQUIRED');
+
+  failOnce(503);
+  assert.equal((await nfce({ clientTransactionId: 'fis29b' })).status, 503);
+  platform([{ status: 'issued', codigoStatus: 100 }]);
+  assert.equal((await nfce({ clientTransactionId: 'fis29b' })).status, 201);
+});

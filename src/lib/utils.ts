@@ -1,5 +1,17 @@
 import type { ProductBatch, ProductVariant } from '../types/domain.ts';
 
+/**
+ * Lê um valor em reais digitado no formato brasileiro ("1.250,00", "R$ 12,5") ou com ponto decimal ("12.50").
+ * Devolve `null` quando não dá para entender, para a tela avisar em vez de gravar outro valor.
+ */
+export function parseBrlInput(raw: string): number | null {
+  const clean = raw.replace(/R\$|\s/g, '');
+  const thousandsOnly = /^\d{1,3}(\.\d{3})+$/.test(clean);
+  const normalized = clean.includes(',') || thousandsOnly ? clean.replace(/\./g, '').replace(',', '.') : clean;
+  if (!/^\d+(\.\d+)?$/.test(normalized)) return null;
+  return Math.round((Number(normalized) + Number.EPSILON) * 100) / 100;
+}
+
 export function formatBRL(value: number): string {
   return new Intl.NumberFormat('pt-BR', {
     style: 'currency',
@@ -133,6 +145,8 @@ export interface CepAddressResult {
   neighborhood: string;
   city: string;
   state: string;
+  /** Código IBGE do município (7 dígitos), exigido no endereço da NF-e. */
+  ibgeCode: string;
 }
 
 const cepCache = new Map<string, CepAddressResult>();
@@ -163,6 +177,7 @@ export async function lookupCep(rawCep: string): Promise<CepAddressResult> {
       bairro?: string;
       localidade?: string;
       uf?: string;
+      ibge?: string;
     };
     if (data.erro) {
       throw new Error('CEP não encontrado na base dos Correios.');
@@ -172,6 +187,7 @@ export async function lookupCep(rawCep: string): Promise<CepAddressResult> {
       neighborhood: data.bairro ?? '',
       city: data.localidade ?? '',
       state: data.uf ?? '',
+      ibgeCode: data.ibge ?? '',
     };
     cepCache.set(digits, result);
     return result;

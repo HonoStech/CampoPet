@@ -617,6 +617,9 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                 <option value="simples_nacional">Simples Nacional</option>
                 <option value="regime_regular">Regime Regular</option>
               </select>
+              <p className="mt-1 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                Se o Hub Fiscal já foi configurado, as notas usam o regime definido lá.
+              </p>
             </div>
           </div>
 

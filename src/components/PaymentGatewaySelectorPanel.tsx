@@ -118,6 +118,13 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
       filterSupportedMethodsForProvider(id, prev.length > 0 ? prev : spec.supportedMethods, allowPayOnDelivery),
     );
     setReplacingSecrets({});
+    // Client ID, handle e segredos digitados pertencem à agência anterior.
+    setFieldValues((prev) => ({
+      pixKey: prev.pixKey || '',
+      pixBeneficiaryName: prev.pixBeneficiaryName || '',
+      pixCity: prev.pixCity || '',
+      ...(config?.activeProvider === id ? { ...config.accountMetadata, publicKey: config.publicKey } : {}),
+    }));
   };
 
   const toggleMethod = (method: PaymentMethodKey) => {
@@ -523,6 +530,15 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
             </div>
           </div>
         </div>
+
+        {config?.integrationNotice && config.activeProvider === activeProvider && (
+          <p
+            role="status"
+            className="rounded-lg border border-[#C98A2B] bg-[#FDF4E3] px-3 py-2 text-[11px] text-[#6B4410] dark:bg-[#2A2112] dark:text-[#E9C98F]"
+          >
+            {config.integrationNotice}
+          </p>
+        )}
 
         {/* URL de Webhook */}
         {config?.webhookUrl && (

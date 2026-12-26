@@ -90,7 +90,7 @@ export const DynamicCheckoutModal: React.FC<DynamicCheckoutModalProps> = ({
             </p>
             {intent.discountBrl > 0 && (
               <p className="text-[11px] font-semibold text-emerald-700">
-                Inclui desconto Pix de {formatBRL(intent.discountBrl)}
+                Inclui desconto de {formatBRL(intent.discountBrl)}
               </p>
             )}
           </div>
@@ -101,7 +101,11 @@ export const DynamicCheckoutModal: React.FC<DynamicCheckoutModalProps> = ({
                 : 'bg-amber-100 text-amber-800'
             }`}
           >
-            {intent.status === 'paid' ? 'Pagamento Confirmado' : 'Aguardando Pagamento'}
+            {intent.status === 'paid'
+              ? 'Pagamento Confirmado'
+              : intent.status === 'pending'
+                ? 'Aguardando Pagamento'
+                : 'Cobrança Encerrada'}
           </span>
         </div>
 
@@ -126,8 +130,28 @@ export const DynamicCheckoutModal: React.FC<DynamicCheckoutModalProps> = ({
               Acompanhar meu pedido
             </button>
           </div>
+        ) : intent.status !== 'pending' ? (
+          <div className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-center text-xs text-rose-900">
+            Esta cobrança não vale mais. Feche esta janela e gere uma nova em Meus Pedidos.
+          </div>
         ) : (
           <>
+            {/* Agências que recebem Pix e boleto em página própria */}
+            {(intent.method === 'pix' || intent.method === 'boleto') &&
+              !intent.pix &&
+              !intent.boleto &&
+              intent.redirectUrl && (
+                <a
+                  href={intent.redirectUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#3D4C20] py-2.5 text-xs font-semibold text-white hover:bg-[#2F3B18]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Pagar em {intent.providerName}
+                </a>
+              )}
+
             {/* PIX */}
             {intent.method === 'pix' && intent.pix && (
               <div className="space-y-3">
@@ -168,10 +192,16 @@ export const DynamicCheckoutModal: React.FC<DynamicCheckoutModalProps> = ({
                   {copied ? 'Código Pix copiado!' : 'Copiar código Pix Copia e Cola'}
                 </button>
 
-                {polling && (
+                {intent.pix.isManual ? (
                   <p className="text-center text-[11px] text-[#5B673D]">
-                    Verificando confirmação automática com {intent.providerName}...
+                    A loja confere o recebimento e libera o pedido. Guarde o comprovante.
                   </p>
+                ) : (
+                  polling && (
+                    <p className="text-center text-[11px] text-[#5B673D]">
+                      Verificando confirmação automática com {intent.providerName}...
+                    </p>
+                  )
                 )}
               </div>
             )}

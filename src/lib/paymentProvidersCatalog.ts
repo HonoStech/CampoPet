@@ -139,13 +139,12 @@ export const PAYMENT_PROVIDERS_REGISTRY: Record<PaymentProviderId, PaymentProvid
     supportedMethods: ['pix', 'credit_card', 'debit_card'],
     checkoutMode: 'redirect',
     requiresMtls: false,
-    docsHint: 'Painel InfinitePay > Link de Pagamento / Integrações API (Handle + Token).',
-    defaultApiBaseUrl: 'https://api.infinitepay.io',
-    sandboxApiBaseUrl: 'https://api.infinitepay.io',
+    docsHint: 'App InfinitePay > sua InfiniteTag. A confirmação do pagamento é consultada na API oficial.',
+    defaultApiBaseUrl: 'https://api.checkout.infinitepay.io',
+    sandboxApiBaseUrl: 'https://api.checkout.infinitepay.io',
     credentialFields: [
       { key: 'handle', label: 'InfiniteTag / Handle da Loja', placeholder: 'ex: minhaloja (sem $)', secret: false, required: true },
-      { key: 'apiKey', label: 'API Key / Access Token', placeholder: 'Token InfinitePay', secret: true, required: true },
-      { key: 'webhookSecret', label: 'Webhook Secret', placeholder: 'Segredo de assinatura', secret: true, required: false },
+      { key: 'apiKey', label: 'API Key (opcional)', placeholder: 'Chave X-Api-Key, se a conta tiver', secret: true, required: false },
     ],
   },
   pagbank: {

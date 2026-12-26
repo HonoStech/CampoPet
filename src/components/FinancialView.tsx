@@ -13,7 +13,7 @@ import {
   settleFinancialEntryViaServer,
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { daysUntil, formatBRL, formatDateBR, todayIsoDate } from '../lib/utils.ts';
+import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry } from '../types/domain.ts';
 
 interface FinancialViewProps {
@@ -135,7 +135,11 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const amountBrl = Math.max(0.01, Number(amountStr.replace(',', '.')) || 0);
+      const amountBrl = parseBrlInput(amountStr);
+      if (!amountBrl) {
+        setErrorMsg('Informe um valor maior que zero, no formato 1.250,00.');
+        return;
+      }
       await createFinancialEntryViaServer({
         storeId,
         type: entryType,

@@ -31,7 +31,9 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 
 - `APP_URL`: Origem pública da aplicação.
 - `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
-- `NOTAAS_API_BASE_URL`, `NOTAAS_ORG_API_KEY`, `FISCAL_CERT_ENCRYPTION_KEY`: Emissão fiscal multi-CNPJ.
+- `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
+- `NOTAAS_BASE_URL`, `NOTAAS_HOMOLOG_URL`, `NOTAAS_ORG_API_KEY`, `NOTAAS_API_CONTRACT`, `FISCAL_WEBHOOK_SECRET`: Emissão fiscal. Na API oficial da Notaas, empresa, certificado A1, CSC, série e ambiente são cadastrados no painel da Notaas, no projeto dono da chave.
+- `APP_ENCRYPTION_KEY`: Chave do cofre de credenciais fiscais e de pagamento (obrigatória em produção).
 - `WHATSAPP_CLOUD_TOKEN`, `WHATSAPP_APP_SECRET`: WhatsApp Business Cloud API.
 
 ## Política de Retenção e LGPD

@@ -43,10 +43,12 @@ import {
   updateStoreFiscalConfig,
   updateStoreTaxAreaRulesViaServer,
   uploadFiscalCertificateViaServer,
+  type FiscalRecipientAddressInput,
 } from '../lib/apiClient.ts';
-import { classifyError } from '../lib/errorHandling.ts';
+import { AppOperationalError, classifyError } from '../lib/errorHandling.ts';
 import {
   DEFAULT_TAX_AREA_RULES,
+  describeFiscalOutcome,
   getMonthlyXmlAvailability,
   getPreviousClosedMonth,
   mergeTaxAreaRules,
@@ -56,7 +58,7 @@ import {
 } from '../lib/fiscalAutomation.ts';
 import { maskCnpj, maskDocument } from '../lib/masking.ts';
 import { parseNfeSupplierXml, type ParsedNfeDocument } from '../lib/nfeXmlParser.ts';
-import { formatBRL, formatDateBR } from '../lib/utils.ts';
+import { formatBRL, formatDateBR, lookupCep } from '../lib/utils.ts';
 import type {
   FiscalDocument,
   FiscalDocumentStatus,
@@ -94,6 +96,16 @@ const STATUS_BADGES: Record<FiscalDocumentStatus, { label: string; cls: string }
   inutilized: { label: 'Inutilizada', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
 };
 
+const EMPTY_ADDRESS: FiscalRecipientAddressInput = {
+  logradouro: '',
+  numero: '',
+  bairro: '',
+  codigoMunicipio: '',
+  cidade: '',
+  uf: '',
+  cep: '',
+};
+
 const MANIFEST_LABELS: Record<InboundDfeDocument['manifestStatus'], string> = {
   pendente: 'Pendente',
   ciencia: 'Ciência da Operação',
@@ -129,7 +141,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [stateRegistration, setStateRegistration] = useState(
     mainSettings?.stateRegistration || currentStore?.stateRegistration || '',
   );
-  const [uf, setUf] = useState('SP');
+  const [uf, setUf] = useState('');
   const [taxRegime, setTaxRegime] = useState<TaxRegime>(mainSettings?.taxRegime || 'simples_nacional');
   const [nfceSerie, setNfceSerie] = useState('001');
   const [nfceNextNumber, setNfceNextNumber] = useState(1);
@@ -148,7 +160,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [pfxFilename, setPfxFilename] = useState('');
   const [pfxPassword, setPfxPassword] = useState('');
   const [a1Subject, setA1Subject] = useState('');
-  const [a1ExpiresAt, setA1ExpiresAt] = useState('2027-06-30');
+  const [a1ExpiresAt, setA1ExpiresAt] = useState('');
 
   // Status SEFAZ
   const [sefazCheck, setSefazCheck] = useState<{
@@ -175,10 +187,14 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [emitModel, setEmitModel] = useState<'65' | '55'>('65');
   const [emitCustomerName, setEmitCustomerName] = useState('CONSUMIDOR FINAL');
   const [emitCustomerDoc, setEmitCustomerDoc] = useState('');
-  const [emitItemName, setEmitItemName] = useState('Ração Premium Cães Adultos 15kg');
-  const [emitItemNcm, setEmitItemNcm] = useState('23091000');
+  const [emitCustomerIe, setEmitCustomerIe] = useState('');
+  const [emitAddress, setEmitAddress] = useState<FiscalRecipientAddressInput>(EMPTY_ADDRESS);
+  const [emitItemName, setEmitItemName] = useState('');
+  const [emitItemNcm, setEmitItemNcm] = useState('');
   const [emitItemQty, setEmitItemQty] = useState(1);
-  const [emitItemPrice, setEmitItemPrice] = useState(169.9);
+  const [emitItemPrice, setEmitItemPrice] = useState(0);
+  // Mesma nota, mesma referência: repetir o envio não pode gerar outra.
+  const emitAttemptRef = useRef<{ id: string; fingerprint: string; rejected: boolean } | null>(null);
   const [emitPaymentMethod, setEmitPaymentMethod] = useState('pix');
 
   // Modais de Cancelamento e CC-e
@@ -235,7 +251,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setEnvironment(cfg.environment);
       setRazaoSocial(cfg.razaoSocial || currentStore?.name || '');
       setStateRegistration(cfg.stateRegistration || '');
-      setUf(cfg.uf || 'SP');
+      setUf(cfg.uf || '');
       setTaxRegime(cfg.taxRegime);
       setNfceSerie(cfg.nfceSerie || '001');
       setNfceNextNumber(cfg.nfceNextNumber || 1);
@@ -303,16 +319,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const res = await searchStoreFiscalDocumentsViaServer(storeId, {
-        provider: filterProvider || undefined,
-        model: filterModel || undefined,
-        status: filterStatus || undefined,
-        query: filterQuery || undefined,
-        startDate: filterStartDate || undefined,
-        endDate: filterEndDate || undefined,
-        refresh: refreshRemote,
-      });
-      setDocsList(res.items);
+      const res = await loadDocuments(refreshRemote);
       setFeedback(
         refreshRemote
           ? `Sincronização SEFAZ concluída (${res.total} documento(s) encontrado(s)).`
@@ -323,6 +330,20 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const loadDocuments = async (refreshRemote = false) => {
+    const res = await searchStoreFiscalDocumentsViaServer(storeId, {
+      provider: filterProvider || undefined,
+      model: filterModel || undefined,
+      status: filterStatus || undefined,
+      query: filterQuery || undefined,
+      startDate: filterStartDate || undefined,
+      endDate: filterEndDate || undefined,
+      refresh: refreshRemote,
+    });
+    setDocsList(res.items);
+    return res;
   };
 
   const handleSaveConfig = async (e: React.FormEvent) => {
@@ -351,6 +372,9 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         apiSecret: replaceApiSecret || !serverConfig?.hasApiSecret ? apiSecret : undefined,
       });
       setServerConfig(res.config);
+      // O servidor pode ter avançado a numeração enquanto o formulário estava aberto.
+      setNfceNextNumber(res.config.nfceNextNumber || 1);
+      setNfeNextNumber(res.config.nfeNextNumber || 1);
       setCnpjInput('');
       setReplaceCnpj(false);
       setCscToken('');
@@ -416,7 +440,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setPfxFilename('');
       setPfxPassword('');
       setFeedback(
-        `Certificado A1 instalado com sucesso! Impressão SHA-1: ${res.certificate.thumbprint.slice(0, 12)}... · Validade: ${res.certificate.validUntil}`,
+        `Certificado A1 instalado com sucesso! Impressão SHA-1: ${res.certificate.thumbprint.slice(0, 12)}... · Validade: ${res.certificate.validUntil || 'não informada'}`,
       );
       await loadConfig();
     } catch (err) {
@@ -445,36 +469,82 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     }
   };
 
+  const handleEmitCepLookup = async () => {
+    if (emitAddress.cep.replace(/\D/g, '').length !== 8) return;
+    try {
+      const found = await lookupCep(emitAddress.cep);
+      setEmitAddress((prev) => ({
+        ...prev,
+        logradouro: found.street || prev.logradouro,
+        bairro: found.neighborhood || prev.bairro,
+        cidade: found.city || prev.cidade,
+        uf: found.state || prev.uf,
+        codigoMunicipio: found.ibgeCode || prev.codigoMunicipio,
+      }));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível consultar o CEP.');
+    }
+  };
+
   const handleEmitManual = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setErrorMsg(null);
     setFeedback(null);
+    const payload = {
+      customerName: emitCustomerName || 'CONSUMIDOR FINAL',
+      customerDocument: emitCustomerDoc,
+      ...(emitModel === '55'
+        ? {
+            customerStateRegistration: emitCustomerIe || undefined,
+            customerUf: emitAddress.uf || undefined,
+            customerAddress: emitAddress,
+          }
+        : {}),
+      paymentMethod: emitPaymentMethod,
+      totalBrl: Math.round(emitItemQty * emitItemPrice * 100) / 100,
+      items: [
+        {
+          name: emitItemName,
+          ncm: emitItemNcm,
+          cfop: '5102',
+          unit: 'UN',
+          qty: emitItemQty,
+          unitPrice: emitItemPrice,
+        },
+      ],
+    };
+    const fingerprint = JSON.stringify([emitModel, payload]);
+    const previous = emitAttemptRef.current;
+    const attempt =
+      previous && (previous.rejected || previous.fingerprint === fingerprint)
+        ? { ...previous, fingerprint }
+        : { id: `avulsa_${crypto.randomUUID()}`, fingerprint, rejected: false };
+    emitAttemptRef.current = attempt;
+    const send = (confirmResend: boolean) =>
+      emitStoreFiscalDocViaServer(storeId, emitModel, { ...payload, clientTransactionId: attempt.id, confirmResend });
     try {
-      const totalBrl = Math.round(emitItemQty * emitItemPrice * 100) / 100;
-      const res = await emitStoreFiscalDocViaServer(storeId, emitModel, {
-        customerName: emitCustomerName || 'CONSUMIDOR FINAL',
-        customerDocument: emitCustomerDoc,
-        paymentMethod: emitPaymentMethod,
-        totalBrl,
-        items: [
-          {
-            name: emitItemName,
-            ncm: emitItemNcm,
-            cfop: '5102',
-            unit: 'UN',
-            qty: emitItemQty,
-            unitPrice: emitItemPrice,
-          },
-        ],
-      });
-      setShowEmitModal(false);
-      setFeedback(
-        `${res.document.model === '65' ? 'NFC-e' : 'NF-e'} #${res.document.number} emitida via ${res.document.provider.toUpperCase()} · Status: ${res.document.status}`,
-      );
-      await handleSearchDocuments(false);
+      let res: Awaited<ReturnType<typeof send>>;
+      try {
+        res = await send(false);
+      } catch (err) {
+        const needsConfirmation =
+          err instanceof AppOperationalError && err.code === 'FISCAL_RESEND_CONFIRMATION_REQUIRED';
+        if (!needsConfirmation || !window.confirm(`${err.userMessage}\n\nReenviar agora?`)) throw err;
+        res = await send(true);
+      }
+      if (res.document.status === 'rejected') {
+        attempt.rejected = true;
+        setErrorMsg(describeFiscalOutcome(res.document));
+      } else {
+        emitAttemptRef.current = null;
+        setShowEmitModal(false);
+        setFeedback(describeFiscalOutcome(res.document));
+      }
+      await loadDocuments();
       await onRefresh();
     } catch (err) {
+      if (err instanceof AppOperationalError && err.statusCode === 422) attempt.rejected = true;
       handleApiError(err, 'Erro ao emitir nota fiscal.');
     } finally {
       setBusy(false);
@@ -525,7 +595,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setCancelTarget(null);
       setCancelReason('');
       setFeedback(res.message);
-      await handleSearchDocuments(false);
+      await loadDocuments();
       await onRefresh();
     } catch (err) {
       handleApiError(err, 'Erro ao cancelar nota fiscal.');
@@ -543,7 +613,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setCceTarget(null);
       setCceText('');
       setFeedback(res.message);
-      await handleSearchDocuments(false);
+      await loadDocuments();
       await onRefresh();
     } catch (err) {
       handleApiError(err, 'Erro ao registrar Carta de Correção.');
@@ -565,7 +635,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         reason: inutReason,
       });
       setFeedback(res.message);
-      await handleSearchDocuments(false);
+      await loadDocuments();
       await onRefresh();
     } catch (err) {
       handleApiError(err, 'Erro ao inutilizar numeração.');
@@ -865,7 +935,8 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               ) : (
                 <AlertTriangle className="h-4 w-4 text-rose-600" />
               )}
-              SEFAZ/{sefazCheck.uf} [{sefazCheck.cStat}]: {sefazCheck.message}
+              SEFAZ/{sefazCheck.uf || '—'}
+              {sefazCheck.cStat ? ` [${sefazCheck.cStat}]` : ''}: {sefazCheck.message}
             </span>
             <span className="font-mono text-[11px] text-[#5B673D] dark:text-[#A7B293]">
               {sefazCheck.provider.toUpperCase()} · {sefazCheck.latencyMs}ms
@@ -1030,6 +1101,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                             Chave: {doc.accessKey} {doc.protocol ? `· Prot: ${doc.protocol}` : ''}
                           </p>
                         )}
+                        {doc.status === 'authorized' && doc.cancellationRequestedAt && (
+                          <p className="text-[11px] text-amber-800 dark:text-amber-200">
+                            Cancelamento enviado; aguardando a SEFAZ.
+                          </p>
+                        )}
                         {doc.friendlyError && (
                           <p className="text-[11px] text-rose-700 dark:text-rose-300">{doc.friendlyError}</p>
                         )}
@@ -1054,9 +1130,9 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || !['authorized', 'canceled'].includes(doc.status)}
                           onClick={() => handleDownloadArtifact(doc, 'pdf')}
-                          className="inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2 py-1 text-[11px] font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
+                          className="disabled:opacity-50 inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2 py-1 text-[11px] font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
                         >
                           <Printer className="h-3 w-3" /> DANFE PDF
                         </button>
@@ -2063,7 +2139,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <form
             onSubmit={handleEmitManual}
-            className="w-full max-w-md rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-3"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-3"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
@@ -2103,11 +2179,59 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               type="text"
               value={emitCustomerDoc}
               onChange={(e) => setEmitCustomerDoc(e.target.value)}
-              placeholder="CPF ou CNPJ (opcional na NFC-e)"
+              placeholder={emitModel === '55' ? 'CPF ou CNPJ (obrigatório)' : 'CPF ou CNPJ (opcional na NFC-e)'}
               className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
             />
+            {emitModel === '55' && (
+              <div className="grid grid-cols-6 gap-2">
+                <input
+                  type="text"
+                  value={emitCustomerIe}
+                  onChange={(e) => setEmitCustomerIe(e.target.value)}
+                  placeholder="Inscrição estadual (se contribuinte)"
+                  aria-label="Inscrição estadual do destinatário"
+                  className="col-span-4 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+                />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={emitAddress.cep}
+                  onChange={(e) => setEmitAddress({ ...emitAddress, cep: e.target.value })}
+                  onBlur={handleEmitCepLookup}
+                  placeholder="CEP"
+                  aria-label="CEP do destinatário"
+                  className="col-span-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+                />
+                {(
+                  [
+                    ['logradouro', 'Logradouro', 'col-span-4'],
+                    ['numero', 'Número', 'col-span-2'],
+                    ['bairro', 'Bairro', 'col-span-3'],
+                    ['cidade', 'Cidade', 'col-span-3'],
+                    ['uf', 'UF', 'col-span-2'],
+                    ['codigoMunicipio', 'Código IBGE do município', 'col-span-4'],
+                  ] as const
+                ).map(([field, label, span]) => (
+                  <input
+                    key={field}
+                    type="text"
+                    value={emitAddress[field]}
+                    onChange={(e) =>
+                      setEmitAddress({
+                        ...emitAddress,
+                        [field]: field === 'uf' ? e.target.value.toUpperCase().slice(0, 2) : e.target.value,
+                      })
+                    }
+                    placeholder={label}
+                    aria-label={`${label} do destinatário`}
+                    className={`${span} rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]`}
+                  />
+                ))}
+              </div>
+            )}
             <input
               type="text"
+              required
               value={emitItemName}
               onChange={(e) => setEmitItemName(e.target.value)}
               placeholder="Descrição do produto"
@@ -2134,16 +2258,21 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 type="number"
                 step="0.01"
                 min={0.01}
-                value={emitItemPrice}
+                value={emitItemPrice || ''}
                 onChange={(e) => setEmitItemPrice(Number(e.target.value))}
                 placeholder="Valor"
                 className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
               />
             </div>
+            {errorMsg && (
+              <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
+                {errorMsg}
+              </p>
+            )}
             <button
               type="submit"
               disabled={busy}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-60 cursor-pointer"
             >
               <Send className="h-3.5 w-3.5" /> Transmitir para SEFAZ
             </button>
@@ -2165,6 +2294,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               placeholder="Motivo do cancelamento (mínimo 15 caracteres exigido pela SEFAZ)..."
               className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] p-3 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
             />
+            {errorMsg && (
+              <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
+                {errorMsg}
+              </p>
+            )}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setCancelTarget(null)} className="rounded-lg border px-3 py-1.5 text-xs cursor-pointer">Fechar</button>
               <button
@@ -2194,6 +2328,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               placeholder="Texto da correção (mínimo 15 caracteres; não altera valores fiscais ou destinatário)..."
               className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] p-3 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
             />
+            {errorMsg && (
+              <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
+                {errorMsg}
+              </p>
+            )}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setCceTarget(null)} className="rounded-lg border px-3 py-1.5 text-xs cursor-pointer">Fechar</button>
               <button

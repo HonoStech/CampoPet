@@ -111,7 +111,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       setFeedback(
         res.checkoutMode === 'mercadopago_live'
           ? `Cobrança Mercado Pago gerada para o plano ${PLAN_CATALOG[targetPlanId].name}.`
-          : `Fatura gerada em ambiente Sandbox para o plano ${PLAN_CATALOG[targetPlanId].name}. Conclua abaixo para ativar imediatamente.`,
+          : `Fatura de demonstração gerada para o plano ${PLAN_CATALOG[targetPlanId].name}. Conclua abaixo para ativar imediatamente.`,
       );
       await reloadAll();
     } catch (err) {
@@ -120,6 +120,9 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       setBusyKey(null);
     }
   };
+
+  const isSimulatedInvoice = (inv: BillingInvoice) =>
+    Boolean(inv.mpPaymentId?.startsWith('mp_sim_') || inv.mpPreapprovalId?.startsWith('pre_sim_'));
 
   const handleConfirmSandbox = async (invoiceId: string) => {
     setBusyKey(`confirm_${invoiceId}`);
@@ -419,15 +422,21 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                     Abrir checkout Mercado Pago
                   </a>
                 )}
-              <button
-                type="button"
-                disabled={busyKey !== null}
-                onClick={() => void handleConfirmSandbox(activeInvoice.id)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Confirmar pagamento Sandbox (Simulação)
-              </button>
+              {isSimulatedInvoice(activeInvoice) ? (
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleConfirmSandbox(activeInvoice.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Confirmar pagamento (simulação)
+                </button>
+              ) : (
+                <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                  O plano é liberado assim que o Mercado Pago confirmar o pagamento.
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -640,13 +649,21 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                         <span className="font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
                           Pago
                         </span>
+                      ) : inv.status === 'pending' && !isSimulatedInvoice(inv) ? (
+                        <button
+                          type="button"
+                          onClick={() => setActiveInvoice(inv)}
+                          className="font-semibold text-[#964427] underline dark:text-[#F0997B] cursor-pointer"
+                        >
+                          Aguardando pagamento (ver cobrança)
+                        </button>
                       ) : inv.status === 'pending' ? (
                         <button
                           type="button"
                           onClick={() => void handleConfirmSandbox(inv.id)}
                           className="font-semibold text-[#964427] underline dark:text-[#F0997B] cursor-pointer"
                         >
-                          Pendente (Confirmar Sandbox)
+                          Pendente (confirmar simulação)
                         </button>
                       ) : (
                         <span className="text-[#4E5C2E] dark:text-[#B4BEA3]">{inv.status}</span>

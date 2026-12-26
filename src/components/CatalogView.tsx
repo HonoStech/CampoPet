@@ -90,7 +90,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     origin: '0',
     unit: 'UN',
     gtin: '',
-    ibsCbsClass: 'CST 01 · CClass 1001',
+    ibsCbsClass: '',
     active: true,
   });
 
@@ -256,7 +256,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         origin: '0',
         unit: 'UN',
         gtin: '',
-        ibsCbsClass: 'CST 01 · CClass 1001',
+        ibsCbsClass: '',
         active: true,
       });
     }
@@ -1041,10 +1041,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs text-[#4E5C2E]">
-                      Classificação IBS/CBS
+                      Classificação IBS/CBS (cClassTrib, 6 dígitos)
                     </label>
                     <input
                       type="text"
+                      inputMode="numeric"
+                      placeholder="000001"
                       value={productForm.ibsCbsClass}
                       onChange={(e) =>
                         setProductForm({

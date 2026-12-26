@@ -599,7 +599,8 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'orderNumber', 'customerUid', 'customerName', 'customerPhone', 'fulfillmentType',
           'deliveryAddress', 'paymentMethod', 'paymentStatus', 'mpPaymentId', 'mpPreferenceId',
-          'mpCheckoutUrl', 'mpQrCode', 'mpQrCodeBase64', 'mpPaymentStatusDetail', 'idempotencyKey',
+          'mpCheckoutUrl', 'mpQrCode', 'mpQrCodeBase64', 'mpPaymentStatusDetail', 'paymentProvider',
+          'paymentIntentId', 'idempotencyKey',
           'stockRestored', 'fiscalDocId', 'paidAt', 'status', 'itemsSummary', 'itemsPayload',
           'itemCount', 'subtotalBrl', 'discountBrl', 'totalBrl', 'isRecurring',
           'frequencyDays', 'isDemoShowcase', 'orderDate', 'createdAt', 'updatedAt'
@@ -624,7 +625,7 @@ service cloud.firestore {
         && (!('paidAt' in d) || d.paidAt is timestamp)
         && d.status in ['aguardando_pagamento', 'em_preparo', 'pronto_retirada', 'saiu_entrega', 'entregue', 'cancelado']
         && strRange(d.itemsSummary, 2, 500)
-        && strRange(d.itemsPayload, 0, 2000)
+        && strRange(d.itemsPayload, 0, 40000)
         && numNonNeg(d.itemCount) && d.itemCount >= 1
         && numBounded(d.subtotalBrl, 1000000)
         && numBounded(d.discountBrl, 1000000)
@@ -1117,13 +1118,11 @@ service cloud.firestore {
           && isValidStoreOrder(incoming())
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
+        // Somente status e updatedAt podem mudar; o status e validado pela maquina de estados abaixo.
+        // Revalidar o schema inteiro aqui estourava o limite de 1000 expressoes e negava o cancelamento do cliente.
         allow update: if isValidId(storeId) && isValidId(orderId)
-          && isValidStoreOrder(incoming())
-          && incoming().customerUid == existing().customerUid
-          && incoming().isDemoShowcase == existing().isDemoShowcase
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && incoming().updatedAt == request.time
           && (
             (isStoreStaff(storeId) && isValidStaffOrderTransition(existing(), incoming())) ||
             (
