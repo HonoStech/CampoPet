@@ -168,9 +168,12 @@ async function loadCertificate(
   }
 }
 
-function resolveCity(settings: StoredFiscalSettings, storeData: Record<string, unknown>): Municipio | null {
+async function resolveCity(db: Firestore, storeId: string, settings: StoredFiscalSettings, storeData: Record<string, unknown>): Promise<Municipio | null> {
   if (settings.cityCode) return findMunicipio(settings.cityCode);
   const inferred = inferMunicipio(String(storeData.cityUf || ''));
+  // Recibo e vitrine leem o cadastro da tela de Configurações: se ele diz outra cidade, quem decide é o lojista.
+  const shown = String((await db.doc(`stores/${storeId}/settings/main`).get()).data()?.cityUf || '');
+  if (shown && inferMunicipio(shown)?.code !== inferred?.code) return null;
   // Estado já configurado diferente do texto: quem decide é o lojista.
   return inferred && (!settings.uf || settings.uf.toUpperCase() === inferred.uf) ? inferred : null;
 }
@@ -187,7 +190,7 @@ export async function loadFiscalContext(db: Firestore, storeId: string): Promise
   const environment = normalizeFiscalEnvironment(settings.environment);
   const isDemo = storeData.isDemo === true && storeId === 'demo_campopet';
   const taxRegime = resolveStoreTaxRegime(settings, storeData);
-  const city = resolveCity(settings, storeData);
+  const city = await resolveCity(db, storeId, settings, storeData);
   const uf = city?.uf || resolveStoreUf(settings, storeData);
   const address = settings.address || {};
   const issuer: FiscalIssuer = {

@@ -1,13 +1,13 @@
-/** Processa a fila de notas. Não há relógio próprio: roda dentro dos pedidos do app e do endereço `/api/internal/fiscal/tick`. */
+/** Processa a fila de notas: na hora da venda, a cada minuto pelo relógio do servidor e pelo endereço `/api/internal/fiscal/tick`. */
 import { FieldValue } from 'firebase-admin/firestore';
-import type { FiscalDocument, StoreOrder } from '../src/types/domain.ts';
+import type { FiscalDocument } from '../src/types/domain.ts';
 import { EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
-import { MAX_ATTEMPTS, nextAttemptDelay, queueNoteToCancel, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
+import { MAX_ATTEMPTS, nextAttemptDelay, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
 import { fiscalService } from './fiscalProvider.ts';
-import { logStructured } from './logger.ts';
+import { logStructured, newCorrelationId } from './logger.ts';
 import { loadRecipientFiscalData } from './recipientAddress.ts';
 
 /** Passado esse tempo, a nota parada no meio volta para a fila: o processo que a tinha caiu. */
@@ -22,6 +22,11 @@ export interface FiscalJobResult {
 }
 
 const jobRef = (jobId: string) => adminDb.doc(`fiscalJobs/${jobId}`);
+
+async function isOrderCanceled(storeId: string, orderId: string): Promise<boolean> {
+  const order = await adminDb.doc(`stores/${storeId}/orders/${orderId.replace(/\//g, '_')}`).get();
+  return order.data()?.status === 'cancelado';
+}
 
 /** Uma nota só é processada por um pedido de cada vez, mesmo com vários servidores. */
 function claimJob(jobId: string, isForced: boolean): Promise<FiscalJob | null> {
@@ -71,19 +76,10 @@ export async function runFiscalJob(
   if (!job?.request) return null;
   const { request } = job;
   try {
-    const order = (await adminDb.doc(`stores/${request.storeId}/orders/${job.orderId.replace(/\//g, '_')}`).get()).data() as
-      | StoreOrder
-      | undefined;
     // Nota já enviada precisa ser concluída mesmo com a rotina desligada ou o pedido cancelado.
-    if (!job.fiscalDocId) {
-      if (order?.status === 'cancelado') {
-        await jobRef(jobId).delete();
-        return null;
-      }
-      const isAutomatic = job.trigger !== 'manual' && !options.isForced;
-      if (isAutomatic && !isIssueAutomatic(await loadFiscalContext(adminDb, request.storeId))) {
-        throw new FiscalError(409, 'FISCAL_AUTOMATION_OFF', 'A emissão automática está desligada. Emita esta nota manualmente.');
-      }
+    const isAutomatic = job.trigger !== 'manual' && !options.isForced;
+    if (!job.fiscalDocId && isAutomatic && !isIssueAutomatic(await loadFiscalContext(adminDb, request.storeId))) {
+      throw new FiscalError(409, 'FISCAL_AUTOMATION_OFF', 'A emissão automática está desligada. Emita esta nota manualmente.');
     }
     const needsRecipient = (request.model === '55' || request.isDelivery) && !request.customerAddress && job.customerId;
     const recipient = needsRecipient ? await loadRecipientFiscalData(adminDb, request.storeId, String(job.customerId)) : {};
@@ -96,10 +92,6 @@ export async function runFiscalJob(
     });
     await syncJobWithDocument(adminDb, request, document);
     const isDone = document.status === 'authorized';
-    if (isDone && order?.status === 'cancelado') {
-      const { storeId, orderId, orderNumber } = job;
-      await adminDb.runTransaction(async (tx) => queueNoteToCancel(adminDb, tx, { storeId, orderId, orderNumber, fiscalDocId: document.id }));
-    }
     return {
       jobId,
       document,
@@ -107,6 +99,11 @@ export async function runFiscalJob(
       needsAction: document.status === 'rejected',
     };
   } catch (err) {
+    const hasNote = Boolean(job.fiscalDocId || (err as { document?: FiscalDocument }).document);
+    if (!hasNote && (await isOrderCanceled(request.storeId, job.orderId))) {
+      await jobRef(jobId).delete();
+      return null;
+    }
     logStructured('warn', 'fiscal.job.postponed', correlationId, {
       jobId,
       attempts: job.attempts,
@@ -139,4 +136,58 @@ export async function runDueFiscalJobs(
   const results = await Promise.all(due.slice(0, limit).map((id) => runFiscalJob(id, correlationId)));
   const done = results.filter((r) => r !== null);
   return { processed: done.length, authorized: done.filter((r) => r.document?.status === 'authorized').length };
+}
+
+/** Pararam por um motivo que não está na nota: basta tentar de novo depois de resolvido. */
+const RETRY_WITH_THE_REST = new Set(['PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED']);
+const RETRY_ALL_MS = 20_000;
+
+/** A nota recusada pela SEFAZ ou com cadastro incompleto só sai depois de corrigida, uma a uma. */
+function canRetryNow(job: FiscalJob): boolean {
+  if (job.kind !== 'issue') return false;
+  const code = job.lastErrorCode || '';
+  return job.status !== 'needs_action' || RETRY_WITH_THE_REST.has(code) || (job.attempts >= MAX_ATTEMPTS && !/^\d+$/.test(code));
+}
+
+/** O operador pediu para enviar tudo: tenta também as que ainda não venceram e as que pararam por cota. */
+export async function retryStoreJobs(
+  storeId: string,
+  correlationId: string,
+  actorUid: string,
+): Promise<{ processed: number; authorized: number; remaining: number }> {
+  const snap = await adminDb.collection('fiscalJobs').where('storeId', '==', storeId).limit(200).get();
+  const queue = snap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as FiscalJob) }))
+    .filter(canRetryNow)
+    .sort((a, b) => a.createdAtMs - b.createdAtMs)
+    .map((job) => job.id);
+  const deadline = Date.now() + RETRY_ALL_MS;
+  let processed = 0;
+  let authorized = 0;
+  while (queue.length > 0 && Date.now() < deadline) {
+    const results = await Promise.all(queue.splice(0, 3).map((id) => runFiscalJob(id, correlationId, { isForced: true, actorUid })));
+    processed += results.filter((r) => r !== null).length;
+    authorized += results.filter((r) => r?.document?.status === 'authorized').length;
+  }
+  return { processed, authorized, remaining: queue.length };
+}
+
+const CLOCK_MS = 60_000;
+
+/** Enquanto o servidor estiver no ar, as notas pendentes são reenviadas sozinhas, com ou sem tela aberta. */
+export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout {
+  let isRunning = false;
+  const timer = setInterval(async () => {
+    if (isRunning) return;
+    isRunning = true;
+    const correlationId = newCorrelationId();
+    try {
+      await runDueFiscalJobs(correlationId, { limit: 10 });
+    } catch (err) {
+      logStructured('warn', 'fiscal.clock.failed', correlationId, { message: err instanceof Error ? err.message : 'erro' });
+    } finally {
+      isRunning = false;
+    }
+  }, everyMs);
+  return timer.unref();
 }

@@ -11,8 +11,9 @@
  */
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
+import type { TLSSocket } from 'node:tls';
 import { getAnUrl, getSefazUrl, getSvcUrl, NFeCore } from '@brasil-fiscal/nfe';
-import { getAdnBaseUrl } from '@brasil-fiscal/nfse';
+import { getAdnBaseUrl, getAdnServicoUrl } from '@brasil-fiscal/nfse';
 import { UF_NAMES } from '../src/lib/ufFiscalRules.ts';
 import { readA1Certificate, toCertificateProvider } from '../server/sefaz/certificate.ts';
 import { sefazTransport, trustedCas, UNTRUSTED_SERVER } from '../server/sefaz/transport.ts';
@@ -36,28 +37,47 @@ function listHosts(): Map<string, Set<string>> {
   add(getAnUrl(environment, 'NFeDistribuicaoDFe'), 'Notas recebidas');
   add(getAnUrl(environment, 'RecepcaoEvento'), 'Manifestação');
   add(getAdnBaseUrl(environment), 'NFS-e');
+  add(getAdnServicoUrl(environment, 'parametrizacao'), 'Regras de ISS por município');
   return hosts;
 }
 
-function probe(host: string): Promise<string> {
+type Outcome = 'needs-certificate' | 'answered' | 'blocked' | 'untrusted' | 'silent';
+
+/** Confere a identidade do servidor e se ele atende. Sem o certificado da empresa, é até onde dá para ir. */
+function probeOnce(host: string): Promise<{ outcome: Outcome; detail: string }> {
   return new Promise((resolve) => {
     const agent = new https.Agent({ ca: trustedCas(), maxVersion: 'TLSv1.2', proxyEnv: process.env } as https.AgentOptions);
     let isTrusted = false;
+    const done = (outcome: Outcome, detail: string) => {
+      agent.destroy();
+      resolve({ outcome, detail });
+    };
     const req = https.get({ host, path: '/', agent, timeout: TIMEOUT_MS }, (res) => {
       res.resume();
-      resolve(`respondeu (HTTP ${res.statusCode}), servidor confirmado`);
+      done('answered', `respondeu (HTTP ${res.statusCode}), identidade confirmada`);
       req.destroy();
     });
-    req.on('socket', (socket) => socket.once('secureConnect', () => (isTrusted = true)));
-    req.on('timeout', () => req.destroy(Object.assign(new Error('tempo esgotado'), { code: 'TEMPO' })));
+    req.on('socket', (socket) => {
+      // Atrás de proxy, o socket já chega com o TLS pronto.
+      if ((socket as TLSSocket).authorized) isTrusted = true;
+      else socket.once('secureConnect', () => (isTrusted = true));
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('tempo esgotado'), { code: 'tempo esgotado' })));
     req.on('error', (err: NodeJS.ErrnoException) => {
       const code = err.code || '';
-      if (code === 'ERR_PROXY_TUNNEL') resolve('NÃO TESTADO: a rede deste computador bloqueia o endereço');
-      else if (UNTRUSTED_SERVER.test(code)) resolve(`ATENÇÃO: identidade do servidor não confirmada (${code})`);
-      else if (/alert/i.test(err.message) || isTrusted) resolve('respondeu e pediu o certificado da empresa, servidor confirmado');
-      else resolve(`SEM RESPOSTA (${code || err.message})`);
+      if (code === 'ERR_PROXY_TUNNEL') done('blocked', 'NÃO TESTADO: a rede deste computador bloqueia o endereço');
+      else if (UNTRUSTED_SERVER.test(code)) done('untrusted', `ATENÇÃO: identidade do servidor não confirmada (${code})`);
+      else if (isTrusted) done('needs-certificate', 'identidade confirmada; fecha a conexão de quem não apresenta o certificado da empresa');
+      // O servidor recusou antes de o Node conferir quem ele é.
+      else if (/alert/i.test(err.message)) done('needs-certificate', 'respondeu e exige o certificado da empresa; identidade ainda não conferida');
+      else done('silent', `SEM RESPOSTA (${code || err.message})`);
     });
   });
+}
+
+async function probe(host: string): Promise<string> {
+  const first = await probeOnce(host);
+  return (first.outcome === 'silent' ? await probeOnce(host) : first).detail;
 }
 
 async function askService(uf: string, model: '55' | '65', pfx: Buffer, password: string): Promise<string> {

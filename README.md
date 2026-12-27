@@ -33,7 +33,7 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 - `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
 - `BILLING_ENFORCE_ALL_PLANS`: com `true`, planos antigos e de cortesia também vencem. Sem ela, só vence quem já teve um pagamento confirmado por esta versão. Há 5 dias de tolerância.
-- `FISCAL_TICK_SECRET`: opcional; protege `POST /api/internal/fiscal/tick`, que um agendador externo (Cloud Scheduler, cron) chama a cada poucos minutos para enviar notas pendentes com as telas fechadas.
+- `FISCAL_TICK_SECRET`: protege `POST /api/internal/fiscal/tick`. O servidor já reenvia as notas pendentes a cada minuto enquanto está no ar; se a hospedagem o desliga quando ninguém usa (Cloud Run com mínimo zero), configure um agendador externo (Cloud Scheduler, cron) para chamar esse endereço a cada poucos minutos.
 - `FISCAL_HTTP_TIMEOUT_MS`: espera máxima por uma resposta da SEFAZ (padrão 30000).
 - `FISCAL_TECH_CNPJ`, `FISCAL_TECH_NAME`, `FISCAL_TECH_EMAIL`, `FISCAL_TECH_PHONE`: opcionais; empresa responsável pelo sistema, impressa na nota (alguns estados exigem). Só entram com os quatro preenchidos.
 - `APP_ENCRYPTION_KEY`: Chave do cofre de credenciais fiscais e de pagamento (obrigatória em produção).

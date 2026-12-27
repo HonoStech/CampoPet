@@ -1,4 +1,5 @@
 /** Servidor HTTPS e proxy locais, para testar a conexão com o governo sem sair da máquina. */
+import { constants } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
@@ -46,14 +47,25 @@ export function createServerIdentity(host = 'localhost', validUntil = new Date('
 export async function startTlsServer(
   identity: { cert: string; key: string },
   reply: ((req: http.IncomingMessage, res: http.ServerResponse) => void) | null,
+  options: { asksCertificateLater?: boolean } = {},
 ): Promise<TlsServer> {
   const received: TlsServer['received'] = [];
   const server = https.createServer(
-    { ...identity, requestCert: true, rejectUnauthorized: false },
+    {
+      ...identity,
+      requestCert: !options.asksCertificateLater,
+      rejectUnauthorized: false,
+      maxVersion: 'TLSv1.2',
+      // Sem isto, a renegociação reaproveita a sessão e o certificado não é pedido.
+      secureOptions: constants.SSL_OP_NO_TICKET | constants.SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION,
+    },
     (req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
-      req.on('end', () => {
+      req.on('end', async () => {
+        if (options.asksCertificateLater) {
+          await new Promise((resolve) => (req.socket as TLSSocket).renegotiate({ requestCert: true, rejectUnauthorized: false }, resolve));
+        }
         const holder = (req.socket as TLSSocket).getPeerCertificate()?.subject?.CN;
         received.push({ method: req.method || '', body: Buffer.concat(chunks).toString('utf8'), clientName: String(holder || '') });
         // Sem resposta definida, o servidor recebe e fica calado.

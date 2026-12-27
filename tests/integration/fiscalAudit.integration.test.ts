@@ -108,6 +108,7 @@ test('FIS-01: regime e UF da nota são os mesmos exibidos na configuração', as
   at(t, ANO_TESTE);
   await setFiscal({ taxRegime: '', crt: '', uf: '', cityCode: '' });
   await h.db.doc(S).update({ taxRegime: 'regime_regular', cityUf: 'Uberlândia / MG' });
+  await h.db.doc(`${S}/settings/main`).set({ cityUf: 'Uberlândia / MG' }, { merge: true });
   await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '00', icmsPercent: 18 });
 
   const cfg = (await h.request('GET', `${API}/config`, { token: admin })).json?.config as Json;

@@ -30,6 +30,7 @@ import {
   ApiEntitlementError,
   closeRegisterSessionViaServer,
   createPdvDynamicPixViaServer,
+  downloadFiscalArtifactBlob,
   fetchStoreFiscalConfig,
   pollCheckoutIntentStatusViaServer,
   openRegisterSessionViaServer,
@@ -38,6 +39,7 @@ import {
 } from '../lib/apiClient.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { saveBlob } from './fiscal/panel.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
 import { maskDocument } from '../lib/masking.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
@@ -911,6 +913,19 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     });
   }, [hasFiscalFeature, isNoteAutomatic, onEntitlementError]);
 
+  const openDanfe = async (note: FiscalDocument) => {
+    // A aba abre no clique; depois da espera, o navegador bloquearia.
+    const tab = window.open('', '_blank');
+    try {
+      const { blob, filename } = await downloadFiscalArtifactBlob(storeId, note.id, 'pdf');
+      if (!tab) return saveBlob(blob, filename);
+      tab.location.href = URL.createObjectURL(blob);
+    } catch (err) {
+      tab?.close();
+      setReceipt((current) => current && { ...current, fiscalWarning: err instanceof Error ? err.message : 'Falha ao abrir o DANFE.' });
+    }
+  };
+
   const handleFinalizeSale = useCallback(async () => {
     if (readOnly) {
       setErrorMsg('Modo demonstração somente leitura: vendas no PDV desabilitadas.');
@@ -984,8 +999,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       cashReceivedBrl: paymentMethod === 'dinheiro' ? cashReceivedNum : undefined,
       changeBrl: paymentMethod === 'dinheiro' ? changeBrl : undefined,
       offlinePending,
-      // Só nota autorizada pode sair impressa como DANFE.
-      fiscalDoc: fiscalDoc?.status === 'authorized' ? fiscalDoc : null,
+      // Nota sem autorização nem contingência ainda não existe para o cliente.
+      fiscalDoc: fiscalDoc?.status === 'authorized' || fiscalDoc?.contingency === 9 ? fiscalDoc : null,
       fiscalWarning,
     });
 
@@ -3078,11 +3093,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <p className="text-sm font-bold">{storeTitle}</p>
                 {storeCnpj && <p className="text-[11px]">CNPJ: {storeCnpj}</p>}
                 {storeCityUf && <p className="text-[11px]">{storeCityUf}</p>}
-                <p className="mt-1 font-bold">
-                  {receipt.fiscalDoc
-                    ? `DANFE ${receipt.fiscalDoc.model === '65' ? 'NFC-e' : 'NF-e'} Nº ${receipt.fiscalDoc.number}`
-                    : `COMPROVANTE PDV · ${receipt.orderNumber}`}
-                </p>
+                <p className="mt-1 font-bold">COMPROVANTE DE VENDA · {receipt.orderNumber}</p>
                 {receipt.offlinePending && (
                   <p className="text-[10px] font-bold">
                     *** EMITIDO EM MODO OFFLINE (AGUARDANDO SYNC) ***
@@ -3134,7 +3145,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <p>Cliente: {receipt.customerName}</p>
                 {receipt.fiscalDoc && (
                   <p className="mt-1 break-all">
-                    Chave: {receipt.fiscalDoc.accessKey} · Prot: {receipt.fiscalDoc.protocol}
+                    {receipt.fiscalDoc.model === '65' ? 'NFC-e' : 'NF-e'} nº {receipt.fiscalDoc.number}
+                    {receipt.fiscalDoc.status !== 'authorized' && ' (emitida em contingência)'} · Chave: {receipt.fiscalDoc.accessKey}
                   </p>
                 )}
                 {receipt.fiscalWarning && (
@@ -3145,14 +3157,27 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-end gap-2 border-t border-gray-200 pt-3">
+            {receipt.fiscalDoc && (
+              <p className="mt-3 text-[11px] text-gray-700">Entregue ao cliente o DANFE: é ele que traz o QR Code da nota. Este comprovante não o substitui.</p>
+            )}
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-gray-200 pt-3">
+              {receipt.fiscalDoc && receipt.fiscalDoc.environment !== 'simulator' && (
+                <button
+                  type="button"
+                  onClick={() => receipt.fiscalDoc && void openDanfe(receipt.fiscalDoc)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4B5D28] cursor-pointer"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Abrir o DANFE para imprimir
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4B5D28] cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-100 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5" />
-                Imprimir 58/80mm
+                Imprimir comprovante
               </button>
               <button
                 type="button"

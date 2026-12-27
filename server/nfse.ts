@@ -205,7 +205,18 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
 
   const ref = invoices(db, input.storeId).doc(input.requestId);
   const known = (await ref.get()).data() as StoredServiceInvoice | undefined;
-  if (known) return known.status === 'processing' ? checkServiceInvoice(db, input.storeId, ref.id) : toInvoice(ref.id, known);
+  if (known) {
+    const isSame =
+      known.serviceKey === service.key &&
+      known.description === description &&
+      known.totalBrl === totalBrl &&
+      known.customerName === customerName &&
+      known.customerDocument === normalizeCpfOrCnpj(input.customerDocument);
+    if (!isSame) {
+      throw new FiscalError(409, 'FISCAL_NFSE_REQUEST_REUSED', 'Este envio já foi usado em outra nota de serviço. Recarregue a página e emita de novo.');
+    }
+    return known.status === 'processing' ? checkServiceInvoice(db, input.storeId, ref.id) : toInvoice(ref.id, known);
+  }
 
   const ctx = await loadFiscalContext(db, input.storeId);
   if (ctx.settings.emissionPaused) throw new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
@@ -312,7 +323,15 @@ export async function listServiceInvoices(db: Firestore, storeId: string): Promi
 export async function checkServiceInvoice(db: Firestore, storeId: string, id: string): Promise<ServiceInvoice> {
   const { ref, invoice } = await readInvoice(db, storeId, id);
   if (invoice.status !== 'processing') return toInvoice(id, invoice);
-  const core = openCore(await loadFiscalContext(db, storeId));
+  const ctx = await loadFiscalContext(db, storeId);
+  if ((ctx.environment === 'producao') !== (invoice.environment === 'production')) {
+    throw new FiscalError(
+      409,
+      'FISCAL_ENVIRONMENT_MISMATCH',
+      `Esta nota foi enviada em ${invoice.environment === 'production' ? 'produção' : 'homologação'}. Volte a loja para esse ambiente e consulte de novo.`,
+    );
+  }
+  const core = openCore(ctx);
   try {
     // A consulta recebe a identificação sem o prefixo "DPS".
     const found = await core.consultarPorDps(invoice.dpsId.replace(/^DPS/, ''));

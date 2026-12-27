@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { lacksDeliveryRecipient, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
+import { needsRecipientReview, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
 import { formatBRL, formatDateBR, formatKg } from '../lib/utils.ts';
 import {
   ORDER_STATUS_LABELS,
@@ -49,7 +49,7 @@ const PAYMENT_ALERTS: Record<string, string | undefined> = {
 const NOTE_STATUS_LABELS: Record<FiscalDocumentStatus, string> = {
   authorized: 'nota emitida',
   processing: 'nota aguardando a SEFAZ',
-  pending_contingency: 'nota emitida em contingência',
+  pending_contingency: 'nota ainda sem resposta da SEFAZ',
   canceled: 'nota cancelada',
   rejected: 'nota recusada',
   inutilized: 'sem nota',
@@ -157,7 +157,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
   const handleIssueFiscal = async (order: StoreOrder, recipient?: OrderNoteRecipient) => {
     if (readOnly || !onIssueFiscalForOrder) return;
-    if (!recipient && lacksDeliveryRecipient(order)) {
+    if (!recipient && needsRecipientReview(order)) {
       setNoteOrder(order);
       return;
     }

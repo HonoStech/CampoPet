@@ -235,7 +235,12 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         createdAt: serverTimestamp(),
       });
       invalidateStoreCatalogCache(storeId);
-      setFeedback('Configurações da unidade salvas com sucesso.');
+      const { suspendedReason } = config.automation.issue;
+      setFeedback(
+        suspendedReason
+          ? `Configurações salvas. Atenção: a emissão automática de notas parou. ${suspendedReason}`
+          : 'Configurações da unidade salvas com sucesso.',
+      );
       await onRefresh();
     } catch (err) {
       if (err instanceof AppOperationalError) setErrorBanner(err.userMessage);

@@ -604,16 +604,6 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
-    function isValidStaffOrderTransition(ex, inc) {
-      return (ex.status == 'aguardando_pagamento' && inc.status in ['em_preparo', 'cancelado'])
-        || (ex.status == 'em_preparo' && (
-          (ex.fulfillmentType == 'retirada' && inc.status == 'pronto_retirada') ||
-          (ex.fulfillmentType == 'entrega' && inc.status == 'saiu_entrega') ||
-          inc.status == 'cancelado'
-        ))
-        || (ex.status in ['pronto_retirada', 'saiu_entrega'] && inc.status in ['entregue', 'cancelado']);
-    }
-
     function isValidCustomerOrderTransition(ex, inc) {
       return ex.status == 'aguardando_pagamento' && inc.status == 'cancelado';
     }
@@ -1096,16 +1086,12 @@ service cloud.firestore {
         allow update: if isValidId(storeId) && isValidId(orderId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           && incoming().updatedAt == request.time
-          && (
-            (isStoreStaff(storeId) && isValidStaffOrderTransition(existing(), incoming())) ||
-            (
-              isVerifiedUser()
-              && (isDemoStore(storeId) || hasStoreAccess(storeId))
-              && existing().customerUid == request.auth.uid
-              && existing().isDemoShowcase == false
-              && isValidCustomerOrderTransition(existing(), incoming())
-            )
-          );
+          // A equipe muda o status pelo servidor, que cuida do estoque, do pagamento e da nota do pedido.
+          && isVerifiedUser()
+          && (isDemoStore(storeId) || hasStoreAccess(storeId))
+          && existing().customerUid == request.auth.uid
+          && existing().isDemoShowcase == false
+          && isValidCustomerOrderTransition(existing(), incoming());
         allow delete: if false;
       }
 

@@ -571,6 +571,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               res.waitingManualCount
                 ? ` ${res.waitingManualCount} nota(s) são de antes do início da captura: confira e use "Lançar no estoque" se a mercadoria ainda não entrou.`
                 : ''
+            }${
+              res.waitingXmlCount
+                ? ` ${res.waitingXmlCount} compra(s) ainda sem o XML completo: manifeste a ciência e busque de novo em alguns minutos.`
+                : ''
             }`,
       );
       if (res.integratedNotesCount > 0) {
@@ -753,7 +757,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             {fiscalQuota > 0 && emittedCount >= fiscalQuota * 0.8 && (
               <p className="mt-1 text-xs font-semibold text-[#9A5B13] dark:text-[#E0B36A]">
                 {emittedCount >= fiscalQuota
-                  ? 'As notas do seu plano acabaram neste mês. As próximas vendas ficam na lista de pendências até você ampliar o plano.'
+                  ? 'As notas do seu plano acabaram neste mês. As próximas vendas ficam em Pendências. Depois de ampliar o plano ou virar o mês, use "Enviar as pendentes".'
                   : `Restam ${fiscalQuota - emittedCount} nota(s) do seu plano neste mês. Depois disso, a emissão para até a virada do mês ou a ampliação do plano.`}
               </p>
             )}
@@ -1010,7 +1014,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={busy || !['authorized', 'canceled'].includes(doc.status)}
+                          disabled={busy || !(['authorized', 'canceled'].includes(doc.status) || doc.contingency === 9)}
                           onClick={() => handleDownloadArtifact(doc, 'pdf')}
                           className="disabled:opacity-50 inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2 py-1 text-[11px] font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
                         >

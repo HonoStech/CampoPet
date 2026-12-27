@@ -55,8 +55,16 @@ Só depois de tudo certo e do aval do contador:
 2. A emissão automática volta para manual. Leia o termo de novo para religar.
 3. Faça a primeira venda, confira o QR Code no site da SEFAZ e guarde o XML.
 
+## O que já foi conferido com os órgãos
+
+Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
+
+- Os 22 endereços usados pelo sistema responderam, e a identidade de cada servidor foi confirmada. O do Amazonas derrubou parte das tentativas.
+- Em 9 deles (SP, RS, BA, SVRS, SVAN e Ambiente Nacional) foi possível conferir também os 42 caminhos dos serviços: todos existem e pedem o certificado da empresa.
+- Nenhuma nota foi enviada. Autorização, cancelamento e nota de serviço só foram testados com um servidor simulado e com os esquemas oficiais.
+
 ## Para quem cuida do servidor
 
 - `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil.
-- Configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos. Sem ele, as pendências só são reenviadas enquanto alguém usa o sistema.
+- O servidor reenvia as notas pendentes a cada minuto enquanto está no ar. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos.
 - Antes de desligar um emissor antigo, rode `npm run audit:producao`: ele lista as notas autorizadas cujo XML só existe no painel antigo.

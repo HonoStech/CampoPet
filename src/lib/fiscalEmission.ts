@@ -14,10 +14,17 @@ export interface OrderNoteRecipient {
   customerAddress: DeliveryFiscalAddress;
 }
 
-/** Nota de entrega só é aceita com CPF ou CNPJ e endereço em campos. */
-export const lacksDeliveryRecipient = (
-  order: Pick<StoreOrder, 'fulfillmentType' | 'customerDocument' | 'deliveryFiscalAddress' | 'fiscalDocId'>,
-) => order.fulfillmentType === 'entrega' && !order.fiscalDocId && !(order.customerDocument && order.deliveryFiscalAddress);
+/**
+ * Nota de entrega só é aceita com CPF ou CNPJ e endereço em campos. Depois de uma recusa, os dados abrem de novo
+ * para conferência: o erro pode estar neles.
+ */
+export const needsRecipientReview = (
+  order: Pick<StoreOrder, 'fulfillmentType' | 'customerDocument' | 'deliveryFiscalAddress' | 'fiscalDocId' | 'fiscalDocStatus'>,
+) => {
+  if (order.fulfillmentType !== 'entrega') return false;
+  if (order.fiscalDocStatus === 'rejected') return true;
+  return !order.fiscalDocId && !(order.customerDocument && order.deliveryFiscalAddress);
+};
 
 /** Envio anterior sem resposta e sem como consultar: só o operador pode mandar de novo. */
 export async function withResendConfirmation<T>(request: (confirmResend: boolean) => Promise<T>): Promise<T> {
@@ -52,7 +59,6 @@ export async function issueOrResumeOrderNote(
   const { document } = await withResendConfirmation((confirmResend) =>
     issueFiscalDocViaServer({
       storeId,
-      model: '65',
       orderOrSaleId: order.id,
       customerName: order.customerName || 'Consumidor Final',
       paymentMethod: order.paymentMethod,

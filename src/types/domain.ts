@@ -548,6 +548,14 @@ export type FiscalJobTrigger = 'counter' | 'delivery' | 'pickup' | 'manual';
 export type FiscalJobStatus = 'waiting' | 'running' | 'needs_action';
 
 /** Nota que devia ter saído e ainda não saiu. */
+/** O que a loja precisa saber sobre as notas sem abrir o Hub Fiscal. */
+export interface FiscalAlerts {
+  needsAction: number;
+  waiting: number;
+  /** Por que a emissão automática parou; vazio quando não parou. */
+  automationSuspended: string;
+}
+
 export interface FiscalJobView {
   id: string;
   orderId: string;
@@ -1067,6 +1075,8 @@ export interface StoreOrder {
   fiscalDocId?: string;
   /** Situação da nota ligada ao pedido, gravada pelo servidor. */
   fiscalDocStatus?: FiscalDocumentStatus;
+  /** Quando a nota do pedido entrou na fila pela última vez. */
+  fiscalQueuedAt?: string;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;

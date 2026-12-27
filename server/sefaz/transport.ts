@@ -42,8 +42,9 @@ function timeoutMs(): number {
 }
 
 export function trustedCas(): string[] {
-  const base = typeof tls.getCACertificates === 'function' ? tls.getCACertificates('default') : tls.rootCertificates;
-  return [...base, ...GOV_SERVER_CAS];
+  // As raízes públicas entram sempre: com `--use-openssl-ca`, a lista padrão do Node vem sem elas.
+  const base = typeof tls.getCACertificates === 'function' ? tls.getCACertificates('default') : [];
+  return [...new Set([...tls.rootCertificates, ...base, ...GOV_SERVER_CAS])];
 }
 
 /** Códigos do Node para certificado de servidor que não passou na conferência (assinatura, cadeia, nome ou validade). */

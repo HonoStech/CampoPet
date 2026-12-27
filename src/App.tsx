@@ -97,6 +97,11 @@ const FinancialView = lazy(() =>
     default: m.FinancialView,
   })),
 );
+const FiscalAlertsBar = lazy(() =>
+  import('./components/fiscal/FiscalAlertsBar.tsx').then((m) => ({
+    default: m.FiscalAlertsBar,
+  })),
+);
 const FiscalHubView = lazy(() =>
   import('./components/FiscalHubView.tsx').then((m) => ({
     default: m.FiscalHubView,
@@ -1711,6 +1716,11 @@ export default function App() {
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
+            )}
+            {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'cashier'].includes(effectiveRole) && activeStoreId && (
+              <Suspense fallback={null}>
+                <FiscalAlertsBar storeId={activeStoreId} section={section} onOpenHub={() => handleNavigate('fiscal')} />
+              </Suspense>
             )}
             {isDemoPresenter && (
               <Suspense fallback={null}>

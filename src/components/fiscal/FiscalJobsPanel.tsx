@@ -34,9 +34,12 @@ export const FiscalJobsPanel: React.FC<FiscalJobsPanelProps> = ({ storeId, busy,
 
   const retryAll = () =>
     void run(async () => {
-      const { processed = 0, authorized = 0 } = await runFiscalJobsViaServer(storeId);
+      const { processed = 0, authorized = 0, remaining = 0 } = await runFiscalJobsViaServer(storeId);
       await onChanged();
-      return processed === 0 ? 'Nenhuma nota está pronta para reenvio agora.' : `${authorized} de ${processed} nota(s) saíram.`;
+      if (processed === 0) return { problem: 'As notas da lista precisam de correção antes de sair. Veja o motivo em cada uma.' };
+      const rest = remaining > 0 ? ` Faltam ${remaining}: toque de novo para continuar.` : '';
+      const text = `${authorized} de ${processed} nota(s) saíram.${rest}`;
+      return authorized === processed ? text : { problem: `${text} As outras continuam na lista, com o motivo.` };
     });
 
   const dismiss = (job: FiscalJobView) => {

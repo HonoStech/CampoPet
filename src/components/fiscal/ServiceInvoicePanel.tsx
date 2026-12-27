@@ -7,10 +7,10 @@ import {
   fetchServiceInvoicesViaServer,
   issueServiceInvoiceViaServer,
 } from '../../lib/apiClient.ts';
-import { classifyError } from '../../lib/errorHandling.ts';
+import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
 import { maskDocument } from '../../lib/masking.ts';
 import { PET_SERVICES } from '../../lib/petServices.ts';
-import { formatBRL } from '../../lib/utils.ts';
+import { formatBRL, parseBrlInput } from '../../lib/utils.ts';
 import type { CityServiceRules, SanitizedFiscalConfigDTO, ServiceInvoice, ServiceInvoiceStatus } from '../../types/domain.ts';
 import { CARD, DANGER, FIELD, formatDateTimeBR, LABEL, PRIMARY, saveBlob, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
 
@@ -41,8 +41,8 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
   const [form, setForm] = useState(EMPTY_FORM);
   const [canceling, setCanceling] = useState<ServiceInvoice | null>(null);
   const [cancelReason, setCancelReason] = useState({ code: 1, text: '' });
-  // Um envio, uma nota: repetir o clique depois de uma falha usa a mesma identificação.
-  const requestIdRef = useRef('');
+  /** Envio que ainda não virou nota. Repetir com os mesmos dados usa a mesma identificação e não gera outra nota. */
+  const openRequestRef = useRef<{ id: string; content: string } | null>(null);
 
   const loadInvoices = useCallback(async () => {
     setInvoices((await fetchServiceInvoicesViaServer(storeId)).invoices);
@@ -67,7 +67,7 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
 
   const service = PET_SERVICES.find((s) => s.key === form.serviceKey);
   const issRate = rules?.services.find((s) => s.key === form.serviceKey)?.issRate ?? null;
-  const total = Number(form.total.replace(/\./g, '').replace(',', '.'));
+  const total = parseBrlInput(form.total);
 
   const input = (field: keyof typeof EMPTY_FORM, label: string, props: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
     <label className={LABEL}>
@@ -82,13 +82,26 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
     return { problem: invoice.message || 'A nota de serviço ainda não teve resposta. Consulte de novo em alguns minutos.' };
   };
 
+  /** Com resposta, a identificação do envio não serve mais: o próximo serviço é outra nota. */
+  const settleRequest = (invoice: ServiceInvoice) => {
+    if (openRequestRef.current?.id !== invoice.id || invoice.status === 'processing') return;
+    openRequestRef.current = null;
+    if (invoice.status === 'authorized') setForm(EMPTY_FORM);
+  };
+
   const handleIssue = (e: React.FormEvent) => {
     e.preventDefault();
-    requestIdRef.current ||= crypto.randomUUID();
+    if (total === null) return;
+    const content = JSON.stringify(form);
+    const open = openRequestRef.current;
+    const isRepeat = open?.content === content;
+    if (open && !isRepeat && !window.confirm('O envio anterior ainda está sem resposta e pode ter virado nota. Esta é a nota de outro serviço?')) return;
+    const request = isRepeat ? open : { id: crypto.randomUUID(), content };
+    openRequestRef.current = request;
     void run(async () => {
       try {
         const { invoice } = await issueServiceInvoiceViaServer(storeId, {
-          requestId: requestIdRef.current,
+          requestId: request.id,
           serviceKey: form.serviceKey,
           description: form.description,
           totalBrl: total,
@@ -96,9 +109,13 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
           customerDocument: form.customerDocument,
           customerEmail: form.customerEmail,
         });
-        if (invoice.status !== 'processing') requestIdRef.current = '';
-        if (invoice.status === 'authorized') setForm(EMPTY_FORM);
+        settleRequest(invoice);
         return describe(invoice);
+      } catch (err) {
+        // Recusado antes de sair: nada ficou em aberto. Na repetição, a recusa não diz nada sobre o primeiro envio.
+        const status = err instanceof AppOperationalError ? err.statusCode || 0 : 0;
+        if (!isRepeat && status >= 400 && status < 500) openRequestRef.current = null;
+        throw err;
       } finally {
         await loadInvoices();
       }
@@ -108,7 +125,9 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
   const handleCheck = (invoice: ServiceInvoice) =>
     void run(async () => {
       try {
-        return describe((await checkServiceInvoiceViaServer(storeId, invoice.id)).invoice);
+        const checked = (await checkServiceInvoiceViaServer(storeId, invoice.id)).invoice;
+        settleRequest(checked);
+        return describe(checked);
       } finally {
         await loadInvoices();
       }
@@ -163,7 +182,8 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
               </select>
               <span className="mt-1 block text-[11px] font-normal">
                 Item {service?.lc116} da lista de serviços.
-                {issRate !== null && ` ISS no município: ${issRate.toLocaleString('pt-BR')}%.`} {service?.hint}
+                {issRate !== null && ` ISS no município: ${issRate.toLocaleString('pt-BR')}%.`}
+                {rules && issRate === null && ' ISS do município não confirmado: confira a alíquota com o contador.'} {service?.hint}
               </span>
             </label>
             <label className={LABEL}>
@@ -181,8 +201,9 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
             {input('customerName', 'Cliente')}
             {input('customerDocument', 'CPF ou CNPJ do cliente', { inputMode: 'numeric' })}
             {input('customerEmail', 'E-mail do cliente', { type: 'email' })}
-            <button type="submit" disabled={busy || !(total > 0)} className={PRIMARY}>
-              Emitir nota de serviço
+            {form.total && total === null && <p className={WARNING}>Escreva o valor assim: 80,00.</p>}
+            <button type="submit" disabled={busy || !total} className={PRIMARY}>
+              Emitir nota de serviço{total ? ` de ${formatBRL(total)}` : ''}
             </button>
           </>
         )}

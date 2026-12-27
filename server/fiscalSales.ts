@@ -6,7 +6,7 @@ import { formatBRL } from '../src/lib/utils.ts';
 import type { FiscalDocument, FiscalIssueTriggers, FiscalJobTrigger, OrderStatus, StoreOrder } from '../src/types/domain.ts';
 import { readTriggers } from './fiscalConsent.ts';
 import { isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
-import { cancelJobRef, fiscalJobRef, queueIssue, queueNoteToCancel } from './fiscalJobs.ts';
+import { cancelJobRef, fiscalJobRef, queueIssue, queueNoteToCancel, type FiscalJob } from './fiscalJobs.ts';
 import { runFiscalJob, type FiscalJobResult } from './fiscalQueue.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { makeServerId } from './serverIds.ts';
@@ -26,11 +26,34 @@ export function modelForOrder(order: Pick<StoreOrder, 'fulfillmentType' | 'deliv
   return uf && storeUf && uf !== storeUf ? '55' : '65';
 }
 
-/** Momento da saída da mercadoria em um pedido on-line. O pagamento, sozinho, não emite nota. */
-export function triggerForStatus(order: Pick<StoreOrder, 'fulfillmentType'>, nextStatus: OrderStatus): FiscalJobTrigger | null {
-  if (order.fulfillmentType === 'entrega') return nextStatus === 'saiu_entrega' ? 'delivery' : null;
-  return nextStatus === 'entregue' ? 'pickup' : null;
+/** Modelo da nota de um pedido quando a tela não escolheu: o que já foi pedido, o da nota anterior ou o do endereço. */
+export async function resolveOrderModel(storeId: string, orderId: string): Promise<'55' | '65'> {
+  if (!orderId || orderId.includes('/')) return '65';
+  const [orderSnap, jobSnap, ctx] = await Promise.all([
+    adminDb.doc(`stores/${storeId}/orders/${orderId}`).get(),
+    fiscalJobRef(adminDb, storeId, orderId).get(),
+    loadFiscalContext(adminDb, storeId),
+  ]);
+  const order = orderSnap.data() as StoreOrder | undefined;
+  const asked = (jobSnap.data() as FiscalJob | undefined)?.request?.model;
+  if (asked || !order) return asked || '65';
+  const note = order.fiscalDocId ? await adminDb.doc(`stores/${storeId}/fiscalDocuments/${order.fiscalDocId}`).get() : null;
+  return (note?.data() as FiscalDocument | undefined)?.model || modelForOrder(order, ctx.uf);
 }
+
+/** Momento da saída da mercadoria em um pedido on-line. O pagamento, sozinho, não emite nota. */
+export function triggerForStatus(
+  order: Pick<StoreOrder, 'fulfillmentType' | 'fiscalQueuedAt'>,
+  nextStatus: OrderStatus,
+): FiscalJobTrigger | null {
+  if (order.fulfillmentType !== 'entrega') return nextStatus === 'entregue' ? 'pickup' : null;
+  // "Entregue" cobre a entrega que saiu antes de a rotina ser ligada.
+  return nextStatus === 'saiu_entrega' || (nextStatus === 'entregue' && !order.fiscalQueuedAt) ? 'delivery' : null;
+}
+
+/** Sem nota, ou com uma que não vale: a venda ainda precisa de uma. Nota ligada e não encontrada fica para a loja conferir. */
+export const needsNote = (order: Pick<StoreOrder, 'fiscalDocId'>, note: Pick<FiscalDocument, 'status'> | null) =>
+  note ? ['rejected', 'canceled', 'inutilized'].includes(note.status) : !order.fiscalDocId;
 
 export interface SaleIssueInput {
   storeId: string;
@@ -49,6 +72,7 @@ export interface SaleIssueInput {
 /** Põe a nota na fila, na mesma transação da venda. Devolve o aviso sobre itens que ficam fora da nota. */
 export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueued: boolean; notice: string } {
   const { storeId, orderId, order, actor } = input;
+  tx.set(adminDb.doc(`stores/${storeId}/orders/${orderId}`), { fiscalQueuedAt: new Date().toISOString() }, { merge: true });
   const split = filterFiscalEligibleItems(parseOrderLineItems(order.itemsPayload));
   const excluded = split.excludedManualItems;
   if (excluded.length > 0) {
@@ -101,15 +125,16 @@ export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueu
 /** Pedido cancelado: a nota pendente é dispensada e a nota autorizada vira aviso para a loja decidir. */
 export function settleCanceledOrder(
   tx: Transaction,
-  input: { storeId: string; orderId: string; orderNumber: string; note: FiscalDocument | null },
+  input: { storeId: string; orderId: string; orderNumber: string; note: FiscalDocument | null; job: FiscalJob | undefined },
 ): void {
-  const { storeId, orderId, orderNumber, note } = input;
+  const { storeId, orderId, orderNumber, note, job } = input;
   if (note?.status === 'authorized') {
     queueNoteToCancel(adminDb, tx, { storeId, orderId, orderNumber, fiscalDocId: note.id });
     return;
   }
-  // Nota que já saiu para a SEFAZ continua na fila até ter resposta.
-  if (note?.status !== 'processing' && note?.status !== 'pending_contingency') tx.delete(fiscalJobRef(adminDb, storeId, orderId));
+  // Nota que já saiu, ou que está saindo agora, continua na fila até ter resposta.
+  const isOnItsWay = note?.status === 'processing' || note?.status === 'pending_contingency' || job?.status === 'running';
+  if (!isOnItsWay) tx.delete(fiscalJobRef(adminDb, storeId, orderId));
 }
 
 export async function hasNoteToCancel(storeId: string, orderId: string): Promise<boolean> {

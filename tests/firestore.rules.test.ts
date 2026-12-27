@@ -313,7 +313,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     );
   });
 
-  it('POSITIVO e NEGATIVO: equipe segue máquina de estados sem pular etapa nem alterar totais', async () => {
+  it('NEGATIVO: equipe não muda o pedido direto no banco, só pelo servidor', async () => {
     const adminA = testEnv
       .authenticatedContext('admin_a', {
         email: 'admin@alpha.com',
@@ -321,36 +321,12 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       })
       .firestore();
 
-    // Inválido: marcar pronto_retirada em pedido de entrega
-    await assertFails(
-      updateDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_prep'), {
-        status: 'pronto_retirada',
-        updatedAt: serverTimestamp(),
-      }),
-    );
-
-    // Inválido: alterar totalBrl durante atualização
-    await assertFails(
-      updateDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_prep'), {
-        status: 'saiu_entrega',
-        totalBrl: 1,
-        updatedAt: serverTimestamp(),
-      }),
-    );
-
-    // Válido: em_preparo -> saiu_entrega -> entregue
-    await assertSucceeds(
-      updateDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_prep'), {
-        status: 'saiu_entrega',
-        updatedAt: serverTimestamp(),
-      }),
-    );
-    await assertSucceeds(
-      updateDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_prep'), {
-        status: 'entregue',
-        updatedAt: serverTimestamp(),
-      }),
-    );
+    // Até o passo certo é recusado: por aqui a nota do pedido não entraria na fila.
+    for (const change of [{ status: 'saiu_entrega' }, { status: 'cancelado' }, { status: 'pronto_retirada' }, { totalBrl: 1 }]) {
+      await assertFails(
+        updateDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_prep'), { ...change, updatedAt: serverTimestamp() }),
+      );
+    }
   });
 
   it('CROSS-TENANT & SUPER_ADMIN: bloqueia leitura/escrita entre lojas e acesso fiscal do super_admin', async () => {

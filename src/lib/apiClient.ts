@@ -12,6 +12,7 @@ import type {
   DeliveryFiscalAddress,
   FeatureKey,
   FinancialEntry,
+  FiscalAlerts,
   FiscalAutomationTerm,
   FiscalDocument,
   FiscalDocumentItem,
@@ -437,7 +438,8 @@ export function syncPdvSaleViaServer(payload: PdvSalePayload): Promise<{
 /** Emite a nota de um pedido; itens, desconto e total são lidos do pedido pelo servidor. */
 export function issueFiscalDocViaServer(payload: {
   storeId: string;
-  model: '65' | '55';
+  /** Sem modelo, o servidor usa o que já foi pedido para esta venda. */
+  model?: '65' | '55';
   orderOrSaleId: string;
   customerName: string;
   customerDocument?: string;
@@ -679,11 +681,15 @@ export function setFiscalAutomationViaServer(
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/automation/${kind}`, { method: 'PUT', body: payload });
 }
 
+export function fetchFiscalAlertsViaServer(storeId: string): Promise<{ ok: boolean; alerts: FiscalAlerts }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/alerts`, { method: 'GET' });
+}
+
 export function fetchFiscalJobsViaServer(storeId: string): Promise<{ ok: boolean; jobs: FiscalJobView[] }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/jobs`, { method: 'GET' });
 }
 
-/** Sem `jobId`, tenta as notas pendentes que já podem ser reenviadas. */
+/** Sem `jobId`, tenta todas as notas pendentes que não dependem de correção. */
 export function runFiscalJobsViaServer(
   storeId: string,
   jobId?: string,
@@ -691,6 +697,8 @@ export function runFiscalJobsViaServer(
   ok: boolean;
   processed?: number;
   authorized?: number;
+  /** Quantas ficaram para o próximo clique. */
+  remaining?: number;
   result?: { document: FiscalDocument | null; problem: string } | null;
 }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/jobs/run`, {
@@ -986,6 +994,8 @@ export function autoIntegrateInboundDfeViaServer(
   ok: boolean;
   integratedNotesCount: number;
   waitingManualCount?: number;
+  /** Compras de que a SEFAZ só mandou o resumo: o XML completo vem depois da ciência. */
+  waitingXmlCount?: number;
   skippedAlreadyIntegratedCount: number;
   updatedTaxNotesCount: number;
   totalItemsIntegrated: number;

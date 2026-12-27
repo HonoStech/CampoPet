@@ -7,6 +7,7 @@ import {
   type InboundItemTaxOverrideInput,
 } from '../../src/lib/fiscalAutomation.ts';
 import type {
+  FiscalAlerts,
   FiscalDocumentStatus,
   ServiceInvoice,
   TaxAreaRule,
@@ -18,9 +19,10 @@ import { loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts'
 import { FiscalError } from '../fiscalErrors.ts';
 import { listFiscalJobs } from '../fiscalJobs.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
-import { runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
+import { retryStoreJobs, runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
 import type { FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
-import { newCorrelationId } from '../logger.ts';
+import { resolveOrderModel } from '../fiscalSales.ts';
+import { logStructured, newCorrelationId } from '../logger.ts';
 import { listMunicipios } from '../municipios.ts';
 import { readDeliveryAddress } from '../recipientAddress.ts';
 import {
@@ -239,6 +241,30 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
+  // Resumo para o aviso no topo do sistema. As telas consultam de tempos em tempos, e a consulta já move a fila.
+  app.get('/api/stores/:storeId/fiscal/alerts', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const [jobs, config] = await Promise.all([listFiscalJobs(adminDb, storeId), fiscalService.getSanitizedConfig(storeId)]);
+      if (jobs.some((j) => j.status === 'waiting')) {
+        void runDueFiscalJobs(correlationId, { storeId }).catch((err: unknown) =>
+          logStructured('warn', 'fiscal.alerts.run_failed', correlationId, { storeId, message: err instanceof Error ? err.message : 'erro' }),
+        );
+      }
+      const needsAction = jobs.filter((j) => j.status === 'needs_action').length;
+      const alerts: FiscalAlerts = {
+        needsAction,
+        waiting: jobs.length - needsAction,
+        automationSuspended: config.automation.issue.suspendedReason,
+      };
+      res.status(200).json({ ok: true, alerts, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_ALERTS_ERROR', 'Erro ao conferir as pendências de nota.', correlationId);
+    }
+  });
+
   app.post('/api/stores/:storeId/fiscal/jobs/run', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
@@ -246,7 +272,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
       const jobId = String((req.body as { jobId?: unknown } | undefined)?.jobId || '');
       if (!jobId) {
-        res.status(200).json({ ok: true, ...(await runDueFiscalJobs(correlationId, { storeId })), correlationId });
+        res.status(200).json({ ok: true, ...(await retryStoreJobs(storeId, correlationId, decoded.uid)), correlationId });
         return;
       }
       const jobs = await listFiscalJobs(adminDb, storeId);
@@ -884,11 +910,12 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const storeId = String(body.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
       const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      const orderOrSaleId = String(body.orderOrSaleId || body.clientTransactionId || `manual_${Date.now()}`);
       const doc = await fiscalService.emitDocument({
         storeId,
         organizationId: access.store.organizationId || `org_${storeId}`,
-        model: body.model === '55' ? '55' : '65',
-        orderOrSaleId: String(body.orderOrSaleId || body.clientTransactionId || `manual_${Date.now()}`),
+        model: body.model === '55' || body.model === '65' ? body.model : await resolveOrderModel(storeId, orderOrSaleId),
+        orderOrSaleId,
         clientTransactionId: typeof body.clientTransactionId === 'string' ? body.clientTransactionId : undefined,
         customerName: String(body.customerName || 'CONSUMIDOR FINAL'),
         customerDocument: typeof body.customerDocument === 'string' ? body.customerDocument : '',

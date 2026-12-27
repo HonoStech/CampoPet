@@ -5,7 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { FieldValue, type Transaction } from 'firebase-admin/firestore';
-import { isValidCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
+import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
 import {
@@ -57,11 +57,14 @@ import {
   FIRESTORE_DATABASE_ID,
   verifyBearerToken,
 } from './firebaseAdmin.ts';
+import { fiscalJobRef, type FiscalJob } from './fiscalJobs.ts';
+import { startFiscalClock } from './fiscalQueue.ts';
 import {
   hasNoteToCancel,
   issueQueuedSale,
   loadIssueTriggers,
   modelForOrder,
+  needsNote,
   queueSaleIssue,
   settleCanceledOrder,
   triggerForStatus,
@@ -2058,6 +2061,7 @@ export function createApiApp(): express.Express {
           customerUid: customerId || decoded.uid,
           customerName: (body.customerName || 'Consumidor Balcão').slice(0, 140),
           customerPhone: '',
+          ...(body.customerDocument ? { customerDocument: normalizeCpfOrCnpj(String(body.customerDocument)) } : {}),
           fulfillmentType: 'retirada',
           deliveryAddress: `PDV Balcão · ${reg.registerName}`,
           paymentMethod: orderPayMethod,
@@ -2525,10 +2529,11 @@ export function createApiApp(): express.Express {
           (err as Error & { statusCode?: number }).statusCode = 403;
           throw err;
         }
-        const noteSnap =
-          nextStatus === 'cancelado' && order.fiscalDocId
-            ? await tx.get(adminDb.doc(`stores/${storeId}/fiscalDocuments/${order.fiscalDocId}`))
-            : null;
+        const [noteSnap, jobSnap] = await Promise.all([
+          order.fiscalDocId ? tx.get(adminDb.doc(`stores/${storeId}/fiscalDocuments/${order.fiscalDocId}`)) : null,
+          tx.get(fiscalJobRef(adminDb, storeId, orderId)),
+        ]);
+        const note = noteSnap?.exists ? { id: noteSnap.id, ...(noteSnap.data() as Omit<FiscalDocument, 'id'>) } : null;
 
         if (nextStatus === 'cancelado' && !order.stockRestored) {
           await restoreOrderStockInTx(
@@ -2561,7 +2566,7 @@ export function createApiApp(): express.Express {
 
         const trigger = triggerForStatus(order, nextStatus);
         const queued =
-          trigger && trigger !== 'manual' && triggers?.[trigger] && !order.fiscalDocId
+          trigger && trigger !== 'manual' && triggers?.[trigger] && needsNote(order, note)
             ? queueSaleIssue(tx, {
                 storeId,
                 organizationId: store.organizationId || `org_${storeId}`,
@@ -2578,7 +2583,8 @@ export function createApiApp(): express.Express {
             storeId,
             orderId,
             orderNumber: order.orderNumber,
-            note: noteSnap?.exists ? { id: noteSnap.id, ...(noteSnap.data() as Omit<FiscalDocument, 'id'>) } : null,
+            note,
+            job: jobSnap.data() as FiscalJob | undefined,
           });
         }
 
@@ -3646,6 +3652,7 @@ export async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
   const port = Number(process.env.PORT || 3000);
   const isProduction = process.env.NODE_ENV === 'production';
+  if (isProduction) startFiscalClock();
 
   if (!isProduction) {
     const hmrDisabled =

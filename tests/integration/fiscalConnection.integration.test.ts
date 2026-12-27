@@ -3,6 +3,7 @@
  * e conferência de cada mensagem pelos esquemas oficiais da SEFAZ.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import test, { after, before, beforeEach, type TestContext } from 'node:test';
 import { readA1Certificate } from '../../server/sefaz/certificate.ts';
 import { GovConnectionError, openGovConnection, overrideGovConnection, sefazTransport } from '../../server/sefaz/transport.ts';
@@ -69,6 +70,22 @@ test('CON-01: apresenta o certificado da loja e entrega o conteúdo inteiro', as
   const res = await connect(post(server.url), certificate);
   assert.deepEqual([res.statusCode, res.body.toString()], [200, '<cStat>107</cStat>']);
   assert.deepEqual(server.received, [{ method: 'POST', body: '<nota>ação</nota>', clientName: `LOJA DE TESTE LTDA:${SYNTHETIC_STORE_1_CNPJ}` }]);
+});
+
+test('CON-07: servidor que só pede o certificado depois de receber o pedido, como o de São Paulo, também é atendido', async (t) => {
+  const server = await startTlsServer(identity, (_req, res) => res.end('<cStat>107</cStat>'), { asksCertificateLater: true });
+  t.after(server.close);
+  const res = await connect(post(server.url), certificate);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(server.received, [{ method: 'POST', body: '<nota>ação</nota>', clientName: `LOJA DE TESTE LTDA:${SYNTHETIC_STORE_1_CNPJ}` }]);
+});
+
+test('CON-08: as autoridades públicas valem mesmo quando o Node roda com --use-openssl-ca', () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: '--use-openssl-ca' };
+  delete env.NODE_EXTRA_CA_CERTS;
+  const script = "import tls from 'node:tls'; import { trustedCas } from './server/sefaz/transport.ts'; const cas = new Set(trustedCas()); console.log(tls.rootCertificates.every((ca) => cas.has(ca)));";
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  assert.equal(out.trim(), 'true');
 });
 
 test('CON-02: servidor que não prova quem é não recebe nada', async (t) => {

@@ -183,7 +183,7 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
         {text('municipalRegistration', 'Inscrição municipal (só para nota de serviço)')}
       </div>
 
-      <CityPicker value={form.city} onChange={(city) => setForm({ ...form, city })} />
+      <CityPicker value={form.city} onChange={(city) => setForm({ ...form, city })} required />
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {addressText('cep', 'CEP', { inputMode: 'numeric', onBlur: () => void fillFromCep() })}
