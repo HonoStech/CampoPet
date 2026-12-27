@@ -7,6 +7,8 @@ export interface ProviderCall {
   url: string;
   headers: Record<string, string>;
   body: Record<string, unknown> | null;
+  /** Conteúdo binário, como o de uma notificação cifrada. */
+  bytes?: Uint8Array;
 }
 
 export type ProviderHandler = (call: ProviderCall) => { status?: number; body?: unknown } | undefined;
@@ -43,6 +45,7 @@ export function installProviderStub(): ProviderStub {
       url,
       headers,
       body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null,
+      ...(init?.body instanceof Uint8Array ? { bytes: init.body } : {}),
     };
     stub.calls.push(call);
     const out = stub.handler(call);

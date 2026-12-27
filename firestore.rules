@@ -874,6 +874,11 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Enderecos dos aparelhos que recebem notificacoes: so o servidor le e grava.
+      match /pushDevices/{deviceId} {
+        allow read, write: if false;
+      }
+
       match /catalogCategories/{categoryId} {
         allow get: if isValidId(storeId) && isValidId(categoryId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));

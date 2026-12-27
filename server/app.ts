@@ -70,8 +70,11 @@ import {
   triggerForStatus,
 } from './fiscalSales.ts';
 import { logHttpRequest, logStructured, newCorrelationId } from './logger.ts';
+import { staffRole } from './pushNotifications.ts';
 import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
+import { registerPushRoutes } from './routes/pushRoutes.ts';
+import type { RouteContext } from './routes/routeContext.ts';
 import {
   activateOrganizationSubscription,
   confirmSimulatedInvoice,
@@ -263,17 +266,11 @@ async function resolveCallerAccess(
     };
   }
 
-  if (
-    userProfile &&
-    userProfile.active === true &&
-    (userProfile.storeId === storeId ||
-      ((userProfile.role === 'admin' || userProfile.role === 'manager') &&
-        Boolean(userProfile.organizationId) &&
-        userProfile.organizationId === store.organizationId))
-  ) {
+  const role = staffRole(userProfile, store);
+  if (role) {
     return {
-      effectiveRole: (userProfile.role as UserRole) || 'customer',
-      displayName: userProfile.displayName || emailLower || 'Usuário CampoPet',
+      effectiveRole: role,
+      displayName: userProfile?.displayName || emailLower || 'Usuário CampoPet',
       store,
     };
   }
@@ -780,7 +777,7 @@ export function createApiApp(): express.Express {
   });
 
   // 2b. Rotas fiscais e de pagamento, em módulos próprios
-  registerFiscalRoutes(app, {
+  const routeContext: RouteContext = {
     validIdRe: VALID_ID_RE,
     validIdempotencyRe: VALID_IDEMPOTENCY_RE,
     extractRequestOrigin,
@@ -788,16 +785,10 @@ export function createApiApp(): express.Express {
     resolveCallerAccess,
     resolveStorefrontCustomerAccess,
     invalidatePublicCatalogCache: (id?: string) => publicCatalogCache.invalidate(id),
-  });
-  registerPaymentRoutes(app, {
-    validIdRe: VALID_ID_RE,
-    validIdempotencyRe: VALID_IDEMPOTENCY_RE,
-    extractRequestOrigin,
-    sendErrorResponse,
-    resolveCallerAccess,
-    resolveStorefrontCustomerAccess,
-    invalidatePublicCatalogCache: (id?: string) => publicCatalogCache.invalidate(id),
-  });
+  };
+  registerFiscalRoutes(app, routeContext);
+  registerPushRoutes(app, routeContext);
+  registerPaymentRoutes(app, routeContext);
 
   // 3. Organizacao, Assinatura, Quotas & Faturamento SaaS
   app.get('/api/org/billing', async (req: RequestWithCorrelation, res: Response) => {

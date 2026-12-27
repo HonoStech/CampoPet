@@ -418,7 +418,7 @@ test('FIS-23: nova consulta de notas de entrada não desfaz importação nem man
   const xml = buildSupplierNfeXml({ accessKey, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, items: [{ code: 'R1', name: 'Ração', ncm: '23091000', cfop: '5102', qty: 1, unitPrice: 10 }] });
   h.gov.inbound = [{ schema: 'procNFe_v4.00', xml }];
   await searchInbound();
-  const id = `dfe_${accessKey.slice(-12)}`;
+  const id = `dfe_${accessKey}`;
   await h.db.doc(`${S}/fiscalInbound/${id}`).update({ importedToStock: true, manifestStatus: 'confirmacao' });
   await setFiscal({ lastInboundNsu: '0' });
   await searchInbound();
@@ -707,6 +707,7 @@ test('FIS-37: manifestação usa o código do evento, vai para o Ambiente Nacion
   assert.equal(status(), 'ciencia');
 
   goOnline();
+  await h.db.doc(`${S}/fiscalInbound/n60`).update({ manifestStatus: 'pendente' });
   const codes = { ciencia: '210210', confirmacao: '210200', desconhecimento: '210220', nao_realizada: '210240' };
   for (const [eventType, code] of Object.entries(codes)) {
     const res = await post(`/inbound/${chave}/manifest`, { eventType, justification: 'Mercadoria recusada na entrega' });

@@ -1,0 +1,157 @@
+/**
+ * Notificações no aparelho (Web Push). O conteúdo viaja cifrado até o navegador e as chaves do servidor nascem
+ * sozinhas no primeiro uso: não há serviço para contratar nem variável para configurar.
+ */
+import crypto from 'node:crypto';
+import { FieldValue } from 'firebase-admin/firestore';
+import { generateRequestDetails, generateVAPIDKeys } from 'web-push';
+import type { StoreTenant, UserProfile, UserRole } from '../src/types/domain.ts';
+import { adminDb } from './firebaseAdmin.ts';
+import { FiscalError } from './fiscalErrors.ts';
+import { logStructured } from './logger.ts';
+import { decryptSecret, encryptSecret } from './secretVault.ts';
+
+/** Quem compra e recebe mercadoria; o caixa não vê as notas de compra. */
+export const INBOUND_ROLES = ['admin', 'manager', 'stockist'] as const;
+const MAX_DEVICES_PER_USER = 10;
+const TTL_SECONDS = 24 * 60 * 60;
+/** Serviços dos navegadores. O endereço vem do aparelho: fora desta lista, o servidor não envia nada. */
+const PUSH_HOSTS = [/^fcm\.googleapis\.com$/, /(^|\.)push\.services\.mozilla\.com$/, /(^|\.)push\.apple\.com$/, /(^|\.)notify\.windows\.com$/];
+
+export interface PushMessage {
+  title: string;
+  body: string;
+  /** Avisos com o mesmo assunto se substituem, em vez de empilhar. */
+  tag: string;
+}
+
+interface StoredDevice {
+  uid: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  createdAtMs: number;
+}
+
+interface PushKeys {
+  publicKey: string;
+  privateKey: string;
+}
+
+const KEYS_PATH = 'platformPrivate/webPush';
+const devices = (storeId: string) => adminDb.collection(`stores/${storeId}/pushDevices`);
+export const deviceId = (endpoint: string) => crypto.createHash('sha256').update(endpoint).digest('hex');
+
+async function loadKeys(): Promise<PushKeys> {
+  const ref = adminDb.doc(KEYS_PATH);
+  const read = (data: FirebaseFirestore.DocumentData | undefined): PushKeys | null => {
+    try {
+      const privateKey = decryptSecret(String(data?.privateKeyEncrypted || ''));
+      return privateKey ? { publicKey: String(data?.publicKey), privateKey } : null;
+    } catch {
+      // A chave do cofre mudou: as notificações recomeçam com chaves novas e cada aparelho se inscreve de novo.
+      return null;
+    }
+  };
+  return read((await ref.get()).data()) ?? adminDb.runTransaction(async (tx) => {
+    const existing = read((await tx.get(ref)).data());
+    if (existing) return existing;
+    const keys = generateVAPIDKeys();
+    tx.set(ref, { publicKey: keys.publicKey, privateKeyEncrypted: encryptSecret(keys.privateKey), createdAt: FieldValue.serverTimestamp() });
+    return keys;
+  });
+}
+
+export async function getPushStatus(storeId: string, uid: string, id: string): Promise<{ publicKey: string; isActive: boolean }> {
+  const [keys, device] = await Promise.all([loadKeys(), /^[0-9a-f]{64}$/.test(id) ? devices(storeId).doc(id).get() : null]);
+  return { publicKey: keys.publicKey, isActive: device?.data()?.uid === uid };
+}
+
+function readSubscription(raw: unknown): Pick<StoredDevice, 'endpoint' | 'p256dh' | 'auth'> {
+  const value = (raw || {}) as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+  const endpoint = String(value.endpoint || '');
+  const p256dh = String(value.keys?.p256dh || '');
+  const auth = String(value.keys?.auth || '');
+  const url = URL.canParse(endpoint) ? new URL(endpoint) : null;
+  const isKnownService = url?.protocol === 'https:' && !url.port && !url.username && !url.password && PUSH_HOSTS.some((host) => host.test(url.hostname));
+  if (!isKnownService || endpoint.length > 1000 || Buffer.from(p256dh, 'base64url').length !== 65 || Buffer.from(auth, 'base64url').length !== 16) {
+    throw new FiscalError(400, 'PUSH_DEVICE_INVALID', 'Este navegador não enviou uma inscrição válida para notificações.');
+  }
+  return { endpoint, p256dh, auth };
+}
+
+export async function savePushDevice(storeId: string, uid: string, raw: unknown): Promise<void> {
+  const subscription = readSubscription(raw);
+  const mine = (await devices(storeId).where('uid', '==', uid).get()).docs
+    .filter((d) => d.id !== deviceId(subscription.endpoint))
+    .sort((a, b) => Number(a.data().createdAtMs) - Number(b.data().createdAtMs));
+  await Promise.all(mine.slice(0, Math.max(0, mine.length - MAX_DEVICES_PER_USER + 1)).map((d) => d.ref.delete()));
+  const device: StoredDevice = { uid, ...subscription, createdAtMs: Date.now() };
+  await devices(storeId).doc(deviceId(subscription.endpoint)).set(device);
+}
+
+export async function removePushDevice(storeId: string, uid: string, endpoint: string): Promise<void> {
+  const ref = devices(storeId).doc(deviceId(endpoint));
+  if ((await ref.get()).data()?.uid === uid) await ref.delete();
+}
+
+/** Papel de uma pessoa da equipe na loja, ou nulo para quem saiu, foi desativado ou é de outra empresa. */
+export function staffRole(profile: Partial<UserProfile> | null, store: StoreTenant): UserRole | null {
+  if (!profile || profile.active !== true) return null;
+  const isInOrganization =
+    (profile.role === 'admin' || profile.role === 'manager') && Boolean(profile.organizationId) && profile.organizationId === store.organizationId;
+  return profile.storeId === store.id || isInOrganization ? (profile.role as UserRole) || 'customer' : null;
+}
+
+/** Envia aos aparelhos de quem ainda tem acesso à loja. Com `onlyUid`, só aos dessa pessoa. */
+export async function sendStorePush(
+  storeId: string,
+  message: PushMessage,
+  correlationId: string,
+  onlyUid?: string,
+): Promise<{ sent: number; failed: number }> {
+  const snap = await (onlyUid ? devices(storeId).where('uid', '==', onlyUid) : devices(storeId)).limit(100).get();
+  if (snap.empty) return { sent: 0, failed: 0 };
+  const store = { id: storeId, ...(await adminDb.doc(`stores/${storeId}`).get()).data() } as StoreTenant;
+  const uids = [...new Set(snap.docs.map((d) => String(d.data().uid)))];
+  const profiles = await Promise.all(uids.map(async (uid) => (await adminDb.doc(`users/${uid}`).get()).data() as UserProfile | undefined));
+  const allowed = new Set(uids.filter((_, i) => (INBOUND_ROLES as readonly string[]).includes(staffRole(profiles[i] || null, store) || '')));
+  const { publicKey, privateKey } = await loadKeys();
+  // O serviço do navegador exige um contato de quem envia; o endereço do sistema basta.
+  const subject = /^https:\/\//.test(process.env.APP_URL || '') ? String(process.env.APP_URL) : 'https://campopet.invalid';
+  const payload = JSON.stringify({ ...message, storeId });
+
+  const results = await Promise.all(
+    snap.docs.map(async (doc) => {
+      const device = doc.data() as StoredDevice;
+      if (!allowed.has(device.uid)) {
+        await doc.ref.delete();
+        return false;
+      }
+      try {
+        const request = generateRequestDetails(
+          { endpoint: device.endpoint, keys: { p256dh: device.p256dh, auth: device.auth } },
+          payload,
+          { TTL: TTL_SECONDS, urgency: 'high', vapidDetails: { subject, publicKey, privateKey } },
+        );
+        const { 'Content-Length': _length, ...headers } = request.headers as Record<string, string>;
+        const res = await fetch(request.endpoint, {
+          method: 'POST',
+          headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, String(v)])),
+          body: new Uint8Array(request.body),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        });
+        // Inscrição desfeita no aparelho.
+        if (res.status === 404 || res.status === 410) await doc.ref.delete();
+        if (!res.ok) logStructured('warn', 'push.refused', correlationId, { storeId, status: res.status });
+        return res.ok;
+      } catch (err) {
+        logStructured('warn', 'push.failed', correlationId, { storeId, message: err instanceof Error ? err.message : 'erro' });
+        return false;
+      }
+    }),
+  );
+  const sent = results.filter(Boolean).length;
+  return { sent, failed: results.length - sent };
+}

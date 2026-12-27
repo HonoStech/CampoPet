@@ -27,6 +27,12 @@ const GUIDANCE: Record<string, string> = {
   '539': 'Este número já foi usado em outra nota na SEFAZ. Confira a última nota emitida e ajuste o próximo número no Hub Fiscal.',
   '563': 'Esta faixa de números já está inutilizada na SEFAZ.',
   '573': 'Este evento já foi registrado na SEFAZ.',
+  '575': 'Esta nota não é destinada ao CNPJ da loja.',
+  '594': 'A SEFAZ já recebeu o limite de respostas para esta nota.',
+  '596': 'O prazo acabou: a ciência vale por 10 dias, e a confirmação ou a recusa, por 90 dias depois da autorização da nota.',
+  '650': 'O fornecedor cancelou esta nota. Não há o que responder.',
+  '651': 'O fornecedor cancelou esta nota. Não há o que responder.',
+  '655': 'Esta nota já tem confirmação ou recusa registrada na SEFAZ.',
   '656': 'A SEFAZ bloqueou as consultas por excesso. Aguarde 1 hora.',
   '702': 'A SEFAZ do estado da loja não aceita NFC-e nesta situação. Use a NF-e.',
   '704': 'A NFC-e chegou atrasada à SEFAZ. Emita de novo.',
@@ -55,6 +61,8 @@ export const CANCELED_CODES = new Set(['101', '151', '155']);
 export const EVENT_CODES = new Set(['135', '136', '155']);
 /** Uso denegado: a nota não vale e o número fica gasto. */
 export const DENIED_CODES = new Set(['110', '205', '301', '302', '303']);
+/** Recusa definitiva da ciência: repetir não muda a resposta. */
+export const FINAL_ACKNOWLEDGE_CODES = new Set(['575', '594', '596', '650', '655']);
 /** O número não pode ser usado de novo por esta venda. */
 export const SPENT_NUMBER_CODES = new Set([...DENIED_CODES, '206', '218', '539', '563']);
 /** A SEFAZ respondeu sem processar o pedido: serviço parado, contingência não ativada ou excesso de consultas. */

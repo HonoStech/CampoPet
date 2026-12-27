@@ -59,7 +59,6 @@ export function hasInutilization(uf: string): boolean {
 
 const HOUR_MS = 60 * 60 * 1000;
 /** Páginas de 50 notas por consulta; o que passar disso vem na próxima. */
-const MAX_INBOUND_PAGES = 10;
 
 /** Texto digitado pelo lojista em um evento. A biblioteca o coloca no XML como veio. */
 const eventText = (value: string): string =>
@@ -119,7 +118,7 @@ export class SefazGateway implements FiscalGateway {
   }
 
   /** Único ponto que fala com a SEFAZ: traduz falhas de rede, respostas ilegíveis e rejeições. */
-  private async call<T>(run: (api: NFeCore, exchange: Exchange) => Promise<T>): Promise<T> {
+  private async call<T>(run: (api: NFeCore, exchange: Exchange) => Promise<T>, adapt = (xml: string) => xml): Promise<T> {
     const certificate = this.certificate();
     const transport = sefazTransport(certificate);
     const exchange: Exchange = { sent: false, responseXml: '' };
@@ -131,7 +130,7 @@ export class SefazGateway implements FiscalGateway {
       certificate: toCertificateProvider(certificate),
       transport: {
         send: async (request) => {
-          const response = await transport.send(request);
+          const response = await transport.send({ ...request, xml: adapt(request.xml) });
           exchange.sent = true;
           exchange.responseXml = normalizeEnvelope(response.xml);
           return { ...response, xml: exchange.responseXml };
@@ -337,32 +336,35 @@ export class SefazGateway implements FiscalGateway {
     return { protocol: done.nProt || '', sefazCode: done.cStat, message: done.xMotivo, xml: done.xmlProtocolado || '' };
   }
 
-  async searchInbound(lastNsu: string): Promise<InboundPage> {
-    let cursor = lastNsu || '0';
-    let maxNsu = cursor;
-    const found: DistributedDocument[] = [];
-    let waitHour = false;
-    for (let page = 0; page < MAX_INBOUND_PAGES && !waitHour; page += 1) {
-      const answer = await this.call(async (api, exchange) => {
-        try {
-          return await api.distribuicaoPorNSU(this.cnpj, cursor);
-        } catch (err) {
-          if (!(err instanceof SefazRejectError) || err.cStat !== '656') throw err;
-          // Bloqueio por excesso de consultas: a resposta diz qual NSU usar quando ele acabar.
-          const ultNSU = readTag(exchange.responseXml, 'ultNSU') || cursor;
-          return { cStat: '656', xMotivo: err.xMotivo, ultNSU, maxNSU: ultNSU, documentos: [] };
-        }
-      });
-      cursor = answer.ultNSU;
-      maxNsu = answer.maxNSU;
-      found.push(...answer.documentos);
-      waitHour = answer.cStat !== '138' || BigInt(cursor) >= BigInt(maxNsu);
-    }
+  searchInbound(lastNsu: string): Promise<InboundPage> {
+    return this.readInbound(lastNsu || '0');
+  }
+
+  fetchInbound(nsu: string): Promise<InboundPage> {
+    // A biblioteca só pergunta "o que veio depois de"; o serviço também aceita "qual é este".
+    return this.readInbound(nsu, (xml) => xml.replace(/<distNSU><ultNSU>(\d+)<\/ultNSU><\/distNSU>/, '<consNSU><NSU>$1</NSU></consNSU>'));
+  }
+
+  private async readInbound(nsu: string, adapt?: (xml: string) => string): Promise<InboundPage> {
+    let blockedNsu = '';
+    const answer = await this.call(async (api, exchange) => {
+      try {
+        return await api.distribuicaoPorNSU(this.cnpj, nsu);
+      } catch (err) {
+        if (!(err instanceof SefazRejectError) || err.cStat !== '656') throw err;
+        // Excesso de consultas: a posição continua a da loja, e a resposta diz até onde este CNPJ já foi consultado.
+        blockedNsu = readTag(exchange.responseXml, 'ultNSU') || '0';
+        return { cStat: '656', xMotivo: err.xMotivo, ultNSU: nsu, maxNSU: nsu, documentos: [] };
+      }
+    }, adapt);
+    const hasMore = answer.cStat === '138' && BigInt(answer.ultNSU) < BigInt(answer.maxNSU);
     return {
-      lastNsu: cursor,
-      maxNsu,
-      ...readDistributedDocuments(found, this.cnpj),
-      nextAllowedAtMs: waitHour ? Date.now() + HOUR_MS : 0,
+      lastNsu: answer.ultNSU,
+      maxNsu: answer.maxNSU,
+      ...readDistributedDocuments([...answer.documentos], this.cnpj),
+      hasMore,
+      nextAllowedAtMs: hasMore ? 0 : Date.now() + HOUR_MS,
+      blockedNsu,
     };
   }
 

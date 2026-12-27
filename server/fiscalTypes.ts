@@ -111,8 +111,11 @@ export interface InboundPage {
   documents: InboundDfeDocument[];
   /** Chaves canceladas pelo fornecedor. */
   canceledKeys: string[];
+  hasMore: boolean;
   /** A SEFAZ só aceita nova consulta depois deste instante. */
   nextAllowedAtMs: number;
+  /** Preenchido quando a SEFAZ bloqueou a consulta: última posição que ela entregou para este CNPJ, a qualquer sistema. */
+  blockedNsu: string;
 }
 
 export interface FiscalServiceStatus {
@@ -143,6 +146,9 @@ export interface FiscalGateway {
     endNumber: number;
     reason: string;
   }): Promise<FiscalEventResult>;
+  /** Uma página das notas emitidas contra o CNPJ da loja, depois da posição dada. */
   searchInbound(lastNsu: string): Promise<InboundPage>;
+  /** Só o documento desta posição. */
+  fetchInbound(nsu: string): Promise<InboundPage>;
   manifest(accessKey: string, event: ManifestEvent, justification?: string): Promise<FiscalEventResult>;
 }

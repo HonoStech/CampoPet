@@ -641,12 +641,55 @@ export interface InboundDfeDocument {
   xmlAvailable: boolean;
   xmlContent?: string;
   importedToStock?: boolean;
+  /** O XML completo chegou e a entrada automática ainda não tratou a nota. */
+  stockQueued?: boolean;
+  /** A entrada automática deixou a nota para a loja conferir e lançar. */
+  stockReview?: boolean;
   integratedItemsCount?: number;
   autoIntegratedAt?: string;
   taxAdjustments?: InboundItemTaxAdjustment[];
   /** O fornecedor cancelou a nota depois de emitir. */
   canceledBySupplier?: boolean;
+  /**
+   * Limites da SEFAZ, contados da autorização: 10 dias para a ciência e 90 para confirmar ou recusar a compra.
+   * Somem quando a loja responde, para as consultas de prazo lerem só o que falta.
+   */
+  acknowledgeBy?: string;
+  answerBy?: string;
+  /** Aviso de que o prazo da resposta final está acabando, enviado uma vez. */
+  answerReminderAt?: string;
+  /** CNPJ da loja e ambiente em que a nota foi recebida. */
+  captureScope?: string;
+  manifestedAt?: string;
+  /** Resposta em envio à SEFAZ: outra igual espera. */
+  acknowledgingUntilMs?: number;
+  answeringUntilMs?: number;
+  /** A SEFAZ recusou a ciência de vez, com o motivo: não adianta repetir. */
+  acknowledgeProblem?: string;
+  /** Ciência registrada pela rotina automática, ainda não lida por ninguém da loja. */
+  noticePending?: boolean;
+  noticeConfirmedAt?: string;
+  noticeConfirmedByName?: string;
   provider: FiscalProviderKey;
+}
+
+export type InboundNotice = Pick<InboundDfeDocument, 'id' | 'accessKey' | 'issuerName' | 'issuerCnpjMasked' | 'number' | 'issuedAt' | 'totalBrl' | 'acknowledgeBy' | 'answerBy' | 'importedToStock'>;
+
+/** O que a janela de aviso mostra. */
+export interface InboundNotices {
+  /** À espera da ciência, dentro do prazo. */
+  awaiting: InboundNotice[];
+  /** Ciências que o sistema registrou sozinho e ninguém da loja leu ainda. */
+  acknowledged: InboundNotice[];
+  /** Compras sem confirmação nem recusa, com o prazo no fim. */
+  unanswered: InboundNotice[];
+  /** Compras que a entrada automática não lançou no estoque, por não serem compra comum. */
+  review: InboundNotice[];
+  /** Por que a busca parou, quando depende da loja (certificado vencido, por exemplo). */
+  problem: string;
+  isAutomatic: boolean;
+  /** Loja em homologação: as notas não têm valor fiscal. */
+  isTest: boolean;
 }
 
 export type PaymentProviderId =

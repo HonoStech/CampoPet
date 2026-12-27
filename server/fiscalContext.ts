@@ -45,8 +45,19 @@ export interface StoreFiscalAddress {
   cep?: string;
 }
 
+export interface InboundQueue {
+  lastInboundNsu: string;
+  inboundNextAllowedAtMs: number;
+  /** Primeiro dia em que as notas recebidas passaram a ser capturadas; as anteriores não entram sozinhas no estoque. */
+  inboundStartDate: string;
+  /** Posição em que a SEFAZ bloqueou a última consulta. */
+  inboundBlockedNsu: string;
+  /** Trecho da fila que outro sistema consumiu e a loja ainda busca nota a nota. */
+  inboundMissed: { from: string; to: string } | null;
+}
+
 /** Documento `stores/{id}/settings/fiscal`: só o servidor grava. */
-export interface StoredFiscalSettings {
+export interface StoredFiscalSettings extends Partial<InboundQueue> {
   environment?: FiscalEnvironment;
   razaoSocial?: string;
   nomeFantasia?: string;
@@ -67,10 +78,12 @@ export interface StoredFiscalSettings {
   /** Interrompe a emissão da loja sem mexer em mais nada. */
   emissionPaused?: boolean;
   automation?: FiscalAutomationSettings;
-  lastInboundNsu?: string;
-  inboundNextAllowedAtMs?: number;
-  /** Primeiro dia em que as notas recebidas passaram a ser capturadas; as anteriores não entram sozinhas no estoque. */
-  inboundStartDate?: string;
+  /** De qual CNPJ e ambiente é a posição na fila de notas recebidas (os campos de InboundQueue). */
+  inboundScope?: string;
+  /** Filas dos outros CNPJs e ambientes por onde a loja passou. */
+  inboundParked?: Record<string, Partial<InboundQueue>>;
+  /** Busca em andamento: duas ao mesmo tempo contam como excesso para a SEFAZ. */
+  inboundSearchingUntilMs?: number;
   taxAreaRules?: TaxAreaRule[];
   inutilizedRanges?: StoredInutilizedRange[];
   updatedAtIso?: string;

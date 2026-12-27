@@ -10,7 +10,7 @@ import { automationScope, loadFiscalContext, type FiscalContext } from './fiscal
 import { FiscalError } from './fiscalErrors.ts';
 import { cityUfLabel } from './municipios.ts';
 
-export const CONSENT_VERSION = '2026-12-v1';
+export const CONSENT_VERSION = '2026-12-v2';
 
 export type AutomationKind = 'issue' | 'inbound';
 
@@ -43,8 +43,11 @@ export function buildAutomationTerm(ctx: FiscalContext, kind: AutomationKind, tr
           'Você pode voltar para a emissão manual quando quiser. As notas já emitidas continuam valendo.',
         ]
       : [
-          `O CampoPet vai registrar a Ciência da Operação nas notas emitidas contra o CNPJ da loja ${store}, e trazer os produtos para o estoque.`,
-          'Esse registro informa ao Fisco que você sabe que a nota existe. Ele não confirma que a mercadoria chegou: essa confirmação continua sendo sua.',
+          `O CampoPet busca de hora em hora as notas emitidas contra o CNPJ da loja ${store}, e registra a ciência de cada uma na SEFAZ, sem pedir confirmação.`,
+          'A ciência informa ao Fisco que você sabe que a nota existe. Ela não confirma que a compra é sua nem que a mercadoria chegou.',
+          'Depois da ciência, a loja precisa confirmar ou recusar a compra em até 90 dias da autorização da nota. Sem resposta, o Fisco considera a compra confirmada. O sistema avisa quando o prazo está acabando, mas não responde por você.',
+          'Cada ciência registrada aparece em um aviso, no sistema e nos aparelhos com notificação ligada. Confira se a compra é sua.',
+          'Quando o XML completo chega, os produtos das compras comuns entram no estoque. Devolução, remessa e bonificação ficam para você lançar.',
           `Ambiente atual: ${environment}.`,
           'Você pode desligar quando quiser. As ciências já registradas continuam valendo.',
         ];
@@ -54,7 +57,10 @@ export function buildAutomationTerm(ctx: FiscalContext, kind: AutomationKind, tr
           'Li e entendi que as notas serão enviadas em nome da minha empresa sem confirmação a cada venda.',
           'Conferi com meu contador, ou assumo a conferência, dos dados fiscais dos produtos e da loja.',
         ]
-      : ['Autorizo o registro automático da Ciência da Operação em nome da minha empresa.'];
+      : [
+          'Autorizo o registro automático da ciência em nome da minha empresa.',
+          'Entendi que preciso confirmar ou recusar cada compra em até 90 dias da autorização da nota.',
+        ];
   const text = [...paragraphs, ...confirmations.map((c) => `[x] ${c}`)].join('\n\n');
   return {
     kind,

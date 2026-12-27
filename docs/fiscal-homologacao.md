@@ -30,7 +30,7 @@ No **Hub Fiscal**, aba **Empresa e certificado**:
 | Uma NF-e para um cliente com endereço | Nota autorizada e PDF com os dados certos |
 | Uma carta de correção na NF-e | Aparece no histórico da nota |
 | Cancelar a NFC-e logo em seguida (o prazo costuma ser de 30 minutos) | Situação "Cancelada" |
-| Buscar em **Notas de compra** | Responde sem erro. Em homologação a lista costuma vir vazia |
+| Abrir **Notas de compra** | Responde sem erro. Em homologação a lista costuma vir vazia; veja o passo 5 |
 | Uma nota em **Notas de serviço**, se a loja presta serviço | Autorizada, ou o aviso de que a prefeitura usa sistema próprio |
 
 Se uma nota for recusada, o sistema mostra o código da SEFAZ e o que corrigir. Corrija o cadastro e envie de novo: o número não se perde.
@@ -47,7 +47,33 @@ Na aba **Manual ou automática**, o proprietário escolhe em que momentos a nota
 
 Faça uma venda no caixa sem pedir nota: ela deve ser emitida sozinha. O que não sair fica em **Pendências**, com o motivo.
 
-## 5. Produção
+## 5. Notas contra o CNPJ da loja
+
+Com o certificado instalado, o sistema busca de hora em hora as NF-e que os fornecedores emitiram contra o CNPJ da loja.
+
+1. Em **Notas de compra**, toque em **Ativar notificações** e depois em **Enviar teste**. Repita em cada aparelho que deve avisar. No iPhone, antes é preciso adicionar o sistema à tela de início.
+2. Escolha como dar a ciência:
+   - **Manual** (padrão): cada nota nova abre uma janela no sistema e uma notificação no aparelho. O lojista toca em **Dar ciência** ou **Não reconheço**.
+   - **Automática**: o proprietário lê o termo e aceita. O sistema dá a ciência, avisa, e alguém da loja toca em **Estou ciente**. Fica registrado quem leu e quando.
+3. Peça a um fornecedor que emita uma NF-e de **homologação** contra o CNPJ da loja. Ela deve aparecer em até uma hora.
+
+| Prazo, contado da autorização da nota | O que fazer |
+|---|---|
+| 10 dias | Dar ciência. Sem ela, a SEFAZ entrega só o resumo da nota, sem os produtos |
+| 90 dias | Confirmar ou recusar a compra. Sem resposta, o Fisco considera a compra confirmada |
+
+O sistema avisa quando faltam 15 dias para o fim dos 90, mas nunca confirma nem recusa a compra sozinho.
+
+Ele também avisa quando:
+
+- uma nota não entrou sozinha no estoque, por ter item que não é compra comum (bonificação, devolução, remessa);
+- a busca parou por algo que depende da loja, como certificado vencido.
+
+Outro sistema, como o do contador, pode consultar o mesmo CNPJ. Nesse caso a SEFAZ às vezes bloqueia a consulta por uma hora; o sistema espera e busca as notas que faltaram.
+
+A busca cobre as **NF-e**. Conhecimento de transporte (CT-e) e nota de serviço recebida (NFS-e) ainda não são captados.
+
+## 6. Produção
 
 Só depois de tudo certo e do aval do contador:
 
@@ -55,6 +81,7 @@ Só depois de tudo certo e do aval do contador:
 2. A emissão automática volta para manual. Leia o termo de novo para religar.
 3. Em **Pendências**, tire da lista as vendas que foram só teste. Elas não viram nota sozinhas.
 4. Faça a primeira venda, confira o QR Code no site da SEFAZ e guarde o XML.
+5. A ciência automática também volta para manual. A busca recomeça sozinha e traz as notas reais dos últimos 90 dias, aproximadamente.
 
 ## O que já foi conferido com os órgãos
 
@@ -67,5 +94,6 @@ Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
 ## Para quem cuida do servidor
 
 - `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil.
-- O servidor reenvia as notas pendentes a cada minuto enquanto está no ar, desde que rode com `NODE_ENV=production`. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos.
+- O servidor reenvia as notas pendentes e busca as notas de compra enquanto está no ar, desde que rode com `NODE_ENV=production`. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos.
+- As notificações não precisam de conta nem de chave externa: o servidor cria as próprias chaves no primeiro uso. Ele precisa alcançar `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com` e `*.notify.windows.com`, e o sistema precisa estar em HTTPS.
 - Antes de desligar um emissor antigo, rode `npm run audit:producao`: ele lista as notas autorizadas cujo XML só existe no painel antigo.

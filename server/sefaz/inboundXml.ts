@@ -4,13 +4,34 @@ import type { InboundDfeDocument } from '../../src/types/domain.ts';
 
 const tag = (xml: string, name: string) => xml.match(new RegExp(`<${name}>([^<]*)</${name}>`))?.[1]?.trim() || '';
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Prazos da manifestação, contados da autorização da nota (NT 2020.001 v1.60 e Ato Conjunto RFB/CGIBS 12/2026, art. 12). */
+const ACKNOWLEDGE_DAYS = 10;
+const ANSWER_DAYS = 90;
+
+function deadlines(authorizedAt: string): Pick<InboundDfeDocument, 'acknowledgeBy' | 'answerBy'> {
+  const start = Date.parse(authorizedAt);
+  if (!Number.isFinite(start)) return {};
+  const after = (days: number) => new Date(start + days * DAY_MS).toISOString();
+  return { acknowledgeBy: after(ACKNOWLEDGE_DAYS), answerBy: after(ANSWER_DAYS) };
+}
+
+/** Vendas e transferências. Devolução, remessa, bonificação, comodato, conserto e ajuste têm outros códigos. */
+const PURCHASE_CFOP = /^[56](1\d\d|40\d|65[1-689])$/;
+
+/** Compra comum pode entrar sozinha no estoque; as outras notas o lojista confere e lança. */
+export function isOrdinaryPurchase(xml: string): boolean {
+  const cfops = [...xml.matchAll(/<CFOP>(\d{4})<\/CFOP>/g)].map((m) => m[1]);
+  return tag(xml, 'tpNF') !== '0' && ['', '1'].includes(tag(xml, 'finNFe')) && cfops.every((cfop) => PURCHASE_CFOP.test(cfop));
+}
+
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 const decode = (text: string) => text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => ENTITIES[name]);
 
 function buildNote(accessKey: string, nsu: string, fields: Partial<InboundDfeDocument> & { issuer: string }): InboundDfeDocument {
   const { issuer, ...rest } = fields;
   return {
-    id: `dfe_${accessKey.slice(-12)}`,
+    id: `dfe_${accessKey}`,
     accessKey,
     nsu,
     issuerName: 'Fornecedor',
@@ -46,9 +67,11 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
           issuerName: decode(tag(xml, 'xNome')) || 'Fornecedor',
           issuedAt: tag(xml, 'dhEmi').slice(0, 10),
           totalBrl: Number(tag(xml, 'vNF')) || 0,
+          ...deadlines(tag(xml, 'dhRecbto') || tag(xml, 'dhEmi')),
         }),
       );
-      if (tag(xml, 'cSitNFe') === '3') canceledKeys.push(accessKey);
+      // 2: uso denegado. 3: cancelada.
+      if (['2', '3'].includes(tag(xml, 'cSitNFe'))) canceledKeys.push(accessKey);
     } else if (schema.startsWith('procNFe')) {
       const accessKey = xml.match(/Id="NFe([0-9A-Z]{44})"/)?.[1] || '';
       const issuer = xml.match(/<emit>.*?<\/emit>/s)?.[0] || '';
@@ -62,6 +85,7 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
           destinationCnpj: storeCnpj,
           issuedAt: tag(xml, 'dhEmi').slice(0, 10),
           totalBrl: Number(tag(xml.match(/<ICMSTot>.*?<\/ICMSTot>/s)?.[0] || '', 'vNF')) || 0,
+          ...deadlines(tag(xml.match(/<infProt\b.*?<\/infProt>/s)?.[0] || '', 'dhRecbto') || tag(xml, 'dhEmi')),
           xmlAvailable: true,
           xmlContent: xml,
         }),

@@ -102,6 +102,11 @@ const FiscalAlertsBar = lazy(() =>
     default: m.FiscalAlertsBar,
   })),
 );
+const InboundNoticePopup = lazy(() =>
+  import('./components/fiscal/InboundNoticePopup.tsx').then((m) => ({
+    default: m.InboundNoticePopup,
+  })),
+);
 const FiscalHubView = lazy(() =>
   import('./components/FiscalHubView.tsx').then((m) => ({
     default: m.FiscalHubView,
@@ -152,10 +157,11 @@ import {
   auth,
   db,
   handleFirestoreError,
-  logOut,
+  logOut as endSession,
   OperationType,
   signInWithGoogle,
 } from './lib/firebase.ts';
+import { forgetPushDevice } from './lib/pushNotifications.ts';
 import type * as PublicDemoDataModule from './lib/publicDemoData.ts';
 import {
   trackedGetDoc,
@@ -207,6 +213,12 @@ export default function App() {
   // Pedidos do cliente (compartilhados entre loader de demo e listener em tempo real)
   const [customerOrders, setCustomerOrders] = useState<StoreOrder[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Loja da notificação em que a pessoa tocou: a janela de notas abre nela. Vazio quando não há pedido em aberto.
+  const [inboundRequest, setInboundRequest] = useState(() =>
+    typeof window === 'undefined' ? '' : new URLSearchParams(window.location.search).get('notas') || '',
+  );
+  const [inboundRefresh, setInboundRefresh] = useState(0);
+  const [hubInboundSignal, setHubInboundSignal] = useState(0);
 
   const [showPlansInfo, setShowPlansInfo] = useState(false);
   const [publicDemoMode, setPublicDemoMode] = useState<'none' | 'customer' | 'pdv'>('none');
@@ -842,6 +854,7 @@ export default function App() {
 
   const handleNavigate = (target: AdminSection, subTab?: string) => {
     setSection(target);
+    setHubInboundSignal(target === 'fiscal' && subTab === 'inbound' ? Date.now() : 0);
     if (target === 'stock' && subTab) {
       setStockTab(subTab as StockTab);
     }
@@ -870,6 +883,7 @@ export default function App() {
 
   const handleSelectBranchStore = async (targetStoreId: string) => {
     if (!targetStoreId || targetStoreId === activeStoreId) return;
+    setInboundRequest((requested) => (requested === targetStoreId ? requested : ''));
     setSelectedBranchStoreId(targetStoreId);
     setSection('dashboard');
     await loadStoreWorkspaceData(targetStoreId, effectiveRole, {
@@ -877,6 +891,29 @@ export default function App() {
       readOnlyPreview: isDemoReadonly,
       forceRefresh: true,
     });
+  };
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has('notas')) window.history.replaceState({}, document.title, window.location.pathname);
+    if (!('serviceWorker' in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; storeId?: string; open?: boolean } | null;
+      if (data?.type !== 'campopet:inbound') return;
+      if (data.open) setInboundRequest(String(data.storeId || ''));
+      else setInboundRefresh(Date.now());
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, []);
+
+  // A notificação pode ser de outra unidade da mesma empresa.
+  useEffect(() => {
+    if (!isDemoReadonly && orgBilling?.stores.some((store) => store.id === inboundRequest)) void handleSelectBranchStore(inboundRequest);
+  }, [inboundRequest, orgBilling, isDemoReadonly]);
+
+  const logOut = async () => {
+    await forgetPushDevice();
+    await endSession();
   };
 
   const combinedStoreOrders = React.useMemo(() => {
@@ -1722,6 +1759,19 @@ export default function App() {
                 <FiscalAlertsBar storeId={activeStoreId} section={section} onOpenHub={() => handleNavigate('fiscal')} />
               </Suspense>
             )}
+            {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole) && activeStoreId && (
+              <Suspense fallback={null}>
+                <InboundNoticePopup
+                  storeId={activeStoreId}
+                  isRequested={inboundRequest === activeStoreId}
+                  onRequestHandled={() => setInboundRequest('')}
+                  refreshSignal={inboundRefresh}
+                  isCompact={section === 'pdv'}
+                  isCovered={orderPopupQueue.length > 0}
+                  onOpenHub={() => handleNavigate('fiscal', 'inbound')}
+                />
+              </Suspense>
+            )}
             {isDemoPresenter && (
               <Suspense fallback={null}>
                 <DemoPresenterStudio
@@ -1916,6 +1966,7 @@ export default function App() {
                     storeId={activeStoreId}
                     currentStore={currentStore}
                     isOwner={effectiveRole === 'admin'}
+                    inboundSignal={hubInboundSignal}
                     fiscalDocuments={fiscalDocuments}
                     usageMeters={orgBilling?.usage}
                     fiscalQuota={orgBilling?.quotas.fiscalMonthlyQuota ?? 0}

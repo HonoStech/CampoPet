@@ -128,6 +128,15 @@ export const jsonReply = (statusCode: number, body: unknown): GovResponse => ({
   body: Buffer.from(JSON.stringify(body), 'utf8'),
 });
 
+/** Bloqueio por excesso de consultas, com a última posição já entregue a este CNPJ. */
+export function blockedInboundReply(lastNsu: number): GovResponse {
+  const nsu = String(lastNsu).padStart(15, '0');
+  return soapReply(
+    'NFeDistribuicaoDFe',
+    `<nfeDistDFeInteresseResult><retDistDFeInt versao="1.01" xmlns="${NFE}"><tpAmb>2</tpAmb><verAplic>TESTE</verAplic><cStat>656</cStat><xMotivo>Rejeicao: Consumo Indevido (Deve ser utilizado o ultNSU nas solicitacoes subsequentes. Tente apos 1 hora)</xMotivo><dhResp>${now()}</dhResp><ultNSU>${nsu}</ultNSU><maxNSU>${nsu}</maxNSU></retDistDFeInt></nfeDistDFeInteresseResult>`,
+  );
+}
+
 /** Resposta de autorização com uma situação qualquer: rejeição, denegação, lote em fila. */
 export function authorizationReply(code: string, message: string, accessKey = ''): GovResponse {
   const isLotOnly = !accessKey;
@@ -317,8 +326,10 @@ export class FakeGov {
 
   /** Até 50 documentos por consulta, na ordem do NSU: a posição na lista, a partir de 1. */
   private distribute(call: GovCall): GovResponse {
-    const last = Number(readXmlTag(call.xml, 'ultNSU') || 0);
-    const page = this.inbound.slice(last, last + 50);
+    // `consNSU` pede um documento só; `distNSU`, os 50 seguintes.
+    const single = Number(readXmlTag(readXmlBlock(call.xml, 'consNSU'), 'NSU') || 0);
+    const last = single ? single - 1 : Number(readXmlTag(call.xml, 'ultNSU') || 0);
+    const page = this.inbound.slice(last, last + (single ? 1 : 50));
     const nsu = (value: number) => String(value).padStart(15, '0');
     const [code, message] = page.length ? ['138', 'Documento(s) localizado(s)'] : ['137', 'Nenhum documento localizado'];
     const docs = page.map((d, i) => `<docZip NSU="${nsu(last + i + 1)}" schema="${d.schema}.xsd">${gzip(d.xml)}</docZip>`).join('');

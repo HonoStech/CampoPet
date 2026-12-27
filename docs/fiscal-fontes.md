@@ -19,6 +19,8 @@ Quando uma regra mudar, é o arquivo da coluna "Onde está" que precisa ser atua
 | ICMS entre estados | Resoluções do Senado 22/1989 e 13/2012 | em vigor | `src/lib/ufFiscalRules.ts` |
 | Serviços de pet shop e clínica | [Lista da LC 116/2003](https://www2.camara.leg.br/legin/fed/leicom/2003/leicomplementar-116-31-julho-2003-492028-normaatualizada-pl.html) e códigos de tributação nacional da NFS-e | dez/2026 | `src/lib/petServices.ts` |
 | ISS e adesão de cada município à NFS-e nacional | Consulta ao vivo ao sistema nacional, guardada por um dia | na hora | `server/nfse.ts` |
+| Prazos da ciência (10 dias) e da confirmação ou recusa da compra (90 dias), contados da autorização | [Ato Conjunto RFB/CGIBS 12/2026](https://cgibs.gov.br), art. 12, II; NT 2020.001 v1.60 e Ajuste SINIEF 14/2026, lidos só em resumo | dez/2026 | `server/sefaz/inboundXml.ts` |
+| Busca das notas contra o CNPJ: espera de uma hora quando não há novidade | NT 2014.002 e MOC 7.0 | dez/2026 | `server/sefaz/sefazGateway.ts` |
 | Orientação para cada rejeição da SEFAZ | Notas técnicas da NF-e | dez/2026 | `server/sefaz/rejections.ts` |
 
 NCM, CFOP, CST e CSOSN vêm do cadastro de cada produto. O sistema confere o formato e a coerência; quem confirma o enquadramento é o contador da loja.
@@ -35,6 +37,7 @@ Todos permitem uso comercial.
 | `node-forge` | 1.4.5 | BSD-3-Clause | Leitura do certificado A1 |
 | `xmllint-wasm` | 5.3.0 | MIT | Conferência pelos esquemas oficiais |
 | `pdfkit`, `qrcode` | 0.21.0, 1.5.4 | MIT | PDF da nota e QR Code |
+| [`web-push`](https://github.com/web-push-libs/web-push) | 4.0.0 | MPL-2.0 | Notificação no aparelho |
 
 As versões são fixas de propósito: uma atualização muda o que é enviado ao governo e precisa passar de novo pelos testes e pela homologação.
 
@@ -46,4 +49,6 @@ Consultadas só para comparação, sem copiar código: sped-nfe, node-sped-nfe, 
 - Simples acima do sublimite estadual (CRT 2).
 - NFS-e de município que só aceita o sistema da própria prefeitura, quando a loja é do regime regular.
 - NFS-e do Simples a partir de 01/03/2027: a biblioteca ainda não gera os campos novos.
+- CT-e e NFS-e recebidos: só as NF-e contra o CNPJ da loja são captadas.
+- Trocar mais de uma vez a resposta sobre uma compra (confirmar, recusar e confirmar de novo).
 - SPED, eSocial, SNGPC e outras obrigações que não são nota fiscal.

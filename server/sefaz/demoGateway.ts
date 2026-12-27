@@ -168,8 +168,14 @@ export class DemoGateway implements FiscalGateway {
       maxNsu: '000000000000143',
       documents: buildInboundExamples(this.issuer.cnpj),
       canceledKeys: [],
+      hasMore: false,
       nextAllowedAtMs: 0,
+      blockedNsu: '',
     };
+  }
+
+  async fetchInbound(): Promise<InboundPage> {
+    return this.searchInbound();
   }
 
   async manifest(_accessKey: string, kind: ManifestEvent): Promise<FiscalEventResult> {

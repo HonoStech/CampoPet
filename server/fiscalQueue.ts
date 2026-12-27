@@ -7,6 +7,7 @@ import { automationScope, isIssueAutomatic, loadFiscalContext } from './fiscalCo
 import { FiscalError } from './fiscalErrors.ts';
 import { MAX_ATTEMPTS, nextAttemptDelay, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
 import { fiscalService } from './fiscalProvider.ts';
+import { runDueInboundCaptures } from './inboundCapture.ts';
 import { logStructured, newCorrelationId } from './logger.ts';
 import { loadRecipientFiscalData } from './recipientAddress.ts';
 
@@ -190,19 +191,15 @@ export async function retryStoreJobs(
 const CLOCK_MS = 60_000;
 const CLOCK_BATCH = 10;
 
-/** Enquanto o servidor estiver no ar, as notas pendentes são reenviadas sozinhas, com ou sem tela aberta. */
-export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout {
+/** Repete a tarefa enquanto o servidor estiver no ar, sem começar outra antes de a anterior acabar. */
+function repeat(everyMs: number, run: (correlationId: string, deadline: number) => Promise<void>): NodeJS.Timeout {
   let isRunning = false;
   const timer = setInterval(async () => {
     if (isRunning) return;
     isRunning = true;
     const correlationId = newCorrelationId();
     try {
-      // Depois de uma queda longa da SEFAZ, uma leva por minuto não daria conta de todas as lojas.
-      const deadline = Date.now() + CLOCK_MS;
-      let processed: number;
-      do ({ processed } = await runDueFiscalJobs(correlationId, { limit: CLOCK_BATCH }));
-      while (processed === CLOCK_BATCH && Date.now() < deadline);
+      await run(correlationId, Date.now() + CLOCK_MS);
     } catch (err) {
       logStructured('warn', 'fiscal.clock.failed', correlationId, { message: err instanceof Error ? err.message : 'erro' });
     } finally {
@@ -210,4 +207,23 @@ export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout {
     }
   }, everyMs);
   return timer.unref();
+}
+
+/**
+ * As notas pendentes são reenviadas e as de compra são buscadas, com ou sem tela aberta. São tarefas separadas: a
+ * demora de uma não atrasa a outra. Uma leva por minuto não daria conta de muitas lojas, por isso a repetição.
+ */
+export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout[] {
+  return [
+    repeat(everyMs, async (correlationId, deadline) => {
+      let processed: number;
+      do ({ processed } = await runDueFiscalJobs(correlationId, { limit: CLOCK_BATCH }));
+      while (processed === CLOCK_BATCH && Date.now() < deadline);
+    }),
+    repeat(everyMs, async (correlationId, deadline) => {
+      let isFull: boolean;
+      do ({ isFull } = await runDueInboundCaptures(correlationId));
+      while (isFull && Date.now() < deadline);
+    }),
+  ];
 }

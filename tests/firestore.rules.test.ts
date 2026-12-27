@@ -401,10 +401,17 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       ['fiscalEmissionLocks', 'lock_1'],
       ['serviceInvoices', 'nfse_1'],
       ['private_secrets', 'fiscalCertificate'],
+      ['pushDevices', 'device_1'],
     ]) {
       await assertFails(getDoc(target(collection, id)));
       await assertFails(setDoc(target(collection, id), { status: 'active' }));
     }
+    // Agenda da busca de notas e chaves das notificações: fora do alcance de qualquer tela.
+    for (const [collection, id] of [['fiscalInboundSchedule', 'store_a'], ['platformPrivate', 'webPush']]) {
+      await assertFails(getDoc(doc(adminA, collection, id)));
+      await assertFails(setDoc(doc(adminA, collection, id), { nextAtMs: 0 }));
+    }
+    await assertFails(setDoc(target('fiscalInbound', 'dfe_1'), { manifestStatus: 'ciencia' }));
     await assertFails(setDoc(target('settings', 'fiscal'), { saleEmissionMode: 'automatic' }));
     await assertFails(setDoc(target('settings', 'integrations'), { fiscalProvider: 'none' }));
     await assertFails(setDoc(target('fiscalDocuments', 'doc_1'), { status: 'authorized' }));

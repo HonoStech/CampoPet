@@ -1156,6 +1156,8 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
         }
       }
 
+      if (payloadBody !== undefined) headers['Content-Length'] = String(Buffer.byteLength(payloadBody));
+
       // O `fetch` do Node mede o tempo limite pelo relógio, que alguns testes adiantam em horas.
       const { response, buffer } = await new Promise<{ response: http.IncomingMessage; buffer: Buffer }>((resolve, reject) => {
         const outgoing = http.request(`${baseUrl}${reqPath}`, { method, headers, agent: false }, (incoming) => {

@@ -22,6 +22,7 @@ import type {
   FiscalIssueTriggers,
   FiscalJobView,
   InboundDfeDocument,
+  InboundNotices,
   OrderStatus,
   Organization,
   OrganizationApiKey,
@@ -940,7 +941,7 @@ export function inutilizeStoreFiscalRangeViaServer(
 
 export function searchInboundDfeViaServer(
   storeId: string,
-): Promise<{ ok: boolean; lastNsu: string; maxNsu: string; documents: InboundDfeDocument[]; nextSearchAt?: string }> {
+): Promise<{ ok: boolean; documents: InboundDfeDocument[]; nextSearchAt?: string }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/search`, {
     method: 'GET',
     timeoutMs: FISCAL_TIMEOUT_MS,
@@ -957,6 +958,37 @@ export function manifestInboundDfeViaServer(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/${encodeURIComponent(chave)}/manifest`,
     { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: { eventType, justification } },
   );
+}
+
+const noticesPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/notices`;
+const pushPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/push`;
+
+export function fetchInboundNoticesViaServer(storeId: string): Promise<{ ok: boolean; notices: InboundNotices }> {
+  return apiFetch(noticesPath(storeId), { method: 'GET' });
+}
+
+export function confirmInboundNoticesViaServer(
+  storeId: string,
+  kind: 'acknowledged' | 'review',
+  ids: string[],
+): Promise<{ ok: boolean; confirmed: number }> {
+  return apiFetch(`${noticesPath(storeId)}/confirm`, { method: 'POST', body: { kind, ids } });
+}
+
+export function fetchPushStatusViaServer(storeId: string, device: string): Promise<{ ok: boolean; publicKey: string; isActive: boolean }> {
+  return apiFetch(`${pushPath(storeId)}?device=${encodeURIComponent(device)}`, { method: 'GET' });
+}
+
+export function savePushDeviceViaServer(storeId: string, subscription: PushSubscriptionJSON): Promise<{ ok: boolean }> {
+  return apiFetch(pushPath(storeId), { method: 'POST', body: { subscription } });
+}
+
+export function removePushDeviceViaServer(storeId: string, endpoint: string): Promise<{ ok: boolean }> {
+  return apiFetch(pushPath(storeId), { method: 'DELETE', body: { endpoint } });
+}
+
+export function sendTestPushViaServer(storeId: string): Promise<{ ok: boolean; sent: number; failed: number }> {
+  return apiFetch(`${pushPath(storeId)}/test`, { method: 'POST', body: {} });
 }
 
 export async function downloadMonthlyFiscalXmlZipBlob(

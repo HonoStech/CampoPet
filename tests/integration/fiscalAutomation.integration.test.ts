@@ -451,8 +451,8 @@ test('FIL-10: o servidor reenvia as pendentes sozinho, sem ninguém com o sistem
   const sale = await sell();
   goOnline();
   skipTime(t, 2);
-  const clock = fiscalQueue.startFiscalClock(20);
-  t.after(() => clearInterval(clock));
+  const clocks = fiscalQueue.startFiscalClock(20);
+  t.after(() => clocks.forEach((clock) => clearInterval(clock)));
   await waitFor(() => read(`orders/${orderId(sale)}`).fiscalDocStatus === 'authorized');
   assert.deepEqual([h.gov.notes.size, (await listJobs()).length], [1, 0]);
 });

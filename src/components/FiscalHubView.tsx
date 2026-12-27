@@ -63,7 +63,8 @@ import { FiscalAutomationPanel } from './fiscal/FiscalAutomationPanel.tsx';
 import { FiscalCertificatePanel } from './fiscal/FiscalCertificatePanel.tsx';
 import { FiscalCompanyPanel } from './fiscal/FiscalCompanyPanel.tsx';
 import { FiscalJobsPanel } from './fiscal/FiscalJobsPanel.tsx';
-import { saveBlob } from './fiscal/panel.ts';
+import { formatDateTimeBR, saveBlob } from './fiscal/panel.ts';
+import { PushToggle } from './fiscal/PushToggle.tsx';
 import { ServiceInvoicePanel } from './fiscal/ServiceInvoicePanel.tsx';
 import { ReturnNoteModal } from './ReturnNoteModal.tsx';
 import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
@@ -89,6 +90,8 @@ interface FiscalHubViewProps {
   currentStore: StoreTenant | null;
   /** Proprietário: só ele liga a automática e passa a loja para produção. */
   isOwner: boolean;
+  /** Muda quando a janela de aviso manda abrir a lista de notas de compra; zero nas outras entradas. */
+  inboundSignal: number;
   fiscalDocuments: FiscalDocument[];
   usageMeters?: UsageMeters | null;
   fiscalQuota: number;
@@ -108,17 +111,42 @@ const STATUS_BADGES: Record<FiscalDocumentStatus, { label: string; cls: string }
 };
 
 const MANIFEST_LABELS: Record<InboundDfeDocument['manifestStatus'], string> = {
-  pendente: 'Pendente',
-  ciencia: 'Ciência da Operação',
-  confirmacao: 'Confirmada',
-  desconhecimento: 'Desconhecimento',
-  nao_realizada: 'Não Realizada',
+  pendente: 'Sem ciência',
+  ciencia: 'Ciência registrada',
+  confirmacao: 'Compra confirmada',
+  desconhecimento: 'Compra não reconhecida',
+  nao_realizada: 'Compra não realizada',
 };
+
+/** O que a SEFAZ ainda aceita para a nota. Depois da confirmação ou da recusa, a loja só pode trocar uma pela outra. */
+function inboundActions(note: InboundDfeDocument) {
+  const now = new Date().toISOString();
+  const isOpen = !note.canceledBySupplier && (!note.answerBy || note.answerBy > now);
+  return {
+    acknowledge: isOpen && note.manifestStatus === 'pendente' && !note.acknowledgeProblem && (!note.acknowledgeBy || note.acknowledgeBy > now),
+    confirm: isOpen && note.manifestStatus !== 'confirmacao',
+    refuse: isOpen && note.manifestStatus !== 'desconhecimento',
+  };
+}
+
+function inboundDeadline(note: InboundDfeDocument): string {
+  if (note.canceledBySupplier) return 'O fornecedor cancelou esta nota.';
+  const read = note.noticeConfirmedAt ? ` Aviso lido por ${note.noticeConfirmedByName || 'alguém da loja'} em ${formatDateTimeBR(note.noticeConfirmedAt)}.` : '';
+  if (note.manifestStatus !== 'pendente' && note.manifestStatus !== 'ciencia') return read.trim();
+  const { acknowledge } = inboundActions(note);
+  const parts = [
+    note.acknowledgeProblem && `Ciência recusada pela SEFAZ: ${note.acknowledgeProblem}`,
+    acknowledge && note.acknowledgeBy && `Ciência até ${formatDateTimeBR(note.acknowledgeBy)}.`,
+    note.answerBy && `Confirmar ou recusar até ${formatDateTimeBR(note.answerBy)}.`,
+  ];
+  return parts.filter(Boolean).join(' ') + read;
+}
 
 export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   storeId,
   currentStore,
   isOwner,
+  inboundSignal,
   fiscalDocuments,
   usageMeters,
   fiscalQuota,
@@ -268,6 +296,23 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       cancelled = true;
     };
   }, [hasFiscalFeature, storeId, isInboundAutomatic, onRefresh]);
+
+  useEffect(() => {
+    if (inboundSignal > 0) setTab('inbound');
+  }, [inboundSignal]);
+
+  // A busca de hora em hora já trouxe as notas: a lista abre preenchida, sem precisar de um clique.
+  useEffect(() => {
+    if (!hasFiscalFeature || !storeId || tab !== 'inbound') return;
+    let isStale = false;
+    void searchInboundDfeViaServer(storeId)
+      .then((res) => !isStale && setInboundNotes(res.documents))
+      // Sem certificado ou sem a SEFAZ, os botões da tela mostram o motivo.
+      .catch(() => undefined);
+    return () => {
+      isStale = true;
+    };
+  }, [hasFiscalFeature, storeId, tab, inboundSignal]);
 
   const handleApiError = (err: unknown, fallback: string) => {
     if (err instanceof ApiEntitlementError) {
@@ -506,6 +551,12 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     note: InboundDfeDocument,
     eventType: 'ciencia' | 'confirmacao' | 'desconhecimento',
   ) => {
+    if (
+      eventType === 'desconhecimento' &&
+      !window.confirm(`Registrar na SEFAZ que a loja não reconhece a NF-e ${note.number} (${note.issuerName})? Use só se a compra não for sua.${note.importedToStock ? ' Os itens desta nota já entraram no estoque e não saem sozinhos: ajuste o estoque depois.' : ''}`)
+    ) {
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -525,7 +576,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
   const handlePreviewXmlForStock = (note: InboundDfeDocument) => {
     if (!note.xmlContent) {
-      setErrorMsg('Manifeste Ciência da Operação primeiro para liberar o download do XML completo.');
+      setErrorMsg('O XML completo ainda não chegou. Dê ciência na nota e busque de novo mais tarde.');
       return;
     }
     try {
@@ -569,11 +620,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           ? `Integração CNPJ concluída: ${res.integratedNotesCount} NF-e (${res.totalItemsIntegrated} item(ns)) lançada(s) no estoque com alíquotas ajustadas por item e área.`
           : `Nenhuma NF-e nova pendente (${res.skippedAlreadyIntegratedCount} já integrada(s) ao estoque).${
               res.waitingManualCount
-                ? ` ${res.waitingManualCount} nota(s) são de antes do início da captura: confira e use "Lançar no estoque" se a mercadoria ainda não entrou.`
+                ? ` ${res.waitingManualCount} nota(s) são de antes do início da captura, devolução ou remessa: confira e use "Lançar no estoque" se a mercadoria ainda não entrou.`
                 : ''
             }${
               res.waitingXmlCount
-                ? ` ${res.waitingXmlCount} compra(s) ainda sem o XML completo: manifeste a ciência e busque de novo em alguns minutos.`
+                ? ` ${res.waitingXmlCount} compra(s) ainda sem o XML completo: dê ciência e aguarde a próxima busca.`
                 : ''
             }`,
       );
@@ -623,13 +674,13 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       });
       setServerConfig(res.config);
       setInboundTerm(null);
-      return 'Entrada automática ligada. O registro da sua ciência foi guardado.';
+      return 'Automática ligada. O registro do seu aceite foi guardado.';
     });
 
   const turnOffInbound = () =>
     void runPanelAction(async () => {
       setServerConfig((await setFiscalAutomationViaServer(storeId, 'inbound', { enabled: false })).config);
-      return 'Entrada automática desligada. Use "Buscar e lançar no estoque" quando quiser.';
+      return 'Automática desligada. As notas continuam chegando de hora em hora, e a ciência volta a ser sua, nota a nota.';
     });
 
   const handleSaveTaxAreaRules = async () => {
@@ -1069,10 +1120,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 Notas de compra emitidas contra o CNPJ da loja
               </h2>
               <p className="text-xs text-[#5B673D] dark:text-[#A7B293]">
-                A busca traz as notas dos fornecedores e lança os produtos no estoque, com as alíquotas por área e por item. Compras de antes da primeira busca só entram pelo botão "Lançar no estoque".
+                O sistema busca as notas de hora em hora e avisa quando chega uma nova. Dê ciência em até 10 dias da autorização da nota, e confirme ou recuse a compra em até 90 dias. Compras de antes da primeira busca, devoluções e remessas só entram no estoque pelo botão "Lançar no estoque".
               </p>
               <p className="mt-2 flex flex-wrap items-center gap-2 text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-                Entrada automática: {isInboundAutomatic ? 'ligada, com busca sempre que alguém abre esta tela' : 'desligada'}
+                Ciência e entrada no estoque: {isInboundAutomatic ? 'automáticas' : 'manuais'}
                 {isInboundAutomatic ? (
                   <button type="button" disabled={busy} onClick={turnOffInbound} className="font-semibold underline cursor-pointer">
                     Desligar
@@ -1080,7 +1131,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 ) : (
                   isOwner && (
                     <button type="button" disabled={busy} onClick={openInboundTerm} className="font-semibold underline cursor-pointer">
-                      Ler o termo e ligar
+                      Ler o termo e ligar a automática
                     </button>
                   )
                 )}
@@ -1121,6 +1172,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               </button>
             </div>
           </div>
+          <PushToggle storeId={storeId} />
 
           {/* Tabela editável de Alíquotas por Área */}
           {showAreaRulesEditor && (
@@ -1271,12 +1323,13 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
           {inboundNotes.length === 0 ? (
             <p className="py-8 text-center text-xs text-[#5B673D] dark:text-[#A7B293]">
-              Nenhuma nota na tela. Use &ldquo;Buscar e lançar no estoque&rdquo; para trazer as notas dos fornecedores, ou importe o XML em Estoque.
+              Nenhuma nota recebida ainda. A busca roda de hora em hora depois que a loja instala o certificado A1. Você também pode importar o XML em Estoque.
             </p>
           ) : (
             <div className="space-y-3">
               {inboundNotes.map((note) => {
                 const isEditingItems = editingNoteKey === note.accessKey;
+                const can = inboundActions(note);
                 return (
                   <div
                     key={note.id}
@@ -1308,6 +1361,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         <p className="font-mono text-[10px] text-[#5B673D] dark:text-[#98A485] break-all">
                           Chave: {note.accessKey} · NSU {note.nsu}
                         </p>
+                        <p className="mt-0.5 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">{inboundDeadline(note)}</p>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {note.taxAdjustments && note.taxAdjustments.length > 0 && (
@@ -1321,22 +1375,36 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                             {isEditingItems ? 'Fechar ajuste' : 'Ajustar alíquotas por item'}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleManifestInbound(note, 'ciencia')}
-                          className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
-                        >
-                          Manifestar Ciência
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleManifestInbound(note, 'confirmacao')}
-                          className="rounded-md border border-emerald-400 dark:border-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
-                        >
-                          Confirmar Operação
-                        </button>
+                        {can.acknowledge && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleManifestInbound(note, 'ciencia')}
+                            className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
+                          >
+                            Dar ciência
+                          </button>
+                        )}
+                        {can.confirm && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleManifestInbound(note, 'confirmacao')}
+                            className="rounded-md border border-emerald-400 dark:border-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                          >
+                            Confirmar compra
+                          </button>
+                        )}
+                        {can.refuse && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleManifestInbound(note, 'desconhecimento')}
+                            className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
+                          >
+                            Não reconheço
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={busy}

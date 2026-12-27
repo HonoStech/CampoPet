@@ -22,6 +22,8 @@ import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
 import { retryStoreJobs, runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
 import type { FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
 import { resolveOrderModel } from '../fiscalSales.ts';
+import { runDueInboundCaptures } from '../inboundCapture.ts';
+import { scheduleCapture } from '../inboundNotices.ts';
 import { logStructured, newCorrelationId } from '../logger.ts';
 import { listMunicipios } from '../municipios.ts';
 import { readDeliveryAddress } from '../recipientAddress.ts';
@@ -205,9 +207,10 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
       const profile = (await adminDb.doc(`users/${decoded.uid}`).get()).data() as { role?: string } | undefined;
       const body = (req.body || {}) as Record<string, unknown>;
+      const kind = automationKind(req.params.kind);
       await setAutomation(adminDb, {
         storeId,
-        kind: automationKind(req.params.kind),
+        kind,
         enabled: body.enabled === true,
         triggers: body.triggers,
         termHash: typeof body.termHash === 'string' ? body.termHash : '',
@@ -223,6 +226,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
           correlationId,
         },
       });
+      // As notas que já esperavam pela ciência entram na próxima passagem.
+      if (kind === 'inbound' && body.enabled === true && !storeId.startsWith('demo_')) await scheduleCapture(storeId);
       res.status(200).json({ ok: true, config: await fiscalService.getSanitizedConfig(storeId), correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_AUTOMATION_ERROR', 'Erro ao mudar a emissão automática.', correlationId);
@@ -310,7 +315,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // Para um agendador externo: transmite as notas pendentes mesmo com todas as telas fechadas.
+  // Para um agendador externo: transmite as notas pendentes e busca as de compra mesmo com todas as telas fechadas.
   app.post('/api/internal/fiscal/tick', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     if (!isTickAuthorized(req.headers.authorization)) {
@@ -318,7 +323,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       return;
     }
     try {
-      res.status(200).json({ ok: true, ...(await runDueFiscalJobs(correlationId, { limit: 10 })), correlationId });
+      const [queue, inbound] = await Promise.all([runDueFiscalJobs(correlationId, { limit: 10 }), runDueInboundCaptures(correlationId)]);
+      res.status(200).json({ ok: true, ...queue, captured: inbound.captured, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_TICK_ERROR', 'Erro ao processar a fila de notas.', correlationId);
     }
