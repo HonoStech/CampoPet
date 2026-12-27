@@ -35,6 +35,9 @@ const EMPTY_FORM = { serviceKey: PET_SERVICES[0].key, description: '', total: ''
  */
 const openRequests = new Map<string, { id: string; content: string }>();
 
+/** A tela aberta agora. A resposta pode chegar depois da troca de aba, e é a tela atual que limpa o formulário e a lista. */
+let openPanel: { storeId: string; settle: (invoice: ServiceInvoice) => void; reload: () => Promise<void> } | null = null;
+
 const readOpenForm = (storeId: string): typeof EMPTY_FORM => {
   const open = openRequests.get(storeId);
   return open ? (JSON.parse(open.content) as typeof EMPTY_FORM) : EMPTY_FORM;
@@ -91,6 +94,22 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
     };
   }, [storeId, settleRequest, config.cityCode, config.environment, config.taxRegime]);
 
+  useEffect(() => {
+    const panel = { storeId, settle: settleRequest, reload: loadInvoices };
+    openPanel = panel;
+    return () => {
+      if (openPanel === panel) openPanel = null;
+    };
+  }, [storeId, settleRequest, loadInvoices]);
+
+  /** Sem a tela desta loja aberta, o envio continua guardado e é resolvido quando ela abrir. */
+  const deliver = (invoice: ServiceInvoice) => {
+    if (openPanel?.storeId === storeId) openPanel.settle(invoice);
+  };
+  const reloadList = async () => {
+    if (openPanel?.storeId === storeId) await openPanel.reload();
+  };
+
   const service = PET_SERVICES.find((s) => s.key === form.serviceKey);
   const issRate = rules?.services.find((s) => s.key === form.serviceKey)?.issRate ?? null;
   const total = parseBrlInput(form.total);
@@ -128,15 +147,15 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
           customerDocument: form.customerDocument,
           customerEmail: form.customerEmail,
         });
-        settleRequest(invoice);
+        deliver(invoice);
         return describe(invoice);
       } catch (err) {
         // Recusado antes de sair: nada ficou em aberto. Na repetição, a recusa não diz nada sobre o primeiro envio.
         const status = err instanceof AppOperationalError ? err.statusCode || 0 : 0;
-        if (!isRepeat && status >= 400 && status < 500) openRequests.delete(storeId);
+        if (!isRepeat && status >= 400 && status < 500 && openRequests.get(storeId)?.id === request.id) openRequests.delete(storeId);
         throw err;
       } finally {
-        await loadInvoices();
+        await reloadList();
       }
     });
   };
@@ -145,10 +164,10 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
     void run(async () => {
       try {
         const checked = (await checkServiceInvoiceViaServer(storeId, invoice.id)).invoice;
-        settleRequest(checked);
+        deliver(checked);
         return describe(checked);
       } finally {
-        await loadInvoices();
+        await reloadList();
       }
     });
 

@@ -3,6 +3,7 @@
  * contingência, notas de entrada, devolução, virada de 2027 e falhas do banco no meio da emissão.
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test, { after, before, beforeEach, type TestContext } from 'node:test';
 import {
   buildSupplierNfeXml,
@@ -1063,7 +1064,7 @@ test('FIS-58: valor sem peso é dividido entre os itens, e ICMS acima de 100% é
 });
 
 test('FIS-59: nota que o serviço antigo não respondeu é encerrada pela chave ou liberada para nova emissão', async () => {
-  const key = (overrides: { cnpj14?: string; model?: '55' | '65'; number?: number } = {}) => makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 88, ...overrides });
+  const key = (overrides: { cnpj14?: string; model?: '55' | '65'; number?: number; yymm?: string } = {}) => makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 88, ...overrides });
   const accessKey = key();
   await h.db.doc(`${S}/orders/ped59`).set({ orderNumber: 'PED-59', status: 'entregue', totalBrl: 150, fiscalDocId: 'old59' });
   await seedDoc('old59', { model: '65', number: 5, provider: 'notaas', orderOrSaleId: 'ped59', status: 'pending_contingency', totalBrl: 150, accessKey: '' });
@@ -1075,6 +1076,7 @@ test('FIS-59: nota que o serviço antigo não respondeu é encerrada pela chave 
     ['123', 'FISCAL_ACCESS_KEY_INVALID'],
     [key({ cnpj14: VALID_CNPJ }), 'FISCAL_ACCESS_KEY_OTHER_COMPANY'],
     [key({ model: '55' }), 'FISCAL_ACCESS_KEY_OTHER_MODEL'],
+    [key({ yymm: '2609' }), 'FISCAL_ACCESS_KEY_OTHER_SALE'],
     [key({ number: 91 }), 'FISCAL_ACCESS_KEY_IN_USE'],
     [accessKey, 'FISCAL_LEGACY_NOT_FOUND'],
   ]) {
@@ -1094,4 +1096,39 @@ test('FIS-59: nota que o serviço antigo não respondeu é encerrada pela chave 
   assert.equal(read('orders/ped59').fiscalDocStatus, 'rejected');
   const again = await nfce({ orderOrSaleId: 'ped59' });
   assert.deepEqual([again.status, docOf(again)?.status, docOf(again)?.provider], [201, 'authorized', 'sefaz'], again.text);
+});
+
+test('FIS-60: a mesma chave não encerra duas notas do serviço antigo ao mesmo tempo', async () => {
+  const accessKey = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 60 });
+  h.gov.notes.set(accessKey, { accessKey, xml: '', protocol: '135260000000060', receivedAt: '2026-10-10T09:00:00-03:00', isCanceled: false, events: [] });
+  const ids = ['old60a', 'old60b'];
+  for (const id of ids) await seedDoc(id, { model: '65', provider: 'notaas', status: 'processing', accessKey: '' });
+  // As duas consultas saem antes de qualquer resposta.
+  let asked = 0;
+  let release = () => {};
+  const bothAsked = new Promise<void>((resolve) => (release = resolve));
+  h.gov.handler = async (request, answer) => {
+    if (request.service === 'consulta' && (asked += 1) === ids.length) release();
+    await bothAsked;
+    return answer();
+  };
+  const answers = await Promise.all(ids.map((id) => post(`/documents/${id}/legacy`, { accessKey })));
+  assert.deepEqual(answers.map((r) => r.status).sort(), [200, 409], answers.map((r) => r.text).join());
+  assert.equal(answers.find((r) => r.status === 409)?.json?.error, 'FISCAL_ACCESS_KEY_IN_USE');
+  assert.deepEqual(ids.map((id) => read(`fiscalDocuments/${id}`).status).sort(), ['authorized', 'processing']);
+});
+
+test('FIS-61: depois de a loja informar que a nota antiga não existe, a venda sai sem outra pergunta e com o mesmo número', async () => {
+  await setFiscal({ environment: 'producao' });
+  await h.db.doc(`${S}/orders/ped61`).set({ orderNumber: 'PED-61', status: 'entregue', totalBrl: 150, fiscalDocId: 'old61' });
+  await seedDoc('old61', { model: '65', number: 61, provider: 'notaas', orderOrSaleId: 'ped61', externalRef: 'ped61', status: 'processing', environment: 'production', accessKey: '' });
+  const lockId = createHash('sha256').update(`${SYNTHETIC_STORE_1}::65::ped61`).digest('hex').slice(0, 32);
+  await h.db.doc(`${S}/fiscalEmissionLocks/${lockId}`).set({
+    state: 'failed_recoverable', externalRef: 'ped61', model: '65', serie: '001', allocatedNumber: 61, docId: 'old61', lastPayloadHash: 'antigo', attemptCount: 1, startedAtMs: 1,
+  });
+  const issue = () => nfce({ orderOrSaleId: 'ped61' });
+  assert.equal((await issue()).json?.error, 'FISCAL_RESEND_CONFIRMATION_REQUIRED');
+  assert.equal((await post('/documents/old61/legacy', { notIssued: true })).status, 200);
+  const res = await issue();
+  assert.deepEqual([res.status, docOf(res)?.status, docOf(res)?.number], [201, 'authorized', 61], res.text);
 });

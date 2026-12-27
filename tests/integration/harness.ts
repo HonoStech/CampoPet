@@ -402,6 +402,10 @@ class FakeQuery {
   }
 
   async get(): Promise<FakeQuerySnapshot> {
+    return this.run();
+  }
+
+  run(): FakeQuerySnapshot {
     const entries = this.db.listEntries(this.collectionPath, this.isGroup);
     let matched = entries.filter(({ data }) =>
       this.filters.every((f) => {
@@ -429,25 +433,22 @@ class FakeQuery {
       }),
     );
 
-    if (this.orders.length > 0) {
-      matched = [...matched].sort((a, b) => {
-        for (const ord of this.orders) {
-          const av = ord.field === '__name__' ? a.path : getFieldValue(a.data, ord.field);
-          const bv = ord.field === '__name__' ? b.path : getFieldValue(b.data, ord.field);
-          const cmp = compareValues(av, bv);
-          if (cmp !== 0) return ord.dir === 'desc' ? -cmp : cmp;
-        }
-        return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-      });
-    } else {
-      matched = [...matched].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    }
+    type Entry = { path: string; data: Record<string, unknown> };
+    const compare = (a: Entry, b: Entry) => {
+      for (const ord of this.orders) {
+        const av = ord.field === '__name__' ? a.path : getFieldValue(a.data, ord.field);
+        const bv = ord.field === '__name__' ? b.path : getFieldValue(b.data, ord.field);
+        const cmp = compareValues(av, bv);
+        if (cmp !== 0) return ord.dir === 'desc' ? -cmp : cmp;
+      }
+      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    };
+    matched = [...matched].sort(compare);
 
     if (this.startAfterSnap) {
-      const idx = matched.findIndex((e) => e.path === this.startAfterSnap!.ref.path);
-      if (idx >= 0) {
-        matched = matched.slice(idx + 1);
-      }
+      // Como no Firestore, vale a posição: o documento do cursor pode já ter sido apagado.
+      const cursor = { path: this.startAfterSnap.ref.path, data: this.startAfterSnap.data() || {} };
+      matched = matched.filter((e) => compare(e, cursor) > 0);
     }
 
     if (this.limitCount !== null) {
@@ -530,9 +531,12 @@ function cloneValuePreserveSentinels<T>(value: T): T {
   return out as T;
 }
 
+const pathsOf = (snap: FakeQuerySnapshot) => snap.docs.map((d) => d.ref.path).join('|');
+
 class FakeTransaction {
   private readonly db: InMemoryFirestore;
   readonly readVersions = new Map<string, number>();
+  readonly readQueries: Array<{ query: FakeQuery; result: string }> = [];
   readonly ops: PendingOp[] = [];
 
   constructor(db: InMemoryFirestore) {
@@ -551,6 +555,7 @@ class FakeTransaction {
       return new FakeDocSnapshot(refOrQuery, rec?.data);
     }
     const snap = await refOrQuery.get();
+    this.readQueries.push({ query: refOrQuery, result: pathsOf(snap) });
     for (const d of snap.docs) {
       const rec = this.db.getRaw(d.ref.path);
       if (!this.readVersions.has(d.ref.path)) {
@@ -716,7 +721,8 @@ export class InMemoryFirestore {
       const result = await fn(tx);
 
       // Verifica conflito de concorrência otimista nas versões lidas
-      let conflict = false;
+      // Como no Firestore, um documento novo que entraria numa consulta feita aqui também é conflito.
+      let conflict = tx.readQueries.some(({ query, result }) => pathsOf(query.run()) !== result);
       for (const [path, expectedVersion] of tx.readVersions.entries()) {
         const curVersion = this.store.get(path)?.version || 0;
         if (curVersion !== expectedVersion) {

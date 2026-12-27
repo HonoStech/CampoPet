@@ -48,6 +48,7 @@ test('AUD-01: a conferência encontra cada caso antigo, ignora os corretos e nã
       `Lote importado com validade provavelmente inventada (1 ano) | ${SYNTHETIC_STORE_1} | Vermífugo — lote L1`,
       `Mais de uma nota autorizada para a mesma venda | ${SYNTHETIC_STORE_1} | v1`,
       `Nota autorizada sem o XML guardado | ${SYNTHETIC_STORE_1} | modelo 65 série 1 nº 4`,
+      `Nota cancelada sem o XML guardado | ${SYNTHETIC_STORE_1} | modelo 65 série 1 nº 5`,
       `Nota do regime regular emitida como Simples | ${SYNTHETIC_STORE_1} | modelo 65 série 1 nº 6`,
       `Nota do serviço antigo sem resposta | ${SYNTHETIC_STORE_1} | modelo 65, venda n9`,
       `Pedido com a lista de itens cortada | ${SYNTHETIC_STORE_1} | PED-1`,

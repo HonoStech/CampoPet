@@ -157,14 +157,19 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
     }
   }, [mainSettings]);
 
+  /** A tela e a base de comparação mudam juntas: senão um valor antigo na tela pareceria uma alteração da pessoa. */
+  const showFiscal = (config: SanitizedFiscalConfigDTO) => {
+    setCity({ uf: config.uf, code: config.cityCode, name: config.cityName });
+    setStoreForm((form) => ({ ...form, taxRegime: config.taxRegime, stateRegistration: config.stateRegistration }));
+    setOpenedFiscal(config);
+  };
+
   useEffect(() => {
     let isStale = false;
     fetchStoreFiscalConfig(storeId)
       .then(({ config }) => {
         if (isStale) return;
-        setCity({ uf: config.uf, code: config.cityCode, name: config.cityName });
-        setStoreForm((form) => ({ ...form, taxRegime: config.taxRegime, stateRegistration: config.stateRegistration }));
-        setOpenedFiscal(config);
+        showFiscal(config);
         setCityError('');
       })
       .catch((err: unknown) => {
@@ -193,7 +198,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         ...(storeForm.stateRegistration !== openedFiscal?.stateRegistration ? { stateRegistration: storeForm.stateRegistration } : {}),
         ...(storeForm.taxRegime !== openedFiscal?.taxRegime ? { taxRegime: storeForm.taxRegime } : {}),
       });
-      setOpenedFiscal(config);
+      showFiscal(config);
       const settingsRef = doc(db, 'stores', storeId, 'settings', 'main');
       const existing = await trackedGetDoc(settingsRef, {
         module: 'SettingsAccessView',
@@ -223,8 +228,8 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
           ...payload,
           cityUf: config.cityUf,
           cnpj: storeForm.cnpj,
-          stateRegistration: storeForm.stateRegistration,
-          taxRegime: storeForm.taxRegime,
+          stateRegistration: config.stateRegistration,
+          taxRegime: config.taxRegime,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });

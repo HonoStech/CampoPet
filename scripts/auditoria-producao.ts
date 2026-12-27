@@ -72,6 +72,16 @@ async function auditarLoja(db: Firestore, loja: string): Promise<Achado[]> {
     }
   }
 
+  const checkXml = (id: string, nota: Json, situation: 'autorizada' | 'cancelada') => {
+    if (text(nota.xmlContent) || nota.environment === 'simulator') return;
+    const ref = `modelo ${text(nota.model)} série ${text(nota.serie)} nº ${text(nota.number) || id}`;
+    add(`Nota ${situation} sem o XML guardado`, ref, `emitida em ${text(nota.issuedAt || nota.createdAt).slice(0, 10)} por ${text(nota.provider) || 'origem não informada'}; baixe o XML no painel do emissor antigo`);
+  };
+  // A guarda do XML vale também para as canceladas.
+  for await (const doc of pages(db.collection(`${base}/fiscalDocuments`).where('status', '==', 'canceled'))) {
+    checkXml(doc.id, doc.data() as Json, 'cancelada');
+  }
+
   const notesBySale = new Map<string, string[]>();
   for await (const doc of pages(db.collection(`${base}/fiscalDocuments`).where('status', '==', 'authorized'))) {
     const nota = doc.data() as Json;
@@ -81,9 +91,7 @@ async function auditarLoja(db: Firestore, loja: string): Promise<Achado[]> {
       notesBySale.set(sale, [...(notesBySale.get(sale) || []), `${ref} (R$ ${Number(nota.totalBrl || 0).toFixed(2)})`]);
     }
     const xml = text(nota.xmlContent);
-    if (!xml && nota.environment !== 'simulator') {
-      add('Nota autorizada sem o XML guardado', ref, `emitida em ${text(nota.issuedAt || nota.createdAt).slice(0, 10)} por ${text(nota.provider) || 'origem não informada'}; baixe o XML no painel do emissor antigo`);
-    }
+    checkXml(doc.id, nota, 'autorizada');
     if (regular && (xml.includes('<CSOSN>') || ['1', '2', '4'].includes(tag(xml, 'CRT')))) {
       add('Nota do regime regular emitida como Simples', ref, `CRT ${tag(xml, 'CRT') || 'ausente'}; ${xml.includes('<CSOSN>') ? 'com' : 'sem'} CSOSN`);
     }

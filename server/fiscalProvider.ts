@@ -219,11 +219,22 @@ function isOpenEmission(lock: StoredEmissionLock | undefined): boolean {
   return lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) < IN_FLIGHT_MS;
 }
 
-/** A venda tem nota a caminho em algum modelo ou ambiente, mesmo que ela não tenha sido gravada. */
-export async function hasOpenNote(tx: FirebaseFirestore.Transaction | null, storeId: string, orderId: string): Promise<boolean> {
+/** Envio do serviço antigo que ficou no meio do caminho. */
+const isOldEmission = (lock: StoredEmissionLock | undefined) => Boolean(lock && lock.state !== 'completed' && !lock.sentNotes);
+
+/** A venda tem nota a caminho em algum modelo ou ambiente, mesmo que ela não tenha sido gravada. `isReal`: só em produção. */
+export async function hasOpenNote(
+  tx: FirebaseFirestore.Transaction | null,
+  storeId: string,
+  orderId: string,
+  { isReal = false } = {},
+): Promise<boolean> {
   const query = adminDb.collection(`stores/${storeId}/fiscalEmissionLocks`).where('orderId', '==', orderId);
   const { docs } = await (tx ? tx.get(query) : query.get());
-  return docs.some((d) => isOpenEmission(d.data() as StoredEmissionLock));
+  return docs.some((d) => {
+    const lock = d.data() as StoredEmissionLock;
+    return isOpenEmission(lock) && !(isReal && lock.environment === 'homologacao');
+  });
 }
 
 type EmissionDecision =
@@ -1474,7 +1485,7 @@ export class FiscalService {
     const { gateway } = ctx;
     pending.push(...run.sentNotes);
     const settle = (note: SentNote, remote: RemoteNote) => {
-      if (remote.status !== 'processing') pending.splice(pending.indexOf(note), 1);
+      if (remote.status !== 'processing' && pending.includes(note)) pending.splice(pending.indexOf(note), 1);
       return { note, remote };
     };
     for (const note of [...run.sentNotes].reverse()) {
@@ -1482,6 +1493,7 @@ export class FiscalService {
       if (known) return settle(note, known);
       // A nota emitida sem conexão já está com o cliente: é ela que precisa ser transmitida, sem mudar nada.
       if (note.contingency === 9) return settle(note, await gateway.send(note));
+      if (Date.now() - Date.parse(note.issuedAt) >= LOST_NOTE_MS) pending.splice(pending.indexOf(note), 1);
     }
 
     // Só a nota nova depende do cadastro de agora.
@@ -1494,7 +1506,7 @@ export class FiscalService {
       const remote = await gateway.send(note);
       // 539: o número já foi usado. Se foi por esta mesma venda, a nota que vale é a que chegou primeiro.
       const usedKey = remote.sefazCode === '539' ? remote.sefazMessage.match(/[0-9A-Z]{44}/)?.[0] : undefined;
-      const earlier = usedKey && pending.find((n) => n.accessKey === usedKey && n !== note);
+      const earlier = usedKey && [...run.sentNotes, ...pending].find((n) => n.accessKey === usedKey && n !== note);
       const adopted = earlier ? await gateway.query(earlier.accessKey, earlier.signedXml) : null;
       return earlier && adopted ? settle(earlier, adopted) : settle(note, remote);
     };
@@ -1580,9 +1592,17 @@ export class FiscalService {
         ? linked.model === otherModel
         : await this.hasOpenEmission(ctx, this.emissionLockRef(request.storeId, otherModel, ctx.environment, externalRef));
     // O pedido da nota guarda o CPF e o endereço que a tela de agora pode não ter.
-    const queued = order
-      ? ((await fiscalJobRef(adminDb, request.storeId, request.orderOrSaleId, request.isReturn).get()).data() as FiscalJob | undefined)?.request
+    const job = order
+      ? ((await fiscalJobRef(adminDb, request.storeId, request.orderOrSaleId, request.isReturn).get()).data() as FiscalJob | undefined)
       : undefined;
+    if (job && !request.expectedScope && job.scope !== automationScope(ctx)) {
+      throw new FiscalError(
+        409,
+        'FISCAL_JOB_SCOPE_CHANGED',
+        'O ambiente, o município ou o CNPJ da loja mudou depois desta venda. Emita pelo Hub Fiscal, em Pendências: lá aparece para onde a nota vai.',
+      );
+    }
+    const queued = job?.request;
     const input: EmitDocumentInput = {
       ...withOrderRecipient(
         {
@@ -1605,10 +1625,12 @@ export class FiscalService {
 
     // Nota que já saiu só precisa ser concluída: cota, pedido e cadastro valem para emissão nova.
     const isResuming = Boolean(lock?.sentNotes?.length) && lock?.state !== 'completed';
+    const canceledError =
+      order?.status === 'cancelado'
+        ? new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.')
+        : undefined;
     if (!isResuming) {
-      if (order?.status === 'cancelado') {
-        throw new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
-      }
+      if (canceledError) throw canceledError;
       if (ctx.settings.emissionPaused) {
         throw new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
       }
@@ -1663,12 +1685,18 @@ export class FiscalService {
       ...(history.length > 0 ? { attemptsHistory: history } : {}),
       issuedAt: new Date().toISOString(),
     });
+    const pending: SentNote[] = [];
+    /** A SEFAZ não conhece as notas enviadas antes, e já não dá mais tempo de elas aparecerem. */
+    const isLost = () => decision.sentNotes.length > 0 && pending.length === 0;
     const build = () => {
-      if (!built) throw buildError;
+      if (canceledError && !isLost()) {
+        throw new FiscalError(503, 'FISCAL_NOTE_UNANSWERED', 'O pedido foi cancelado, e a SEFAZ ainda não respondeu se a nota existe.', { recoverable: true });
+      }
+      const refusal = canceledError || buildError;
+      if (refusal || !built) throw refusal;
       return { emission: { ...built.emission, serie, number }, content: built.content };
     };
 
-    const pending: SentNote[] = [];
     let document: FiscalDocument;
     let failure: FiscalError | null = null;
     try {
@@ -1677,8 +1705,8 @@ export class FiscalService {
       if (history.length > 0) document.attemptsHistory = [...history, attemptEntry(attempt, document)];
     } catch (err) {
       const isRecoverable = err instanceof FiscalError && (err.recoverable || err instanceof GovConnectionError);
-      if (!isRecoverable && (pending.length === 0 || err === buildError)) {
-        await this.releaseEmission(ctx, lockRef, decision);
+      if (!isRecoverable && (pending.length === 0 || err === buildError || err === canceledError)) {
+        await this.releaseEmission(ctx, lockRef, decision, isLost());
         throw err;
       }
       // F08: a nota fica pendente com o número reservado; a próxima tentativa começa perguntando à SEFAZ.
@@ -1740,8 +1768,7 @@ export class FiscalService {
       });
     }
     const isOldNote = linked && isUnansweredLegacyNote(linked);
-    const isOldLock = lock && lock.state !== 'completed' && !lock.sentNotes;
-    if ((!isOldNote && !isOldLock) || input.confirmResend) return null;
+    if ((!isOldNote && !isOldEmission(lock)) || input.confirmResend) return null;
     if (isOldNote && linked.accessKey) {
       const known = await this.getDocumentDetail(input.storeId, linked.id, true, input.correlationId);
       if (known.status !== linked.status) return known;
@@ -1753,18 +1780,29 @@ export class FiscalService {
     );
   }
 
-  /** Nada foi enviado: devolve o número e libera a venda para uma nova tentativa. */
-  private releaseEmission(
+  /** Nada foi enviado, ou o que foi não chegou à SEFAZ: libera a venda para uma nova tentativa. */
+  private async releaseEmission(
     ctx: FiscalContext,
     lockRef: FirebaseFirestore.DocumentReference,
     run: Extract<EmissionDecision, { action: 'run' }>,
+    isLost: boolean,
   ): Promise<void> {
     const settingsRef = adminDb.doc(`stores/${ctx.storeId}/settings/fiscal`);
-    return adminDb.runTransaction(async (tx) => {
-      const [settingsSnap, lockSnap] = await Promise.all([tx.get(settingsRef), tx.get(lockRef)]);
+    const docRef = adminDb.doc(`stores/${ctx.storeId}/fiscalDocuments/${run.docId}`);
+    const lost = await adminDb.runTransaction(async (tx) => {
+      const [settingsSnap, lockSnap, docSnap] = await Promise.all([tx.get(settingsRef), tx.get(lockRef), tx.get(docRef)]);
       const settings = (settingsSnap.data() || {}) as StoredFiscalSettings;
       const lock = lockSnap.data() as StoredEmissionLock | undefined;
-      if (!lock || lock.attemptCount !== run.attempt) return;
+      if (!lock || lock.attemptCount !== run.attempt) return null;
+      if (isLost) {
+        // O número continua reservado para esta venda: ele não foi usado.
+        tx.set(lockRef, { state: 'completed', status: 'rejected', lastPayloadHash: '', sentNotes: [] }, { merge: true });
+        const doc = docSnap.data() as FiscalDocument | undefined;
+        if (!doc || !['processing', 'pending_contingency'].includes(doc.status)) return null;
+        const outcome = { status: 'rejected' as const, friendlyError: 'A SEFAZ não recebeu esta nota. Ela não vale e pode ser emitida de novo.' };
+        tx.update(docRef, { ...outcome, updatedAt: FieldValue.serverTimestamp() });
+        return { ...doc, id: run.docId, ...outcome };
+      }
       const [serieField, numberField] =
         lock.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
       const isSameSerie = normalizeSerieKey(settings[serieField] || run.serie) === normalizeSerieKey(run.serie);
@@ -1773,7 +1811,9 @@ export class FiscalService {
       if (run.previousDoc) tx.set(lockRef, { state: 'completed', lastPayloadHash: '' }, { merge: true });
       else if (returned) tx.delete(lockRef);
       else tx.set(lockRef, { state: 'failed_recoverable' }, { merge: true });
+      return null;
     });
+    if (lost) await this.syncOrderNoteStatus(ctx.storeId, lost);
   }
 
   /** A SEFAZ respondeu e o banco falhou. A nota assinada continua na trava: a repetição a encontra pela chave. */
@@ -1968,8 +2008,16 @@ export class FiscalService {
     let document: FiscalDocument;
     if (input.isNotIssued) {
       document = await adminDb.runTransaction(async (tx) => {
-        const current = { ...(await tx.get(ref)).data(), id: ref.id } as FiscalDocument;
+        const [snap, locks] = await Promise.all([
+          tx.get(ref),
+          tx.get(adminDb.collection(`stores/${storeId}/fiscalEmissionLocks`).where('docId', '==', ref.id)),
+        ]);
+        const current = { ...snap.data(), id: ref.id } as FiscalDocument;
         assertUnanswered(current);
+        // A trava do serviço antigo pediria de novo a confirmação que a loja acabou de dar.
+        for (const lock of locks.docs) {
+          if (isOldEmission(lock.data() as StoredEmissionLock)) tx.update(lock.ref, { state: 'failed_recoverable', sentNotes: [] });
+        }
         const outcome = {
           status: 'rejected' as const,
           friendlyError: 'A loja conferiu no painel do serviço antigo que esta nota não foi emitida. A venda pode ser emitida de novo.',
@@ -2022,11 +2070,26 @@ export class FiscalService {
       const label = doc.environment === 'production' ? 'produção' : 'homologação';
       throw new FiscalError(409, 'FISCAL_ENVIRONMENT_MISMATCH', `Esta nota é de ${label}. Troque o ambiente da loja para ${label} e confira de novo.`);
     }
-    const others = await adminDb.collection(`stores/${storeId}/fiscalDocuments`).where('accessKey', '==', key).limit(2).get();
-    if (others.docs.some((other) => other.id !== doc.id)) {
+    // A SEFAZ não diz de qual venda é a nota. O que dá para conferir aqui é a data: a nota não sai antes da venda.
+    // Um dia de folga: na virada do mês, o fuso da loja pode dar outra data.
+    const sentAt = Date.parse(doc.issuedAt) - 24 * 60 * 60_000;
+    const saleMonth = Number.isFinite(sentAt) ? getCalendarDateSaoPaulo(new Date(sentAt)).slice(0, 7) : '';
+    const noteMonth = `20${key.slice(2, 4)}-${key.slice(4, 6)}`;
+    if (noteMonth < saleMonth) {
+      const show = (month: string) => month.split('-').reverse().join('/');
+      throw new FiscalError(422, 'FISCAL_ACCESS_KEY_OTHER_SALE', `Esta chave é de uma nota de ${show(noteMonth)}, e a venda é de ${show(saleMonth)}. Procure a nota desta venda no painel.`);
+    }
+    await this.assertKeyIsFree(null, storeId, doc.id, key);
+    return key;
+  }
+
+  /** Uma chave é de uma nota só. */
+  private async assertKeyIsFree(tx: FirebaseFirestore.Transaction | null, storeId: string, docId: string, accessKey: string): Promise<void> {
+    const query = adminDb.collection(`stores/${storeId}/fiscalDocuments`).where('accessKey', '==', accessKey).limit(2);
+    const { docs } = await (tx ? tx.get(query) : query.get());
+    if (docs.some((other) => other.id !== docId)) {
       throw new FiscalError(409, 'FISCAL_ACCESS_KEY_IN_USE', 'Esta chave já é de outra nota da loja.');
     }
-    return key;
   }
 
   /** Pergunta à SEFAZ, pela chave, qual é a situação da nota. Serve também para as notas do serviço antigo. */
@@ -2064,6 +2127,8 @@ export class FiscalService {
       const current = (await tx.get(ref)).data() as FiscalDocument | undefined;
       if (!current) return null;
       if (!canTransitionFiscalStatus(current.status, settled.status)) return { ...current, id };
+      // Chave informada agora pela loja: outra venda pode ter recebido a mesma durante a consulta.
+      if (current.accessKey !== doc.accessKey) await this.assertKeyIsFree(tx, storeId, id, doc.accessKey);
       tx.set(
         ref,
         {

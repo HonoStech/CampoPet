@@ -5,6 +5,7 @@ const isSignedOut = () => caches.match('/push-signed-out', { cacheName: 'campope
 
 /** O navegador exige mostrar algo a cada aviso recebido; nada da loja aparece. */
 async function leaveQuietly() {
+  const departing = await self.registration.pushManager.getSubscription();
   await self.registration.showNotification('CampoPet', {
     body: 'As notificações deste aparelho foram desligadas porque a conta saiu.',
     tag: 'campopet:signed-out',
@@ -12,8 +13,8 @@ async function leaveQuietly() {
     badge: '/pwa-192x192.png',
     lang: 'pt-BR',
   });
-  const subscription = await self.registration.pushManager.getSubscription();
-  if (subscription) await subscription.unsubscribe();
+  // Quem entrou depois pode ter ativado as notificações enquanto o aviso aparecia.
+  if (departing && (await isSignedOut())) await departing.unsubscribe();
 }
 
 async function notify(event) {

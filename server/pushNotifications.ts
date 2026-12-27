@@ -92,8 +92,14 @@ export async function savePushDevice(storeId: string, uid: string, raw: unknown)
 }
 
 export async function removePushDevice(storeId: string, uid: string, endpoint: string): Promise<void> {
-  const ref = devices(storeId).doc(deviceId(endpoint));
-  if ((await ref.get()).data()?.uid === uid) await ref.delete();
+  await deleteDeviceOf(devices(storeId).doc(deviceId(endpoint)), uid);
+}
+
+/** Só apaga se o aparelho ainda for da mesma pessoa: outra pode tê-lo ativado neste meio-tempo. */
+function deleteDeviceOf(ref: FirebaseFirestore.DocumentReference, uid: string): Promise<void> {
+  return adminDb.runTransaction(async (tx) => {
+    if ((await tx.get(ref)).data()?.uid === uid) tx.delete(ref);
+  });
 }
 
 /** Ao sair da conta. Cobre todas as lojas da pessoa, mesmo que o plano ou o cargo tenham mudado depois da inscrição. */
@@ -143,7 +149,7 @@ export async function sendStorePush(
     const device = doc.data() as StoredDevice;
     try {
       if (!(await hasAccess(device.uid))) {
-        await doc.ref.delete();
+        await deleteDeviceOf(doc.ref, device.uid);
         return false;
       }
       const request = generateRequestDetails(

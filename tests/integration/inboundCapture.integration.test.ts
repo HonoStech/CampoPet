@@ -771,14 +771,29 @@ test('PUSH-04: sair da conta desliga o aparelho em todas as lojas da pessoa, mes
   assert.equal((await forget(mine.endpoint, SYNTHETIC_TOKENS.adminS1)).status, 200);
   assert.deepEqual(h.db.listEntries(`${S}/pushDevices`, false).map((e) => e.path.split('/').pop()), [spare.id]);
   assert.equal(h.db.dumpDoc(`${branch}/pushDevices/${mine.id}`), undefined);
+
+  // Outra pessoa ativa as notificações no mesmo aparelho bem na hora em que a primeira sai.
+  const path = `${S}/pushDevices/${spare.id}`;
+  const getRaw = h.db.getRaw.bind(h.db);
+  h.db.getRaw = (asked) => {
+    const found = getRaw(asked);
+    if (asked === path) {
+      h.db.getRaw = getRaw;
+      h.db.writeDoc(path, 'update', { uid: 'uid_manager_s1' }, false);
+    }
+    return found;
+  };
+  assert.equal((await forget(spare.endpoint, SYNTHETIC_TOKENS.adminS1)).status, 200);
+  assert.equal(h.db.dumpDoc(path)?.uid, 'uid_manager_s1');
 });
 
 test('PUSH-05: loja com mais de cem aparelhos avisa todos', async () => {
-  const devices = Array.from({ length: 130 }, () => makeDevice());
+  const devices = Array.from({ length: 130 }, () => makeDevice()).sort((a, b) => (a.id < b.id ? -1 : 1));
   for (const { id, endpoint, subscription } of devices) {
     h.db.writeDoc(`${S}/pushDevices/${id}`, 'set', { uid: 'uid_admin_s1', endpoint, ...subscription.keys, createdAtMs: 1 }, false);
   }
-  const gone = devices[7];
+  // O último da primeira página some antes de a segunda ser lida.
+  const gone = devices[99];
   stub.handler = ({ url }) => ({ status: url === gone.endpoint ? 410 : 201 });
   const res = await call('POST', '/push/test', {});
   assert.deepEqual([res.json?.sent, res.json?.failed], [129, 1]);
@@ -791,10 +806,14 @@ test('PUSH-06: aviso que chega depois de a conta sair não mostra nada da loja e
   const shown: Array<{ title: string; body: string }> = [];
   let isSignedOut = false;
   let unsubscribed = 0;
+  let whileShowing = () => {};
   const self = {
     addEventListener: (type: string, listener: (event: Json) => void) => (listeners[type] = listener),
     registration: {
-      showNotification: async (title: string, options: { body: string }) => shown.push({ title, body: options.body }),
+      showNotification: async (title: string, options: { body: string }) => {
+        shown.push({ title, body: options.body });
+        whileShowing();
+      },
       pushManager: { getSubscription: async () => ({ unsubscribe: async () => (unsubscribed += 1) }) },
     },
     clients: { matchAll: async () => [] },
@@ -812,4 +831,8 @@ test('PUSH-06: aviso que chega depois de a conta sair não mostra nada da loja e
   isSignedOut = true;
   assert.deepEqual([(await push()).title, unsubscribed], ['CampoPet', 1]);
   assert.doesNotMatch(shown.at(-1)!.body, /Rações|R\$/);
+
+  // Outra pessoa entra e ativa as notificações enquanto o aviso aparece: a inscrição dela fica.
+  whileShowing = () => (isSignedOut = false);
+  assert.deepEqual([(await push()).title, unsubscribed], ['CampoPet', 1]);
 });

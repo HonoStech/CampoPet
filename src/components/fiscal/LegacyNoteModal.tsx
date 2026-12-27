@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { settleLegacyNoteViaServer } from '../../lib/apiClient.ts';
 import { describeFiscalOutcome } from '../../lib/fiscalAutomation.ts';
+import { formatBRL } from '../../lib/utils.ts';
 import type { FiscalDocument } from '../../types/domain.ts';
-import { CARD, DANGER, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
+import { CARD, DANGER, FIELD, formatDateTimeBR, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
 
 interface LegacyNoteModalProps extends FiscalPanelProps {
   note: FiscalDocument;
@@ -37,6 +38,10 @@ export const LegacyNoteModal: React.FC<LegacyNoteModalProps> = ({ storeId, note,
         <h2 className={TITLE}>{title}</h2>
         <p className={TEXT}>
           Esta nota foi enviada antes de o sistema falar direto com a SEFAZ, e a resposta não chegou. Abra o painel do serviço antigo e procure a venda. Se a nota existir, copie a chave de acesso.
+        </p>
+        <p className={`${TEXT} font-semibold`}>
+          Venda enviada em {formatDateTimeBR(note.issuedAt)}, {formatBRL(note.totalBrl)}
+          {note.customerName ? `, ${note.customerName}` : ''}. Confira se a data e o valor são os mesmos no painel.
         </p>
         <label className={LABEL}>
           Chave de acesso

@@ -98,4 +98,5 @@ Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
 - As notificações não precisam de conta nem de chave externa: o servidor cria as próprias chaves no primeiro uso. Ele precisa alcançar `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com` e `*.notify.windows.com`, e o sistema precisa estar em HTTPS.
 - Antes de publicar esta versão e antes de desligar um emissor antigo, rode `npm run audit:producao`. Ele lista:
   - as notas que o serviço antigo recebeu e não respondeu. Esta versão não recebe mais a resposta dele: veja no painel antigo se cada nota foi emitida e resolva em **Notas emitidas > Resolver**, com a chave de acesso ou com "A nota não existe no painel". Faça isso enquanto o painel antigo ainda abre;
-  - as notas autorizadas cujo XML só existe no painel antigo.
+  - as notas autorizadas e canceladas cujo XML só existe no painel antigo. Rode de novo depois de resolver as notas sem resposta: a que for encontrada pela chave também precisa do XML.
+- Depois que uma loja emitir por esta versão, não volte o sistema para a anterior: ela não consulta nem conclui as notas enviadas direto à SEFAZ. Se algo der errado, pause a emissão no Hub Fiscal e publique uma correção.

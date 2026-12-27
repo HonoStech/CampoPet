@@ -59,8 +59,10 @@ export function dismissFiscalJob(storeId: string, jobId: string): Promise<Fiscal
       if (job.status === 'running') {
         throw new FiscalError(409, 'FISCAL_JOB_IN_PROGRESS', 'Esta nota está sendo enviada agora. Aguarde alguns segundos e atualize a lista.');
       }
-      if (job.status !== 'needs_action' && (job.fiscalDocId || (await hasOpenNote(tx, storeId, job.orderId)))) {
-        throw new FiscalError(409, 'FISCAL_JOB_IN_PROGRESS', 'Esta nota já saiu para a SEFAZ e precisa ser concluída.');
+      const isWaiting = job.status !== 'needs_action' && (job.fiscalDocId || (await hasOpenNote(tx, storeId, job.orderId)));
+      // Parada ou não, a de produção pode já valer para o Fisco.
+      if (isWaiting || (await hasOpenNote(tx, storeId, job.orderId, { isReal: true }))) {
+        throw new FiscalError(409, 'FISCAL_JOB_IN_PROGRESS', 'Esta nota já saiu para a SEFAZ e pode estar valendo. Toque em "Enviar agora" para o sistema conferir.');
       }
       if (order.exists) tx.update(orderRef, { fiscalNoteDismissed: true });
     }
@@ -142,7 +144,8 @@ export async function runFiscalJob(
       needsAction: document.status === 'rejected',
     };
   } catch (err) {
-    const hasNote = Boolean(job.fiscalDocId || (err as { document?: FiscalDocument }).document);
+    const isSettled = (err as { code?: string }).code === 'FISCAL_ORDER_CANCELED';
+    const hasNote = !isSettled && Boolean(job.fiscalDocId || (err as { document?: FiscalDocument }).document);
     // A nota pode ter saído sem ter sido gravada: aí a pendência fica até ela ser concluída.
     if (!hasNote && (await isOrderCanceled(request.storeId, job.orderId)) && !(await hasOpenNote(null, request.storeId, job.orderId))) {
       await jobRef(jobId).delete();
