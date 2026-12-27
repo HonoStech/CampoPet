@@ -566,7 +566,7 @@ test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de vend
     if (path === 'fiscalJobs') salePasses += 1;
     return collection(path);
   }) as typeof collection;
-  const clocks = (await import('../../server/fiscalQueue.ts')).startFiscalClock(20);
+  const clocks = (await import('../../server/serverClock.ts')).startServerClock(20);
   t.after(() => {
     clocks.forEach((clock) => clearInterval(clock));
     h.db.collection = collection;

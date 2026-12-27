@@ -477,9 +477,15 @@ test('F08: envio sem resposta fica pendente e a recuperação consulta a chave a
 // =============================================================================
 // F09 — Contabilização idempotente de cota mensal fiscal
 // =============================================================================
-test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rejeições/duplicidades', async () => {
+test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rejeições, duplicidades e notas de teste', async () => {
   const getQuota = () => Number(h.db.dumpDoc(`organizations/${SYNTHETIC_ORG_1}/usageMeters/current`)?.fiscalDocumentsCount || 0);
-  assert.equal(getQuota(), 0);
+  const tested = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
+    token: SYNTHETIC_TOKENS.cashierS1,
+    body: { clientTransactionId: 'tx_f09_teste', paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
+  });
+  assert.equal((tested.json?.document as Record<string, unknown>).status, 'authorized', tested.text);
+  assert.equal(getQuota(), 0, 'a nota de teste não conta');
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`).set({ environment: 'producao' }, { merge: true });
 
   // 1) Emissão rejeitada -> cota permanece 0
   h.gov.onAuthorization((call) => authorizationReply('778', 'Rejeicao: Informado NCM inexistente', call.accessKey));
@@ -521,7 +527,7 @@ test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rej
     totalBrl: 50,
     accessKey: asyncKey,
     provider: 'sefaz',
-    environment: 'homologation',
+    environment: 'production',
     issuedAt: new Date().toISOString(),
   });
   h.gov.notes.set(asyncKey, knownNote(asyncKey));

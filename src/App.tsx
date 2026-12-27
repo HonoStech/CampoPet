@@ -50,7 +50,9 @@ import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
 import { useOrdersListener } from './hooks/useOrdersListener.ts';
 import { useStoreCatalogLoader } from './hooks/useStoreCatalogLoader.ts';
 import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
+import { isPlanPaymentReturn, readContractingLink, worksInAStore } from './lib/contracting.ts';
 import { getTrialDaysRemaining } from './lib/entitlements.ts';
+import { describePlanNotice } from './lib/planNotice.ts';
 import { PLAN_CATALOG } from './lib/plans.ts';
 import { parseStoreIdFromUrl } from './lib/storeLink.ts';
 import {
@@ -118,6 +120,11 @@ const OrdersView = lazy(() =>
 const PdvPosView = lazy(() =>
   import('./components/PdvPosView.tsx').then((m) => ({ default: m.PdvPosView })),
 );
+const ContractingPage = lazy(() =>
+  import('./components/contracting/ContractingPage.tsx').then((m) => ({
+    default: m.ContractingPage,
+  })),
+);
 const PlansShowcasePage = lazy(() =>
   import('./components/PlansShowcasePage.tsx').then((m) => ({
     default: m.PlansShowcasePage,
@@ -183,13 +190,20 @@ import {
 
 const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'aourui098@gmail.com';
 
+const PublicPageFallback = () => (
+  <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
+    <p className="text-sm font-medium text-[#4E5C2E]">Carregando…</p>
+  </div>
+);
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [simulatedRole, setSimulatedRole] = useState<UserRole | null>(null);
 
-  const [section, setSection] = useState<AdminSection>('dashboard');
+  const [isReturningToPlan] = useState(() => isPlanPaymentReturn(window.location.search));
+  const [section, setSection] = useState<AdminSection>(isReturningToPlan ? 'billing' : 'dashboard');
   const [stockTab, setStockTab] = useState<StockTab>('balances');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -221,6 +235,8 @@ export default function App() {
   const [hubInboundSignal, setHubInboundSignal] = useState(0);
 
   const [showPlansInfo, setShowPlansInfo] = useState(false);
+  // Contratação de uma loja nova: aberta pela página de planos, pelo link ou na volta do pagamento.
+  const [contracting, setContracting] = useState(() => readContractingLink(window.location.search));
   const [publicDemoMode, setPublicDemoMode] = useState<'none' | 'customer' | 'pdv'>('none');
   const [publicDemoBundle, setPublicDemoBundle] = useState<typeof PublicDemoDataModule | null>(null);
   const [publicStorefrontId, setPublicStorefrontId] = useState<string | null>(() =>
@@ -309,11 +325,11 @@ export default function App() {
     });
   }, []);
 
-  const refreshOrgBilling = useCallback(async (storeId: string) => {
+  const refreshOrgBilling = useCallback(async (storeId: string, checkPayment = false) => {
     if (!storeId) return;
     setLoadingBilling(true);
     try {
-      const overview = await fetchOrgBillingOverview(storeId);
+      const overview = await fetchOrgBillingOverview(storeId, checkPayment);
       setOrgBilling(overview);
     } catch {
       // Silencioso em modo offline/somente leitura
@@ -894,7 +910,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).has('notas')) window.history.replaceState({}, document.title, window.location.pathname);
+    const params = new URLSearchParams(window.location.search);
+    if (['notas', 'contratar', 'contratacao'].some((name) => params.has(name))) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
     if (!('serviceWorker' in navigator)) return;
     const onMessage = (event: MessageEvent) => {
       const data = event.data as { type?: string; storeId?: string; open?: boolean } | null;
@@ -1119,28 +1138,51 @@ export default function App() {
     );
   }
 
+  // Antes da tela de login: a pessoa entra com o Google no meio da contratação sem perder o que preencheu.
+  if (contracting) {
+    const accountStoreRole = !worksInAStore(userProfile) ? null : realRole === 'admin' ? 'admin' : 'staff';
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<PublicPageFallback />}>
+          <ContractingPage
+            initialSelection={contracting.selection}
+            initialContractId={contracting.contractId}
+            accountEmail={firebaseUser && userProfile ? userProfile.email : null}
+            accountStoreRole={accountStoreRole}
+            onExit={() => {
+              setContracting(null);
+              setShowPlansInfo(true);
+            }}
+            onSignOut={logOut}
+            onEnterStore={() => window.location.replace('/')}
+          />
+        </Suspense>
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
+  const canContract = !worksInAStore(userProfile);
+  if (showPlansInfo && canContract) {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<PublicPageFallback />}>
+          <PlansShowcasePage
+            onBack={() => setShowPlansInfo(false)}
+            onContract={(selection) => setContracting({ selection, contractId: '' })}
+            onOpenPublicCustomerDemo={() => setPublicDemoMode('customer')}
+            onOpenPublicPdvDemo={() => setPublicDemoMode('pdv')}
+          />
+        </Suspense>
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
   if (!firebaseUser || !userProfile) {
     return (
       <ErrorBoundary>
-        {showPlansInfo ? (
-          <Suspense
-            fallback={
-              <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
-                <p className="text-sm font-medium text-[#4E5C2E]">
-                  Carregando planos...
-                </p>
-              </div>
-            }
-          >
-            <PlansShowcasePage
-              onBack={() => setShowPlansInfo(false)}
-              onOpenPublicCustomerDemo={() => setPublicDemoMode('customer')}
-              onOpenPublicPdvDemo={() => setPublicDemoMode('pdv')}
-            />
-          </Suspense>
-        ) : (
-          <LoginScreen onOpenPlansInfo={() => setShowPlansInfo(true)} />
-        )}
+        <LoginScreen onOpenPlansInfo={() => setShowPlansInfo(true)} />
         <OfflineIndicator />
       </ErrorBoundary>
     );
@@ -1323,9 +1365,19 @@ export default function App() {
             </h1>
             <p className="mt-2 text-sm text-[#4E5C2E]">
               Você entrou como <strong>{userProfile.email}</strong> (perfil{' '}
-              {ROLE_LABELS[userProfile.role]}). Solicite ao Administrador Geral ou ao Administrador da sua unidade o convite para liberar o acesso à loja, ou teste agora o ambiente de demonstração.
+              {ROLE_LABELS[userProfile.role]}). Peça o convite a quem administra a loja. Se a loja ainda não usa o CampoPet, contrate um plano.
             </p>
             <div className="mt-5 flex flex-col gap-2.5">
+              {canContract && (
+                <button
+                  type="button"
+                  onClick={() => setShowPlansInfo(true)}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#3D4C20] bg-[#EBF0DB] px-4 py-2.5 text-sm font-semibold text-[#2C3618] hover:bg-[#DFE7C8] cursor-pointer"
+                >
+                  <CreditCard className="h-4 w-4" />
+                  Ver planos, contratar ou acompanhar o pedido
+                </button>
+              )}
               {demoAvailable && (
                 <>
                   <button
@@ -1364,17 +1416,19 @@ export default function App() {
 
   // Bloqueio caso a unidade esteja suspensa ou nao encontrada
   if (!loadingData && (!currentStore || currentStore.status === 'suspended')) {
+    const isSuspended = currentStore?.status === 'suspended' || orgBilling?.isStoreSuspended;
+    // Suspensa por falta de pagamento, a loja paga por aqui e volta a funcionar.
+    const canPayHere = effectiveRole === 'admin' && orgBilling !== null;
     return (
       <ErrorBoundary>
-        <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAF6EC] p-6">
+        <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#FAF6EC] p-6 dark:bg-[#141710]">
           <div className="w-full max-w-md rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 text-center">
             <h1 className="text-xl font-bold text-[#964427]">
-              {currentStore?.status === 'suspended'
-                ? 'Unidade temporariamente suspensa'
-                : 'Unidade não encontrada'}
+              {isSuspended ? 'Unidade temporariamente suspensa' : 'Unidade indisponível'}
             </h1>
             <p className="mt-2 text-sm text-[#4E5C2E]">
-              O acesso da loja vinculada à conta <strong>{userProfile.email}</strong> está indisponível no momento. Entre em contato com o Administrador Geral do CampoPet.
+              O acesso da loja vinculada à conta <strong>{userProfile.email}</strong> está indisponível no momento. Entre em contato com o CampoPet.
+              {canPayHere && ' O plano continua à mão abaixo.'}
             </p>
             <button
               type="button"
@@ -1385,11 +1439,30 @@ export default function App() {
               Sair da conta
             </button>
           </div>
+          {canPayHere && (
+            <div className="w-full max-w-6xl">
+              <Suspense fallback={null}>
+                <BillingPlanView
+                  storeId={activeStoreId}
+                  overview={orgBilling}
+                  loading={loadingBilling}
+                  isOwner
+                  isReturning={isReturningToPlan}
+                  onRefresh={(checkPayment) => refreshOrgBilling(activeStoreId, checkPayment)}
+                  onUpdated={refreshActiveWorkspace}
+                />
+              </Suspense>
+            </div>
+          )}
         </div>
         <OfflineIndicator />
       </ErrorBoundary>
     );
   }
+
+  // Quem opera o caixa só vê o aviso que já parou a loja; os de vencimento vão para quem administra.
+  const currentPlanNotice = orgBilling && !currentStore?.isDemo && section !== 'billing' ? describePlanNotice(orgBilling.subscription) : null;
+  const planNotice = currentPlanNotice?.isBlocked || effectiveRole === 'admin' || effectiveRole === 'manager' ? currentPlanNotice : null;
 
   const pendingOrdersCount = combinedStoreOrders.filter(
     (o) => o.status === 'aguardando_pagamento',
@@ -1430,7 +1503,6 @@ export default function App() {
   const hasProMultiStore = effectiveFeatures.includes('multi_store');
   const hasTaxAudit = effectiveFeatures.includes('tax_audit_intelligence');
   const hasAdvancedReports = effectiveFeatures.includes('advanced_reports');
-  const hasApiWebhooks = effectiveFeatures.includes('api_webhooks');
 
   const navItems: {
     id: AdminSection;
@@ -1649,7 +1721,7 @@ export default function App() {
                     value={activeStoreId}
                     onChange={(e) => void handleSelectBranchStore(e.target.value)}
                     aria-label="Selecionar unidade ou filial"
-                    className="hidden sm:block rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1 text-xs font-medium text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                    className="min-w-0 max-w-40 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1 text-xs font-medium text-[#2C3618] sm:max-w-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                   >
                     {orgBilling.stores.map((st) => (
                       <option key={st.id} value={st.id}>
@@ -1752,6 +1824,23 @@ export default function App() {
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
+              </div>
+            )}
+            {planNotice && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+              >
+                <span className="min-w-0 flex-1">{planNotice.text}</span>
+                {effectiveRole === 'admin' && (
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('billing')}
+                    className="rounded-lg bg-[#964427] px-3 py-1.5 font-semibold text-[#FFFDF7] hover:bg-[#7D381F] cursor-pointer"
+                  >
+                    Abrir Meu Plano
+                  </button>
+                )}
               </div>
             )}
             {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'cashier'].includes(effectiveRole) && activeStoreId && (
@@ -2023,7 +2112,6 @@ export default function App() {
                     hasProMultiStore={hasProMultiStore}
                     hasTaxAudit={hasTaxAudit}
                     hasAdvancedReports={hasAdvancedReports}
-                    hasApiWebhooks={hasApiWebhooks}
                     onUpgradeClick={() => handleNavigate('billing')}
                     onEntitlementError={handleEntitlementError}
                     onSelectStore={(id) => void handleSelectBranchStore(id)}
@@ -2047,7 +2135,9 @@ export default function App() {
                     overview={orgBilling}
                     loading={loadingBilling}
                     isDemo={Boolean(currentStore?.isDemo)}
-                    onRefresh={() => refreshOrgBilling(activeStoreId)}
+                    isOwner={effectiveRole === 'admin'}
+                    isReturning={isReturningToPlan}
+                    onRefresh={(checkPayment) => refreshOrgBilling(activeStoreId, checkPayment)}
                     onUpdated={refreshActiveWorkspace}
                   />
                 )}
@@ -2087,11 +2177,16 @@ export default function App() {
           addonId={entitlementModal.addonId}
           isDemo={Boolean(currentStore?.isDemo)}
           onGoToBilling={() => handleNavigate('billing')}
-          onActivateAddon={async (addonId) => {
-            await toggleAddonViaServer(activeStoreId, addonId, 1);
-            await refreshOrgBilling(activeStoreId);
-            await refreshActiveWorkspace();
-          }}
+          // Na loja real, o adicional gera um Pix: a cobrança fica em Meu Plano, onde dá para ver e pagar.
+          onActivateAddon={
+            currentStore?.isDemo
+              ? async (addonId) => {
+                  await toggleAddonViaServer(activeStoreId, addonId, 1);
+                  await refreshOrgBilling(activeStoreId);
+                  await refreshActiveWorkspace();
+                }
+              : undefined
+          }
           onSimulatePlan={
             currentStore?.isDemo
               ? async (pid) => {

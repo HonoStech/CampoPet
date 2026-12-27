@@ -883,6 +883,8 @@ export interface FiscalIntegrationHarness {
     text: string;
     buffer: Buffer;
   }>;
+  /** Cria uma conta do Google que ainda não tem loja e devolve o token dela. */
+  addAccount(account: { uid: string; email: string; name?: string; email_verified?: boolean }): string;
   close(): Promise<void>;
 }
 
@@ -1148,6 +1150,11 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
       gov.reset();
       invalidateOrganizationEntitlementCache();
       await seedBase();
+    },
+    addAccount(account) {
+      const token = `token_${account.uid}`;
+      tokenMap.set(token, { email_verified: true, ...account } as DecodedIdToken);
+      return token;
     },
     async request(method, reqPath, options = {}) {
       const headers: Record<string, string> = { ...(options.headers || {}) };

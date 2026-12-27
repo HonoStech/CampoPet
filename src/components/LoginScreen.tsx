@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowRight, ShieldCheck, Store } from 'lucide-react';
+import { describeSignInError } from '../lib/errorHandling.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { EntryModeSwitcher } from './EntryModeSwitcher.tsx';
@@ -22,25 +23,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenPlansInfo }) => 
     try {
       await signInWithGoogle();
     } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code || '')
-          : '';
-      if (code === 'auth/popup-closed-by-user') {
-        setErrorMsg('Janela de login fechada antes da conclusão. Tente novamente.');
-      } else if (code === 'auth/popup-blocked') {
-        setErrorMsg(
-          'O navegador bloqueou a janela do Google. Permita pop-ups para entrar.',
-        );
-      } else if (code === 'auth/network-request-failed') {
-        setErrorMsg('Sem conexão no momento. Verifique sua internet e tente novamente.');
-      } else {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Não foi possível entrar com o Google agora.',
-        );
-      }
+      setErrorMsg(describeSignInError(err));
     } finally {
       setLoading(false);
     }
@@ -70,7 +53,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenPlansInfo }) => 
       <main className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-stretch gap-8 px-4 py-8 sm:px-6 lg:grid-cols-12 lg:py-10">
         <div className="flex flex-col justify-center lg:col-span-5">
           <p className="text-xs font-medium tracking-wide text-[#556B2F]">
-            Agropecuária e Pet Shop · Simples Nacional
+            Agropecuária e pet shop
           </p>
           <h1 className="mt-3 text-3xl font-bold leading-tight text-[#2C3618] sm:text-4xl">
             Gestão do balcão ao campo, simples no computador e no celular.
@@ -141,7 +124,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenPlansInfo }) => 
             </picture>
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent p-6 text-[#FFFDF7]">
               <p className="text-sm font-medium">
-                PDV com balança Serial/USB · Granel FEFO · Vitrine On-line e Assinatura de Ração
+                Caixa com balança · Venda a granel · Loja on-line
               </p>
             </div>
           </div>

@@ -177,25 +177,25 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'pro_multi',
                 label: '1. Multi-Loja (Matriz ↔ Filial Sul)',
-                detail: 'Alterne unidades no topo ou veja as 2 lojas consolidadas',
+                detail: 'Alterne as lojas no topo ou veja a lista das duas',
                 action: () => onNavigate('pro'),
               },
               {
                 id: 'pro_trf',
-                label: '2. Transferência FEFO entre Lojas',
-                detail: 'Envie estoque da Matriz para a Filial Sul em 1 clique',
+                label: '2. Transferência de saldo entre lojas',
+                detail: 'Envie estoque da Matriz para a Filial Sul',
                 action: () => onNavigate('pro'),
               },
               {
                 id: 'pro_audit',
-                label: '3. Auditoria NCM / Monofásico',
-                detail: 'Identifique economia de PIS/COFINS no catálogo',
+                label: '3. Conferência do cadastro fiscal',
+                detail: 'Veja os produtos para revisar com o contador',
                 action: () => onNavigate('pro'),
               },
               {
                 id: 'pro_abc',
-                label: '4. Curva ABC & Chaves API/Webhook',
-                detail: 'Capital imobilizado, perdas e integração ERP',
+                label: '4. Curva ABC e perdas',
+                detail: 'Valor parado em estoque e perdas por validade',
                 action: () => onNavigate('pro'),
               },
               {

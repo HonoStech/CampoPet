@@ -126,6 +126,13 @@ export function normalizeCpfOrCnpj(raw: string | null | undefined): string {
   return normalizeCpf(raw);
 }
 
+/** Documento com o nome dele e a pontuação, a partir do valor já normalizado: "CNPJ 11.222.333/0001-81". */
+export function formatCpfOrCnpj(document: string): string {
+  return document.length === 11
+    ? `CPF ${document.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4')}`
+    : `CNPJ ${formatCnpj(document)}`;
+}
+
 /**
  * Valida CPF (11 dígitos) ou CNPJ (14 caracteres numéricos ou alfanuméricos).
  */

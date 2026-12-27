@@ -30,7 +30,6 @@ import type {
   FiscalDocument,
   OrderLineItem,
   OrderStatus,
-  OrganizationApiKey,
   PlanId,
   Product,
   ProductBatch,
@@ -51,6 +50,8 @@ import {
   EntitlementError,
   invalidateOrganizationEntitlementCache,
 } from './entitlementGuard.ts';
+import { recordAccess } from './accessLog.ts';
+import { listContracts } from './contracting.ts';
 import {
   adminDb,
   FIREBASE_PROJECT_ID,
@@ -59,7 +60,7 @@ import {
 } from './firebaseAdmin.ts';
 import { fiscalJobRef, type FiscalJob } from './fiscalJobs.ts';
 import { hasOpenNote } from './fiscalProvider.ts';
-import { startFiscalClock } from './fiscalQueue.ts';
+import { startServerClock } from './serverClock.ts';
 import {
   hasNoteToCancel,
   issueQueuedSale,
@@ -71,19 +72,21 @@ import {
   triggerForStatus,
 } from './fiscalSales.ts';
 import { logHttpRequest, logStructured, newCorrelationId } from './logger.ts';
+import { canWithdraw, withdrawalDeadline } from './planCancellation.ts';
 import { staffRole } from './pushNotifications.ts';
+import { createBoundedRateLimiter } from './rateLimiter.ts';
+import { registerContractRoutes } from './routes/contractRoutes.ts';
 import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
 import { registerPushRoutes } from './routes/pushRoutes.ts';
 import type { RouteContext } from './routes/routeContext.ts';
 import {
-  activateOrganizationSubscription,
-  confirmSimulatedInvoice,
-  createSaasCheckoutSession,
-  processSaasWebhook,
   changeSubscriptionAddon,
-  verifySaasMercadoPagoWebhookSignature,
+  confirmSimulatedInvoice,
+  refreshOpenInvoices,
 } from './saasBilling.ts';
+import { activateDemoPlan, processSaasWebhook } from './saasSettlement.ts';
+import { verifySaasMercadoPagoWebhookSignature } from './mercadoPagoSaas.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
 import { readDeliveryAddress } from './recipientAddress.ts';
 import { makeServerId } from './serverIds.ts';
@@ -213,6 +216,7 @@ async function resolveCallerAccess(
   email: string | undefined,
   emailVerified: boolean | undefined,
   storeId: string,
+  options: { allowSuspended?: boolean } = {},
 ): Promise<{
   effectiveRole: UserRole;
   displayName: string;
@@ -236,7 +240,7 @@ async function resolveCallerAccess(
   }
 
   const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
-  if (store.status === 'suspended') {
+  if (store.status === 'suspended' && !options.allowSuspended) {
     const err = new Error('Loja temporariamente suspensa.');
     (err as Error & { statusCode?: number }).statusCode = 403;
     throw err;
@@ -433,87 +437,6 @@ async function restoreOrderStockInTx(
   });
 }
 
-export interface BoundedRateLimiter {
-  checkAndRecord(
-    key: string,
-    now?: number,
-  ): { allowed: boolean; remaining: number; retryAfterSec: number };
-  size(): number;
-}
-
-interface SlidingCounterBucket {
-  windowStart: number;
-  count: number;
-  prevCount: number;
-}
-
-export function createBoundedRateLimiter(options: {
-  windowMs: number;
-  maxPerWindow: number;
-  maxKeys?: number;
-}): BoundedRateLimiter {
-  const { windowMs, maxPerWindow, maxKeys = 5000 } = options;
-  const buckets = new Map<string, SlidingCounterBucket>();
-  let lastPruneAt = 0;
-
-  const prune = (now: number) => {
-    lastPruneAt = now;
-    const expireBefore = now - windowMs * 2;
-    for (const [k, b] of buckets.entries()) {
-      if (b.windowStart < expireBefore) {
-        buckets.delete(k);
-      }
-    }
-    while (buckets.size >= maxKeys) {
-      const oldestKey = buckets.keys().next().value;
-      if (oldestKey === undefined) break;
-      buckets.delete(oldestKey);
-    }
-  };
-
-  return {
-    checkAndRecord(key: string, now = Date.now()) {
-      const safeKey = String(key || 'unknown').slice(0, 64);
-      const currentWindowStart = Math.floor(now / windowMs) * windowMs;
-      let bucket = buckets.get(safeKey);
-
-      if (!bucket) {
-        if (buckets.size >= maxKeys && now - lastPruneAt > 1_000) {
-          prune(now);
-        } else if (buckets.size >= maxKeys) {
-          const oldestKey = buckets.keys().next().value;
-          if (oldestKey !== undefined) buckets.delete(oldestKey);
-        }
-        bucket = { windowStart: currentWindowStart, count: 0, prevCount: 0 };
-      } else if (bucket.windowStart !== currentWindowStart) {
-        const windowsElapsed = Math.floor((currentWindowStart - bucket.windowStart) / windowMs);
-        bucket.prevCount = windowsElapsed === 1 ? bucket.count : 0;
-        bucket.count = 0;
-        bucket.windowStart = currentWindowStart;
-      }
-
-      const elapsedRatio = Math.min(1, Math.max(0, (now - currentWindowStart) / windowMs));
-      const weightedCount = bucket.prevCount * (1 - elapsedRatio) + bucket.count;
-
-      if (weightedCount >= maxPerWindow) {
-        buckets.delete(safeKey);
-        buckets.set(safeKey, bucket);
-        const retryAfterSec = Math.max(1, Math.ceil((currentWindowStart + windowMs - now) / 1000));
-        return { allowed: false, remaining: 0, retryAfterSec };
-      }
-
-      bucket.count += 1;
-      buckets.delete(safeKey);
-      buckets.set(safeKey, bucket);
-      const remaining = Math.max(0, Math.floor(maxPerWindow - (weightedCount + 1)));
-      return { allowed: true, remaining, retryAfterSec: 0 };
-    },
-    size() {
-      return buckets.size;
-    },
-  };
-}
-
 export interface ServerPublicCatalogCache<T> {
   getOrLoad(
     storeId: string,
@@ -670,6 +593,7 @@ export function createApiApp(): express.Express {
     next();
   });
 
+  app.use('/api', recordAccess);
   app.use(
     '/api',
     express.json({
@@ -731,13 +655,16 @@ export function createApiApp(): express.Express {
       id?: string | number;
       type?: string;
       action?: string;
-      data?: { id?: string | number };
+      data?: { id?: string | number; payment_id?: string | number };
     };
 
     const eventType = String(body.type || body.action || req.query.topic || '').toLowerCase();
     const resourceId = String(req.query['data.id'] || body.data?.id || req.query.id || '').trim();
 
+    // Contestação no cartão: o número do aviso é o da contestação, e o do pagamento vem ao lado.
+    const isChargeback = eventType.includes('chargeback');
     const isBillingEvent =
+      isChargeback ||
       eventType.includes('payment') ||
       eventType.includes('preapproval') ||
       eventType.includes('subscription');
@@ -767,7 +694,10 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const result = await processSaasWebhook({ eventType, resourceId, correlationId });
+      const paymentId = String(body.data?.payment_id || '').trim();
+      const result = await processSaasWebhook(
+        isChargeback ? { eventType: 'payment', resourceId: paymentId || resourceId, correlationId } : { eventType, resourceId, correlationId },
+      );
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       logStructured('error', 'saas_webhook.error', correlationId, {
@@ -784,12 +714,14 @@ export function createApiApp(): express.Express {
     extractRequestOrigin,
     sendErrorResponse,
     resolveCallerAccess,
+    requireSuperAdmin: requireSuperAdminCaller,
     resolveStorefrontCustomerAccess,
     invalidatePublicCatalogCache: (id?: string) => publicCatalogCache.invalidate(id),
   };
   registerFiscalRoutes(app, routeContext);
   registerPushRoutes(app, routeContext);
   registerPaymentRoutes(app, routeContext);
+  registerContractRoutes(app, routeContext);
 
   // 3. Organizacao, Assinatura, Quotas & Faturamento SaaS
   app.get('/api/org/billing', async (req: RequestWithCorrelation, res: Response) => {
@@ -807,29 +739,39 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        { allowSuspended: true },
       );
-      // Cliente da loja virtual não vê nada da empresa. Da equipe, só quem administra vê cobranças e chaves.
+      // A loja suspensa só mostra o plano a quem pode pagar ou cancelar.
+      if (store.status === 'suspended' && effectiveRole !== 'admin') {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'Loja temporariamente suspensa.', correlationId });
+        return;
+      }
+      // Cliente da loja virtual não vê nada da empresa. Da equipe, só quem administra vê as cobranças.
       if (effectiveRole === 'customer' && !store.isDemo) {
         res.status(403).json({ error: 'FORBIDDEN', message: 'Só a equipe da loja vê o plano.', correlationId });
         return;
       }
       const canSeeInvoices = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
-      const canSeeKeys = store.isDemo || effectiveRole === 'admin';
+      if (req.query.check === '1' && canSeeInvoices && store.organizationId) await refreshOpenInvoices(store.organizationId, correlationId);
 
       const state = await ensureOrganizationStateForStore(storeId);
       const quotas = computeEffectiveQuotas(state.subscription);
-      const orgRef = adminDb.doc(`organizations/${state.organization.id}`);
 
-      const [invoices, storesSnap, apiKeys] = await Promise.all([
+      const [invoices, contracts, storesSnap] = await Promise.all([
         canSeeInvoices
-          ? orgRef.collection('invoices').orderBy('issuedAt', 'desc').limit(20).get().then((s) => s.docs)
+          ? adminDb
+              .collection(`organizations/${state.organization.id}/invoices`)
+              .orderBy('issuedAt', 'desc')
+              .limit(20)
+              .get()
+              .then((s) => s.docs)
           : [],
+        effectiveRole === 'admin' && !store.isDemo ? listContracts(state.organization.id) : [],
         adminDb
           .collection('stores')
           .where('organizationId', '==', state.organization.id)
           .limit(30)
           .get(),
-        canSeeKeys ? orgRef.collection('apiKeys').limit(20).get().then((s) => s.docs) : [],
       ]);
 
       res.status(200).json({
@@ -840,82 +782,22 @@ export function createApiApp(): express.Express {
           ...quotas,
           features: Array.from(quotas.features),
         },
-        invoices: invoices.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<BillingInvoice, 'id'>),
-        })),
+        invoices: invoices.map((d) => {
+          const invoice = { ...(d.data() as BillingInvoice), id: d.id };
+          return canWithdraw(invoice, state.subscription) ? { ...invoice, withdrawUntil: withdrawalDeadline(String(invoice.paidAt)) } : invoice;
+        }),
+        contracts,
+        isStoreSuspended: store.status === 'suspended',
         stores: storesSnap.docs
           .map((d) => ({
             id: d.id,
             ...(d.data() as Omit<StoreTenant, 'id'>),
           }))
           .filter((s) => s.status !== 'suspended'),
-        apiKeys: apiKeys.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<OrganizationApiKey, 'id'>),
-        })),
         correlationId,
       });
     } catch (err) {
       sendErrorResponse(res, err, 'BILLING_LOAD_ERROR', 'Falha ao carregar plano.', correlationId);
-    }
-  });
-
-  app.post('/api/billing/checkout', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const decoded = await verifyBearerToken(req.headers.authorization);
-      const body = (req.body || {}) as {
-        storeId?: string;
-        targetPlanId?: PlanId;
-        billingCycle?: BillingCycle;
-        paymentMethod?: 'pix' | 'cartao_recorrente';
-        addons?: Partial<Record<AddonId, number>>;
-      };
-      const storeId = String(body.storeId || '').trim();
-      if (!VALID_ID_RE.test(storeId)) {
-        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
-        return;
-      }
-
-      const access = await resolveCallerAccess(
-        decoded.uid,
-        decoded.email,
-        decoded.email_verified,
-        storeId,
-      );
-      if (access.effectiveRole !== 'admin') {
-        res.status(403).json({
-          error: 'FORBIDDEN',
-          message: 'Apenas o Proprietário / Administrador pode alterar a assinatura.',
-          correlationId,
-        });
-        return;
-      }
-
-      const targetPlanId: PlanId =
-        body.targetPlanId === 'starter' || body.targetPlanId === 'pro'
-          ? body.targetPlanId
-          : 'essential';
-      const billingCycle: BillingCycle =
-        body.billingCycle === 'annual' ? 'annual' : 'monthly';
-      const paymentMethod =
-        body.paymentMethod === 'cartao_recorrente' ? 'cartao_recorrente' : 'pix';
-
-      const result = await createSaasCheckoutSession({
-        storeId,
-        store: access.store,
-        targetPlanId,
-        billingCycle,
-        paymentMethod,
-        payerEmail: decoded.email || access.store.ownerEmail,
-        addons: body.addons,
-        correlationId,
-      });
-
-      res.status(200).json({ ok: true, ...result, correlationId });
-    } catch (err) {
-      sendErrorResponse(res, err, 'CHECKOUT_ERROR', 'Erro ao gerar cobrança.', correlationId);
     }
   });
 
@@ -945,7 +827,9 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const subscription = await confirmSimulatedInvoice({ storeId, store: access.store, invoiceId });
+      const { organization } = await ensureOrganizationStateForStore(storeId, access.store);
+      await confirmSimulatedInvoice({ organizationId: organization.id, store: access.store, invoiceId });
+      const { subscription } = await ensureOrganizationStateForStore(storeId, access.store);
 
       res.status(200).json({ ok: true, subscription, correlationId });
     } catch (err) {
@@ -1045,7 +929,7 @@ export function createApiApp(): express.Express {
           }
         }
 
-        const sub = await activateOrganizationSubscription({
+        const sub = await activateDemoPlan({
           organizationId: organization.id,
           targetPlanId: planId,
           billingCycle,
@@ -3074,56 +2958,6 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/pro/api-keys', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const decoded = await verifyBearerToken(req.headers.authorization);
-      const body = (req.body || {}) as {
-        storeId?: string;
-        label?: string;
-        webhookUrl?: string;
-      };
-      const storeId = String(body.storeId || '').trim();
-      if (!VALID_ID_RE.test(storeId)) {
-        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
-        return;
-      }
-      const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId);
-      if (access.effectiveRole !== 'admin') {
-        res.status(403).json({ error: 'FORBIDDEN', correlationId });
-        return;
-      }
-      const ent = await assertEntitlementForStore(
-        storeId,
-        { feature: 'api_webhooks' },
-        access.store,
-      );
-
-      const rawKey = `cp_live_${crypto.randomBytes(20).toString('hex')}`;
-      const prefix = rawKey.slice(0, 14);
-      const keyId = makeServerId('key');
-      const apiKeyDoc: OrganizationApiKey = {
-        id: keyId,
-        organizationId: ent.organization.id,
-        label: String(body.label || 'Integração ERP / Webhook').slice(0, 80),
-        prefix,
-        scopes: ['orders:read', 'stock:sync', 'fiscal:read'],
-        webhookUrl: String(body.webhookUrl || '').slice(0, 200),
-        active: true,
-        createdByUid: decoded.uid,
-      };
-      await adminDb.doc(`organizations/${ent.organization.id}/apiKeys/${keyId}`).set({
-        ...apiKeyDoc,
-        keyHash: crypto.createHash('sha256').update(rawKey).digest('hex'),
-        createdAt: FieldValue.serverTimestamp(),
-      });
-
-      res.status(201).json({ ok: true, apiKey: apiKeyDoc, rawSecretOnce: rawKey, correlationId });
-    } catch (err) {
-      sendErrorResponse(res, err, 'API_KEY_ERROR', 'Erro ao gerar chave de API.', correlationId);
-    }
-  });
-
   // 10. Pagamentos Multi-Provedor por Loja (15 agências) extraido para server/routes/paymentRoutes.ts
 
   // Catálogo público somente-leitura por loja (sem custo, margem, fornecedor, fiscal ou PII)
@@ -3333,13 +3167,7 @@ export function createApiApp(): express.Express {
   app.post('/api/public/contact-lead', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const clientIp =
-        String(req.header('x-forwarded-for') || '')
-          .split(',')[0]
-          .trim() ||
-        req.ip ||
-        'unknown';
-      const rate = contactLeadRateLimiter.checkAndRecord(clientIp);
+      const rate = contactLeadRateLimiter.checkAndRecord(req.ip || 'unknown');
       if (!rate.allowed) {
         res.setHeader('Retry-After', String(rate.retryAfterSec));
         res.status(429).json({
@@ -3660,7 +3488,7 @@ export async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
   const port = Number(process.env.PORT || 3000);
   const isProduction = process.env.NODE_ENV === 'production';
-  if (isProduction) startFiscalClock();
+  if (isProduction) startServerClock();
 
   if (!isProduction) {
     const hmrDisabled =

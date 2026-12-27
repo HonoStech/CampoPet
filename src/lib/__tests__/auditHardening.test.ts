@@ -19,10 +19,8 @@ import {
   resetSessionQueryMetrics,
   sanitizeLogicalPath,
 } from '../queryMetrics.ts';
-import {
-  createBoundedRateLimiter,
-  createPublicCatalogCache,
-} from '../../../server/app.ts';
+import { createPublicCatalogCache } from '../../../server/app.ts';
+import { createBoundedRateLimiter } from '../../../server/rateLimiter.ts';
 
 function makeEntry(storeId: string): Omit<CachedCatalogEntry, 'expiresAt' | 'cachedAt'> {
   return {

@@ -1,222 +1,45 @@
+/** Cobranças do plano: contratação, troca de plano e adicionais. O pagamento confirmado é aplicado em `saasSettlement.ts`. */
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
-import {
-  calculateRecurringMonthlyBrl,
-  computeEffectiveQuotas,
-  getDaysUntilPeriodEnd,
-} from '../src/lib/entitlements.ts';
+import { quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
+import { calculateRecurringMonthlyBrl, getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
-import type {
-  AddonId,
-  BillingCycle,
-  BillingInvoice,
-  OrganizationSubscription,
-  PlanId,
-  StoreTenant,
-} from '../src/types/domain.ts';
-import {
-  ensureOrganizationStateForStore,
-  invalidateOrganizationEntitlementCache,
-} from './entitlementGuard.ts';
+import type { AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
+import { addDaysIso, isoToday, unusedWholeMonths } from './brDates.ts';
+import { ensureOrganizationStateForStore, invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
-import { PaymentError, verifyMercadoPagoSignature } from './paymentAdapters.ts';
+import {
+  CHECKOUT_DUE_DAYS,
+  createCardRecurrence,
+  createCheckoutPreference,
+  createPixCharge,
+  findPayments,
+  getMpSaasConfig,
+} from './mercadoPagoSaas.ts';
+import { PaymentError } from './paymentAdapters.ts';
+import { refundInvoice, REFUND_RETRY_MS } from './planCancellation.ts';
+import {
+  closeCharge,
+  closeContract,
+  hasActiveRecurrence,
+  isSimulatedInvoice,
+  processSaasWebhook,
+  settleInvoice,
+  syncRecurringAmount,
+} from './saasSettlement.ts';
 
-function getMpSaasConfig() {
-  return {
-    accessToken: (process.env.MERCADOPAGO_SAAS_ACCESS_TOKEN || '').trim(),
-    webhookSecret: (process.env.MERCADOPAGO_WEBHOOK_SECRET || '').trim(),
-    baseUrl: (process.env.MERCADOPAGO_BASE_URL || 'https://api.mercadopago.com')
-      .replace(/\/+$/, '')
-      .replace(/\/v1$/, ''),
-    appUrl: (process.env.APP_URL || '').replace(/\/+$/, ''),
-    timeoutMs: Math.max(2000, Number(process.env.MERCADOPAGO_TIMEOUT_MS || 9000)),
-  };
-}
-
-function isoToday(): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date());
-}
-
-function addDaysIso(iso: string, days: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days)).toISOString().slice(0, 10);
-}
-
-/** Soma meses mantendo o dia; 31/01 + 1 mês vira o último dia de fevereiro. */
-function addMonthsIso(iso: string, months: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  const lastDay = new Date(Date.UTC(y, m - 1 + months + 1, 0)).getUTCDate();
-  return new Date(Date.UTC(y, m - 1 + months, Math.min(d, lastDay))).toISOString().slice(0, 10);
-}
-
-export function verifySaasMercadoPagoWebhookSignature(options: {
-  xSignature: string | undefined;
-  xRequestId: string | undefined;
-  dataId: string;
-  secret?: string;
-}): boolean {
-  const secret = (options.secret || getMpSaasConfig().webhookSecret || '').trim();
-  // Sem segredo configurado, a confirmação depende só da consulta à API oficial.
-  if (!secret) return true;
-  return verifyMercadoPagoSignature({ ...options, secret });
-}
+export type CheckoutMode = 'mercadopago_live' | 'sandbox_simulation';
 
 /** Simulação de cobrança: só na loja de demonstração ou com liberação explícita do ambiente. */
 export function isBillingSimulationAllowed(store: { isDemo?: boolean } | null | undefined): boolean {
   return store?.isDemo === true || process.env.BILLING_SANDBOX_ENABLED === 'true';
 }
 
-function isSimulatedInvoice(invoice: Pick<BillingInvoice, 'mpPaymentId' | 'mpPreapprovalId'>): boolean {
-  return (
-    String(invoice.mpPaymentId || '').startsWith('mp_sim_') ||
-    String(invoice.mpPreapprovalId || '').startsWith('pre_sim_')
-  );
-}
-
-export function sanitizeAddons(raw: unknown): Partial<Record<AddonId, number>> {
-  const out: Partial<Record<AddonId, number>> = {};
-  if (!raw || typeof raw !== 'object') return out;
-  for (const def of Object.values(ADDON_CATALOG)) {
-    const qty = Math.floor(Number((raw as Record<string, unknown>)[def.id]));
-    if (Number.isFinite(qty) && qty > 0) out[def.id] = def.repeatable ? Math.min(20, qty) : 1;
-  }
-  return out;
-}
-
-async function requestMercadoPago<T>(
-  method: 'GET' | 'POST' | 'PUT',
-  path: string,
-  options: { body?: Record<string, unknown>; idempotencyKey?: string; correlationId: string },
-): Promise<{ status: number; data: T }> {
-  const cfg = getMpSaasConfig();
-  let status = 0;
-  try {
-    const res = await fetch(`${cfg.baseUrl}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${cfg.accessToken}`,
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(options.idempotencyKey ? { 'X-Idempotency-Key': options.idempotencyKey } : {}),
-      },
-      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-      signal: AbortSignal.timeout(cfg.timeoutMs),
-    });
-    status = res.status;
-    if (res.ok || res.status === 404) {
-      return { status: res.status, data: (await res.json().catch(() => ({}))) as T };
-    }
-  } catch (err) {
-    logStructured('warn', 'saas_billing.mp_unreachable', options.correlationId, {
-      errorName: err instanceof Error ? err.name : 'unknown',
-    });
-  }
-  logStructured('error', 'saas_billing.mp_error', options.correlationId, { status });
-  throw new PaymentError(
-    502,
-    'BILLING_PROVIDER_ERROR',
-    'O Mercado Pago não respondeu como esperado. Nenhuma cobrança foi gerada; tente de novo em alguns minutos.',
-  );
-}
-
-/** Cancela no Mercado Pago as recorrências substituídas, para a loja não pagar por dois planos. */
-export async function cancelSupersededPreapprovals(
-  organizationId: string,
-  preapprovalIds: string[],
-  correlationId: string,
-): Promise<void> {
-  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
-  for (const id of preapprovalIds) {
-    const { status, data } = await requestMercadoPago<{ status?: string }>(
-      'PUT',
-      `/preapproval/${encodeURIComponent(id)}`,
-      { correlationId, body: { status: 'cancelled' } },
-    );
-    // 404: a recorrência não existe mais, então não há o que cancelar.
-    if (status !== 404 && data.status !== 'cancelled') {
-      logStructured('error', 'saas_billing.preapproval_not_cancelled', correlationId, {
-        organizationId,
-        preapprovalId: id,
-        status: data.status,
-      });
-      throw new PaymentError(502, 'BILLING_PROVIDER_ERROR', 'O Mercado Pago não confirmou o cancelamento da recorrência anterior.');
-    }
-    await subRef.update({ preapprovalsToCancel: FieldValue.arrayRemove(id) });
-    logStructured('info', 'saas_billing.preapproval_cancelled', correlationId, { organizationId, preapprovalId: id });
-  }
-}
-
-/** Valor que o cartão recorrente deve cobrar por ciclo com o plano e os adicionais atuais. */
-function recurringChargeBrl(subscription: Pick<OrganizationSubscription, 'billingCycle' | 'monthlyRecurringBrl'>): number {
-  return subscription.billingCycle === 'annual'
-    ? Math.round((subscription.monthlyRecurringBrl * 12 + Number.EPSILON) * 100) / 100
-    : subscription.monthlyRecurringBrl;
-}
-
-function isLivePreapproval(id: string | undefined): id is string {
-  return Boolean(id) && !String(id).startsWith('pre_sim_');
-}
-
-function hasActiveRecurrence(sub: OrganizationSubscription): boolean {
-  return isLivePreapproval(sub.mpPreapprovalId) && !sub.recurrenceStatus;
-}
-
-async function syncRecurringAmount(subscription: OrganizationSubscription, correlationId: string): Promise<void> {
-  if (!isLivePreapproval(subscription.mpPreapprovalId) || subscription.recurrenceStatus === 'cancelled') return;
-  await requestMercadoPago('PUT', `/preapproval/${encodeURIComponent(subscription.mpPreapprovalId)}`, {
-    correlationId,
-    body: {
-      auto_recurring: { transaction_amount: recurringChargeBrl(subscription), currency_id: 'BRL' },
-    },
-  });
-}
-
-async function createPixCharge(params: {
-  amountBrl: number;
-  description: string;
-  externalReference: string;
-  payerEmail: string;
-  invoiceId: string;
-  correlationId: string;
-}): Promise<Pick<BillingInvoice, 'mpPaymentId' | 'qrCode' | 'qrCodeBase64'>> {
-  const { appUrl } = getMpSaasConfig();
-  const { data } = await requestMercadoPago<{
-    id?: string | number;
-    point_of_interaction?: { transaction_data?: { qr_code?: string; qr_code_base64?: string } };
-  }>('POST', '/v1/payments', {
-    correlationId: params.correlationId,
-    idempotencyKey: params.invoiceId,
-    body: {
-      transaction_amount: params.amountBrl,
-      description: params.description,
-      payment_method_id: 'pix',
-      external_reference: params.externalReference,
-      ...(appUrl ? { notification_url: `${appUrl}/api/webhooks/mercadopago` } : {}),
-      payer: { email: params.payerEmail },
-    },
-  });
-  return {
-    mpPaymentId: data.id ? String(data.id) : undefined,
-    qrCode: data.point_of_interaction?.transaction_data?.qr_code,
-    qrCodeBase64: data.point_of_interaction?.transaction_data?.qr_code_base64,
-  };
-}
-
-async function saveInvoice(invoice: BillingInvoice): Promise<void> {
-  await adminDb.doc(`organizations/${invoice.organizationId}/invoices/${invoice.id}`).set({
-    ...Object.fromEntries(Object.entries(invoice).filter(([, v]) => v !== undefined)),
-    createdAt: FieldValue.serverTimestamp(),
-  });
-}
-
-function assertBillingConfigured(store: StoreTenant): { simulated: boolean } {
+/** `store` fica de fora na contratação de uma loja que ainda não existe. */
+export function assertBillingConfigured(store?: Pick<StoreTenant, 'isDemo'>): { simulated: boolean } {
   const { accessToken } = getMpSaasConfig();
-  const simulated = store.isDemo === true || (!accessToken && isBillingSimulationAllowed(store));
+  const simulated = store?.isDemo === true || (!accessToken && isBillingSimulationAllowed(store));
   if (!simulated && !accessToken) {
     throw new PaymentError(
       503,
@@ -227,130 +50,108 @@ function assertBillingConfigured(store: StoreTenant): { simulated: boolean } {
   return { simulated };
 }
 
-const newInvoiceId = () => `inv_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+export const newInvoiceId = () => `inv_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
 
-export async function createSaasCheckoutSession(params: {
-  storeId: string;
-  store: StoreTenant;
-  targetPlanId: PlanId;
-  billingCycle: BillingCycle;
-  paymentMethod: 'pix' | 'cartao_recorrente';
+const invoiceRef = (organizationId: string, invoiceId: string) =>
+  adminDb.doc(`organizations/${organizationId}/invoices/${invoiceId}`);
+
+/** De quanto em quanto tempo o servidor procura o pagamento de uma fatura em aberto. */
+const LOOKUP_EVERY_MS = 10 * 60_000;
+
+type Writer = Pick<FirebaseFirestore.Transaction | FirebaseFirestore.WriteBatch, 'set'>;
+
+/**
+ * Grava a fatura e o índice que leva da referência do Mercado Pago até ela.
+ * O índice também é a fila de conferência: enquanto tem `nextCheckAt`, o servidor procura o pagamento.
+ */
+export function writeInvoice(writer: Writer, invoice: BillingInvoice): void {
+  const now = Date.now();
+  (writer as FirebaseFirestore.WriteBatch).set(invoiceRef(invoice.organizationId, invoice.id), {
+    ...Object.fromEntries(Object.entries(invoice).filter(([, v]) => v !== undefined)),
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  (writer as FirebaseFirestore.WriteBatch).set(adminDb.doc(`billingCharges/${invoice.id}`), {
+    organizationId: invoice.organizationId,
+    createdAt: FieldValue.serverTimestamp(),
+    ...(isSimulatedInvoice(invoice)
+      ? {}
+      : {
+          nextCheckAt: now + LOOKUP_EVERY_MS,
+          // Pix e boleto compensam até 3 dias úteis depois do vencimento.
+          closesAt: now + (CHECKOUT_DUE_DAYS + 5) * 86_400_000,
+        }),
+  });
+}
+
+/**
+ * Gera a cobrança de um plano no Mercado Pago. Quem chama grava a fatura antes de entregar o link:
+ * um link pago sem fatura gravada não ativaria nada.
+ */
+export async function createPlanCharge(params: {
+  organizationId: string;
+  selection: PlanSelection;
+  paymentMethod: 'checkout_pro' | 'cartao_recorrente';
   payerEmail: string;
-  addons?: Partial<Record<AddonId, number>>;
+  contractId?: string;
+  /** Página do sistema que recebe o comprador depois do pagamento. */
+  returnUrl: string;
+  simulated: boolean;
   correlationId: string;
-}): Promise<{
-  invoice: BillingInvoice;
-  subscription: OrganizationSubscription;
-  checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
-}> {
-  const { organization, subscription } = await ensureOrganizationStateForStore(params.storeId, params.store);
-  const cfg = getMpSaasConfig();
-  const { simulated } = assertBillingConfigured(params.store);
-
-  // Adicional que o plano escolhido já inclui não é cobrado de novo.
-  const mergedAddons = Object.fromEntries(
-    Object.entries(sanitizeAddons(params.addons ?? subscription.addons)).filter(([id]) =>
-      ADDON_CATALOG[id as AddonId].eligiblePlans.includes(params.targetPlanId),
-    ),
-  ) as Partial<Record<AddonId, number>>;
-  const plan = PLAN_CATALOG[params.targetPlanId];
-  const monthlyPrice = calculateRecurringMonthlyBrl(
-    params.targetPlanId,
-    params.billingCycle,
-    mergedAddons,
-  );
-  const chargeAmount =
-    params.billingCycle === 'annual'
-      ? Math.round((monthlyPrice * 12 + Number.EPSILON) * 100) / 100
-      : monthlyPrice;
-
+}): Promise<BillingInvoice> {
+  const { organizationId, selection, paymentMethod, simulated } = params;
+  const quote = quotePlan(selection);
+  const isAnnual = selection.billingCycle === 'annual';
   const invoiceId = newInvoiceId();
-  const description = `CampoPet SaaS · Plano ${plan.name} (${params.billingCycle === 'annual' ? 'Anual' : 'Mensal'})`;
-
-  let mpPaymentId: string | undefined;
-  let mpPreapprovalId: string | undefined;
-  let qrCode: string | undefined;
-  let qrCodeBase64: string | undefined;
-  let checkoutUrl: string | undefined;
-  const externalReference = `${organization.id}::${invoiceId}::${params.targetPlanId}::${params.billingCycle}`;
-  const payerEmail = params.payerEmail || organization.ownerEmail;
-
-  if (simulated) {
-    if (params.paymentMethod === 'pix') {
-      mpPaymentId = `mp_sim_${invoiceId}`;
-      qrCode = `DEMONSTRACAO-SEM-VALOR-${invoiceId}`;
-    } else {
-      mpPreapprovalId = `pre_sim_${invoiceId}`;
-    }
-  } else if (params.paymentMethod === 'pix') {
-    ({ mpPaymentId, qrCode, qrCodeBase64 } = await createPixCharge({
-      amountBrl: chargeAmount,
-      description,
-      externalReference,
-      payerEmail,
-      invoiceId,
-      correlationId: params.correlationId,
-    }));
-  } else {
-    const { data } = await requestMercadoPago<{ id?: string; init_point?: string }>('POST', '/preapproval', {
-      correlationId: params.correlationId,
-      idempotencyKey: invoiceId,
-      body: {
-        reason: description,
-        external_reference: externalReference,
-        payer_email: payerEmail,
-        back_url: cfg.appUrl || 'https://campopet.com.br',
-        auto_recurring: {
-          frequency: params.billingCycle === 'annual' ? 12 : 1,
-          frequency_type: 'months',
-          transaction_amount: chargeAmount,
-          currency_id: 'BRL',
-        },
-      },
-    });
-    mpPreapprovalId = data.id;
-    checkoutUrl = data.init_point;
-  }
-  if (!simulated && !(mpPaymentId && qrCode) && !(mpPreapprovalId && checkoutUrl)) {
-    throw new PaymentError(502, 'BILLING_PROVIDER_ERROR', 'O Mercado Pago respondeu sem os dados da cobrança. Tente de novo.');
-  }
-
-  const today = isoToday();
-  const invoice: BillingInvoice = {
-    id: invoiceId,
-    organizationId: organization.id,
-    planId: params.targetPlanId,
-    billingCycle: params.billingCycle,
-    description,
-    amountBrl: chargeAmount,
-    addons: mergedAddons,
-    status: 'pending',
-    paymentMethod: params.paymentMethod,
-    mpPaymentId,
-    mpPreapprovalId,
-    qrCode,
-    qrCodeBase64,
-    checkoutUrl,
-    issuedAt: today,
+  const description = `CampoPet · Plano ${PLAN_CATALOG[selection.planId].name} (${isAnnual ? 'anual' : 'mensal'})`;
+  const charge = {
+    payerEmail: params.payerEmail,
+    invoiceId,
+    returnUrl: params.returnUrl,
+    correlationId: params.correlationId,
   };
 
-  await saveInvoice(invoice);
+  let provider: Partial<BillingInvoice>;
+  if (simulated) {
+    provider = paymentMethod === 'cartao_recorrente' ? { mpPreapprovalId: `pre_sim_${invoiceId}` } : { mpPaymentId: `mp_sim_${invoiceId}` };
+  } else if (paymentMethod === 'cartao_recorrente') {
+    provider = await createCardRecurrence({ ...charge, amountBrl: quote.chargeBrl, description, months: quote.months });
+  } else {
+    provider = await createCheckoutPreference({
+      ...charge,
+      items: quote.lines.map((line, i) => ({
+        id: i === 0 ? selection.planId : `adicional-${i}`,
+        title: `CampoPet · ${line.label} (${isAnnual ? '12 meses' : '1 mês'})`,
+        amountBrl: line.amountBrl,
+      })),
+      maxInstallments: isAnnual ? 12 : 1,
+    });
+  }
 
-  return { invoice, subscription, checkoutMode: simulated ? 'sandbox_simulation' : 'mercadopago_live' };
+  return {
+    id: invoiceId,
+    organizationId,
+    planId: selection.planId,
+    billingCycle: selection.billingCycle,
+    description,
+    amountBrl: quote.chargeBrl,
+    addons: selection.addons,
+    status: 'pending',
+    paymentMethod,
+    contractId: params.contractId,
+    reference: invoiceId,
+    ...provider,
+    issuedAt: isoToday(),
+  };
 }
 
 /** Ativa uma fatura simulada. Fatura real só é ativada pela confirmação do Mercado Pago. */
 export async function confirmSimulatedInvoice(params: {
-  storeId: string;
-  store: StoreTenant;
+  organizationId: string;
+  store?: Pick<StoreTenant, 'isDemo'>;
   invoiceId: string;
-}): Promise<OrganizationSubscription> {
-  const { organization, subscription } = await ensureOrganizationStateForStore(params.storeId, params.store);
-  const snap = await adminDb.doc(`organizations/${organization.id}/invoices/${params.invoiceId}`).get();
-  if (!snap.exists) {
-    throw new PaymentError(404, 'INVOICE_NOT_FOUND', 'Fatura não encontrada.');
-  }
-  const invoice = snap.data() as BillingInvoice;
+}): Promise<void> {
+  const invoice = (await invoiceRef(params.organizationId, params.invoiceId).get()).data() as BillingInvoice | undefined;
+  if (!invoice) throw new PaymentError(404, 'INVOICE_NOT_FOUND', 'Fatura não encontrada.');
   if (!isSimulatedInvoice(invoice) || !isBillingSimulationAllowed(params.store)) {
     throw new PaymentError(
       403,
@@ -358,377 +159,112 @@ export async function confirmSimulatedInvoice(params: {
       'Pagamentos reais são liberados somente pela confirmação do Mercado Pago.',
     );
   }
-  if (invoice.status === 'paid') return subscription;
-  if (invoice.kind === 'addon') return applyAddonInvoice(organization.id, params.invoiceId, `sim_${params.invoiceId}`);
-  return activateOrganizationSubscription({
-    organizationId: organization.id,
-    targetPlanId: invoice.planId,
-    billingCycle: invoice.billingCycle,
-    addons: invoice.addons,
+  if (invoice.status === 'paid') return;
+  await settleInvoice({
+    organizationId: params.organizationId,
     invoiceId: params.invoiceId,
-    mpPaymentId: invoice.mpPaymentId,
-    mpPreapprovalId: invoice.mpPreapprovalId,
+    chargeIds: [invoice.mpPaymentId || `mp_sim_${params.invoiceId}`],
+    paidBrl: invoice.amountBrl,
   });
 }
 
-interface MercadoPagoCharge {
-  status?: string;
-  external_reference?: string;
-  transaction_amount?: number;
-  auto_recurring?: { transaction_amount?: number };
-  payment?: { id?: string | number; status?: string };
+const lastLookupMs = new Map<string, number>();
+
+/**
+ * Pergunta ao Mercado Pago sobre uma fatura em aberto, para o caso de o aviso automático não ter chegado.
+ * A tela de acompanhamento chama isto várias vezes; a consulta sai no máximo a cada 10 segundos por fatura.
+ */
+export async function refreshPendingInvoice(invoice: BillingInvoice, correlationId: string): Promise<void> {
+  if (invoice.status !== 'pending' || isSimulatedInvoice(invoice) || !getMpSaasConfig().accessToken) return;
+  const now = Date.now();
+  if (now - (lastLookupMs.get(invoice.id) || 0) < 10_000) return;
+  if (lastLookupMs.size > 5000) lastLookupMs.clear();
+  lastLookupMs.set(invoice.id, now);
+
+  if (invoice.mpPreapprovalId && !invoice.chainId) {
+    await processSaasWebhook({ eventType: 'subscription_preapproval', resourceId: invoice.mpPreapprovalId, correlationId });
+  }
+  if (!invoice.reference) return;
+  for (const payment of (await findPayments(invoice.reference, correlationId)).slice(0, 5)) {
+    await processSaasWebhook({ eventType: 'payment', resourceId: payment.id, correlationId });
+  }
+}
+
+/** Confere as faturas em aberto da empresa, para quem volta do pagamento ver o plano liberado sem esperar o aviso. */
+export async function refreshOpenInvoices(organizationId: string, correlationId: string): Promise<void> {
+  const open = await adminDb.collection(`organizations/${organizationId}/invoices`).where('status', '==', 'pending').limit(5).get();
+  for (const doc of open.docs) {
+    // Sem resposta do Mercado Pago, a tela mostra o que está gravado e pergunta de novo depois.
+    await refreshPendingInvoice({ ...(doc.data() as BillingInvoice), id: doc.id }, correlationId).catch(() => undefined);
+  }
 }
 
 /**
- * Processa uma notificação do Mercado Pago sobre a assinatura.
- * O corpo recebido serve só como aviso: situação, valor e referência vêm da API oficial, e o plano vem da fatura.
+ * Confere as faturas em aberto: acha o pagamento cujo aviso se perdeu, encerra o pedido que venceu sem pagamento e
+ * insiste na devolução que falhou. Roda no relógio do servidor, poucas por vez.
  */
-export async function processSaasWebhook(params: {
-  eventType: string;
-  resourceId: string;
-  correlationId: string;
-}): Promise<{ approved?: boolean; duplicate?: boolean; ignored?: boolean; reason?: string; organizationId?: string }> {
-  if (!getMpSaasConfig().accessToken) return { ignored: true, reason: 'billing_not_configured' };
-
-  const id = encodeURIComponent(params.resourceId);
-  const isPreapproval = params.eventType.includes('preapproval');
-  const path = params.eventType.includes('authorized_payment')
-    ? `/authorized_payments/${id}`
-    : isPreapproval
-      ? `/preapproval/${id}`
-      : `/v1/payments/${id}`;
-
-  const eventDocId = `saas_${path}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-  const eventRef = adminDb.doc(`billingWebhooks/${eventDocId}`);
-  // Uma recorrência muda de situação com o mesmo identificador (autorizada, pausada, cancelada), então é sempre consultada.
-  if (!isPreapproval && (await eventRef.get()).exists) return { duplicate: true };
-
-  const { status, data } = await requestMercadoPago<MercadoPagoCharge>('GET', path, params);
-  if (status === 404) return { ignored: true, reason: 'charge_not_found' };
-
-  const chargeStatus = data.payment?.status || data.status;
-  const [organizationId = '', invoiceId = ''] = String(data.external_reference || '').split('::');
-  const validIds = [organizationId, invoiceId].every((v) => /^[a-zA-Z0-9_-]{1,128}$/.test(v));
-
-  if (isPreapproval && validIds && (chargeStatus === 'cancelled' || chargeStatus === 'paused')) {
-    return markRecurrenceStopped(organizationId, params.resourceId, chargeStatus);
-  }
-  // Só a aprovação encerra o evento: "pendente" e "aprovado" chegam com o mesmo identificador.
-  if (chargeStatus !== 'approved' && !(isPreapproval && chargeStatus === 'authorized')) return { approved: false };
-
-  const invoiceRef = adminDb.doc(`organizations/${organizationId || '_'}/invoices/${invoiceId || '_'}`);
-  const snap = validIds ? await invoiceRef.get() : null;
-  if (!snap?.exists) return { ignored: true, reason: 'invoice_not_found' };
-
-  const invoice = snap.data() as BillingInvoice;
-  const paid = Number(data.transaction_amount ?? data.auto_recurring?.transaction_amount);
-  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
-  const before = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  // Retirar um adicional reduz o valor do cartão, então a renovação pode vir menor que a primeira fatura.
-  const isRenewalCharge =
-    invoice.status === 'paid' && Boolean(invoice.mpPreapprovalId) && before?.mpPreapprovalId === invoice.mpPreapprovalId;
-  const expectedBrl =
-    isRenewalCharge && before ? Math.min(invoice.amountBrl, recurringChargeBrl(before)) : invoice.amountBrl;
-  if (!(paid + 0.009 >= expectedBrl)) {
-    logStructured('warn', 'saas_webhook.amount_mismatch', params.correlationId, {
-      organizationId,
-      invoiceId,
-      expectedBrl,
-      paidBrl: paid,
-    });
-    return { approved: false, reason: 'amount_mismatch', organizationId };
-  }
-
-  // A mesma cobrança do cartão chega em dois avisos ("payment" e "authorized_payment"): vale o número do pagamento.
-  const chargeId = isPreapproval ? undefined : String(data.payment?.id || params.resourceId);
-  let reason: string | undefined;
-  if (isPreapproval && before?.recurrenceStatus && before.mpPreapprovalId === params.resourceId) {
-    await subRef.update({ recurrenceStatus: FieldValue.delete() });
-    invalidateOrganizationEntitlementCache(organizationId);
-  }
-  if (invoice.kind === 'addon') {
-    const updated = await applyAddonInvoice(organizationId, invoiceId, chargeId || params.resourceId);
-    await syncRecurringAmount(updated, params.correlationId);
-  } else {
-    reason = await settlePlanCharge({ organizationId, invoice: { ...invoice, id: invoiceId }, chargeId, amountBrl: paid, resourceId: params.resourceId });
-  }
-
-  // Se o cancelamento falhar, o erro faz o Mercado Pago reenviar o aviso; a cobrança já contada não conta de novo.
-  const current = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  await cancelSupersededPreapprovals(organizationId, current?.preapprovalsToCancel || [], params.correlationId);
-
-  await eventRef.set({
-    eventId: eventDocId,
-    eventType: params.eventType,
-    resourceId: params.resourceId,
-    approved: true,
-    processedAt: FieldValue.serverTimestamp(),
-    correlationId: params.correlationId,
-  });
-  return { approved: true, organizationId, ...(reason ? { reason } : {}) };
-}
-
-async function markRecurrenceStopped(
-  organizationId: string,
-  preapprovalId: string,
-  status: 'cancelled' | 'paused',
-): Promise<{ approved: boolean; reason?: string; organizationId: string }> {
-  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
-  const sub = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  if (sub?.mpPreapprovalId !== preapprovalId) return { approved: false, organizationId };
-  await subRef.update({ recurrenceStatus: status, updatedAt: FieldValue.serverTimestamp() });
-  invalidateOrganizationEntitlementCache(organizationId);
-  return { approved: false, reason: `recurrence_${status}`, organizationId };
-}
-
-/**
- * Aplica a cobrança de um plano. A primeira cobrança ativa a fatura; as seguintes, no cartão, renovam o período.
- * Devolve o motivo quando a cobrança não mudou a assinatura.
- */
-async function settlePlanCharge(params: {
-  organizationId: string;
-  invoice: BillingInvoice;
-  chargeId?: string;
-  amountBrl: number;
-  resourceId: string;
-}): Promise<string | undefined> {
-  const { organizationId, invoice, chargeId } = params;
-  const invoiceRef = adminDb.doc(`organizations/${organizationId}/invoices/${invoice.id}`);
-  // Fatura paga antes desta versão não tem `chargeIds`: o pagamento dela é o `mpPaymentId`.
-  const counted = invoice.chargeIds || (invoice.status === 'paid' && invoice.mpPaymentId ? [invoice.mpPaymentId] : []);
-  if (chargeId && counted.includes(chargeId)) return 'charge_already_counted';
-
-  if (invoice.status !== 'paid') {
-    await activateOrganizationSubscription({
-      organizationId,
-      targetPlanId: invoice.planId,
-      billingCycle: invoice.billingCycle,
-      addons: invoice.addons,
-      invoiceId: invoice.id,
-      chargeId,
-      ...(chargeId ? { mpPaymentId: chargeId } : {}),
-      ...(invoice.mpPreapprovalId || !chargeId ? { mpPreapprovalId: invoice.mpPreapprovalId || params.resourceId } : {}),
-    });
-    return undefined;
-  }
-  if (!chargeId) return 'already_active';
-
-  const isRecurring = Boolean(invoice.mpPreapprovalId);
-  const isFirstPeriod = isoToday() <= addDaysIso(invoice.paidAt || invoice.issuedAt, 10);
-  if (isRecurring && counted.length === 0 && isFirstPeriod) {
-    // O aviso de autorização já ativou o plano; esta é a primeira cobrança do mesmo período.
-    await invoiceRef.update({ chargeIds: FieldValue.arrayUnion(chargeId) });
-    return 'first_charge_of_active_plan';
-  }
-
-  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
-  const sub = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  const isCurrentRecurrence = isRecurring && sub?.mpPreapprovalId === invoice.mpPreapprovalId;
-  const today = isoToday();
-  const chargeInvoice: BillingInvoice = {
-    id: `${invoice.id}-${chargeId}`,
-    organizationId,
-    planId: isCurrentRecurrence && sub ? sub.planId : invoice.planId,
-    billingCycle: invoice.billingCycle,
-    description: `${invoice.description} · ${isCurrentRecurrence ? 'renovação' : 'cobrança repetida, devolver'}`,
-    amountBrl: params.amountBrl,
-    status: isCurrentRecurrence ? 'paid' : 'refund_required',
-    paymentMethod: invoice.paymentMethod,
-    mpPaymentId: chargeId,
-    ...(invoice.mpPreapprovalId ? { mpPreapprovalId: invoice.mpPreapprovalId } : {}),
-    issuedAt: today,
-    paidAt: today,
-  };
-  if (isCurrentRecurrence && sub) {
-    await activateOrganizationSubscription({
-      organizationId,
-      targetPlanId: sub.planId,
-      billingCycle: sub.billingCycle,
-      addons: sub.addons,
-      invoiceId: invoice.id,
-      chargeId,
-      mpPaymentId: chargeId,
-      mpPreapprovalId: invoice.mpPreapprovalId,
-      automaticRenewal: true,
-    });
-  } else {
-    await invoiceRef.update({ chargeIds: FieldValue.arrayUnion(chargeId) });
-    if (isRecurring && invoice.mpPreapprovalId) {
-      await subRef.update({ preapprovalsToCancel: FieldValue.arrayUnion(invoice.mpPreapprovalId) });
+export async function checkOpenCharges(correlationId: string, limit = 5): Promise<{ isFull: boolean }> {
+  if (!getMpSaasConfig().accessToken) return { isFull: false };
+  const now = Date.now();
+  const due = await adminDb.collection('billingCharges').where('nextCheckAt', '<=', now).orderBy('nextCheckAt').limit(limit).get();
+  for (const doc of due.docs) {
+    const { organizationId, closesAt, hasRefundPending } = doc.data() as { organizationId: string; closesAt: number; hasRefundPending?: boolean };
+    const ref = invoiceRef(organizationId, doc.id);
+    const read = async () => ({ ...((await ref.get()).data() as BillingInvoice), id: doc.id });
+    // Marca a próxima antes de consultar: se o Mercado Pago falhar, esta fatura não segura as outras.
+    await doc.ref.update({ nextCheckAt: now + (hasRefundPending ? REFUND_RETRY_MS : LOOKUP_EVERY_MS) });
+    try {
+      if (hasRefundPending) {
+        if ((await refundInvoice(await read(), correlationId)) || now >= closesAt) {
+          await doc.ref.update({ nextCheckAt: FieldValue.delete(), hasRefundPending: FieldValue.delete() });
+        }
+        continue;
+      }
+      await refreshPendingInvoice(await read(), correlationId);
+      const invoice = await read();
+      if (invoice.status === 'pending' && now >= closesAt && !invoice.chainId) await cancelPendingInvoice(invoice, 'expired', correlationId);
+      else if (invoice.status === 'pending' && now < closesAt) continue;
+      await doc.ref.update({ nextCheckAt: FieldValue.delete() });
+    } catch (err) {
+      logStructured('warn', 'saas_billing.lookup_failed', correlationId, {
+        invoiceId: doc.id,
+        errorMessage: err instanceof Error ? err.message : 'unknown',
+      });
     }
   }
-  await saveInvoice(chargeInvoice);
-  return isCurrentRecurrence ? undefined : 'refund_required';
+  return { isFull: due.size === limit };
 }
 
-/** Libera o adicional pago. Plano e vencimento não mudam. */
-async function applyAddonInvoice(
-  organizationId: string,
-  invoiceId: string,
-  chargeId: string,
-): Promise<OrganizationSubscription> {
-  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
-  const invoiceRef = adminDb.doc(`organizations/${organizationId}/invoices/${invoiceId}`);
-  const updated = await adminDb.runTransaction(async (tx) => {
-    const [subSnap, invoiceSnap, storesSnap] = await Promise.all([
-      tx.get(subRef),
-      tx.get(invoiceRef),
-      tx.get(organizationStores(organizationId)),
-    ]);
-    const sub = subSnap.data() as OrganizationSubscription;
-    const invoice = invoiceSnap.data() as BillingInvoice;
-    if (invoice.status === 'paid') return sub;
-    const addons = { ...(sub.addons || {}) };
-    for (const [id, qty] of Object.entries(sanitizeAddons(invoice.addons)) as Array<[AddonId, number]>) {
-      addons[id] = ADDON_CATALOG[id].repeatable ? Math.min(20, Number(addons[id] || 0) + qty) : 1;
-    }
-    const monthlyRecurringBrl = calculateRecurringMonthlyBrl(sub.planId, sub.billingCycle, addons);
-    tx.update(subRef, { addons, monthlyRecurringBrl, updatedAt: FieldValue.serverTimestamp() });
-    tx.update(invoiceRef, {
-      status: 'paid',
-      paidAt: isoToday(),
-      chargeIds: FieldValue.arrayUnion(chargeId),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    const next = { ...sub, addons, monthlyRecurringBrl };
-    copyPlanToStores(tx, storesSnap, next, { reactivate: false });
-    return next;
+/** Encerra uma fatura que não foi paga, com o contrato dela, e fecha a cobrança no Mercado Pago. */
+export async function cancelPendingInvoice(
+  invoice: BillingInvoice,
+  closedReason: 'expired' | 'gave_up' | 'replaced',
+  correlationId: string,
+): Promise<boolean> {
+  const ref = invoiceRef(invoice.organizationId, invoice.id);
+  const wasCanceled = await adminDb.runTransaction(async (tx) => {
+    const current = (await tx.get(ref)).data() as BillingInvoice | undefined;
+    if (current?.status !== 'pending' || current.chainId) return false;
+    tx.update(ref, { status: 'canceled', updatedAt: FieldValue.serverTimestamp() });
+    if (current.contractId && current.kind !== 'addon') closeContract(tx, current.contractId, closedReason);
+    return true;
   });
-  invalidateOrganizationEntitlementCache(organizationId);
-  return updated;
+  if (wasCanceled) await closeCharge(invoice, correlationId);
+  return wasCanceled;
 }
 
-export async function activateOrganizationSubscription(params: {
-  organizationId: string;
-  targetPlanId: PlanId;
-  billingCycle: BillingCycle;
-  addons?: Partial<Record<AddonId, number>>;
-  invoiceId?: string;
-  chargeId?: string;
-  mpPaymentId?: string;
-  mpPreapprovalId?: string;
-  /** Cobrança mensal do cartão: renova o período, mas não tira a suspensão que o operador colocou. */
-  automaticRenewal?: boolean;
-}): Promise<OrganizationSubscription> {
-  const today = isoToday();
-  const subRef = adminDb.doc(`organizations/${params.organizationId}/subscriptions/current`);
-
-  const updated = await adminDb.runTransaction(async (tx) => {
-    const [subSnap, storesSnap] = await Promise.all([tx.get(subRef), tx.get(organizationStores(params.organizationId))]);
-    const existing = subSnap.exists
-      ? (subSnap.data() as OrganizationSubscription)
-      : undefined;
-    const addons = params.addons ?? existing?.addons ?? {};
-    const monthlyRecurringBrl = calculateRecurringMonthlyBrl(
-      params.targetPlanId,
-      params.billingCycle,
-      addons,
-    );
-
-    // Renovar antes do vencimento soma ao período em curso, sem perder os dias já pagos.
-    const isRenewal =
-      Boolean(existing?.mpLastPaymentId || existing?.mpPreapprovalId) &&
-      existing?.status === 'active' &&
-      existing.planId === params.targetPlanId &&
-      existing.billingCycle === params.billingCycle &&
-      existing.currentPeriodEnd > today;
-    const periodBase = isRenewal && existing ? existing.currentPeriodEnd : today;
-    const isRealCharge =
-      Boolean(params.mpPaymentId || params.mpPreapprovalId) &&
-      !isSimulatedInvoice({ mpPaymentId: params.mpPaymentId, mpPreapprovalId: params.mpPreapprovalId });
-    // Pagamento por Pix encerra a recorrência no cartão; plano novo no cartão substitui a recorrência anterior.
-    const previousPreapproval = existing?.mpPreapprovalId;
-    const isSwitch = Boolean(params.invoiceId) && previousPreapproval !== params.mpPreapprovalId;
-    const supersededPreapproval = isSwitch && isLivePreapproval(previousPreapproval) ? previousPreapproval : undefined;
-
-    const nextSub: OrganizationSubscription = {
-      id: 'current',
-      organizationId: params.organizationId,
-      planId: params.targetPlanId,
-      effectivePlanId: params.targetPlanId,
-      billingCycle: params.billingCycle,
-      status: 'active',
-      trialStartsAt: existing?.trialStartsAt || today,
-      trialEndsAt: existing?.trialEndsAt || addDaysIso(today, 20),
-      currentPeriodStart: isRenewal && existing ? existing.currentPeriodStart : today,
-      currentPeriodEnd: addMonthsIso(periodBase, params.billingCycle === 'annual' ? 12 : 1),
-      paymentProvider: 'mercadopago',
-      ...(params.mpPreapprovalId ? { mpPreapprovalId: params.mpPreapprovalId } : {}),
-      ...(params.mpPaymentId || existing?.mpLastPaymentId
-        ? { mpLastPaymentId: params.mpPaymentId || existing?.mpLastPaymentId }
-        : {}),
-      addons,
-      monthlyRecurringBrl,
-    };
-
-    tx.set(
-      subRef,
-      {
-        ...nextSub,
-        ...(params.mpPreapprovalId ? {} : { mpPreapprovalId: FieldValue.delete() }),
-        recurrenceStatus: FieldValue.delete(),
-        expirationEnforced: isRealCharge,
-        ...(supersededPreapproval ? { preapprovalsToCancel: FieldValue.arrayUnion(supersededPreapproval) } : {}),
-        // `merge` juntaria os adicionais antigos aos novos; a lista gravada precisa ser a da fatura.
-        addons: Object.fromEntries(
-          (Object.keys(ADDON_CATALOG) as AddonId[]).map((id) => [id, addons[id] ? addons[id] : FieldValue.delete()]),
-        ),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
-
-    if (params.invoiceId) {
-      tx.set(
-        adminDb.doc(`organizations/${params.organizationId}/invoices/${params.invoiceId}`),
-        {
-          status: 'paid',
-          paidAt: today,
-          ...(params.chargeId ? { chargeIds: FieldValue.arrayUnion(params.chargeId) } : {}),
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      );
-    }
-
-    copyPlanToStores(tx, storesSnap, nextSub, { reactivate: !params.automaticRenewal });
-    return nextSub;
-  });
-
-  invalidateOrganizationEntitlementCache(params.organizationId);
-  return updated;
-}
-
-function organizationStores(organizationId: string): FirebaseFirestore.Query {
-  return adminDb.collection('stores').where('organizationId', '==', organizationId);
-}
-
-/**
- * Copia o plano para as lojas na mesma transação que muda a assinatura: ou tudo muda, ou o reenvio do aviso refaz tudo.
- * Só a contratação de um plano tira a suspensão que o operador colocou; renovação e adicional não.
- */
-function copyPlanToStores(
-  tx: FirebaseFirestore.Transaction,
-  stores: FirebaseFirestore.QuerySnapshot,
-  subscription: OrganizationSubscription,
-  options: { reactivate: boolean },
-): void {
-  if (subscription.status !== 'active') return;
-  const quotas = computeEffectiveQuotas(subscription);
-  for (const s of stores.docs) {
-    const keepSuspended = (s.data() as StoreTenant).status === 'suspended' && !options.reactivate;
-    tx.update(s.ref, {
-      plan: subscription.planId,
-      ...(keepSuspended ? {} : { status: 'active' }),
-      maxUsers: quotas.maxUsers === -1 ? 500 : quotas.maxUsers,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-  }
+/** Plano pago em curso: só ele aceita um adicional cobrado pelos dias que faltam. */
+function daysLeftInPaidPeriod(subscription: OrganizationSubscription): number {
+  // Com cartão ativo, o vencimento gravado pode estar parado: cobra um mês e o cartão segue com o novo valor.
+  const recurring = hasActiveRecurrence(subscription);
+  if (subscription.status !== 'active' || !(recurring || subscription.expirationEnforced === true)) return 0;
+  const days = getDaysUntilPeriodEnd(subscription) + 1;
+  return recurring && days < 1 ? 30 : Math.max(0, days);
 }
 
 /**
  * Liga ou desliga um adicional. Ligar gera uma cobrança Pix proporcional aos dias que faltam do período e só libera
- * depois do pagamento; sem plano pago, gera a contratação do plano com o adicional. Desligar vale na hora.
+ * depois do pagamento. Desligar vale na hora.
  */
 export async function changeSubscriptionAddon(params: {
   storeId: string;
@@ -740,7 +276,7 @@ export async function changeSubscriptionAddon(params: {
 }): Promise<{
   subscription: OrganizationSubscription;
   invoice?: BillingInvoice;
-  checkoutMode?: 'mercadopago_live' | 'sandbox_simulation';
+  checkoutMode?: CheckoutMode;
 }> {
   const def = Object.hasOwn(ADDON_CATALOG, params.addonId) ? ADDON_CATALOG[params.addonId] : undefined;
   if (!def || (params.delta !== 1 && params.delta !== -1)) {
@@ -753,16 +289,23 @@ export async function changeSubscriptionAddon(params: {
     const nextQty = def.repeatable ? Math.max(0, Math.min(20, currentQty + params.delta)) : params.delta > 0 ? 1 : 0;
     const addons = { ...(subscription.addons || {}), [params.addonId]: nextQty };
     if (nextQty === 0) delete addons[params.addonId];
+    const monthlyRecurringBrl = calculateRecurringMonthlyBrl(subscription.planId, subscription.billingCycle, addons);
+    // Os dias já pagos do módulo desligado viram dias a mais do plano.
+    const isPaidPeriod = subscription.status === 'active' && subscription.expirationEnforced === true;
+    const paidDays = params.delta < 0 && currentQty > 0 && isPaidPeriod ? Math.max(0, getDaysUntilPeriodEnd(subscription)) : 0;
+    const extraDays = Math.floor((paidDays * def.monthlyPriceBrl) / monthlyRecurringBrl);
     const updated: OrganizationSubscription = {
       ...subscription,
       addons,
-      monthlyRecurringBrl: calculateRecurringMonthlyBrl(subscription.planId, subscription.billingCycle, addons),
+      monthlyRecurringBrl,
+      ...(extraDays > 0 ? { currentPeriodEnd: addDaysIso(subscription.currentPeriodEnd, extraDays) } : {}),
     };
     // O valor do cartão muda antes: se o Mercado Pago falhar, a loja não perde o adicional pagando o preço cheio.
     await syncRecurringAmount(updated, params.correlationId);
     await adminDb.doc(`organizations/${organization.id}/subscriptions/current`).update({
       addons,
-      monthlyRecurringBrl: updated.monthlyRecurringBrl,
+      monthlyRecurringBrl,
+      currentPeriodEnd: updated.currentPeriodEnd,
       updatedAt: FieldValue.serverTimestamp(),
     });
     invalidateOrganizationEntitlementCache(organization.id);
@@ -775,42 +318,31 @@ export async function changeSubscriptionAddon(params: {
   if (currentQty >= (def.repeatable ? 20 : 1)) {
     throw new PaymentError(409, 'ADDON_LIMIT_REACHED', 'Este módulo já está no limite da assinatura.');
   }
-
-  // Com cartão ativo, o vencimento antigo pode estar parado: cobra um mês e o cartão segue com o novo valor.
-  const recurring = hasActiveRecurrence(subscription);
-  const daysToEnd = getDaysUntilPeriodEnd(subscription) + 1;
-  const daysLeft = recurring && daysToEnd < 1 ? 30 : daysToEnd;
-  const isPaidPlan = recurring || subscription.expirationEnforced === true;
-  if (subscription.status !== 'active' || !isPaidPlan || daysLeft < 1) {
-    return createSaasCheckoutSession({
-      storeId: params.storeId,
-      store: params.store,
-      targetPlanId: subscription.planId,
-      billingCycle: subscription.billingCycle,
-      paymentMethod: 'pix',
-      payerEmail: params.payerEmail,
-      addons: { ...(subscription.addons || {}), [params.addonId]: currentQty + 1 },
-      correlationId: params.correlationId,
-    });
+  const daysLeft = daysLeftInPaidPeriod(subscription);
+  if (daysLeft < 1) {
+    // Sem período pago não há proporção a cobrar: o adicional entra na contratação do plano, com o termo.
+    throw new PaymentError(
+      409,
+      'ADDON_NEEDS_PLAN',
+      'Este módulo entra junto com o plano. Escolha o plano com o módulo incluído e siga para o pagamento.',
+    );
   }
 
   const { simulated } = assertBillingConfigured(params.store);
   const invoiceId = newInvoiceId();
-  const amountBrl = Math.max(1, Math.round(((def.monthlyPriceBrl * daysLeft) / 30) * 100) / 100);
-  const description = `CampoPet SaaS · ${def.name} (proporcional a ${daysLeft} dias)`;
+  // Mês de 31 dias, contado por 30, passaria do preço do mês inteiro.
+  const months = Math.min(daysLeft / 30, unusedWholeMonths(isoToday(), subscription.currentPeriodEnd) + 1);
+  const amountBrl = Math.max(1, Math.round(def.monthlyPriceBrl * months * 100) / 100);
+  const description = `CampoPet · ${def.name} (proporcional a ${daysLeft} ${daysLeft === 1 ? 'dia' : 'dias'})`;
   const charge = simulated
     ? { mpPaymentId: `mp_sim_${invoiceId}`, qrCode: `DEMONSTRACAO-SEM-VALOR-${invoiceId}` }
     : await createPixCharge({
         amountBrl,
         description,
-        externalReference: `${organization.id}::${invoiceId}::addon`,
         payerEmail: params.payerEmail || organization.ownerEmail,
         invoiceId,
         correlationId: params.correlationId,
       });
-  if (!charge.mpPaymentId || !charge.qrCode) {
-    throw new PaymentError(502, 'BILLING_PROVIDER_ERROR', 'O Mercado Pago respondeu sem os dados da cobrança. Tente de novo.');
-  }
   const invoice: BillingInvoice = {
     id: invoiceId,
     organizationId: organization.id,
@@ -822,9 +354,18 @@ export async function changeSubscriptionAddon(params: {
     addons: { [params.addonId]: 1 },
     status: 'pending',
     paymentMethod: 'pix',
+    contractId: subscription.contractId,
+    reference: invoiceId,
     ...charge,
     issuedAt: isoToday(),
   };
-  await saveInvoice(invoice);
+  const batch = adminDb.batch();
+  writeInvoice(batch, invoice);
+  await batch.commit();
   return { subscription, invoice, checkoutMode: simulated ? 'sandbox_simulation' : 'mercadopago_live' };
+}
+
+/** Adicionais que o plano escolhido aceita: os pedidos agora ou, sem pedido, os que a loja já tem. */
+export function addonsForPlan(planId: PlanSelection['planId'], requested: unknown, current: PlanSelection['addons']) {
+  return sanitizeAddons(requested ?? current, planId);
 }

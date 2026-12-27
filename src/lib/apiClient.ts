@@ -8,7 +8,14 @@ import type {
   AddonId,
   BillingCycle,
   BillingInvoice,
+  BillingIssue,
   CityServiceRules,
+  ContractCompany,
+  ContractingChecklistItem,
+  ContractingSettings,
+  ContractProvider,
+  ContractTerms,
+  ContractView,
   DeliveryFiscalAddress,
   FeatureKey,
   FinancialEntry,
@@ -25,7 +32,6 @@ import type {
   InboundNotices,
   OrderStatus,
   Organization,
-  OrganizationApiKey,
   OrganizationSubscription,
   PaymentMethodKey,
   PaymentProviderId,
@@ -34,6 +40,7 @@ import type {
   RegisterSession,
   SanitizedFiscalConfigDTO,
   SanitizedPaymentConfigDTO,
+  ServiceContract,
   ServiceInvoice,
   StoreCheckoutOptionsDTO,
   StoreOrder,
@@ -43,6 +50,7 @@ import type {
   UnifiedCheckoutIntentResponse,
   UsageMeters,
 } from '../types/domain.ts';
+import { encodeSelection, type PlanPaymentMethod, type PlanQuote, type PlanSelection } from './contracting.ts';
 import type { InboundItemTaxOverrideInput } from './fiscalAutomation.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
 
@@ -112,8 +120,10 @@ export interface OrgBillingOverviewResponse {
     features: FeatureKey[];
   };
   invoices: BillingInvoice[];
+  /** Contratos aceitos pela empresa. Só o administrador da loja recebe. */
+  contracts: ServiceContract[];
+  isStoreSuspended: boolean;
   stores: StoreTenant[];
-  apiKeys: OrganizationApiKey[];
   correlationId: string;
 }
 
@@ -302,29 +312,146 @@ export function fetchMyStoreOrders(
   });
 }
 
-export function fetchOrgBillingOverview(
-  storeId: string,
-): Promise<OrgBillingOverviewResponse> {
-  return apiFetch(`/api/org/billing?storeId=${encodeURIComponent(storeId)}`, {
+/** Com `checkPayment`, o servidor pergunta ao Mercado Pago sobre as cobranças em aberto antes de responder. */
+export function fetchOrgBillingOverview(storeId: string, checkPayment = false): Promise<OrgBillingOverviewResponse> {
+  return apiFetch(`/api/org/billing?storeId=${encodeURIComponent(storeId)}${checkPayment ? '&check=1' : ''}`, {
     method: 'GET',
+    timeoutMs: PAYMENT_TIMEOUT_MS,
   });
 }
 
-export function createSaasCheckoutViaServer(payload: {
-  storeId: string;
-  targetPlanId: PlanId;
-  billingCycle: BillingCycle;
-  paymentMethod: 'pix' | 'cartao_recorrente';
-  addons?: Partial<Record<AddonId, number>>;
-}): Promise<{
-  ok: boolean;
-  invoice: BillingInvoice;
-  subscription: OrganizationSubscription;
-  checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
-}> {
-  return apiFetch('/api/billing/checkout', {
+// ------------------------------------------------------------------ Contratação pelo site
+
+/** Criar a cobrança espera o Mercado Pago. */
+const PAYMENT_TIMEOUT_MS = 30_000;
+
+type CheckoutMode = 'mercadopago_live' | 'sandbox_simulation';
+
+/** Aceite como a tela manda: o servidor confere o texto pelo `termHash` e guarda a prova. */
+export interface AcceptancePayload {
+  termHash: string;
+  confirmations: boolean[];
+  declaredName: string;
+  jobTitle: string;
+}
+
+export type ContractCompanyInput = Pick<ContractCompany, 'legalName' | 'storeName' | 'cnpj' | 'cityCode' | 'contactPhone'>;
+
+async function publicGet<T>(url: string): Promise<T> {
+  const correlationId = createCorrelationId('pub');
+  const res = await fetch(url, { headers: { 'X-Correlation-Id': correlationId }, signal: AbortSignal.timeout(12_000) }).catch((err: unknown) => {
+    const { category, userMessage } = classifyError(err);
+    throw new AppOperationalError({ message: category, userMessage, category, correlationId });
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+  if (!res.ok) {
+    const { category, userMessage } = classifyError(new Error(data.message || `HTTP ${res.status}`), res.status);
+    const message = data.message || userMessage;
+    throw new AppOperationalError({ message, userMessage: message, category, correlationId, statusCode: res.status, code: data.error });
+  }
+  return data as T;
+}
+
+export function fetchContractingStatus(): Promise<{ isOpen: boolean; provider: ContractProvider | null }> {
+  return publicGet('/api/public/contracting');
+}
+
+export function fetchPublicTerms(selection: PlanSelection): Promise<{ quote: PlanQuote; terms: ContractTerms }> {
+  return publicGet(`/api/public/contract-terms?plan=${encodeURIComponent(encodeSelection(selection))}`);
+}
+
+export function createContractViaServer(
+  payload: PlanSelection & AcceptancePayload & { company: ContractCompanyInput },
+): Promise<{ contractId: string; checkoutUrl?: string; checkoutMode: CheckoutMode }> {
+  return apiFetch('/api/contracts', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { ...payload } });
+}
+
+/** Pedido aberto pela conta, para quem fechou a aba e voltou. */
+export function fetchOwnContract(): Promise<{ view: ContractView | null }> {
+  return apiFetch('/api/contracts/mine', { method: 'GET', timeoutMs: PAYMENT_TIMEOUT_MS });
+}
+
+const contractUrl = (contractId: string) => `/api/contracts/${encodeURIComponent(contractId)}`;
+
+export function fetchContract(contractId: string): Promise<{ view: ContractView }> {
+  return apiFetch(contractUrl(contractId), { method: 'GET', timeoutMs: PAYMENT_TIMEOUT_MS });
+}
+
+export function giveUpContractViaServer(contractId: string): Promise<{ view: ContractView }> {
+  return apiFetch(`${contractUrl(contractId)}/cancel`, { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS });
+}
+
+export function confirmSandboxContractViaServer(contractId: string): Promise<{ view: ContractView }> {
+  return apiFetch(`${contractUrl(contractId)}/confirm-sandbox`, { method: 'POST' });
+}
+
+export function downloadContractBlob(contractId: string): Promise<Blob> {
+  return fetchFileBlob(`${contractUrl(contractId)}/document`, 'Não foi possível baixar a cópia do contrato.');
+}
+
+/** Termo que a loja precisa aceitar antes de pagar; nulo quando ela já aceitou este mesmo texto. */
+export function fetchStoreTerms(
+  storeId: string,
+  selection: PlanSelection,
+  method: PlanPaymentMethod,
+): Promise<{ quote: PlanQuote; terms: ContractTerms | null }> {
+  const params = new URLSearchParams({ storeId, plan: encodeSelection(selection), method });
+  return apiFetch(`/api/billing/terms?${params.toString()}`, { method: 'GET' });
+}
+
+export function createSaasCheckoutViaServer(
+  payload: {
+    storeId: string;
+    targetPlanId: PlanId;
+    billingCycle: BillingCycle;
+    paymentMethod: PlanPaymentMethod;
+    addons: Partial<Record<AddonId, number>>;
+  } & Partial<AcceptancePayload>,
+): Promise<{ invoice: BillingInvoice; checkoutMode: CheckoutMode; contractId?: string }> {
+  return apiFetch('/api/billing/checkout', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { ...payload } });
+}
+
+/** Desistência em 7 dias. O pedido vale na hora, mesmo que a devolução termine depois. */
+export function withdrawPurchaseViaServer(storeId: string, invoiceId: string): Promise<{ isRefunded: boolean }> {
+  return apiFetch('/api/billing/withdraw', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId, invoiceId } });
+}
+
+export function stopAutomaticChargeViaServer(storeId: string): Promise<{ ok: boolean }> {
+  return apiFetch('/api/billing/cancel-recurrence', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId } });
+}
+
+/** Encerra o plano anual. Com `preview`, só mostra até quando vai o acesso e quanto volta. */
+export function endAnnualPlanViaServer(
+  storeId: string,
+  preview: boolean,
+): Promise<{ endRequest: NonNullable<OrganizationSubscription['endRequest']> }> {
+  return apiFetch('/api/billing/end-annual', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId, preview } });
+}
+
+export interface ContractingAdminResponse {
+  settings: ContractingSettings;
+  checklist: ContractingChecklistItem[];
+  /** Texto do contrato com o que falta preencher entre colchetes. */
+  terms: ContractTerms;
+  issues: BillingIssue[];
+  /** Endereço de avisos a cadastrar no painel do Mercado Pago. */
+  webhookUrl: string;
+}
+
+export function fetchContractingAdmin(): Promise<ContractingAdminResponse> {
+  return apiFetch('/api/super-admin/contracting', { method: 'GET' });
+}
+
+export function saveContractingAdmin(
+  settings: ContractingSettings,
+): Promise<Pick<ContractingAdminResponse, 'settings' | 'checklist'>> {
+  return apiFetch('/api/super-admin/contracting', { method: 'PUT', body: { ...settings } });
+}
+
+export function settleBillingIssueViaServer(issueId: string, action: 'refund' | 'resolve'): Promise<{ issues: BillingIssue[] }> {
+  return apiFetch(`/api/super-admin/billing-issues/${encodeURIComponent(issueId)}/${action}`, {
     method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
+    timeoutMs: PAYMENT_TIMEOUT_MS,
   });
 }
 
@@ -515,21 +642,6 @@ export function fetchProTaxAuditViaServer(storeId: string): Promise<{
 }> {
   return apiFetch(`/api/pro/tax-audit?storeId=${encodeURIComponent(storeId)}`, {
     method: 'GET',
-  });
-}
-
-export function createProApiKeyViaServer(payload: {
-  storeId: string;
-  label: string;
-  webhookUrl?: string;
-}): Promise<{
-  ok: boolean;
-  apiKey: OrganizationApiKey;
-  rawSecretOnce: string;
-}> {
-  return apiFetch('/api/pro/api-keys', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
   });
 }
 

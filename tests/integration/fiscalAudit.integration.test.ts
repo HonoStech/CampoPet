@@ -27,6 +27,7 @@ import {
   type GovService,
 } from '../support/fakeGov.ts';
 import { createTestPfx } from '../support/testCertificate.ts';
+import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encryptSecret } from '../../server/secretVault.ts';
 import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
 
@@ -918,6 +919,7 @@ test('FIS-50: nota já transmitida é gravada na repetição mesmo sem cota, com
 });
 
 test('FIS-51: erro do banco depois de gravar não vira falha, com pedido ligado e cota contada', async () => {
+  await setFiscal({ environment: 'producao' });
   await h.db.doc(`${S}/orders/ped51`).set({ orderNumber: 'PED-51', status: 'entregue', totalBrl: 150 });
   failAfterSaving();
   const res = await nfce({ orderOrSaleId: 'ped51' });
@@ -1131,4 +1133,28 @@ test('FIS-61: depois de a loja informar que a nota antiga não existe, a venda s
   assert.equal((await post('/documents/old61/legacy', { notIssued: true })).status, 200);
   const res = await issue();
   assert.deepEqual([res.status, docOf(res)?.status, docOf(res)?.number], [201, 'authorized', 61], res.text);
+});
+
+test('FIS-62: com o plano encerrado, a loja vê, baixa, cancela e conclui as notas dela, mas não emite outra', async () => {
+  const issued = docOf(await nfce({ clientTransactionId: 'fis62' }));
+  h.gov.handler = (call, answer) => {
+    if (call.service === 'autorizacao' || call.service === 'consulta' || call.service === 'status') throw connectionLost(false);
+    return answer();
+  };
+  const offline = docOf(await nfce({ clientTransactionId: 'fis62b' }));
+  assert.equal(offline.status, 'pending_contingency', 'entregue ao cliente sem conexão');
+  h.gov.handler = null;
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ status: 'canceled' });
+  invalidateOrganizationEntitlementCache();
+
+  const get = (path: string) => h.request('GET', `${API}${path}`, { token: admin });
+  const month = String(issued.issuedAt).slice(0, 7);
+  for (const path of ['/documents', `/documents/${issued.id}`, `/documents/${issued.id}/xml`, `/documents/${issued.id}/pdf`]) {
+    assert.equal((await get(path)).status, 200, path);
+  }
+  assert.equal((await get(`/documents/monthly-xml?month=${month}`)).json?.error, 'MONTHLY_XML_LOCKED', 'só o mês corrente segura o pacote, não o plano');
+  assert.equal((await nfce({ clientTransactionId: 'fis62c' })).status, 403, 'nota nova continua bloqueada');
+  assert.equal(docOf(await nfce({ clientTransactionId: 'fis62b' })).status, 'authorized', 'a que já saiu é transmitida');
+  const canceled = await post(`/documents/${issued.id}/cancel`, { reason: 'Venda desfeita a pedido do cliente' });
+  assert.equal(docOf(canceled)?.status ?? canceled.json?.status, 'canceled', canceled.text);
 });

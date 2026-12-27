@@ -69,7 +69,6 @@ export type FeatureKey =
   | 'customers_pets'
   | 'register_cash_control'
   | 'basic_reports'
-  | 'rbac_granular'
   | 'fiscal_nfce_nfe'
   | 'supplier_xml_auto_import'
   | 'peripherals_scale_thermal'
@@ -78,9 +77,7 @@ export type FeatureKey =
   | 'predictive_repurchase'
   | 'multi_store'
   | 'tax_audit_intelligence'
-  | 'advanced_reports'
-  | 'api_webhooks'
-  | 'priority_support';
+  | 'advanced_reports';
 
 export type QuotaKey =
   | 'activeRegisters'
@@ -154,6 +151,18 @@ export interface OrganizationSubscription {
   expirationEnforced?: boolean;
   addons: Partial<Record<AddonId, number>>;
   monthlyRecurringBrl: number;
+  /** Contrato aceito que vale para esta assinatura. */
+  contractId?: string;
+  /** Identifica o plano atual e as renovações dele: é a fatura que começou a sequência. */
+  chainId?: string;
+  /** Dias trazidos do plano anterior, já convertidos para o preço do plano atual. */
+  carriedDays?: number;
+  /** Pedido de encerrar o plano anual antes do fim. O acesso já vai só até `accessUntil`; a devolução é feita pela plataforma. */
+  endRequest?: { requestedAt: string; accessUntil: string; monthsToRefund: number; amountBrl: number };
+  /** Por que a assinatura terminou antes do fim, para a tela explicar o bloqueio. */
+  endedReason?: 'refunded' | 'charged_back' | 'withdrawal' | 'expired';
+  /** Assinatura que valia antes do plano atual. Volta a valer se o pagamento do plano atual for devolvido. */
+  replaced?: Omit<OrganizationSubscription, 'replaced' | 'preapprovalsToCancel' | 'endRequest' | 'updatedAt'>;
   updatedAt?: unknown;
 }
 
@@ -177,32 +186,180 @@ export interface BillingInvoice {
   description: string;
   amountBrl: number;
   addons?: Partial<Record<AddonId, number>>;
-  /** refund_required: o Mercado Pago cobrou uma recorrência que já tinha sido trocada por outro plano. */
-  status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required';
+  /**
+   * refund_required: pagamento recebido que não virou período de uso (cobrança repetida ou contratação já trocada).
+   * refunded e charged_back: o dinheiro voltou para quem pagou e o período correspondente saiu da assinatura.
+   */
+  status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required' | 'refunded' | 'charged_back';
   /** 'addon' cobra só um adicional pelo restante do período; o plano e o vencimento não mudam. */
   kind?: 'plan' | 'addon';
-  /** Cobranças do Mercado Pago já contabilizadas nesta fatura. */
+  /** Contrato aceito que esta cobrança paga. */
+  contractId?: string;
+  /** Referência enviada ao Mercado Pago. As faturas criadas antes do Checkout Pro não têm. */
+  reference?: string;
+  /** Cobranças do Mercado Pago já contabilizadas nesta fatura, inclusive as renovações e as repetidas. */
   chargeIds?: string[];
-  paymentMethod: 'pix' | 'cartao_recorrente';
+  /** Pagamentos que quitaram esta fatura. São dois quando o cliente divide a compra entre dois meios. */
+  paidBy?: string[];
+  paymentMethod: 'pix' | 'cartao_recorrente' | 'checkout_pro';
   mpPaymentId?: string;
   mpPreapprovalId?: string;
+  mpPreferenceId?: string;
   qrCode?: string;
   qrCodeBase64?: string;
   checkoutUrl?: string;
+  /** Prazo do link do Checkout Pro. */
+  checkoutExpiresAt?: string;
+  /** Última tentativa ainda não aprovada, com a situação informada pelo Mercado Pago. */
+  lastAttempt?: { status: string; method?: string; at: string };
+  /** Sequência de renovações a que o período pago pertence. */
+  chainId?: string;
+  /** Valor devolvido de cada pagamento, pelo número dele. */
+  refunds?: Record<string, number>;
+  /** Pedido de desistência. A devolução pode terminar depois, mas o pedido já vale. */
+  withdrawal?: { requestedAt: string; uid: string; name: string };
+  /** Último dia para desistir desta compra. Calculado na resposta do servidor, não fica gravado. */
+  withdrawUntil?: string;
   issuedAt: string;
   paidAt?: string;
 }
 
-export interface OrganizationApiKey {
+/** Pendência da cobrança que a equipe do CampoPet resolve no painel do administrador geral. */
+export interface BillingIssue {
   id: string;
-  organizationId: string;
+  /**
+   * refund_due: valor a devolver. dispute: contestação aberta no cartão. unknown_payment: pagamento sem fatura.
+   * amount_mismatch: valor pago diferente do cobrado. signup_review: loja criada para quem já trabalha em outra.
+   * annual_end: plano anual encerrado antes do fim, com meses a devolver.
+   */
+  kind: 'refund_due' | 'dispute' | 'unknown_payment' | 'amount_mismatch' | 'signup_review' | 'annual_end';
+  detail: string;
+  organizationId?: string;
+  invoiceId?: string;
+  chargeId?: string;
+  amountBrl?: number;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+/** Quem presta o serviço. Aparece no rodapé da página de planos e no contrato. */
+export interface ContractProvider {
+  legalName: string;
+  /** CNPJ ou CPF, sem pontuação. */
+  document: string;
+  address: string;
+  contactEmail: string;
+  contactPhone: string;
+  /** Encarregado de dados ou canal de privacidade, com o e-mail. */
+  privacyContact: string;
+  /** Cidade e estado do foro. */
+  forum: string;
+}
+
+/** Configuração da contratação pelo site, feita pelo administrador geral. */
+export interface ContractingSettings {
+  provider: ContractProvider;
+  isEnabled: boolean;
+  hasReadTerms: boolean;
+  hasDataAddendum: boolean;
+  isSameCompany: boolean;
+}
+
+export interface ContractingChecklistItem {
   label: string;
-  prefix: string;
-  scopes: string[];
-  webhookUrl: string;
-  active: boolean;
-  createdByUid: string;
+  isOk: boolean;
+  hint: string;
+}
+
+/** Termos preenchidos com o plano escolhido. O `hash` prova que o texto aceito é o que estava na tela. */
+export interface ContractTerms {
+  version: string;
+  hash: string;
+  text: string;
+  annex: string;
+  confirmations: string[];
+}
+
+/**
+ * Contrato aceito pelo site. O texto aceito e a prova do aceite ficam em `contractAcceptances`, que ninguém altera;
+ * aqui só a situação muda.
+ */
+export interface ServiceContract {
+  id: string;
+  /** new_store cria a empresa quando o pagamento é confirmado; plan_change é de uma loja que já usa o sistema. */
+  kind: 'new_store' | 'plan_change';
+  status: 'awaiting_payment' | 'active' | 'replaced' | 'canceled';
+  closedReason?: 'refunded' | 'charged_back' | 'cnpj_in_use' | 'gave_up' | 'withdrawal' | 'expired' | 'replaced';
+  closedAt?: string;
+  activatedAt?: string;
+  uid: string;
+  organizationId: string;
+  storeId: string;
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  addons: Partial<Record<AddonId, number>>;
+  monthlyBrl: number;
+  chargeBrl: number;
+  company: ContractCompany;
+  invoiceId: string;
+  termVersion: string;
+  termHash: string;
+  acceptedAt: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+/** Prova do aceite: gravada uma vez, sem alteração. Pagamento e situação ficam no contrato. */
+export interface ContractAcceptance {
+  contractId: string;
+  uid: string;
+  organizationId: string;
+  storeId: string;
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  addons: Partial<Record<AddonId, number>>;
+  monthlyBrl: number;
+  chargeBrl: number;
+  company: ContractCompany;
+  invoiceId: string;
+  termVersion: string;
+  termHash: string;
+  acceptedAt: string;
+  termText: string;
+  annexText: string;
+  /** Texto de cada caixa marcada. Sem todas marcadas não há aceite. */
+  confirmations: string[];
+  paymentMethod: BillingInvoice['paymentMethod'];
+  declaredName: string;
+  jobTitle: string;
+  email: string;
+  emailVerified: boolean;
+  ip: string;
+  port: string;
+  userAgent: string;
+  correlationId: string;
+  previousContractId: string;
+  createdAt?: unknown;
+}
+
+/** Contrato e pagamento como a tela de acompanhamento mostra. */
+export interface ContractView {
+  contract: ServiceContract;
+  payment: Pick<BillingInvoice, 'status' | 'amountBrl' | 'checkoutUrl' | 'checkoutExpiresAt' | 'lastAttempt'> & { isSimulated: boolean };
+  /** A conta ainda está ligada a outra loja: o convite de administrador espera o desligamento. */
+  hasPendingInvite: boolean;
+}
+
+export interface ContractCompany {
+  legalName: string;
+  storeName: string;
+  cnpj: string;
+  uf: string;
+  cityCode: string;
+  cityUf: string;
+  contactPhone: string;
+  ownerName: string;
+  ownerEmail: string;
 }
 
 export interface StoreTenant {

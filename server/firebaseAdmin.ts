@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
@@ -57,6 +58,13 @@ export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID =
   firebaseConfig.firestoreDatabaseId || '(default)';
 
+export interface SignedInRequest {
+  uid?: string;
+}
+
+/** Requisição em andamento. Conferir o login anota nela a conta, para o registro de acesso. */
+export const signedInRequest = new AsyncLocalStorage<SignedInRequest>();
+
 export async function verifyBearerToken(
   authorizationHeader: string | undefined,
 ): Promise<DecodedIdToken> {
@@ -71,5 +79,8 @@ export async function verifyBearerToken(
     (err as Error & { statusCode?: number }).statusCode = 401;
     throw err;
   }
-  return adminAuth.verifyIdToken(token);
+  const decoded = await adminAuth.verifyIdToken(token);
+  const request = signedInRequest.getStore();
+  if (request) request.uid = decoded.uid;
+  return decoded;
 }

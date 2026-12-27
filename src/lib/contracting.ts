@@ -1,0 +1,101 @@
+/**
+ * O que a loja contrata e quanto paga. A página de planos, o termo de uso e a cobrança fazem a conta aqui,
+ * para o valor aceito ser sempre o valor cobrado.
+ */
+import type { AddonId, BillingCycle, BillingInvoice, PlanId, UserProfile } from '../types/domain.ts';
+import { calculateRecurringMonthlyBrl } from './entitlements.ts';
+import { ADDON_CATALOG, PLAN_CATALOG } from './plans.ts';
+
+export type SelectedAddons = Partial<Record<AddonId, number>>;
+
+/** Checkout Pro paga um período por vez; no cartão recorrente, o Mercado Pago cobra sozinho a cada período. */
+export type PlanPaymentMethod = Extract<BillingInvoice['paymentMethod'], 'checkout_pro' | 'cartao_recorrente'>;
+
+export interface PlanSelection {
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  addons: SelectedAddons;
+}
+
+export interface QuoteLine {
+  label: string;
+  amountBrl: number;
+}
+
+export interface PlanQuote {
+  lines: QuoteLine[];
+  /** Meses pagos nesta cobrança. */
+  months: 1 | 12;
+  monthlyBrl: number;
+  chargeBrl: number;
+}
+
+const cents = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+
+export function isPlanId(value: unknown): value is PlanId {
+  return typeof value === 'string' && Object.hasOwn(PLAN_CATALOG, value);
+}
+
+/** Descarta adicional desconhecido, quantidade inválida e, com o plano informado, o que ele já inclui. */
+export function sanitizeAddons(raw: unknown, planId?: PlanId): SelectedAddons {
+  const out: SelectedAddons = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const def of Object.values(ADDON_CATALOG)) {
+    if (planId && !def.eligiblePlans.includes(planId)) continue;
+    const qty = Math.floor(Number((raw as Record<string, unknown>)[def.id]));
+    if (Number.isFinite(qty) && qty > 0) out[def.id] = def.repeatable ? Math.min(20, qty) : 1;
+  }
+  return out;
+}
+
+/** Plano desconhecido devolve null: contratar outro no lugar cobraria o que ninguém escolheu. */
+export function readPlanSelection(raw: { planId?: unknown; billingCycle?: unknown; addons?: unknown }): PlanSelection | null {
+  if (!isPlanId(raw.planId)) return null;
+  if (raw.billingCycle !== 'monthly' && raw.billingCycle !== 'annual') return null;
+  return { planId: raw.planId, billingCycle: raw.billingCycle, addons: sanitizeAddons(raw.addons, raw.planId) };
+}
+
+export function quotePlan({ planId, billingCycle, addons }: PlanSelection): PlanQuote {
+  const plan = PLAN_CATALOG[planId];
+  const months = billingCycle === 'annual' ? 12 : 1;
+  const planMonthly = billingCycle === 'annual' ? plan.annualMonthlyPriceBrl : plan.monthlyPriceBrl;
+  const lines: QuoteLine[] = [{ label: `Plano ${plan.name}`, amountBrl: cents(planMonthly * months) }];
+  for (const def of Object.values(ADDON_CATALOG)) {
+    const qty = addons[def.id] || 0;
+    if (qty > 0) {
+      lines.push({ label: qty > 1 ? `${def.name} (${qty})` : def.name, amountBrl: cents(def.monthlyPriceBrl * qty * months) });
+    }
+  }
+  const monthlyBrl = calculateRecurringMonthlyBrl(planId, billingCycle, addons);
+  return { lines, months, monthlyBrl, chargeBrl: cents(monthlyBrl * months) };
+}
+
+/** Escolha na URL e entre o login e a volta: `essential.annual.addon_extra_register-2`. */
+export function encodeSelection({ planId, billingCycle, addons }: PlanSelection): string {
+  return [planId, billingCycle, ...Object.entries(addons).map(([id, qty]) => `${id}-${qty}`)].join('.');
+}
+
+export function decodeSelection(text: string): PlanSelection | null {
+  const [planId, billingCycle, ...rest] = text.split('.');
+  return readPlanSelection({ planId, billingCycle, addons: Object.fromEntries(rest.map((part) => part.split('-'))) });
+}
+
+const DEFAULT_SELECTION: PlanSelection = { planId: 'essential', billingCycle: 'monthly', addons: {} };
+
+/** `?contratar=essential.annual` abre a contratação. `?contratacao=<pedido>` é a volta do pagamento de uma loja nova. */
+export function readContractingLink(search: string): { selection: PlanSelection; contractId: string } | null {
+  const params = new URLSearchParams(search);
+  const contractId = params.get('contratacao');
+  if (contractId && contractId !== 'plano') return { selection: DEFAULT_SELECTION, contractId };
+  const choice = params.get('contratar');
+  return choice === null ? null : { selection: decodeSelection(choice) || DEFAULT_SELECTION, contractId: '' };
+}
+
+/** Volta do pagamento de uma loja que já usa o sistema. */
+export const isPlanPaymentReturn = (search: string): boolean => new URLSearchParams(search).get('contratacao') === 'plano';
+
+/** O cadastro atende uma loja só, e o administrador geral não pode perder o cargo dele. */
+export function worksInAStore(profile: Partial<UserProfile> | null | undefined): boolean {
+  if (profile?.role === 'super_admin') return true;
+  return Boolean(profile?.storeId) && profile?.active !== false && profile?.role !== 'customer';
+}

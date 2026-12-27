@@ -98,6 +98,10 @@ import { GovConnectionError } from './sefaz/transport.ts';
 import { stripUndefined } from './stripUndefined.ts';
 import { buildZipBuffer } from './zipBuilder.ts';
 
+/**
+ * Módulo fiscal no plano, exigido para configurar, emitir e buscar. Nota já emitida é da loja: ver, baixar, cancelar e
+ * concluir o envio valem mesmo com o plano vencido.
+ */
 export async function assertStoreEntitlement(
   storeId: string,
   _scope: 'fiscal',
@@ -479,6 +483,11 @@ export class FiscalService {
 
       return { incremented: true, fiscalDocumentsCount: nextCount };
     });
+  }
+
+  /** Nota de teste não gasta a cota do mês. */
+  async countInQuota(organizationId: string, note: Pick<FiscalDocument, 'id' | 'environment' | 'issuedAt'>): Promise<void> {
+    if (note.environment === 'production') await this.recordFiscalQuotaOnce(organizationId, note.id, note.issuedAt);
   }
 
   loadStoreFiscalContext(storeId: string): Promise<FiscalContext> {
@@ -1571,7 +1580,6 @@ export class FiscalService {
   }
 
   async emitDocument(request: EmitDocumentInput): Promise<FiscalDocument> {
-    await assertStoreEntitlement(request.storeId, 'fiscal');
     const ctx = await this.loadStoreFiscalContext(request.storeId);
     if (request.expectedScope && request.expectedScope !== automationScope(ctx)) {
       throw new FiscalError(409, 'FISCAL_STORE_CHANGED', 'O cadastro fiscal da loja mudou durante o envio. Nada foi emitido; tente de novo.', { recoverable: true });
@@ -1623,7 +1631,7 @@ export class FiscalService {
       return legacy;
     }
 
-    // Nota que já saiu só precisa ser concluída: cota, pedido e cadastro valem para emissão nova.
+    // Nota que já saiu só precisa ser concluída: plano, cota, pedido e cadastro valem para emissão nova.
     const isResuming = Boolean(lock?.sentNotes?.length) && lock?.state !== 'completed';
     const canceledError =
       order?.status === 'cancelado'
@@ -1739,7 +1747,7 @@ export class FiscalService {
     const { model, customerDocument, customerAddress } = input;
     await syncJobWithDocument(adminDb, { ...jobRequest, model, customerDocument, customerAddress }, automationScope(ctx), saved, failure || undefined);
     // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
-    if (saved.status === 'authorized') await this.recordFiscalQuotaOnce(input.organizationId, saved.id, saved.issuedAt);
+    if (saved.status === 'authorized') await this.countInQuota(input.organizationId, saved);
     logStructured('info', 'fiscal.document.emitted', input.correlationId, {
       storeId: input.storeId,
       model: input.model,
@@ -1858,7 +1866,6 @@ export class FiscalService {
     page: number;
     pageSize: number;
   }> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     const collection = adminDb.collection(`stores/${storeId}/fiscalDocuments`);
 
     if (filters.refresh) {
@@ -1974,7 +1981,6 @@ export class FiscalService {
   }
 
   async getDocumentDetail(storeId: string, idOrKey: string, refresh: boolean, correlationId: string): Promise<FiscalDocument> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     const found = await this.findDocumentRef(storeId, idOrKey);
     if (!found) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Documento fiscal não encontrado.');
     const document = refresh ? await this.refreshFromSefaz(storeId, found, correlationId) : found.doc;
@@ -2146,7 +2152,7 @@ export class FiscalService {
     if (!saved) return doc;
     // F09: contabiliza cota atomicamente quando um documento em processamento transita para autorizado
     if (doc.status !== 'authorized' && saved.status === 'authorized') {
-      await this.recordFiscalQuotaOnce(doc.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`), id, doc.issuedAt);
+      await this.countInQuota(doc.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`), saved);
     }
     await this.syncOrderNoteStatus(storeId, saved);
     if (['authorized', 'canceled', 'inutilized'].includes(saved.status)) {
@@ -2157,7 +2163,6 @@ export class FiscalService {
   }
 
   async downloadXml(storeId: string, idOrKey: string): Promise<FiscalBinaryPayload> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     const doc = (await this.findDocumentRef(storeId, idOrKey))?.doc;
     if (!doc || !['authorized', 'canceled'].includes(doc.status)) {
       throw new FiscalError(404, 'FISCAL_XML_UNAVAILABLE', 'XML autorizado disponível apenas para documentos fiscais autorizados ou cancelados.');
@@ -2179,7 +2184,6 @@ export class FiscalService {
   }
 
   async downloadPdf(storeId: string, idOrKey: string): Promise<FiscalBinaryPayload> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     const doc = (await this.findDocumentRef(storeId, idOrKey))?.doc;
     // A NFC-e emitida sem conexão é entregue ao cliente antes da autorização.
     const isPrintable = doc && (['authorized', 'canceled'].includes(doc.status) || doc.contingency === 9);
@@ -2219,7 +2223,6 @@ export class FiscalService {
     actorUid: string;
     correlationId: string;
   }) {
-    await assertStoreEntitlement(input.storeId, 'fiscal');
     const reason = input.reason.trim();
     if (reason.length < 15) {
       throw new FiscalError(400, 'FISCAL_CANCEL_REASON_TOO_SHORT', 'A justificativa de cancelamento SEFAZ exige no mínimo 15 caracteres.');
@@ -2918,7 +2921,6 @@ export class FiscalService {
     targetMonth: string,
     correlationId: string,
   ): Promise<FiscalBinaryPayload & { count: number; targetMonth: string }> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     let availability;
     try {
       availability = getMonthlyXmlAvailability(targetMonth);

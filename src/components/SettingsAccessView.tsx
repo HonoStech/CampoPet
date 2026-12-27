@@ -343,7 +343,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         createdAt: serverTimestamp(),
       });
       setTeamInviteEmail('');
-      setFeedback(`Convite criado para ${email}.`);
+      setFeedback(`Convite criado. O sistema não envia e-mail: peça para a pessoa abrir este site e entrar com a conta do Google ${email}.`);
       await onRefresh();
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'storeInvites');
@@ -680,7 +680,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                   Equipe, Convites &amp; Perfis RBAC
                 </h2>
                 <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  O plano Essential e Pro liberam controle granular com 4 perfis operacionais (Proprietário, Gerente, Operador de Caixa e Estoquista).
+                  Quatro perfis, em todos os planos: Proprietário, Gerente, Operador de Caixa e Estoquista.
                 </p>
               </div>
               <span className="font-mono text-xs font-semibold text-[#3D4C20] dark:text-[#A9C27B] tabular-nums">
@@ -767,7 +767,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
                   >
                     <MailPlus className="h-3.5 w-3.5" />
-                    Enviar convite
+                    Criar convite
                   </button>
                 </div>
               </form>

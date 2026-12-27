@@ -8,6 +8,7 @@ Sistema SaaS web/PWA offline-first para gestão de varejo agropecuário, lojas d
 - **Backend (`server.ts` / `server/`)**: API Express montada com Vite middleware em desenvolvimento (`npm run dev`). Responsável por:
   - Pedidos transacionais com cálculo de preço/estoque no servidor (`POST /api/orders`).
   - Integração **Mercado Pago** (assinaturas SaaS e checkout por loja via Pix/Checkout Pro; segredos exclusivamente no servidor).
+  - Contratação pelo site: escolha do plano, termos de uso e anexo de dados com aceite gravado, pagamento no Checkout Pro e loja criada depois do pagamento. Como abrir em [`docs/contratacao.md`](docs/contratacao.md).
   - Emissão fiscal direta: NF-e (55) e NFC-e (65) na SEFAZ do estado e NFS-e no sistema nacional, com o certificado A1 de cada loja. Manual ou automática com a ciência do proprietário. As NF-e contra o CNPJ da loja são captadas de hora em hora, com ciência manual ou automática e notificação no aparelho. Fontes e licenças em [`docs/fiscal-fontes.md`](docs/fiscal-fontes.md); teste antes de produção em [`docs/fiscal-homologacao.md`](docs/fiscal-homologacao.md).
   - Verificação de webhooks com HMAC-SHA256.
 - **Banco e Regras (`firestore.rules`, `firebase-blueprint.json`)**: Firestore multi-tenant com isolamento por `storeId` e `organizationId`, além de segregação de acesso do `super_admin`.
@@ -30,8 +31,8 @@ npm run build        # Build de produção em dist/
 Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` para segredos):
 
 - `NODE_ENV=production`: obrigatória na hospedagem. Sem ela o servidor sobe em modo de desenvolvimento e não reenvia sozinho as notas pendentes nem busca as de compra.
-- `APP_URL`: Origem pública da aplicação. Também identifica o remetente das notificações.
-- `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
+- `APP_URL`: Origem pública da aplicação, com `https://`. É para onde o Mercado Pago devolve quem pagou o plano, e identifica o remetente das notificações.
+- `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS. O endereço dos avisos e os eventos estão em [`docs/contratacao.md`](docs/contratacao.md).
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
 - `BILLING_ENFORCE_ALL_PLANS`: com `true`, planos antigos e de cortesia também vencem. Sem ela, só vence quem já teve um pagamento confirmado por esta versão. Há 5 dias de tolerância.
 - `FISCAL_TICK_SECRET`: protege `POST /api/internal/fiscal/tick`. O servidor já reenvia as notas pendentes a cada minuto e busca as de compra a cada hora enquanto está no ar; se a hospedagem o desliga quando ninguém usa (Cloud Run com mínimo zero), configure um agendador externo (Cloud Scheduler, cron) para chamar esse endereço a cada poucos minutos.

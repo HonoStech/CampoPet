@@ -50,11 +50,17 @@ after(async () => {
 
 const admin = SYNTHETIC_TOKENS.adminS1;
 
-function mpCreatesPix(id = 9001) {
-  stub.handler = (c) =>
-    c.method === 'POST' && c.url.endsWith('/v1/payments')
-      ? { status: 201, body: { id, point_of_interaction: { transaction_data: { qr_code: '000201PIXOFICIAL', qr_code_base64: 'QQ==' } } } }
-      : undefined;
+const CHECKOUT_LINK = 'https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=pref_1';
+
+/** O Mercado Pago cria o link do Checkout Pro e, para os adicionais, o Pix. */
+function mpCreates(pixId = 9001) {
+  stub.handler = (c) => {
+    if (c.method === 'POST' && c.url.endsWith('/checkout/preferences')) return { status: 201, body: { id: 'pref_1', init_point: CHECKOUT_LINK } };
+    if (c.method === 'POST' && c.url.endsWith('/v1/payments')) {
+      return { status: 201, body: { id: pixId, point_of_interaction: { transaction_data: { qr_code: '000201PIXOFICIAL', qr_code_base64: 'QQ==' } } } };
+    }
+    return undefined;
+  };
 }
 
 function mpPayment(body: Record<string, unknown>, status = 200) {
@@ -64,7 +70,7 @@ function mpPayment(body: Record<string, unknown>, status = 200) {
 async function checkout(extra: Record<string, unknown> = {}) {
   return h.request('POST', '/api/billing/checkout', {
     token: admin,
-    body: { storeId: SYNTHETIC_STORE_1, targetPlanId: 'pro', billingCycle: 'monthly', paymentMethod: 'pix', ...extra },
+    body: { storeId: SYNTHETIC_STORE_1, targetPlanId: 'pro', billingCycle: 'monthly', paymentMethod: 'checkout_pro', ...extra },
   });
 }
 
@@ -74,7 +80,7 @@ const webhook = (id: number, headers: Record<string, string> = {}) =>
 const subscription = async () => (await h.db.doc(SUB).get()).data() as Record<string, unknown>;
 
 async function createLiveInvoice(extra: Record<string, unknown> = {}) {
-  mpCreatesPix();
+  mpCreates();
   const res = await checkout(extra);
   assert.equal(res.status, 200, res.text);
   const invoice = res.json?.invoice as { id: string; amountBrl: number };
@@ -82,13 +88,19 @@ async function createLiveInvoice(extra: Record<string, unknown> = {}) {
   return { invoice, reference: sent.external_reference };
 }
 
-test('SAAS-01: Pix da assinatura usa o endpoint /v1/payments e devolve o QR Code oficial', async () => {
-  mpCreatesPix();
+test('SAAS-01: o plano é pago no Checkout Pro, com o link, o valor e a referência da fatura', async () => {
+  mpCreates();
   const res = await checkout();
   assert.equal(res.status, 200, res.text);
-  assert.equal(stub.calls[0].url, 'https://api.mercadopago.com/v1/payments');
+  assert.equal(stub.calls[0].url, 'https://api.mercadopago.com/checkout/preferences');
   assert.equal(res.json?.checkoutMode, 'mercadopago_live');
-  assert.equal((res.json?.invoice as { qrCode: string }).qrCode, '000201PIXOFICIAL');
+  const invoice = res.json?.invoice as { id: string; amountBrl: number; checkoutUrl: string; status: string };
+  assert.deepEqual([invoice.checkoutUrl, invoice.status], [CHECKOUT_LINK, 'pending']);
+  const sent = stub.calls[0].body as { external_reference: string; items: Array<{ unit_price: number }>; expires: boolean };
+  assert.equal(sent.external_reference, invoice.id);
+  assert.match(sent.external_reference, /^[A-Za-z0-9_-]{1,64}$/, 'formato que o Mercado Pago aceita');
+  assert.equal(sent.items.reduce((sum, i) => sum + i.unit_price, 0), invoice.amountBrl);
+  assert.equal(sent.expires, true);
 });
 
 test('SAAS-02: falha do Mercado Pago devolve erro, sem QR Code falso nem fatura pendente', async () => {
@@ -312,7 +324,7 @@ test('SAAS-17: adicional só é liberado depois do Pix proporcional aos dias que
   await patchSubscription({ currentPeriodEnd: brDate(14) });
   const periodEnd = (await subscription()).currentPeriodEnd;
   stub.reset();
-  mpCreatesPix(9106);
+  mpCreates(9106);
   const res = await setAddon('addon_extra_register', 1);
   assert.equal(res.status, 200, res.text);
   const invoice = res.json?.invoice as { amountBrl: number };
@@ -325,6 +337,19 @@ test('SAAS-17: adicional só é liberado depois do Pix proporcional aos dias que
   await webhook(9106);
   const sub = await subscription();
   assert.deepEqual([sub.addons, sub.planId, sub.currentPeriodEnd], [{ addon_extra_register: 1 }, 'starter', periodEnd]);
+});
+
+test('SAAS-27: adicional contratado no dia do plano custa um mês, mesmo quando o mês tem 31 dias', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-01-05T15:00:00Z') });
+  await payByPix(9127, { targetPlanId: 'starter' });
+  assert.equal((await subscription()).currentPeriodEnd, '2027-02-05');
+  mpCreates(9128);
+  const monthly = ADDON_CATALOG.addon_extra_register.monthlyPriceBrl;
+  const priceNow = async () => ((await setAddon('addon_extra_register', 1)).json?.invoice as { amountBrl: number }).amountBrl;
+  assert.equal(await priceNow(), monthly);
+  // 46 dias até o vencimento: um mês e meio, sem arredondar para dois.
+  await patchSubscription({ currentPeriodEnd: '2027-02-19' });
+  assert.equal(await priceNow(), Math.round(((monthly * 46) / 30) * 100) / 100);
 });
 
 test('SAAS-18: com cartão, ligar e desligar adicional muda o valor cobrado por mês', async () => {
@@ -411,7 +436,9 @@ test('SAAS-21: cobrança de recorrência já trocada não muda o plano e fica ma
 });
 
 test('SAAS-22: recorrência cancelada no Mercado Pago mantém o período pago e fica registrada', async () => {
-  const { reference } = await subscribeByCard('pre_22');
+  const { invoice, reference } = await subscribeByCard('pre_22');
+  mpCard('pre_22', { '/v1/payments/2201': { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl } });
+  await event('payment', 2201);
   mpCard('pre_22', { '/preapproval/pre_22': { status: 'cancelled', external_reference: reference } });
   assert.equal((await event('subscription_preapproval', 'pre_22')).status, 200);
   const sub = await subscription();
@@ -419,6 +446,15 @@ test('SAAS-22: recorrência cancelada no Mercado Pago mantém o período pago e 
   mpCard('pre_22', { '/preapproval/pre_22': { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: 9999 } } });
   await event('subscription_preapproval', 'pre_22');
   assert.equal((await subscription()).recurrenceStatus, undefined, 'recorrência reativada');
+});
+
+test('SAAS-26: cartão autorizado que nunca pagou devolve a loja ao plano anterior quando a recorrência é cancelada', async () => {
+  const { invoice, reference } = await subscribeByCard('pre_26');
+  assert.equal((await subscription()).planId, 'pro');
+  mpCard('pre_26', { '/preapproval/pre_26': { status: 'cancelled', external_reference: reference } });
+  assert.equal((await event('subscription_preapproval', 'pre_26')).status, 200);
+  assert.deepEqual([(await subscription()).planId, (await subscription()).status], ['starter', 'active']);
+  assert.equal((await invoicesOf()).find((i) => i.id === invoice.id)?.status, 'failed');
 });
 
 test('SAAS-23: se a cópia do plano para as lojas falhar, nada é ativado e o reenvio do aviso conclui uma vez só', async () => {

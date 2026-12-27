@@ -1,317 +1,299 @@
-import React, { useState } from 'react';
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  CreditCard,
-  Minus,
-  Plus,
-  QrCode,
-  Sparkles,
-} from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Check, CheckCircle2, Download, Minus, Plus, Sparkles } from 'lucide-react';
 import {
   confirmSandboxInvoiceViaServer,
-  createSaasCheckoutViaServer,
+  downloadContractBlob,
+  endAnnualPlanViaServer,
   simulateDemoPlanViaServer,
+  stopAutomaticChargeViaServer,
   toggleAddonViaServer,
+  withdrawPurchaseViaServer,
   type OrgBillingOverviewResponse,
 } from '../lib/apiClient.ts';
-import {
-  calculateRecurringMonthlyBrl,
-  getDaysUntilPeriodEnd,
-  getSubscriptionPeriodState,
-  getTrialDaysRemaining,
-  SUBSCRIPTION_GRACE_DAYS,
-} from '../lib/entitlements.ts';
+import { sanitizeAddons, type PlanSelection } from '../lib/contracting.ts';
+import { getTrialDaysRemaining } from '../lib/entitlements.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { ADDON_CATALOG, PLAN_CATALOG } from '../lib/plans.ts';
-import {
-  formatBRL,
-  formatDateBR,
-  isSafeMercadoPagoCheckoutUrl,
-  redirectToMercadoPagoCheckout,
-} from '../lib/utils.ts';
-import type { AddonId, BillingCycle, BillingInvoice, PlanId } from '../types/domain.ts';
+import { describePlanNotice, hasCardRecurrence } from '../lib/planNotice.ts';
+import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_DURATION_DAYS } from '../lib/plans.ts';
+import { formatBRL, formatDateBR, redirectToMercadoPagoCheckout } from '../lib/utils.ts';
+import type { AddonId, BillingCycle, BillingInvoice, OrganizationSubscription, PlanId, ServiceContract } from '../types/domain.ts';
+import { CheckoutLink } from './contracting/CheckoutLink.tsx';
+import { PlanCheckoutModal } from './contracting/PlanCheckoutModal.tsx';
+import { saveBlob } from './fiscal/panel.ts';
 
 interface BillingPlanViewProps {
   storeId: string;
   overview: OrgBillingOverviewResponse | null;
   loading?: boolean;
   isDemo?: boolean;
-  onRefresh: () => Promise<void>;
+  /** Só o proprietário contrata, muda ou cancela o plano. */
+  isOwner: boolean;
+  /** A pessoa acabou de voltar da página de pagamento. */
+  isReturning?: boolean;
+  onRefresh: (checkPayment?: boolean) => Promise<void>;
   onUpdated?: () => Promise<void>;
 }
 
-const INVOICE_STATUS_LABEL: Partial<Record<BillingInvoice['status'], string>> = {
-  failed: 'Falhou',
-  canceled: 'Cancelada',
-  refund_required: 'Cobrada em dobro · peça a devolução ao suporte',
+const INVOICE_STATUS: Record<BillingInvoice['status'], string> = {
+  pending: 'Aguardando pagamento',
+  paid: 'Pago',
+  failed: 'Não pago',
+  canceled: 'Cancelado',
+  refund_required: 'Valor a devolver',
+  refunded: 'Devolvido',
+  charged_back: 'Devolvido pelo banco (contestação)',
 };
 
-const PLAN_ORDER: PlanId[] = ['starter', 'essential', 'pro'];
-const ADDON_ORDER: AddonId[] = [
-  'addon_fiscal',
-  'addon_extra_register',
-  'addon_extra_store',
-];
+const PAYMENT_LABEL: Record<BillingInvoice['paymentMethod'], string> = {
+  pix: 'Pix',
+  cartao_recorrente: 'Cartão, cobrança automática',
+  checkout_pro: 'Mercado Pago, pagamento único',
+};
+
+const SUBSCRIPTION_STATUS: Record<OrganizationSubscription['status'], string> = {
+  trialing: 'Teste grátis',
+  active: 'Ativo',
+  past_due: 'Pagamento atrasado',
+  canceled: 'Encerrado',
+  expired: 'Vencido',
+};
+
+const CONTRACT_STATUS: Record<ServiceContract['status'], string> = {
+  awaiting_payment: 'Aguardando pagamento',
+  active: 'Em vigor',
+  replaced: 'Trocado por outro plano',
+  canceled: 'Encerrado',
+};
+
+const PLAN_ORDER = Object.keys(PLAN_CATALOG) as PlanId[];
+const cycleLabel = (cycle: BillingCycle) => (cycle === 'annual' ? 'anual' : 'mensal');
+const isSimulated = (inv: BillingInvoice) => Boolean(inv.mpPaymentId?.startsWith('mp_sim_') || inv.mpPreapprovalId?.startsWith('pre_sim_'));
+
+const CARD = 'rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 dark:border-[#323A27] dark:bg-[#1D2218]';
+const HEADING = 'text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]';
+const SOFT = 'text-xs text-[#4E5C2E] dark:text-[#B4BEA3]';
+const SMALL_BUTTON =
+  'inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] px-3 py-1.5 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-50 dark:border-[#323A27] dark:text-[#F4F1E6] dark:hover:bg-[#252B1E] cursor-pointer';
+const GREEN_BUTTON =
+  'inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer';
 
 export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
   storeId,
   overview,
   loading,
   isDemo,
+  isOwner,
+  isReturning,
   onRefresh,
   onUpdated,
 }) => {
-  const [billingCycle, setBillingCycle] = useState<BillingCycle>(
-    overview?.subscription.billingCycle || 'monthly',
-  );
-  const [paymentMethod, setPaymentMethod] = useState<'pix' | 'cartao_recorrente'>('pix');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>(overview?.subscription.billingCycle || 'monthly');
+  const [checkout, setCheckout] = useState<PlanSelection | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [activeInvoice, setActiveInvoice] = useState<BillingInvoice | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  if (loading && !overview) {
-    return (
-      <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
-        Carregando dados da assinatura e uso da organização...
-      </div>
-    );
-  }
+  // Fatura de versão antiga não tem referência no Mercado Pago: não há o que conferir nem link para abrir.
+  const openInvoice = overview?.invoices.find((inv) => inv.status === 'pending' && !inv.chainId && (inv.reference || isSimulated(inv)));
+  const openInvoiceId = openInvoice?.id;
+  // Fatura que esta tela espera confirmar. Na volta do pagamento, é a mais recente, mesmo que o aviso já tenha chegado.
+  const waitingFor = useRef(isReturning ? 'latest' : '');
+  const refresh = useRef(onRefresh);
+  const updated = useRef(onUpdated);
+  const latest = useRef(overview);
+  useEffect(() => {
+    refresh.current = onRefresh;
+    updated.current = onUpdated;
+    latest.current = overview;
+  });
+
+  // De volta do pagamento, confere sozinho por dois minutos. Depois disso, o botão confere na hora.
+  useEffect(() => {
+    if (!isReturning || !openInvoiceId) return;
+    let tries = 0;
+    const check = () => {
+      tries += 1;
+      if (tries > 20) clearInterval(timer);
+      else void refresh.current(true);
+    };
+    const timer = setInterval(check, 6_000);
+    check();
+    return () => clearInterval(timer);
+  }, [isReturning, openInvoiceId]);
+
+  const isLoaded = overview !== null;
+  useEffect(() => {
+    if (!isLoaded) return;
+    if (openInvoiceId) {
+      waitingFor.current = openInvoiceId;
+      return;
+    }
+    const awaited = waitingFor.current;
+    waitingFor.current = '';
+    const invoice = awaited === 'latest' ? latest.current?.invoices[0] : latest.current?.invoices.find((inv) => inv.id === awaited);
+    if (invoice?.status !== 'paid') return;
+    setFeedback('Pagamento confirmado. O que você contratou já está liberado.');
+    void updated.current?.();
+  }, [isLoaded, openInvoiceId]);
 
   if (!overview) {
     return (
-      <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 text-sm text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
-        Não foi possível carregar o faturamento da organização agora.
+      <div className={`${CARD} text-center text-sm text-[#4E5C2E] dark:text-[#B4BEA3]`}>
+        {loading ? 'Carregando o plano da empresa…' : 'Não foi possível carregar o plano agora. Atualize a página para tentar de novo.'}
       </div>
     );
   }
 
-  const { subscription, usage, quotas, invoices, organization } = overview;
-  const trialDaysLeft = getTrialDaysRemaining(subscription);
-  const hasCardRecurrence = Boolean(subscription.mpPreapprovalId) && !subscription.recurrenceStatus;
-  const periodState = getSubscriptionPeriodState(subscription);
-  const daysToRenew = getDaysUntilPeriodEnd(subscription);
-  const renewalNotice =
-    periodState === 'expired'
-      ? `O plano venceu em ${formatDateBR(subscription.currentPeriodEnd)} e os recursos pagos estão bloqueados. Renove abaixo para liberar na hora da confirmação do pagamento.`
-      : periodState === 'grace'
-        ? `O plano venceu em ${formatDateBR(subscription.currentPeriodEnd)}. A loja segue funcionando por até ${SUBSCRIPTION_GRACE_DAYS} dias após o vencimento; renove abaixo para não parar.`
-        : subscription.expirationEnforced && !hasCardRecurrence && daysToRenew <= 7
-          ? `O plano vence em ${formatDateBR(subscription.currentPeriodEnd)}. Renove abaixo; os dias que faltam são somados ao novo período.`
-          : null;
+  const { subscription, usage, quotas, invoices, contracts, organization } = overview;
+  const notice = describePlanNotice(subscription);
+  const isPaidPeriod = subscription.status === 'active' && (hasCardRecurrence(subscription) || subscription.expirationEnforced === true);
+  const canManage = isOwner || Boolean(isDemo);
 
-  const reloadAll = async () => {
-    await onRefresh();
-    if (onUpdated) await onUpdated();
-  };
-
-  const handleSubscribePlan = async (targetPlanId: PlanId) => {
-    setBusyKey(`plan_${targetPlanId}`);
+  const run = async (key: string, action: () => Promise<string | void>) => {
+    setBusyKey(key);
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const res = await createSaasCheckoutViaServer({
-        storeId,
-        targetPlanId,
+      const text = await action();
+      if (text) setFeedback(text);
+      await onRefresh();
+      await onUpdated?.();
+    } catch (err) {
+      setErrorMsg(classifyError(err).userMessage);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleOrdered = (invoice: BillingInvoice) => {
+    setCheckout(null);
+    if (invoice.checkoutUrl && redirectToMercadoPagoCheckout(invoice.checkoutUrl) === 'redirected') {
+      setFeedback('Abrindo o pagamento no Mercado Pago…');
+      return;
+    }
+    void run('order', async () => 'Pedido aberto. Conclua o pagamento abaixo.');
+  };
+
+  const handleToggleAddon = (addonId: AddonId, delta: 1 | -1) => {
+    const { name } = ADDON_CATALOG[addonId];
+    if (delta > 0 && !isPaidPeriod && !isDemo) {
+      // Sem período pago não há dias a cobrar: o adicional entra junto com o plano.
+      setCheckout({
+        planId: subscription.planId,
         billingCycle,
-        paymentMethod,
-        addons: subscription.addons,
+        addons: sanitizeAddons({ ...subscription.addons, [addonId]: (subscription.addons?.[addonId] || 0) + 1 }, subscription.planId),
       });
-      setActiveInvoice(res.invoice);
-      if (
-        res.checkoutMode === 'mercadopago_live' &&
-        res.invoice.checkoutUrl &&
-        isSafeMercadoPagoCheckoutUrl(res.invoice.checkoutUrl)
-      ) {
-        const navResult = redirectToMercadoPagoCheckout(res.invoice.checkoutUrl);
-        if (navResult === 'redirected') {
-          setFeedback('Redirecionando para o checkout seguro do Mercado Pago...');
-          return;
-        }
-      }
-      setFeedback(
-        res.checkoutMode === 'mercadopago_live'
-          ? `Cobrança Mercado Pago gerada para o plano ${PLAN_CATALOG[targetPlanId].name}.`
-          : `Fatura de demonstração gerada para o plano ${PLAN_CATALOG[targetPlanId].name}. Conclua abaixo para ativar imediatamente.`,
-      );
-      await reloadAll();
-    } catch (err) {
-      setErrorMsg(classifyError(err).userMessage);
-    } finally {
-      setBusyKey(null);
+      return;
     }
+    if (delta < 0 && !window.confirm(`Desligar ${name}? Ele deixa de funcionar agora, e os dias já pagos viram dias a mais do plano.`)) return;
+    void run(`addon_${addonId}`, async () => {
+      const { invoice } = await toggleAddonViaServer(storeId, addonId, delta);
+      return invoice
+        ? `Pix de ${formatBRL(invoice.amountBrl)} gerado para ${name}, pelos dias que faltam do período. O módulo é liberado quando o pagamento for confirmado.`
+        : `${name}: assinatura atualizada.`;
+    });
   };
 
-  const isSimulatedInvoice = (inv: BillingInvoice) =>
-    Boolean(inv.mpPaymentId?.startsWith('mp_sim_') || inv.mpPreapprovalId?.startsWith('pre_sim_'));
-
-  const handleConfirmSandbox = async (invoiceId: string) => {
-    setBusyKey(`confirm_${invoiceId}`);
-    setErrorMsg(null);
-    try {
-      await confirmSandboxInvoiceViaServer(storeId, invoiceId);
-      setActiveInvoice(null);
-      setFeedback('Assinatura confirmada e recursos liberados para toda a organização.');
-      await reloadAll();
-    } catch (err) {
-      setErrorMsg(classifyError(err).userMessage);
-    } finally {
-      setBusyKey(null);
-    }
+  const handleWithdraw = (inv: BillingInvoice) => {
+    if (!window.confirm(`Desistir desta compra e receber ${formatBRL(inv.amountBrl)} de volta? O que ela liberou deixa de funcionar agora.`)) return;
+    void run(`withdraw_${inv.id}`, async () => {
+      const { isRefunded } = await withdrawPurchaseViaServer(storeId, inv.id);
+      return isRefunded
+        ? 'Desistência confirmada. O valor volta pelo mesmo meio de pagamento.'
+        : 'Desistência registrada. A devolução será feita em até 2 dias úteis, pelo mesmo meio de pagamento.';
+    });
   };
 
-  const handleToggleAddon = async (addonId: AddonId, delta: number) => {
-    setBusyKey(`addon_${addonId}`);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const res = await toggleAddonViaServer(storeId, addonId, delta);
-      if (res.invoice) {
-        setActiveInvoice(res.invoice);
-        setFeedback(
-          `Cobrança de ${formatBRL(res.invoice.amountBrl)} gerada para ${ADDON_CATALOG[addonId].name}. O módulo é liberado quando o pagamento for confirmado.`,
-        );
-      } else {
-        setFeedback(`Módulo ${ADDON_CATALOG[addonId].name} atualizado na assinatura.`);
-      }
-      await reloadAll();
-    } catch (err) {
-      setErrorMsg(classifyError(err).userMessage);
-    } finally {
-      setBusyKey(null);
-    }
+  const handleStopRecurrence = () => {
+    const endsOn = formatDateBR(subscription.currentPeriodEnd);
+    if (!window.confirm(`Cancelar a cobrança automática? O cartão não será mais cobrado, e o plano funciona até ${endsOn}.`)) return;
+    void run('stop', async () => {
+      await stopAutomaticChargeViaServer(storeId);
+      return `Cobrança automática cancelada. O plano funciona até ${endsOn}.`;
+    });
   };
 
-  const handleSimulateDemo = async (planId: PlanId, status: 'active' | 'trialing') => {
-    setBusyKey(`demo_${planId}_${status}`);
-    setErrorMsg(null);
-    try {
+  const handleEndAnnual = () =>
+    run('end', async () => {
+      const { endRequest } = await endAnnualPlanViaServer(storeId, true);
+      const months = `${endRequest.monthsToRefund} ${endRequest.monthsToRefund === 1 ? 'mês' : 'meses'}`;
+      const question = `Encerrar o plano anual? O sistema funciona até ${formatDateBR(endRequest.accessUntil)}, e você recebe ${formatBRL(endRequest.amountBrl)} de volta (${months} sem uso) em até 10 dias. Não dá para desfazer.`;
+      if (!window.confirm(question)) return undefined;
+      await endAnnualPlanViaServer(storeId, false);
+      return `Plano anual encerrado a pedido. A devolução de ${formatBRL(endRequest.amountBrl)} sai em até 10 dias.`;
+    });
+
+  const handleSimulateDemo = (planId: PlanId, status: 'active' | 'trialing') =>
+    run(`demo_${planId}_${status}`, async () => {
       await simulateDemoPlanViaServer(storeId, planId, status, billingCycle);
-      setFeedback(
-        status === 'trialing'
-          ? 'Modo Trial de 20 dias ativado na demonstração (recursos Essential liberados).'
-          : `Plano ${PLAN_CATALOG[planId].name} ativado na demonstração.`,
-      );
-      await reloadAll();
-    } catch (err) {
-      setErrorMsg(classifyError(err).userMessage);
-    } finally {
-      setBusyKey(null);
-    }
-  };
+      return status === 'trialing' ? 'Teste grátis ligado na demonstração.' : `Plano ${PLAN_CATALOG[planId].name} ligado na demonstração.`;
+    });
 
   const meters = [
-    {
-      label: 'Caixas PDV ativos',
-      current: usage.activeRegistersCount,
-      limit: quotas.maxRegisters,
-    },
-    {
-      label: 'Usuários ativos',
-      current: usage.activeUsersCount,
-      limit: quotas.maxUsers,
-    },
-    {
-      label: 'Lojas / CNPJs',
-      current: usage.activeStoresCount,
-      limit: quotas.maxStores,
-    },
-    {
-      label: 'Emissões fiscais no mês',
-      current: usage.fiscalDocumentsCount,
-      limit: quotas.fiscalMonthlyQuota,
-    },
+    { label: 'Caixas abertos', current: usage.activeRegistersCount, limit: quotas.maxRegisters },
+    { label: 'Pessoas com acesso', current: usage.activeUsersCount, limit: quotas.maxUsers },
+    { label: 'Lojas (CNPJ)', current: usage.activeStoresCount, limit: quotas.maxStores },
+    { label: 'Notas emitidas no mês', current: usage.fiscalDocumentsCount, limit: quotas.fiscalMonthlyQuota },
   ];
-
-  const projectedMonthly = calculateRecurringMonthlyBrl(
-    subscription.planId,
-    billingCycle,
-    subscription.addons,
-  );
 
   return (
     <div className="space-y-6">
-      {/* Banner Trial ou Status da Assinatura */}
-      <div className="flex flex-col gap-3 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 sm:flex-row sm:items-center sm:justify-between dark:border-[#323A27] dark:bg-[#1D2218]">
+      {checkout && (
+        <PlanCheckoutModal storeId={storeId} initialSelection={checkout} onClose={() => setCheckout(null)} onOrdered={handleOrdered} />
+      )}
+
+      <div className={`flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${CARD}`}>
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wide text-[#4E5C2E] dark:text-[#B4BEA3]">
-            Organização · {organization.name}
-          </p>
-          <h1 className="mt-0.5 text-xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-            Meu Plano &amp; Faturamento — {PLAN_CATALOG[quotas.effectivePlanId].name}
-          </h1>
-          <p className="mt-1 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+          <p className={SOFT}>{organization.name}</p>
+          <h1 className="mt-0.5 text-xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">Meu Plano &amp; Uso: {PLAN_CATALOG[quotas.effectivePlanId].name}</h1>
+          <p className={`mt-1 ${SOFT}`}>
             {subscription.status === 'trialing'
-              ? `Teste grátis de 20 dias sem cartão · restam ${trialDaysLeft} dia(s) com recursos Essential liberados.`
-              : `Status: ${subscription.status === 'active' ? 'Ativo' : subscription.status} · Ciclo ${subscription.billingCycle === 'annual' ? 'Anual' : 'Mensal'} · Recorrência atual ${formatBRL(subscription.monthlyRecurringBrl)}/mês${subscription.expirationEnforced ? ` · Pago até ${formatDateBR(subscription.currentPeriodEnd)}` : ''}`}
+              ? `Teste grátis de ${TRIAL_DURATION_DAYS} dias, sem cartão. Restam ${getTrialDaysRemaining(subscription)} dia(s).`
+              : `${SUBSCRIPTION_STATUS[subscription.status]} · ${cycleLabel(subscription.billingCycle)} · ${formatBRL(subscription.monthlyRecurringBrl)} por mês${
+                  subscription.expirationEnforced ? ` · pago até ${formatDateBR(subscription.currentPeriodEnd)}` : ''
+                }`}
           </p>
-          {subscription.recurrenceStatus && (
-            <p className="mt-1 text-xs font-medium text-[#964427] dark:text-[#F0997B]">
-              A cobrança automática no cartão foi {subscription.recurrenceStatus === 'paused' ? 'pausada' : 'cancelada'} no
-              Mercado Pago. Assine de novo antes do vencimento para continuar.
+          {subscription.status === 'active' && subscription.expirationEnforced && (
+            <p className={`mt-1 ${SOFT}`}>
+              {hasCardRecurrence(subscription)
+                ? 'O cartão é cobrado sozinho a cada período.'
+                : subscription.recurrenceStatus
+                  ? `A cobrança automática no cartão está ${subscription.recurrenceStatus === 'paused' ? 'pausada' : 'cancelada'}. O plano não renova sozinho.`
+                  : 'Pagamento único: o plano não renova sozinho.'}
             </p>
           )}
         </div>
-
-        <div className="flex items-center gap-2 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-1 dark:border-[#323A27] dark:bg-[#141710]">
-          <button
-            type="button"
-            onClick={() => setBillingCycle('monthly')}
-            className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-              billingCycle === 'monthly'
-                ? 'bg-[#3D4C20] text-[#FFFDF7]'
-                : 'text-[#2C3618] dark:text-[#F4F1E6]'
-            }`}
-          >
-            Mensal
-          </button>
-          <button
-            type="button"
-            onClick={() => setBillingCycle('annual')}
-            className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-              billingCycle === 'annual'
-                ? 'bg-[#3D4C20] text-[#FFFDF7]'
-                : 'text-[#2C3618] dark:text-[#F4F1E6]'
-            }`}
-          >
-            Anual (2 meses grátis · ~18% off)
-          </button>
-        </div>
+        {canManage && (
+          <div className="flex flex-wrap gap-2">
+            {hasCardRecurrence(subscription) && subscription.status === 'active' && (
+              <button type="button" disabled={busyKey !== null} onClick={handleStopRecurrence} className={SMALL_BUTTON}>
+                Cancelar cobrança automática
+              </button>
+            )}
+            {isPaidPeriod && subscription.billingCycle === 'annual' && !subscription.endRequest && !isDemo && (
+              <button type="button" disabled={busyKey !== null} onClick={() => void handleEndAnnual()} className={SMALL_BUTTON}>
+                Encerrar o plano anual
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Simulador rapido de planos na conta Demo */}
       {isDemo && (
         <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] p-4 sm:flex-row sm:items-center sm:justify-between dark:border-[#6A8339]/45 dark:bg-[#242C1B]">
           <div className="flex items-start gap-2">
             <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20] dark:text-[#A9BD78]" />
             <div>
-              <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Simulador de Planos (Ambiente Demonstração)
-              </p>
-              <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Alterne o plano ativo instantaneamente para testar hard limits e módulos por perfil.
-              </p>
+              <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">Simulador de planos (demonstração)</p>
+              <p className={SOFT}>Troque o plano para ver os limites e os módulos de cada um.</p>
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busyKey !== null}
-              onClick={() => void handleSimulateDemo('starter', 'trialing')}
-              className="rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-semibold text-[#2C3618] hover:bg-[#FAF6EC] dark:border-[#6A8339]/40 dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer"
-            >
-              Trial 20 dias
+            <button type="button" disabled={busyKey !== null} onClick={() => void handleSimulateDemo('starter', 'trialing')} className={SMALL_BUTTON}>
+              Teste grátis
             </button>
             {PLAN_ORDER.map((pid) => (
-              <button
-                key={pid}
-                type="button"
-                disabled={busyKey !== null}
-                onClick={() => void handleSimulateDemo(pid, 'active')}
-                className="rounded-lg border border-[#3D4C20]/30 bg-[#FFFDF7] px-3 py-1.5 text-xs font-semibold text-[#2C3618] hover:bg-[#FAF6EC] dark:border-[#6A8339]/40 dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer"
-              >
+              <button key={pid} type="button" disabled={busyKey !== null} onClick={() => void handleSimulateDemo(pid, 'active')} className={SMALL_BUTTON}>
                 Simular {PLAN_CATALOG[pid].name}
               </button>
             ))}
@@ -319,227 +301,167 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
         </div>
       )}
 
-      {renewalNotice && (
+      {notice && (
         <div
           role="alert"
           className="flex items-center gap-2 rounded-xl border border-[#964427]/40 bg-[#F8E9DF] px-4 py-3 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
         >
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          {renewalNotice}
+          {notice.text}
         </div>
       )}
 
       {feedback && (
-        <div className="flex items-center gap-2 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-3 text-xs font-medium text-[#2C3618] dark:border-[#6A8339]/45 dark:bg-[#242C1B] dark:text-[#F4F1E6]">
-          <CheckCircle2 className="h-4 w-4 text-[#3D4C20] dark:text-[#A9BD78]" />
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-xl border border-[#556B2F]/35 bg-[#EBF0DB] px-4 py-3 text-xs font-medium text-[#2C3618] dark:border-[#6A8339]/45 dark:bg-[#242C1B] dark:text-[#F4F1E6]"
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-[#3D4C20] dark:text-[#A9BD78]" />
           {feedback}
         </div>
       )}
 
       {errorMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-[#964427]/40 bg-[#F8E9DF] px-4 py-3 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]">
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-xl border border-[#964427]/40 bg-[#F8E9DF] px-4 py-3 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" />
           {errorMsg}
         </div>
       )}
 
-      {/* 4 Medidores de Cota */}
+      {openInvoice && canManage && (
+        <div className={CARD}>
+          <h2 className={HEADING}>Pagamento em aberto</h2>
+          <p className="mt-1 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
+            {openInvoice.description} · <span className="font-bold tabular-nums">{formatBRL(openInvoice.amountBrl)}</span>
+          </p>
+          {openInvoice.qrCode && (
+            <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-start">
+              {openInvoice.qrCodeBase64 && (
+                <img
+                  src={`data:image/png;base64,${openInvoice.qrCodeBase64}`}
+                  alt="QR Code Pix do Mercado Pago"
+                  width={128}
+                  height={128}
+                  decoding="async"
+                  className="h-32 w-32 shrink-0 rounded-lg border border-[#DFD6BE] bg-white p-1.5"
+                />
+              )}
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className={SOFT}>Pix copia e cola:</p>
+                <pre className="overflow-x-auto rounded border border-[#DFD6BE] bg-[#FAF6EC] p-2 text-[11px] text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]">
+                  {openInvoice.qrCode}
+                </pre>
+              </div>
+            </div>
+          )}
+          <p className={`mt-2 ${SOFT}`}>
+            {openInvoice.lastAttempt?.status === 'rejected'
+              ? 'A última tentativa não foi aprovada, e nada foi cobrado. Tente de novo ou escolha outro meio de pagamento.'
+              : `${openInvoice.kind === 'addon' ? 'O módulo' : 'O plano'} é liberado assim que o Mercado Pago confirmar o pagamento.`}
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <CheckoutLink url={openInvoice.checkoutUrl} className={GREEN_BUTTON} />
+            {isSimulated(openInvoice) ? (
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() =>
+                  void run('confirm', async () => {
+                    await confirmSandboxInvoiceViaServer(storeId, openInvoice.id);
+                  })
+                }
+                className={GREEN_BUTTON}
+              >
+                Confirmar pagamento (simulação)
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => {
+                  setBusyKey('check');
+                  void onRefresh(true).finally(() => setBusyKey(null));
+                }}
+                className={SMALL_BUTTON}
+              >
+                {busyKey === 'check' ? 'Conferindo…' : 'Já paguei, conferir'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {meters.map((m) => {
-          const unlimited = m.limit === -1;
-          const pct = unlimited
-            ? 15
-            : m.limit === 0
-              ? 100
-              : Math.min(100, Math.round((m.current / m.limit) * 100));
-          const warn = !unlimited && m.limit > 0 && pct >= 80;
+          const isUnlimited = m.limit === -1;
+          const pct = isUnlimited ? 0 : m.limit === 0 ? 100 : Math.min(100, Math.round((m.current / m.limit) * 100));
+          // Limite de 1 está sempre cheio: o aviso não diria nada.
+          const isNearLimit = m.limit > 1 && pct >= 80;
           return (
-            <div
-              key={m.label}
-              className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 dark:border-[#323A27] dark:bg-[#1D2218]"
-            >
-              <p className="text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                {m.label}
-              </p>
-              <p className="mt-1 tabular-nums text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                {m.current} / {unlimited ? 'Ilimitado' : m.limit}
+            <div key={m.label} className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 dark:border-[#323A27] dark:bg-[#1D2218]">
+              <p className={`font-medium ${SOFT}`}>{m.label}</p>
+              <p className="mt-1 text-lg font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                {m.current} / {isUnlimited ? 'sem limite' : m.limit}
               </p>
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#DFD6BE] dark:bg-[#323A27]">
-                <div
-                  className={`h-full transition-all ${
-                    warn ? 'bg-[#964427]' : 'bg-[#3D4C20] dark:bg-[#A9BD78]'
-                  }`}
-                  style={{ width: `${unlimited ? 20 : pct}%` }}
-                />
+                <div className={`h-full transition-all ${isNearLimit ? 'bg-[#964427]' : 'bg-[#3D4C20] dark:bg-[#A9BD78]'}`} style={{ width: `${pct}%` }} />
               </div>
-              {warn && (
-                <p className="mt-1 text-[11px] font-medium text-[#964427] dark:text-[#F0997B]">
-                  Uso acima de 80% da franquia
-                </p>
-              )}
+              {isNearLimit && <p className="mt-1 text-[11px] font-medium text-[#964427] dark:text-[#F0997B]">Mais de 80% do limite já foi usado</p>}
             </div>
           );
         })}
       </div>
 
-      {/* Forma de pagamento Mercado Pago SaaS + Resumo de Checkout pendente */}
-      <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-4 dark:border-[#323A27] dark:bg-[#1D2218]">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-              Método de cobrança recorrente da assinatura CampoPet (Mercado Pago)
-            </p>
-            <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-              Total projetado no ciclo {billingCycle === 'annual' ? 'anual' : 'mensal'}:{' '}
-              <strong className="tabular-nums">{formatBRL(projectedMonthly)}/mês</strong>
-            </p>
-          </div>
-          <div className="flex gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className={HEADING}>Planos</h2>
+        <div className="flex items-center gap-1 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] p-1 dark:border-[#323A27] dark:bg-[#1D2218]">
+          {(['monthly', 'annual'] as const).map((cycle) => (
             <button
+              key={cycle}
               type="button"
-              onClick={() => setPaymentMethod('pix')}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-                paymentMethod === 'pix'
-                  ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
-                  : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
+              aria-pressed={billingCycle === cycle}
+              onClick={() => setBillingCycle(cycle)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                billingCycle === cycle ? 'bg-[#3D4C20] text-[#FFFDF7]' : 'text-[#2C3618] dark:text-[#F4F1E6]'
               }`}
             >
-              <QrCode className="h-3.5 w-3.5" />
-              Pix
+              {cycle === 'annual' ? 'Anual (2 meses grátis)' : 'Mensal'}
             </button>
-            <button
-              type="button"
-              onClick={() => setPaymentMethod('cartao_recorrente')}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-                paymentMethod === 'cartao_recorrente'
-                  ? 'border-[#3D4C20] bg-[#3D4C20] text-[#FFFDF7]'
-                  : 'border-[#DFD6BE] bg-[#FAF6EC] text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]'
-              }`}
-            >
-              <CreditCard className="h-3.5 w-3.5" />
-              Cartão Recorrente
-            </button>
-          </div>
+          ))}
         </div>
-
-        {activeInvoice && activeInvoice.status === 'pending' && (
-          <div className="mt-4 rounded-lg border border-[#3D4C20]/30 bg-[#FAF6EC] p-4 dark:border-[#6A8339]/40 dark:bg-[#141710]">
-            <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-              Fatura aberta: {activeInvoice.description} ·{' '}
-              <span className="tabular-nums">{formatBRL(activeInvoice.amountBrl)}</span>
-            </p>
-            {activeInvoice.qrCode && (
-              <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-start">
-                {activeInvoice.qrCodeBase64 && (
-                  <img
-                    src={`data:image/png;base64,${activeInvoice.qrCodeBase64}`}
-                    alt="QR Code Pix Mercado Pago"
-                    width={128}
-                    height={128}
-                    decoding="async"
-                    className="h-32 w-32 shrink-0 rounded-lg border border-[#DFD6BE] bg-white p-1.5"
-                  />
-                )}
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    Código Pix Copia e Cola:
-                  </p>
-                  <pre className="overflow-x-auto rounded border border-[#DFD6BE] bg-[#FFFDF7] p-2 text-[11px] text-[#2C3618] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]">
-                    {activeInvoice.qrCode}
-                  </pre>
-                </div>
-              </div>
-            )}
-            <div className="mt-3 flex flex-wrap gap-2">
-              {activeInvoice.checkoutUrl &&
-                isSafeMercadoPagoCheckoutUrl(activeInvoice.checkoutUrl) && (
-                  <a
-                    href={activeInvoice.checkoutUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(ev) => {
-                      const res = redirectToMercadoPagoCheckout(activeInvoice.checkoutUrl!);
-                      if (res === 'redirected') {
-                        ev.preventDefault();
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-[#3D4C20] dark:border-[#A9BD78] dark:text-[#A9BD78]"
-                  >
-                    Abrir checkout Mercado Pago
-                  </a>
-                )}
-              {isSimulatedInvoice(activeInvoice) ? (
-                <button
-                  type="button"
-                  disabled={busyKey !== null}
-                  onClick={() => void handleConfirmSandbox(activeInvoice.id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Confirmar pagamento (simulação)
-                </button>
-              ) : (
-                <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  {activeInvoice.kind === 'addon' ? 'O módulo' : 'O plano'} é liberado assim que o Mercado Pago confirmar o
-                  pagamento.
-                </p>
-              )}
-            </div>
-          </div>
-        )}
       </div>
-
-      {/* 3 Planos Good-Better-Best */}
+      {!canManage && <p className={SOFT}>Só o proprietário da loja contrata, muda ou cancela o plano.</p>}
       <div className="grid gap-4 lg:grid-cols-3">
         {PLAN_ORDER.map((pid) => {
           const plan = PLAN_CATALOG[pid];
           const isSamePlan = subscription.status === 'active' && subscription.planId === pid;
-          // No Pix a renovação é manual; no cartão o Mercado Pago cobra sozinho.
-          const isCurrent =
-            isSamePlan && subscription.billingCycle === billingCycle && (hasCardRecurrence || Boolean(isDemo));
-          const displayPrice =
-            billingCycle === 'annual'
-              ? plan.annualMonthlyPriceBrl
-              : plan.monthlyPriceBrl;
-
+          const isSameCycle = subscription.billingCycle === billingCycle;
+          // No cartão com cobrança automática o Mercado Pago renova sozinho; nos outros, a renovação é um pagamento novo.
+          const isCurrent = isSamePlan && isSameCycle && (hasCardRecurrence(subscription) || Boolean(isDemo));
+          const isAnnual = billingCycle === 'annual';
           return (
             <div
               key={pid}
-              className={`flex flex-col justify-between rounded-xl border p-5 ${
-                pid === 'essential'
-                  ? 'border-[#3D4C20] bg-[#FFFDF7] shadow-sm dark:border-[#A9BD78] dark:bg-[#1D2218]'
-                  : 'border-[#DFD6BE] bg-[#FFFDF7] dark:border-[#323A27] dark:bg-[#1D2218]'
+              className={`flex flex-col justify-between rounded-xl border bg-[#FFFDF7] p-5 dark:bg-[#1D2218] ${
+                pid === 'essential' ? 'border-[#3D4C20] shadow-sm dark:border-[#A9BD78]' : 'border-[#DFD6BE] dark:border-[#323A27]'
               }`}
             >
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                    {plan.name}
-                  </h2>
-                  {plan.badge && (
-                    <span className="text-xs font-bold uppercase tracking-wide text-[#964427] dark:text-[#F0997B]">
-                      {plan.badge}
-                    </span>
-                  )}
+                  <h3 className="text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">{plan.name}</h3>
+                  {plan.badge && <span className="text-xs font-bold text-[#964427] dark:text-[#F0997B]">{plan.badge}</span>}
                 </div>
-                <p className="mt-1 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  {plan.tagline}
-                </p>
-
+                <p className={`mt-1 ${SOFT}`}>{plan.tagline}</p>
                 <div className="mt-4 border-y border-[#DFD6BE] py-3 dark:border-[#323A27]">
-                  <p className="tabular-nums text-2xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                    {formatBRL(displayPrice)}
-                    <span className="text-xs font-normal text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      /mês
-                    </span>
+                  <p className="text-2xl font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
+                    {formatBRL(isAnnual ? plan.annualTotalBrl : plan.monthlyPriceBrl)}
+                    <span className={`font-normal ${SOFT}`}>{isAnnual ? ' por ano' : ' por mês'}</span>
                   </p>
-                  {billingCycle === 'annual' && (
-                    <p className="mt-0.5 tabular-nums text-[11px] font-medium text-[#3D4C20] dark:text-[#A9BD78]">
-                      Cobrado anualmente: {formatBRL(plan.annualTotalBrl)}/ano ({plan.annualDiscountPercent}% off)
-                    </p>
-                  )}
+                  {isAnnual && <p className={`mt-0.5 tabular-nums ${SOFT}`}>Dá {formatBRL(plan.annualMonthlyPriceBrl)} por mês, pago de uma vez.</p>}
                 </div>
-
                 <ul className="mt-4 space-y-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
                   {plan.highlights.map((item) => (
                     <li key={item} className="flex items-start gap-2">
@@ -549,71 +471,57 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                   ))}
                 </ul>
               </div>
-
-              <button
-                type="button"
-                disabled={isCurrent || busyKey !== null}
-                onClick={() => void handleSubscribePlan(pid)}
-                className={`mt-5 w-full rounded-lg py-2.5 text-xs font-bold cursor-pointer disabled:opacity-55 ${
-                  isCurrent
-                    ? 'border border-[#3D4C20] bg-[#EBF0DB] text-[#2C3618] dark:border-[#A9BD78] dark:bg-[#242C1B] dark:text-[#F4F1E6]'
-                    : 'bg-[#3D4C20] text-[#FFFDF7] hover:bg-[#4B5D28]'
-                }`}
-              >
-                {isCurrent
-                  ? 'Plano atual contratado'
-                  : busyKey === `plan_${pid}`
-                    ? 'Gerando cobrança...'
-                    : isSamePlan && subscription.billingCycle === billingCycle
-                      ? `Renovar ${plan.name}`
-                      : isSamePlan
-                        ? `Mudar para o ciclo ${billingCycle === 'annual' ? 'anual' : 'mensal'}`
-                        : `Assinar ${plan.name}`}
-              </button>
+              {canManage && (
+                <button
+                  type="button"
+                  disabled={isCurrent || busyKey !== null}
+                  onClick={() => setCheckout({ planId: pid, billingCycle, addons: sanitizeAddons(subscription.addons, pid) })}
+                  className={`mt-5 w-full rounded-lg py-2.5 text-xs font-bold disabled:opacity-55 cursor-pointer disabled:cursor-default ${
+                    isCurrent
+                      ? 'border border-[#3D4C20] bg-[#EBF0DB] text-[#2C3618] dark:border-[#A9BD78] dark:bg-[#242C1B] dark:text-[#F4F1E6]'
+                      : 'bg-[#3D4C20] text-[#FFFDF7] hover:bg-[#4B5D28]'
+                  }`}
+                >
+                  {isCurrent
+                    ? 'Plano atual'
+                    : !isSamePlan
+                      ? `Contratar ${plan.name}`
+                      : isSameCycle
+                        ? `Renovar ${plan.name}`
+                        : `Mudar para o período ${cycleLabel(billingCycle)}`}
+                </button>
+              )}
             </div>
           );
         })}
       </div>
 
-      {/* Add-ons Modulares */}
-      <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 dark:border-[#323A27] dark:bg-[#1D2218]">
-        <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Módulos Adicionais (Add-ons)
-        </h2>
-        <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-          Expanda caixas PDV, CNPJs ou habilite emissão fiscal sem trocar de faixa de plano. Ao ativar, você paga por Pix os
-          dias que faltam do período; a partir da renovação, o valor entra na mensalidade.
+      <div className={CARD}>
+        <h2 className={HEADING}>Adicionais</h2>
+        <p className={`mt-0.5 ${SOFT}`}>
+          Com o plano pago, você paga por Pix só os dias que faltam do período. Na próxima renovação, o adicional entra no valor do plano.
         </p>
-
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          {ADDON_ORDER.map((aid) => {
-            const addon = ADDON_CATALOG[aid];
-            const count = Number(subscription.addons?.[aid] || 0);
-            const eligible = addon.eligiblePlans.includes(quotas.effectivePlanId);
-
+          {Object.values(ADDON_CATALOG).map((addon) => {
+            const count = Number(subscription.addons?.[addon.id] || 0);
+            const isEligible = addon.eligiblePlans.includes(quotas.effectivePlanId);
             return (
               <div
-                key={aid}
+                key={addon.id}
                 className="flex items-start justify-between gap-3 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3.5 dark:border-[#323A27] dark:bg-[#141710]"
               >
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                    {addon.name} ·{' '}
-                    <span className="tabular-nums text-[#3D4C20] dark:text-[#A9BD78]">
-                      +{formatBRL(addon.monthlyPriceBrl)}/mês
-                    </span>
+                    {addon.name} · <span className="tabular-nums text-[#3D4C20] dark:text-[#A9BD78]">+{formatBRL(addon.monthlyPriceBrl)}/mês</span>
                   </p>
-                  <p className="mt-1 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    {addon.description}
-                  </p>
-                  {!eligible && (
+                  <p className={`mt-1 ${SOFT}`}>{addon.description}</p>
+                  {!isEligible && (
                     <p className="mt-1 text-[11px] font-medium text-[#3D4C20] dark:text-[#A9BD78]">
-                      Já incluso no plano {PLAN_CATALOG[quotas.effectivePlanId].name}
+                      Já incluído no plano {PLAN_CATALOG[quotas.effectivePlanId].name}
                     </p>
                   )}
                 </div>
-
-                {eligible && (
+                {isEligible && canManage && (
                   <div className="flex shrink-0 items-center gap-1.5">
                     {addon.repeatable ? (
                       <>
@@ -621,19 +529,17 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                           type="button"
                           disabled={count <= 0 || busyKey !== null}
                           aria-label={`Remover ${addon.name}`}
-                          onClick={() => void handleToggleAddon(aid, -1)}
+                          onClick={() => handleToggleAddon(addon.id, -1)}
                           className="rounded border border-[#DFD6BE] p-1 text-[#2C3618] disabled:opacity-40 dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
                         >
                           <Minus className="h-3.5 w-3.5" />
                         </button>
-                        <span className="w-6 text-center text-xs font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">
-                          {count}
-                        </span>
+                        <span className="w-6 text-center text-xs font-bold tabular-nums text-[#2C3618] dark:text-[#F4F1E6]">{count}</span>
                         <button
                           type="button"
                           disabled={busyKey !== null}
                           aria-label={`Adicionar ${addon.name}`}
-                          onClick={() => void handleToggleAddon(aid, 1)}
+                          onClick={() => handleToggleAddon(addon.id, 1)}
                           className="rounded border border-[#DFD6BE] p-1 text-[#2C3618] disabled:opacity-40 dark:border-[#323A27] dark:text-[#F4F1E6] cursor-pointer"
                         >
                           <Plus className="h-3.5 w-3.5" />
@@ -643,14 +549,10 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                       <button
                         type="button"
                         disabled={busyKey !== null}
-                        onClick={() => void handleToggleAddon(aid, count > 0 ? -1 : 1)}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-                          count > 0
-                            ? 'border border-[#964427]/40 bg-[#F8E9DF] text-[#964427] dark:bg-[#2F1D17] dark:text-[#F0997B]'
-                            : 'bg-[#3D4C20] text-[#FFFDF7]'
-                        }`}
+                        onClick={() => handleToggleAddon(addon.id, count > 0 ? -1 : 1)}
+                        className={count > 0 ? SMALL_BUTTON : GREEN_BUTTON}
                       >
-                        {count > 0 ? 'Desativar' : 'Ativar'}
+                        {count > 0 ? 'Desligar' : 'Contratar'}
                       </button>
                     )}
                   </div>
@@ -661,15 +563,42 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
         </div>
       </div>
 
-      {/* Historico de faturas */}
-      <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 dark:border-[#323A27] dark:bg-[#1D2218]">
-        <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Histórico de Faturas da Organização
-        </h2>
+      {contracts.length > 0 && (
+        <div className={CARD}>
+          <h2 className={HEADING}>Contratos aceitos</h2>
+          <ul className="mt-3 divide-y divide-[#DFD6BE]/60 dark:divide-[#323A27]/60">
+            {contracts.map((contract) => (
+              <li key={contract.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
+                <span>
+                  {formatDateBR(contract.acceptedAt)} · {PLAN_CATALOG[contract.planId].name} {cycleLabel(contract.billingCycle)} ·{' '}
+                  <strong>{CONTRACT_STATUS[contract.status]}</strong>
+                </span>
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => {
+                    setBusyKey(`copy_${contract.id}`);
+                    setErrorMsg(null);
+                    downloadContractBlob(contract.id)
+                      .then((blob) => saveBlob(blob, `contrato-campopet-${contract.id}.pdf`))
+                      .catch((err: unknown) => setErrorMsg(classifyError(err).userMessage))
+                      .finally(() => setBusyKey(null));
+                  }}
+                  className={SMALL_BUTTON}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Baixar a cópia
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className={CARD}>
+        <h2 className={HEADING}>Pagamentos</h2>
         {invoices.length === 0 ? (
-          <p className="mt-3 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-            Nenhuma cobrança emitida até o momento.
-          </p>
+          <p className={`mt-3 ${SOFT}`}>Nenhum pagamento até agora.</p>
         ) : (
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -677,53 +606,28 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                 <tr className="border-b border-[#DFD6BE] text-[#4E5C2E] dark:border-[#323A27] dark:text-[#B4BEA3]">
                   <th className="py-2 pr-3 font-semibold">Data</th>
                   <th className="py-2 pr-3 font-semibold">Descrição</th>
-                  <th className="py-2 pr-3 font-semibold">Pagamento</th>
+                  <th className="py-2 pr-3 font-semibold">Forma</th>
                   <th className="py-2 pr-3 font-semibold">Valor</th>
-                  <th className="py-2 font-semibold">Status</th>
+                  <th className="py-2 font-semibold">Situação</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="text-[#2C3618] dark:text-[#F4F1E6]">
                 {invoices.map((inv) => (
-                  <tr
-                    key={inv.id}
-                    className="border-b border-[#DFD6BE]/60 dark:border-[#323A27]/60"
-                  >
-                    <td className="py-2 pr-3 tabular-nums text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {formatDateBR(inv.issuedAt)}
-                    </td>
-                    <td className="py-2 pr-3 font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-                      {inv.description}
-                    </td>
-                    <td className="py-2 pr-3 text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {inv.paymentMethod === 'pix' ? 'Pix' : 'Cartão Recorrente'}
-                    </td>
-                    <td className="py-2 pr-3 tabular-nums font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {formatBRL(inv.amountBrl)}
-                    </td>
-                    <td className="py-2">
-                      {inv.status === 'paid' ? (
-                        <span className="font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
-                          Pago
-                        </span>
-                      ) : inv.status === 'pending' && !isSimulatedInvoice(inv) ? (
-                        <button
-                          type="button"
-                          onClick={() => setActiveInvoice(inv)}
-                          className="font-semibold text-[#964427] underline dark:text-[#F0997B] cursor-pointer"
-                        >
-                          Aguardando pagamento (ver cobrança)
-                        </button>
-                      ) : inv.status === 'pending' ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleConfirmSandbox(inv.id)}
-                          className="font-semibold text-[#964427] underline dark:text-[#F0997B] cursor-pointer"
-                        >
-                          Pendente (confirmar simulação)
-                        </button>
-                      ) : (
-                        <span className="text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {INVOICE_STATUS_LABEL[inv.status] || inv.status}
+                  <tr key={inv.id} className="border-b border-[#DFD6BE]/60 align-top dark:border-[#323A27]/60">
+                    <td className="py-2 pr-3 tabular-nums">{formatDateBR(inv.issuedAt)}</td>
+                    <td className="py-2 pr-3 font-medium">{inv.description}</td>
+                    <td className="py-2 pr-3">{PAYMENT_LABEL[inv.paymentMethod]}</td>
+                    <td className="py-2 pr-3 font-semibold tabular-nums">{formatBRL(inv.amountBrl)}</td>
+                    <td className="space-y-1.5 py-2">
+                      <span className={inv.status === 'paid' ? 'font-semibold text-[#3D4C20] dark:text-[#A9BD78]' : ''}>
+                        {inv.withdrawal && inv.status === 'paid' ? 'Desistência pedida, devolução em andamento' : INVOICE_STATUS[inv.status]}
+                      </span>
+                      {inv.withdrawUntil && isOwner && (
+                        <span className="block">
+                          <button type="button" disabled={busyKey !== null} onClick={() => handleWithdraw(inv)} className={SMALL_BUTTON}>
+                            Desistir e receber de volta
+                          </button>
+                          <span className={`mt-0.5 block ${SOFT}`}>Até {formatDateBR(inv.withdrawUntil)}</span>
                         </span>
                       )}
                     </td>

@@ -22,6 +22,7 @@ type Role = keyof typeof SYNTHETIC_TOKENS;
 
 let h: FiscalIntegrationHarness;
 let fiscalQueue: typeof import('../../server/fiscalQueue.ts');
+let startServerClock: typeof import('../../server/serverClock.ts').startServerClock;
 const S = `stores/${SYNTHETIC_STORE_1}`;
 const API = `/api/${S}/fiscal`;
 const REGISTER = 'reg_auto_01';
@@ -32,6 +33,7 @@ let seq = 0;
 before(async () => {
   h = await startFiscalIntegrationHarness();
   fiscalQueue = await import('../../server/fiscalQueue.ts');
+  ({ startServerClock } = await import('../../server/serverClock.ts'));
 });
 after(() => h.close());
 
@@ -451,7 +453,7 @@ test('FIL-10: o servidor reenvia as pendentes sozinho, sem ninguém com o sistem
   const sale = await sell();
   goOnline();
   skipTime(t, 2);
-  const clocks = fiscalQueue.startFiscalClock(20);
+  const clocks = startServerClock(20);
   t.after(() => clocks.forEach((clock) => clearInterval(clock)));
   await waitFor(() => read(`orders/${orderId(sale)}`).fiscalDocStatus === 'authorized');
   assert.deepEqual([h.gov.notes.size, (await listJobs()).length], [1, 0]);

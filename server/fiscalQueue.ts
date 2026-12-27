@@ -1,4 +1,4 @@
-/** Processa a fila de notas: na hora da venda, a cada minuto pelo relógio do servidor e pelo endereço `/api/internal/fiscal/tick`. */
+/** Processa a fila de notas: na hora da venda, pelo relógio do servidor (`serverClock.ts`) e pelo endereço `/api/internal/fiscal/tick`. */
 import { FieldValue } from 'firebase-admin/firestore';
 import type { FiscalDocument } from '../src/types/domain.ts';
 import { EntitlementError } from './entitlementGuard.ts';
@@ -7,8 +7,7 @@ import { automationScope, isIssueAutomatic, loadFiscalContext, type FiscalContex
 import { FiscalError } from './fiscalErrors.ts';
 import { MAX_ATTEMPTS, nextAttemptDelay, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
 import { fiscalService, hasOpenNote } from './fiscalProvider.ts';
-import { runDueInboundCaptures } from './inboundCapture.ts';
-import { logStructured, newCorrelationId } from './logger.ts';
+import { logStructured } from './logger.ts';
 import { cityUfLabel } from './municipios.ts';
 import { loadRecipientFiscalData } from './recipientAddress.ts';
 
@@ -224,44 +223,4 @@ export async function retryStoreJobs(
     authorized += results.filter((r) => r?.document?.status === 'authorized').length;
   }
   return { processed, authorized, remaining: queue.length };
-}
-
-const CLOCK_MS = 60_000;
-const CLOCK_BATCH = 10;
-
-/** Repete a tarefa enquanto o servidor estiver no ar, sem começar outra antes de a anterior acabar. */
-function repeat(everyMs: number, run: (correlationId: string, deadline: number) => Promise<void>): NodeJS.Timeout {
-  let isRunning = false;
-  const timer = setInterval(async () => {
-    if (isRunning) return;
-    isRunning = true;
-    const correlationId = newCorrelationId();
-    try {
-      await run(correlationId, Date.now() + CLOCK_MS);
-    } catch (err) {
-      logStructured('warn', 'fiscal.clock.failed', correlationId, { message: err instanceof Error ? err.message : 'erro' });
-    } finally {
-      isRunning = false;
-    }
-  }, everyMs);
-  return timer.unref();
-}
-
-/**
- * As notas pendentes são reenviadas e as de compra são buscadas, com ou sem tela aberta. São tarefas separadas: a
- * demora de uma não atrasa a outra. Uma leva por minuto não daria conta de muitas lojas, por isso a repetição.
- */
-export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout[] {
-  return [
-    repeat(everyMs, async (correlationId, deadline) => {
-      let processed: number;
-      do ({ processed } = await runDueFiscalJobs(correlationId, { limit: CLOCK_BATCH }));
-      while (processed === CLOCK_BATCH && Date.now() < deadline);
-    }),
-    repeat(everyMs, async (correlationId, deadline) => {
-      let isFull: boolean;
-      do ({ isFull } = await runDueInboundCaptures(correlationId));
-      while (isFull && Date.now() < deadline);
-    }),
-  ];
 }

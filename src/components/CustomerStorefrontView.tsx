@@ -209,7 +209,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [consultationProduct, setConsultationProduct] = useState<Product | null>(null);
-  const [lgpdConsent, setLgpdConsent] = useState(true);
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(null);
   const [localDemoOrders, setLocalDemoOrders] = useState<StoreOrder[]>([]);
   const displayedOrders = useMemo(
@@ -1741,7 +1740,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       <strong>{feedDaysRemaining} dias</strong>.
                     </p>
                     <p className="text-xs text-[#4E5C2E]">
-                      O aviso de reposição e o pedido recorrente são programados para 5 dias antes de acabar.
+                      Programe a próxima compra para uns 5 dias antes de acabar.
                     </p>
                   </div>
                   <CalendarClock className="h-8 w-8 shrink-0 text-[#556B2F]" />
@@ -1788,7 +1787,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             <p className="text-xs text-[#4E5C2E]">
                               Pet: {sub.petName || primaryPet.name} ·{' '}
                               {sub.paymentMethod === 'pix_automatico'
-                                ? 'Pix Automático'
+                                ? 'Pix'
                                 : 'Cartão'}
                             </p>
                             <h2 className="mt-1 text-base font-bold text-[#2C3618]">
@@ -1950,27 +1949,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </>
                 )}
               </div>
-
-              <div className="border-t border-[#DFD6BE] pt-4">
-                <label className="flex items-start gap-2.5 text-xs text-[#2C3618] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={lgpdConsent}
-                    onChange={(e) => {
-                      setLgpdConsent(e.target.checked);
-                      setFeedback(
-                        e.target.checked
-                          ? 'Preferência LGPD atualizada: avisos de vacina, ração e ofertas ativados.'
-                          : 'Preferência LGPD atualizada: mensagens promocionais desativadas (mantendo apenas avisos de pedido).',
-                      );
-                    }}
-                    className="mt-0.5 rounded border-[#DFD6BE]"
-                  />
-                  <span>
-                    Autorizo receber avisos da loja quando a ração estiver acabando, lembretes de vacina e ofertas (LGPD · você pode desativar quando quiser).
-                  </span>
-                </label>
-              </div>
             </div>
 
             <div className="lg:col-span-6 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 space-y-4">
@@ -2011,7 +1989,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </div>
 
                   <p className="text-xs text-[#4E5C2E]">
-                    A loja envia lembretes preventivos antes da data da vacina e do término do saco de ração cadastrado para {primaryPet.name}.
+                    Confira estas datas para marcar a próxima dose e repor a ração de {primaryPet.name}.
                   </p>
                 </>
               )}

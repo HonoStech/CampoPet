@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   Building2,
   CheckCircle2,
+  CreditCard,
   Eye,
   EyeOff,
   Inbox,
@@ -35,6 +36,7 @@ import {
   type PlatformContactLead,
 } from '../lib/apiClient.ts';
 import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
+import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
@@ -64,7 +66,7 @@ interface SuperAdminViewProps {
   openingDemo: boolean;
 }
 
-type SuperTab = 'stores' | 'access' | 'campopet';
+type SuperTab = 'stores' | 'access' | 'contracting' | 'campopet';
 
 const EMPTY_STORE_FORM = {
   name: '',
@@ -601,6 +603,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         </button>
         <button
           type="button"
+          onClick={() => setActiveTab('contracting')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'contracting'
+              ? 'bg-[#3D4C20] text-[#FFFDF7]'
+              : 'text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#2C3618]'
+          }`}
+        >
+          <CreditCard className="h-3.5 w-3.5" />
+          Contratação e cobrança
+        </button>
+        <button
+          type="button"
           onClick={handleOpenCampoPetTab}
           className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
             activeTab === 'campopet'
@@ -1006,6 +1020,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           </div>
         </div>
       )}
+
+      {activeTab === 'contracting' && <ContractingAdminPanel />}
 
       {/* ABA 3: CampoPet (exclusiva da plataforma: contatos comerciais e reset de chaves de API) */}
       {activeTab === 'campopet' && (

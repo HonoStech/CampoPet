@@ -20,7 +20,6 @@ before(async () => {
 beforeEach(async () => {
   await h.resetAndSeed();
   await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/invoices/inv_1`).set({ amountBrl: 10, issuedAt: '2026-01-01', status: 'paid' });
-  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/apiKeys/key_1`).set({ name: 'Chave' });
   await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ planId: 'pro', effectivePlanId: 'pro', status: 'active' });
   invalidateOrganizationEntitlementCache();
 });
@@ -50,13 +49,13 @@ test('ACC-02: o administrador abre a filial sem nada no cadastro; gerente e caix
   assert.equal((await billing(SYNTHETIC_TOKENS.managerS1, SYNTHETIC_STORE_1)).status, 200);
 });
 
-test('ACC-03: cobranças só para quem administra, chaves só para o administrador, e nada para o cliente da loja', async () => {
+test('ACC-03: cobranças só para quem administra a loja, e nada para o cliente dela', async () => {
   const seen = async (token: string) => {
     const { status, json } = await billing(token, SYNTHETIC_STORE_1);
-    return [status, (json?.invoices as unknown[] | undefined)?.length, (json?.apiKeys as unknown[] | undefined)?.length];
+    return [status, (json?.invoices as unknown[] | undefined)?.length];
   };
-  assert.deepEqual(await seen(SYNTHETIC_TOKENS.adminS1), [200, 1, 1]);
-  assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [200, 1, 0]);
-  assert.deepEqual(await seen(SYNTHETIC_TOKENS.cashierS1), [200, 0, 0]);
-  assert.deepEqual(await seen(SYNTHETIC_TOKENS.customerS1), [403, undefined, undefined]);
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.adminS1), [200, 1]);
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [200, 1]);
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.cashierS1), [200, 0]);
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.customerS1), [403, undefined]);
 });

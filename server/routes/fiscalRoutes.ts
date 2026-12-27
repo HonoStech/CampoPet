@@ -37,6 +37,7 @@ import {
   listServiceInvoices,
   serviceInvoiceSummary,
 } from '../nfse.ts';
+import { runBillingClock } from '../serverClock.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
 const TEXT_FIELDS = [
@@ -314,7 +315,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // Para um agendador externo: transmite as notas pendentes e busca as de compra mesmo com todas as telas fechadas.
+  // Para um agendador externo: faz o que o relógio do servidor faz, mesmo com todas as telas fechadas.
   app.post('/api/internal/fiscal/tick', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     if (!isTickAuthorized(req.headers.authorization)) {
@@ -322,7 +323,11 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       return;
     }
     try {
-      const [queue, inbound] = await Promise.all([runDueFiscalJobs(correlationId, { limit: 10 }), runDueInboundCaptures(correlationId)]);
+      const [queue, inbound] = await Promise.all([
+        runDueFiscalJobs(correlationId, { limit: 10 }),
+        runDueInboundCaptures(correlationId),
+        runBillingClock(correlationId),
+      ]);
       res.status(200).json({ ok: true, ...queue, captured: inbound.captured, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_TICK_ERROR', 'Erro ao processar a fila de notas.', correlationId);
@@ -927,8 +932,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       entityId: invoice.id,
       summary: serviceInvoiceSummary(invoice),
     });
-    if (invoice.status === 'authorized' && invoice.environment !== 'simulator') {
-      await fiscalService.recordFiscalQuotaOnce(organizationId || `org_${storeId}`, `nfse_${invoice.id}`, invoice.issuedAt);
+    if (invoice.status === 'authorized') {
+      await fiscalService.countInQuota(organizationId || `org_${storeId}`, { ...invoice, id: `nfse_${invoice.id}` });
     }
   }
 
