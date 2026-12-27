@@ -114,6 +114,8 @@ export function normalizeFiscalEnvironment(env?: string | null): FiscalEnvironme
 }
 
 const CERTIFICATE_DOC = 'fiscalCertificate';
+/** A versão anterior guardava o próprio arquivo e a senha. */
+const NO_LEGACY_PFX = { pfxEncrypted: FieldValue.delete(), pfxPasswordEncrypted: FieldValue.delete() };
 
 /** O arquivo .pfx e a senha não são guardados: só a chave e os certificados, cifrados. */
 function sealCertificate(cert: A1Certificate, actorUid: string) {
@@ -136,10 +138,12 @@ export async function saveCertificate(db: Firestore, storeId: string, cert: A1Ce
       'O servidor está sem a chave APP_ENCRYPTION_KEY. Configure-a antes de guardar o certificado A1.',
     );
   }
-  await db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`).set(sealCertificate(cert, actorUid));
+  await db
+    .batch()
+    .set(db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`), sealCertificate(cert, actorUid))
+    .set(db.doc(`stores/${storeId}/private_secrets/fiscal`), NO_LEGACY_PFX, { merge: true })
+    .commit();
 }
-
-const NO_LEGACY_PFX = { pfxEncrypted: FieldValue.delete(), pfxPasswordEncrypted: FieldValue.delete() };
 
 export async function removeCertificate(db: Firestore, storeId: string): Promise<void> {
   await db
@@ -149,55 +153,63 @@ export async function removeCertificate(db: Firestore, storeId: string): Promise
     .commit();
 }
 
-/** Converte o .pfx antigo só se ele ainda for o certificado da loja: a remoção ou a troca feita no meio prevalece. */
+/** Converte o .pfx antigo só se ele ainda for o mesmo que foi lido: a remoção ou a troca feita no meio prevalece. */
 function migrateCertificate(db: Firestore, storeId: string, cert: A1Certificate, pfxEncrypted: unknown): Promise<boolean> {
   const bundleRef = db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`);
   const legacyRef = db.doc(`stores/${storeId}/private_secrets/fiscal`);
   return db.runTransaction(async (tx) => {
-    const [bundle, legacy, oldest] = await tx.getAll(bundleRef, legacyRef, db.doc(`stores/${storeId}/secrets/fiscal`));
+    const [legacy, oldest] = await tx.getAll(legacyRef, db.doc(`stores/${storeId}/secrets/fiscal`));
     const source = legacy.exists ? legacy : oldest;
-    if (bundle.exists || source.data()?.pfxEncrypted !== pfxEncrypted) return false;
+    if (source.data()?.pfxEncrypted !== pfxEncrypted) return false;
     tx.set(bundleRef, sealCertificate(cert, 'system'));
     tx.set(legacyRef, NO_LEGACY_PFX, { merge: true });
     return true;
   });
 }
 
-/** Lê o certificado; o .pfx guardado pela versão anterior é aberto uma vez e convertido. */
+function openLegacyPfx(legacy: Record<string, unknown>): A1Certificate | null {
+  try {
+    const pfx = Buffer.from(decryptSecret(String(legacy.pfxEncrypted || '')), 'base64');
+    return readA1Certificate(pfx, decryptSecret(String(legacy.pfxPasswordEncrypted || '')));
+  } catch {
+    return null;
+  }
+}
+
+function openBundle(stored: Record<string, unknown>): A1Certificate | null {
+  const text = (field: string) => String(stored[field] || '');
+  try {
+    return {
+      ...(JSON.parse(decryptSecret(text('bundleEncrypted'))) as Pick<A1Certificate, 'privateKeyPem' | 'certPem' | 'chainPem'>),
+      holderName: text('holderName'),
+      cnpj: text('cnpj'),
+      issuerName: text('issuerName'),
+      thumbprint: text('thumbprint'),
+      validFrom: new Date(text('validFrom')),
+      validUntil: new Date(text('validUntil')),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lê o certificado; o .pfx guardado pela versão anterior é aberto uma vez e convertido. A conversão o apaga: se ele
+ * está ao lado de um já convertido, a loja o enviou depois, quando a versão anterior voltou ao ar.
+ */
 async function loadCertificate(
   db: Firestore,
   storeId: string,
 ): Promise<{ certificate: A1Certificate | null; unreadable: boolean }> {
   const stored = await readPrivateSecrets(db, storeId, CERTIFICATE_DOC);
-  try {
-    if (stored.bundleEncrypted) {
-      const text = (field: string) => String(stored[field] || '');
-      return {
-        certificate: {
-          ...(JSON.parse(decryptSecret(text('bundleEncrypted'))) as Pick<A1Certificate, 'privateKeyPem' | 'certPem' | 'chainPem'>),
-          holderName: text('holderName'),
-          cnpj: text('cnpj'),
-          issuerName: text('issuerName'),
-          thumbprint: text('thumbprint'),
-          validFrom: new Date(text('validFrom')),
-          validUntil: new Date(text('validUntil')),
-        },
-        unreadable: false,
-      };
-    }
-    const legacy = await readPrivateSecrets(db, storeId, 'fiscal', 'fiscal');
-    if (!legacy.pfxEncrypted) return { certificate: null, unreadable: false };
-    const certificate = readA1Certificate(
-      Buffer.from(decryptSecret(String(legacy.pfxEncrypted)), 'base64'),
-      decryptSecret(String(legacy.pfxPasswordEncrypted || '')),
-    );
-    if (hasPersistentEncryptionKey() && !(await migrateCertificate(db, storeId, certificate, legacy.pfxEncrypted))) {
-      return loadCertificate(db, storeId);
-    }
-    return { certificate, unreadable: false };
-  } catch {
-    return { certificate: null, unreadable: true };
+  const legacy = await readPrivateSecrets(db, storeId, 'fiscal', stored.bundleEncrypted ? undefined : 'fiscal');
+  const newest = legacy.pfxEncrypted ? openLegacyPfx(legacy) : null;
+  if (newest) {
+    const isCurrent = !hasPersistentEncryptionKey() || (await migrateCertificate(db, storeId, newest, legacy.pfxEncrypted));
+    return isCurrent ? { certificate: newest, unreadable: false } : loadCertificate(db, storeId);
   }
+  const certificate = stored.bundleEncrypted ? openBundle(stored) : null;
+  return { certificate, unreadable: !certificate && Boolean(stored.bundleEncrypted || legacy.pfxEncrypted) };
 }
 
 async function resolveCity(db: Firestore, storeId: string, settings: StoredFiscalSettings, storeData: Record<string, unknown>): Promise<Municipio | null> {

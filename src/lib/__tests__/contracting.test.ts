@@ -3,12 +3,15 @@ import { describe, it } from 'node:test';
 import { addMonthsIso, nextBusinessDay } from '../../../server/brDates.ts';
 import type { OrganizationSubscription, UserProfile } from '../../types/domain.ts';
 import {
+  changeAddonUnits,
+  contractedAddonPrices,
   decodeSelection,
   encodeSelection,
   isPlanPaymentReturn,
   quotePlan,
   readContractingLink,
   readPlanSelection,
+  sumAddonPrices,
   worksInAStore,
   type PlanSelection,
 } from '../contracting.ts';
@@ -51,6 +54,20 @@ describe('Escolha do plano e valor cobrado', () => {
         assert.equal(Math.round(quote.chargeBrl * 100), Math.round(monthly * quote.months * 100));
       }
     }
+  });
+
+  it('assinatura antiga, sem o preço de cada adicional, fica com a tabela que explica o valor dela', () => {
+    const plan = PLAN_CATALOG.starter.monthlyPriceBrl;
+    const paying = (extraBrl: number) =>
+      subscription({ planId: 'starter', addons: { addon_fiscal: 1, addon_extra_register: 1 }, monthlyRecurringBrl: plan + extraBrl });
+    const old = paying(39.9 + 49.9);
+    assert.deepEqual(contractedAddonPrices(old), { addon_fiscal: 39.9, addon_extra_register: 49.9 });
+    const without = changeAddonUnits(old, 'addon_extra_register', -1, -49.9);
+    assert.equal(without.monthlyRecurringBrl, Math.round((plan + 39.9) * 100) / 100, 'o que fica continua pelo preço combinado');
+
+    const today = { addon_fiscal: ADDON_CATALOG.addon_fiscal.monthlyPriceBrl, addon_extra_register: ADDON_CATALOG.addon_extra_register.monthlyPriceBrl };
+    assert.deepEqual(contractedAddonPrices(paying(today.addon_fiscal + today.addon_extra_register)), today);
+    assert.equal(sumAddonPrices(contractedAddonPrices(paying(50))), 50, 'valor combinado à parte é repartido');
   });
 
   it('o endereço da página abre a contratação ou mostra o pedido pago', () => {

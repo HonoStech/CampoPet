@@ -195,6 +195,8 @@ export interface BillingInvoice {
   addons?: Partial<Record<AddonId, number>>;
   /** Preço mensal de cada adicional nesta compra, somando as unidades. */
   addonsBrl?: Partial<Record<AddonId, number>>;
+  /** Unidades de adicional desta compra que a loja desligou: viraram dias a mais do plano e não voltam em dinheiro. */
+  convertedAddons?: Partial<Record<AddonId, number>>;
   /**
    * refund_required: pagamento recebido que não virou período de uso (cobrança repetida ou contratação já trocada).
    * refunded e charged_back: o dinheiro voltou para quem pagou e o período correspondente saiu da assinatura.
@@ -233,6 +235,8 @@ export interface BillingInvoice {
   withdrawUntil?: string;
   issuedAt: string;
   paidAt?: string;
+  /** Momento em que o pagamento foi contado. Põe em ordem as compras do mesmo dia. */
+  paidAtMs?: number;
 }
 
 /** Pendência da cobrança que a equipe do CampoPet resolve no painel do administrador geral. */

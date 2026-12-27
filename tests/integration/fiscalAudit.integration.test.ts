@@ -94,6 +94,12 @@ function at(t: TestContext, iso: string) {
   t.mock.timers.enable({ apis: ['Date'], now: new Date(iso) });
 }
 
+function skipTime(t: TestContext, minutes: number) {
+  const now = Date.now() + minutes * 60_000;
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ['Date'], now });
+}
+
 async function seedDoc(id: string, overrides: Json = {}) {
   await h.db.doc(`${S}/fiscalDocuments/${id}`).set({
     id, organizationId: SYNTHETIC_ORG_1, storeId: SYNTHETIC_STORE_1, orderOrSaleId: `sale_${id}`, model: '55', serie: '001', number: 40,
@@ -888,6 +894,88 @@ test('FIS-48: número já usado por um envio atrasado da mesma venda recupera aq
   assert.equal(h.gov.notes.size, 1, 'a venda tem uma nota só');
 });
 
+/** A SEFAZ autoriza o primeiro envio, a resposta se perde e a consulta demora a mostrar a nota. */
+function authorizeInSilence(next: Parameters<typeof h.gov.onAuthorization>[0]) {
+  let first = '';
+  let isShown = false;
+  h.gov.handler = async (request, answer) => {
+    if (request.service === 'autorizacao') {
+      if (first) return next(request, answer);
+      first = request.accessKey;
+      await answer();
+      throw connectionLost(true);
+    }
+    const found = h.gov.notes.get(first);
+    if (request.service !== 'consulta' || request.accessKey !== first || isShown || !found) return answer();
+    h.gov.notes.delete(first);
+    const missing = answer();
+    h.gov.notes.set(first, found);
+    return missing;
+  };
+  return { show: () => (isShown = true), key: () => first };
+}
+
+test('FIS-63: nota recuperada depois de o número ser recusado fica com o número dela, sem buraco na numeração', async (t) => {
+  const usedByOther = (request: { accessKey: string }) =>
+    authorizationReply('539', `Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso [chNFe: ${'9'.repeat(44)}]`, request.accessKey);
+  const sefaz = authorizeInSilence(usedByOther);
+  const emit = () => nfce({ clientTransactionId: 'fis63' });
+  assert.equal((await emit()).status, 503);
+  assert.equal(docOf(await emit()).status, 'rejected');
+  sefaz.show();
+  const found = docOf(await emit());
+  assert.deepEqual([found.status, found.number, found.accessKey], ['authorized', 1, sefaz.key()]);
+  assert.match(String(found.danfeSummary), /#1 /);
+  assert.deepEqual([(await settings()).nfceNextNumber, sentCount(), h.gov.notes.size], [2, 2, 1]);
+
+  // A primeira não existe mesmo: passado o prazo, a outra sai com número novo.
+  await h.resetAndSeed();
+  goOffline(['autorizacao'], true);
+  assert.equal((await emit()).status, 503);
+  h.gov.onAuthorization(usedByOther);
+  assert.equal(docOf(await emit()).status, 'rejected');
+  goOnline();
+  const sent = sentCount();
+  const early = await emit();
+  assert.deepEqual([early.status, early.json?.error, sentCount()], [503, 'FISCAL_NOTE_UNANSWERED', sent], early.text);
+  assert.equal((await settings()).nfceNextNumber, 2);
+  skipTime(t, 6);
+  const renewed = docOf(await emit());
+  assert.deepEqual([renewed.status, renewed.number, (await settings()).nfceNextNumber], ['authorized', 2, 3]);
+});
+
+test('FIS-64: a SEFAZ diz que o número já é da primeira nota desta venda: nenhuma outra sai até a consulta mostrá-la', async (t) => {
+  const sefaz = authorizeInSilence((_request, answer) => answer());
+  const emit = () => nfce({ clientTransactionId: 'fis64' });
+  assert.equal((await emit()).status, 503);
+  for (const minutes of [6, 12]) {
+    skipTime(t, minutes);
+    const res = await emit();
+    assert.deepEqual([res.status, res.json?.error], [503, 'FISCAL_NOTE_UNANSWERED'], res.text);
+  }
+  const [stored] = (await h.db.collection(`${S}/fiscalDocuments`).get()).docs.map((d) => d.data() as Json);
+  assert.deepEqual([stored.status, stored.accessKey], ['pending_contingency', sefaz.key()]);
+  sefaz.show();
+  const found = docOf(await emit());
+  assert.deepEqual([found.status, found.accessKey, found.number], ['authorized', sefaz.key(), 1]);
+  assert.deepEqual([h.gov.notes.size, (await settings()).nfceNextNumber], [1, 2]);
+});
+
+test('FIS-65: número devolvido por um envio que não saiu não volta para a mesma venda', async () => {
+  const to = (uf: string, price = 151) =>
+    nfe({ clientTransactionId: 'fis65', customerUf: uf, customerAddress: { ...UBERLANDIA, uf }, items: [item({ unitPrice: price })] });
+  reject('778', 'Informado NCM inexistente');
+  assert.equal(docOf(await to('MG', 150)).status, 'rejected');
+  goOnline();
+  await setFiscal({ nfeSerie: '002', nfeNextNumber: 1 });
+  // Toma o número 1 da série nova, não passa na conferência do XML e devolve o número.
+  const refused = await to('ZZ');
+  assert.deepEqual([refused.json?.error, (await settings()).nfeNextNumber], ['FISCAL_XML_INVALID', 1], refused.text);
+  const other = docOf(await nfe({ clientTransactionId: 'fis65b', customerUf: 'MG', customerAddress: UBERLANDIA }));
+  const corrected = docOf(await to('MG'));
+  assert.deepEqual([other.status, other.number, corrected.status, corrected.number], ['authorized', 1, 'authorized', 2]);
+});
+
 test('FIS-50: nota já transmitida é gravada na repetição mesmo sem cota, com pedido cancelado ou emissão pausada', async () => {
   const usage = `organizations/${SYNTHETIC_ORG_1}/usageMeters/current`;
   const obstacles: Array<[string, () => unknown]> = [
@@ -992,6 +1080,44 @@ test('FIS-54: remover o certificado durante a conversão do antigo não o traz d
   assert.equal(h.db.dumpDoc(secret('fiscal'))?.pfxEncrypted, undefined);
   assert.equal((await h.request('DELETE', `${API}/certificate`, { token: admin })).status, 200);
   assert.equal(await status(), 'missing');
+});
+
+test('FIS-66: certificado enviado pela versão anterior depois da conversão é o que vale', async () => {
+  const legacyOf = (serialNumber: string) => {
+    const pfx = createTestPfx({ cnpj: SYNTHETIC_STORE_1_CNPJ, validFrom: new Date('2025-01-01'), validUntil: new Date('2040-01-01'), serialNumber });
+    return { pfxEncrypted: encryptSecret(pfx.toString('base64')), pfxPasswordEncrypted: encryptSecret(SYNTHETIC_PFX_PASSWORD) };
+  };
+  const secret = (id: string) => `${S}/private_secrets/${id}`;
+  const installed = async () => {
+    const { status, thumbprint } = ((await h.request('GET', `${API}/config`, { token: admin })).json?.config as { certificate: Json }).certificate;
+    assert.equal(status, 'valid');
+    return thumbprint;
+  };
+  await h.db.doc(secret('fiscalCertificate')).delete();
+  await h.db.doc(secret('fiscal')).set(legacyOf('0a01'));
+  const first = await installed();
+
+  // A versão anterior volta por um tempo, e a loja troca o certificado nela.
+  await h.db.doc(secret('fiscal')).set(legacyOf('0a02'));
+  const second = await installed();
+  assert.notEqual(second, first);
+  assert.deepEqual([h.db.dumpDoc(secret('fiscal'))?.pfxEncrypted, await installed()], [undefined, second]);
+
+  // O que não abre não derruba o certificado que já funciona.
+  await h.db.doc(secret('fiscal')).set({ ...legacyOf('0a03'), pfxEncrypted: 'ilegível' });
+  assert.equal(await installed(), second);
+
+  // O enviado agora prevalece sobre o que a versão anterior deixou.
+  await h.db.doc(secret('fiscal')).set(legacyOf('0a04'));
+  const pfx = createTestPfx({ cnpj: SYNTHETIC_STORE_1_CNPJ, validFrom: new Date('2025-01-01'), validUntil: new Date('2040-01-01'), serialNumber: '0a05' });
+  const upload = await h.request('POST', `${API}/certificate`, {
+    token: admin, body: { pfxBase64: pfx.toString('base64'), password: SYNTHETIC_PFX_PASSWORD },
+  });
+  assert.equal(upload.status, 200, upload.text);
+  const current = await installed();
+  assert.equal(h.db.dumpDoc(secret('fiscal'))?.pfxEncrypted, undefined);
+  assert.equal(await installed(), current);
+  assert.notEqual(current, second);
 });
 
 test('FIS-55: nota recuperada guarda o que foi enviado, e não o cadastro de agora', async () => {

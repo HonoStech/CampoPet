@@ -787,6 +787,26 @@ test('PUSH-04: sair da conta desliga o aparelho em todas as lojas da pessoa, mes
   assert.equal(h.db.dumpDoc(path)?.uid, 'uid_manager_s1');
 });
 
+test('PUSH-08: ao passar do limite de aparelhos, o mais antigo só sai se ainda for da mesma pessoa', async () => {
+  const seed = (device: Device, order: number) =>
+    h.db.writeDoc(`${S}/pushDevices/${device.id}`, 'set', { uid: 'uid_admin_s1', endpoint: device.endpoint, ...device.subscription.keys, createdAtMs: order }, false);
+  const mine = Array.from({ length: 10 }, () => makeDevice());
+  mine.forEach(seed);
+  const owners = () => mine.map((d) => h.db.dumpDoc(`${S}/pushDevices/${d.id}`)?.uid);
+  await register(makeDevice());
+  assert.deepEqual(owners(), [undefined, ...Array(9).fill('uid_admin_s1')]);
+
+  // O gerente ativa os avisos no aparelho mais antigo no mesmo instante: a inscrição dele fica.
+  const run = h.db.runTransaction.bind(h.db);
+  h.db.runTransaction = ((fn: Parameters<typeof run>[0]) => {
+    h.db.runTransaction = run;
+    h.db.writeDoc(`${S}/pushDevices/${mine[1].id}`, 'update', { uid: 'uid_manager_s1' }, true);
+    return run(fn);
+  }) as typeof run;
+  await register(makeDevice());
+  assert.deepEqual(owners().slice(0, 3), [undefined, 'uid_manager_s1', 'uid_admin_s1']);
+});
+
 test('PUSH-05: loja com mais de cem aparelhos avisa todos', async () => {
   const devices = Array.from({ length: 130 }, () => makeDevice()).sort((a, b) => (a.id < b.id ? -1 : 1));
   for (const { id, endpoint, subscription } of devices) {

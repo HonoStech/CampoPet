@@ -86,7 +86,7 @@ export async function savePushDevice(storeId: string, uid: string, raw: unknown)
   const mine = (await devices(storeId).where('uid', '==', uid).get()).docs
     .filter((d) => d.id !== deviceId(subscription.endpoint))
     .sort((a, b) => Number(a.data().createdAtMs) - Number(b.data().createdAtMs));
-  await Promise.all(mine.slice(0, Math.max(0, mine.length - MAX_DEVICES_PER_USER + 1)).map((d) => d.ref.delete()));
+  await Promise.all(mine.slice(0, Math.max(0, mine.length - MAX_DEVICES_PER_USER + 1)).map((d) => deleteDeviceOf(d.ref, uid)));
   const device: StoredDevice = { uid, ...subscription, createdAtMs: Date.now() };
   await devices(storeId).doc(deviceId(subscription.endpoint)).set(device);
 }

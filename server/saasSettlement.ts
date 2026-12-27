@@ -423,7 +423,7 @@ export async function settleInvoice(params: {
 
     const today = isoToday();
     const markCounted = { chargeIds: [...new Set([...counted, ...chargeIds])], updatedAt: FieldValue.serverTimestamp() };
-    const markPaid = { ...markCounted, status: 'paid', paidAt: today, mpPaymentId: mainCharge, paidBy: chargeIds };
+    const markPaid = { ...markCounted, status: 'paid', paidAt: today, paidAtMs: Date.now(), mpPaymentId: mainCharge, paidBy: chargeIds };
     const stopThisRecurrence = () => {
       if (isLivePreapproval(invoice.mpPreapprovalId) && sub) {
         tx.update(refs.subscription, { preapprovalsToCancel: FieldValue.arrayUnion(invoice.mpPreapprovalId) });
@@ -574,6 +574,7 @@ export async function settleInvoice(params: {
         mpPreapprovalId: invoice.mpPreapprovalId,
         issuedAt: today,
         paidAt: today,
+        paidAtMs: Date.now(),
         createdAt: FieldValue.serverTimestamp(),
       }),
     );
@@ -594,8 +595,8 @@ function writeAddons(
   const prices = invoice.addonsBrl || priceAddons(invoice.addons);
   let next = sub;
   for (const [id, qty] of Object.entries(sanitizeAddons(invoice.addons)) as Array<[AddonId, number]>) {
-    // Só sai o que ainda está na assinatura: a loja pode já ter desligado uma parte.
-    const units = direction > 0 ? qty : Math.min(qty, Number(next.addons?.[id] || 0));
+    // Só sai o que ainda está na assinatura: a unidade que a loja desligou já saiu.
+    const units = direction > 0 ? qty : Math.min(qty - Number(invoice.convertedAddons?.[id] || 0), Number(next.addons?.[id] || 0));
     next = { ...next, ...changeAddonUnits(next, id, direction * units, (direction * Number(prices[id] || 0) * units) / qty) };
   }
   tx.update(refs.subscription, {
@@ -917,7 +918,7 @@ function writeActivation(
       ...(params.automaticRenewal
         ? {}
         : paymentId
-          ? { status: 'paid', paidAt: today, chainId, mpPaymentId: paymentId, paidBy: params.chargeIds }
+          ? { status: 'paid', paidAt: today, paidAtMs: Date.now(), chainId, mpPaymentId: paymentId, paidBy: params.chargeIds }
           : { chainId, lastAttempt: { status: 'authorized', at: new Date().toISOString() } }),
       updatedAt: FieldValue.serverTimestamp(),
     });

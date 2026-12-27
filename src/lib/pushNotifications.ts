@@ -77,18 +77,19 @@ export async function turnOffPush(storeId: string): Promise<void> {
 
 /**
  * Ao sair da conta, o aparelho para de receber os avisos e os que estão na tela somem: quem entrar depois não os vê.
- * Cada passo vale sozinho, porque sem internet só os locais funcionam.
+ * Cada passo vale sozinho e nenhum espera o outro: sem internet, ou se o navegador não disser qual é a inscrição, a
+ * marca da saída já basta para o aviso que chegar depois não mostrar nada da loja.
  */
 export async function forgetPushDevice(): Promise<void> {
   const leave = async () => {
     const registration = await findRegistration();
     if (!registration) return;
     const closeShown = async () => (await registration.getNotifications()).forEach((notification) => notification.close());
-    const subscription = await registration.pushManager.getSubscription().catch(() => null);
-    await Promise.allSettled([
-      closeShown(),
-      ...(subscription ? [markSignedOut(), forgetPushDeviceViaServer(subscription.endpoint), subscription.unsubscribe()] : []),
-    ]);
+    const unsubscribe = async () => {
+      const subscription = await registration.pushManager.getSubscription();
+      if (subscription) await Promise.allSettled([forgetPushDeviceViaServer(subscription.endpoint), subscription.unsubscribe()]);
+    };
+    await Promise.allSettled([markSignedOut(), closeShown(), unsubscribe()]);
   };
   await Promise.race([leave(), new Promise((resolve) => setTimeout(resolve, 3_000))]).catch(() => undefined);
 }

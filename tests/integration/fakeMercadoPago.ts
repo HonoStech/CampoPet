@@ -25,9 +25,13 @@ export class FakeMercadoPago {
   readonly preferences: FakePreference[] = [];
   readonly payments = new Map<string, FakePayment>();
   readonly preapprovals = new Map<string, { id: string; status: string; external_reference: string; auto_recurring: { transaction_amount: number } }>();
-  readonly refunds: Array<{ paymentId: string; amountBrl: number; key: string }> = [];
+  readonly refunds: Array<{ paymentId: string; amountBrl: number; key: string; isCounted?: boolean }> = [];
   /** Sem saldo na conta, o Mercado Pago recusa a devolução. A recusa fica presa à chave do pedido. */
   hasBalance = true;
+  /** A devolução é feita, mas a resposta chega cortada e o valor devolvido demora a aparecer no pagamento. */
+  isRefundAnswerCut = false;
+  /** Pix em contingência: a devolução entra em análise e, sem o cabeçalho que pede essa situação, a resposta parece recusa. */
+  isInContingency = false;
   isDown = false;
   /** Só estes pedidos ficam sem resposta, no formato "PUT /preapproval/123". */
   broken: RegExp | null = null;
@@ -53,7 +57,7 @@ export class FakeMercadoPago {
     }
     const payment = this.payments.get(third);
     if (!payment) return { status: 404, body: { error: 'not_found' } };
-    if (action === 'refunds') return this.refund(payment, body, call.headers['x-idempotency-key']);
+    if (action === 'refunds') return this.refund(payment, body, call.headers);
     if (call.method === 'PUT') {
       if (payment.status === 'approved') return { status: 400, body: { error: 'bad_request' } };
       payment.status = String(body.status);
@@ -112,15 +116,24 @@ export class FakeMercadoPago {
     return { body: saved };
   }
 
-  private refund(payment: FakePayment, body: Record<string, unknown>, key: string) {
+  private refund(payment: FakePayment, body: Record<string, unknown>, headers: Record<string, string>) {
+    const key = headers['x-idempotency-key'];
     const left = payment.transaction_amount - payment.transaction_amount_refunded;
     const amount = Number(body.amount ?? left);
     if (!this.hasBalance || this.refusedKeys.has(key) || amount <= 0 || amount > left + 0.001) {
       this.refusedKeys.add(key);
       return { status: 400, body: { error: 'insufficient_amount' } };
     }
-    if (!this.refunds.some((r) => r.key === key)) {
-      this.refunds.push({ paymentId: payment.id, amountBrl: amount, key });
+    let made = this.refunds.find((r) => r.key === key);
+    if (!made) this.refunds.push((made = { paymentId: payment.id, amountBrl: amount, key }));
+    if (this.isRefundAnswerCut) return { status: 201, body: {} };
+    if (this.isInContingency) {
+      return headers['x-render-in-process-refunds'] === 'true'
+        ? { status: 201, body: { id: this.refunds.length, status: 'in_process' } }
+        : { status: 400, body: { error: 'bad_request' } };
+    }
+    if (!made.isCounted) {
+      made.isCounted = true;
       payment.transaction_amount_refunded = Math.round((payment.transaction_amount_refunded + amount) * 100) / 100;
       if (payment.transaction_amount_refunded + 0.001 >= payment.transaction_amount) payment.status = 'refunded';
     }

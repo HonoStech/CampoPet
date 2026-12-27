@@ -22,6 +22,8 @@ import { encodeSelection, quotePlan, type PlanSelection } from '../../src/lib/co
 import { computeCnpjCheckDigits, formatCnpj } from '../../src/lib/fiscalIdentifiers.ts';
 import { FEATURE_TERMS } from '../../server/contractTermText.ts';
 import { computeEffectiveQuotas } from '../../src/lib/entitlements.ts';
+import { ADDON_CATALOG } from '../../src/lib/plans.ts';
+import type { StoreTenant } from '../../src/types/domain.ts';
 
 type Json = Record<string, unknown>;
 
@@ -710,9 +712,14 @@ test('CTR-39: o desligamento do servidor espera os registros de acesso que ainda
     return Object.assign(ref, { set: async (data: Json) => slow.then(() => set(data)) });
   }) as typeof original;
   await h.request('GET', '/api/contracts/mine', { token: visitor, headers: { 'x-forwarded-for': '198.51.100.40' } });
+  const askedAt = performance.now();
   await flushAccessLogs(30);
+  assert.ok(performance.now() - askedAt >= 25, 'espera até o prazo');
   assert.equal((await readAll('accessLogs')).length, 0, 'passado o prazo, o servidor desliga mesmo assim');
-  const flushed = flushAccessLogs(5_000);
+  let isFlushed = false;
+  const flushed = flushAccessLogs(5_000).then(() => (isFlushed = true));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(isFlushed, false, 'ainda espera a gravação');
   release();
   await flushed;
   assert.equal((await readAll('accessLogs')).length, 1);
@@ -1057,26 +1064,26 @@ test('CTR-36: dois avisos do mesmo problema, ao mesmo tempo, abrem uma pendênci
   assert.deepEqual(await openIssues(), []);
 });
 
+const PRICES = { addon_fiscal: ADDON_CATALOG.addon_fiscal.monthlyPriceBrl, addon_extra_register: ADDON_CATALOG.addon_extra_register.monthlyPriceBrl };
+
 /** Muda o preço de um adicional no catálogo, como quem edita `plans.ts` e publica o site. */
-async function setAddonPrice(t: TestContext, id: 'addon_fiscal' | 'addon_extra_register', brl: number) {
-  const { ADDON_CATALOG } = await import('../../src/lib/plans.ts');
-  const before = ADDON_CATALOG[id].monthlyPriceBrl;
+function setAddonPrice(t: TestContext, id: keyof typeof PRICES, brl: number) {
   ADDON_CATALOG[id].monthlyPriceBrl = brl;
   t.after(() => {
-    ADDON_CATALOG[id].monthlyPriceBrl = before;
+    ADDON_CATALOG[id].monthlyPriceBrl = PRICES[id];
   });
 }
 
 test('CTR-37: o preço do adicional sobe: quem já contratou segue pelo preço combinado até renovar', async (t) => {
   await openContracting();
-  await setAddonPrice(t, 'addon_fiscal', 39.9);
+  setAddonPrice(t, 'addon_fiscal', 39.9);
   at(t, '2027-02-01T15:00:00Z');
   const starter: PlanSelection = { planId: 'starter', billingCycle: 'monthly', addons: { addon_fiscal: 1 } };
   const { organizationId, storeId } = await contractAndPay(starter);
   const { recurrence } = await payByCard(storeId, starter);
   assert.equal(recurrence.auto_recurring.transaction_amount, 116.3);
 
-  await setAddonPrice(t, 'addon_fiscal', 89.9);
+  setAddonPrice(t, 'addon_fiscal', 89.9);
   // Outro adicional entra: o cartão soma só o que foi comprado agora.
   const addon = await buyAddon(storeId, 'addon_extra_register');
   assert.equal((await notice('payment', addon.payment.id)).status, 200);
@@ -1104,11 +1111,11 @@ test('CTR-37: o preço do adicional sobe: quem já contratou segue pelo preço c
 
 test('CTR-38: preço que muda entre o pedido e o pagamento não entra na assinatura; adicional pago duas vezes é devolvido', async (t) => {
   await openContracting();
-  await setAddonPrice(t, 'addon_fiscal', 39.9);
+  setAddonPrice(t, 'addon_fiscal', 39.9);
   at(t, '2027-02-01T15:00:00Z');
   const starter: PlanSelection = { planId: 'starter', billingCycle: 'annual', addons: { addon_fiscal: 1 } };
   const res = await contract(starter);
-  await setAddonPrice(t, 'addon_fiscal', 89.9);
+  setAddonPrice(t, 'addon_fiscal', 89.9);
   const saved = (await read(`contracts/${String(res.json?.contractId)}`)) as Json;
   assert.equal((await notice('payment', mp.pay(String(saved.invoiceId)).id)).status, 200);
   const organizationId = String(saved.organizationId);
@@ -1135,4 +1142,143 @@ test('CTR-38: preço que muda entre o pedido e o pagamento não entra na assinat
   assert.equal((await notice('payment', two.payment.id)).status, 200);
   assert.deepEqual((await subscriptionOf(organizationId)).addons, { addon_fiscal: 1 });
   assert.deepEqual((await openIssues()).map((i) => [i.kind, i.chargeId]), [['refund_due', two.payment.id]]);
+});
+
+const switchAddon = async (storeId: string, delta: 1 | -1) => {
+  if (delta > 0) return notice('payment', (await buyAddon(storeId, 'addon_extra_register')).payment.id);
+  return post('/api/billing/addons', visitor, { storeId, addonId: 'addon_extra_register', delta });
+};
+const previewEnd = async (storeId: string) => {
+  const res = await endAnnual(storeId, { preview: true });
+  const { monthsToRefund, amountBrl } = (res.json?.endRequest || {}) as Json;
+  return [monthsToRefund, amountBrl];
+};
+
+test('CTR-40: adicional desligado e comprado de novo por outro preço: só a unidade nova volta em dinheiro', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay({ ...ANNUAL, addons: { addon_extra_register: 1 } });
+  assert.equal((await switchAddon(storeId, -1)).status, 200);
+  setAddonPrice(t, 'addon_extra_register', 89.9);
+  assert.equal((await switchAddon(storeId, 1)).status, 200);
+  at(t, '2027-02-10T15:00:00Z');
+  assert.deepEqual(await previewEnd(storeId), [11, cents(11 * 118.9 + 11 * 89.9)], '11 meses do plano e do caixa novo');
+
+  // Desligado também, o caixa novo sai pelo preço dele e não volta mais em dinheiro.
+  const before = await subscriptionOf(organizationId);
+  assert.equal((await switchAddon(storeId, -1)).status, 200);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.addons, sub.addonsBrl, sub.monthlyRecurringBrl], [{}, {}, 118.9]);
+  const daysLeft = (Date.parse(String(before.currentPeriodEnd)) - Date.parse('2027-02-10')) / 86_400_000;
+  assert.equal(Number(sub.addonDays) - Number(before.addonDays), Math.floor((daysLeft * 89.9) / 118.9));
+  assert.deepEqual(await previewEnd(storeId), [11, 1307.9]);
+});
+
+test('CTR-41: adicional que passou para a renovação e foi desligado não volta de nenhuma das compras', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  await switchAddon(storeId, 1);
+  at(t, '2027-02-01T18:00:00Z');
+  await orderAndPay(storeId, { ...ANNUAL, addons: { addon_extra_register: 1 } });
+  // Dois pedidos que leram a mesma assinatura desligam um caixa só.
+  await switchAddon(storeId, 1);
+  assert.deepEqual((await subscriptionOf(organizationId)).addons, { addon_extra_register: 2 });
+  const { changeSubscriptionAddon } = await import('../../server/saasBilling.ts');
+  const store = { ...(await read(`stores/${storeId}`)), id: storeId } as unknown as StoreTenant;
+  const turnOff = () => changeSubscriptionAddon({ storeId, store, addonId: 'addon_extra_register', delta: -1, payerEmail: '', correlationId: 'corr' });
+  await Promise.all([turnOff(), turnOff()]);
+  assert.deepEqual((await subscriptionOf(organizationId)).addons, { addon_extra_register: 1 });
+  await switchAddon(storeId, -1);
+  assert.deepEqual((await subscriptionOf(organizationId)).addons, {});
+  at(t, '2027-02-20T15:00:00Z');
+  assert.deepEqual(await previewEnd(storeId), [23, 2734.7]);
+});
+
+test('CTR-42: contestada a compra de um caixa já desligado, o caixa comprado depois continua', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  const old = await buyAddon(storeId, 'addon_extra_register');
+  await notice('payment', old.payment.id);
+  await switchAddon(storeId, -1);
+  assert.equal((await withdraw(storeId, old.id)).status, 409, 'já virou dias do plano');
+  await switchAddon(storeId, 1);
+  Object.assign(old.payment, { status: 'charged_back', status_detail: 'settled' });
+  assert.equal((await notice('payment', old.payment.id)).status, 200);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.addons, sub.monthlyRecurringBrl], [{ addon_extra_register: 1 }, cents(144.4 + 49.9)]);
+});
+
+test('CTR-43: desistir da compra que o fim do anual já tirou não corta o mês que continua pago', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  at(t, '2027-02-01T18:00:00Z');
+  const renewal = await orderAndPay(storeId, ANNUAL);
+  at(t, '2027-02-02T15:00:00Z');
+  assert.equal((await endAnnual(storeId)).status, 200);
+  assert.equal(((await read(`organizations/${organizationId}/invoices/${renewal.id}`)) as Json).isUndone, true);
+  assert.equal((await withdraw(storeId, renewal.id)).json?.isRefunded, true);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.status, sub.currentPeriodEnd], ['active', '2027-03-01']);
+  assert.deepEqual(mp.refunds.map((r) => [r.paymentId, r.amountBrl]), [[renewal.payment.id, 1426.8]]);
+});
+
+test('CTR-44: com uma parte já devolvida antes, o resto do anual volta sem cortar o mês em curso', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId, payment } = await contractAndPay(ANNUAL);
+  payment.transaction_amount_refunded = 800;
+  assert.equal((await notice('payment', payment.id)).status, 200);
+  at(t, '2027-02-10T15:00:00Z');
+  assert.equal(((await endAnnual(storeId)).json?.endRequest as Json).amountBrl, 626.8);
+  const [issue] = await openIssues();
+  assert.equal((await post(`/api/super-admin/billing-issues/${String(issue.id)}/refund`, superAdmin, {})).status, 200);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.status, sub.currentPeriodEnd, payment.status], ['active', '2027-03-01', 'refunded']);
+});
+
+test('CTR-45: resposta cortada na devolução repete a mesma chave; Pix em análise conta como aceito', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { storeId } = await contractAndPay(ANNUAL);
+  at(t, '2027-02-20T15:00:00Z');
+  await endAnnual(storeId);
+  const refund = async () => {
+    const [issue] = await openIssues();
+    return post(`/api/super-admin/billing-issues/${String(issue.id)}/refund`, superAdmin, {});
+  };
+  mp.isRefundAnswerCut = true;
+  assert.equal((await refund()).status, 502);
+  mp.isRefundAnswerCut = false;
+  mp.isInContingency = true;
+  assert.equal((await refund()).status, 200);
+  assert.deepEqual(mp.refunds.map((r) => r.amountBrl), [1307.9], 'uma devolução só');
+  assert.deepEqual(await openIssues(), []);
+});
+
+test('CTR-46: desistência pedida enquanto o servidor confere o pagamento não perde a devolução', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  const renewal = await order(storeId, ESSENTIAL);
+  // Os avisos se perderam. O relógio acha a tentativa recusada e a aprovada; entre as duas, o cliente desiste.
+  const refused = mp.pay(renewal.id, { status: 'rejected' });
+  const paid = mp.pay(renewal.id);
+  mp.onCall = async (_method, path) => {
+    if (!path.endsWith(refused.id)) return;
+    mp.onCall = null;
+    mp.hasBalance = false;
+    assert.equal((await withdraw(storeId, renewal.id)).json?.isRefunded, false, 'sem saldo na conta');
+  };
+  at(t, '2027-02-01T15:11:00Z');
+  await billingClock();
+  assert.equal((await read(`billingCharges/${renewal.id}`))?.hasRefundPending, true);
+  mp.hasBalance = true;
+  at(t, '2027-02-01T16:15:00Z');
+  await billingClock();
+  assert.deepEqual(mp.refunds.map((r) => r.paymentId), [paid.id]);
+  assert.equal(((await read(`organizations/${organizationId}/invoices/${renewal.id}`)) as Json).status, 'refunded');
+  assert.equal((await read(`billingCharges/${renewal.id}`))?.nextCheckAt, undefined);
 });

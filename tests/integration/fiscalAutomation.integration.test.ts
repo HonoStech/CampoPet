@@ -1245,18 +1245,75 @@ test('CAN-05: nota de pedido cancelado que a SEFAZ não recebeu não é enviada 
   goOnline();
   const sent = h.gov.count('autorizacao');
 
-  // Logo depois do envio, ela ainda pode aparecer na SEFAZ: a pendência espera.
+  // Ela ainda pode aparecer na SEFAZ: a pendência espera e segue perguntando.
   const [job] = await listJobs();
-  await call('POST', `${API}/jobs/run`, { jobId: job.id });
-  assert.match((await listJobs())[0].lastError, /pedido foi cancelado.*ainda não respondeu/);
-  assert.equal(records('fiscalDocuments')[0].status, 'pending_contingency');
+  for (const minutes of [1, 12]) {
+    skipTime(t, minutes);
+    await call('POST', `${API}/jobs/run`, { jobId: job.id });
+    assert.match((await listJobs())[0].lastError, /pedido foi cancelado.*ainda não reconhece/);
+    assert.equal(records('fiscalDocuments')[0].status, 'pending_contingency');
+  }
 
-  skipTime(t, 6);
+  skipTime(t, 25 * 60);
   await call('POST', `${API}/jobs/run`, { jobId: job.id });
   assert.deepEqual([h.gov.count('autorizacao'), h.gov.notes.size, (await listJobs()).length], [sent, 0, 0]);
   const note = records('fiscalDocuments')[0];
   assert.deepEqual([note.status, read(`orders/${order}`).fiscalDocStatus], ['rejected', 'rejected']);
   assert.match(String(note.friendlyError), /não recebeu/);
+});
+
+/** A SEFAZ autoriza, a resposta se perde e a consulta demora a mostrar a nota. */
+function authorizeInSilence() {
+  let isShown = false;
+  h.gov.handler = async (request, answer) => {
+    if (request.service === 'autorizacao') {
+      await answer();
+      throw connectionLost(true);
+    }
+    const found = h.gov.notes.get(request.accessKey);
+    if (request.service !== 'consulta' || isShown || !found) return answer();
+    h.gov.notes.delete(request.accessKey);
+    const missing = answer();
+    h.gov.notes.set(request.accessKey, found);
+    return missing;
+  };
+  return { show: () => (isShown = true) };
+}
+
+test('CAN-06: nota de pedido cancelado que aparece tarde na SEFAZ é concluída e vira aviso para cancelar', async (t) => {
+  await turnOn('issue');
+  const cancelUnanswered = async () => {
+    const order = await createOrder();
+    await h.db.doc(`${S}/orders/${order}`).update({ status: 'pronto_retirada' });
+    const sefaz = authorizeInSilence();
+    await setStatus(order, 'entregue');
+    await h.db.doc(`${S}/orders/${order}`).update({ status: 'cancelado' });
+    return { order, ...sefaz };
+  };
+  const pending = async () => (await listJobs()).map((j) => [j.orderId, j.kind]);
+
+  // Aparece doze minutos depois: a fila ainda está perguntando.
+  const first = await cancelUnanswered();
+  skipTime(t, 12);
+  await runQueue();
+  assert.deepEqual(await pending(), [[first.order, 'issue']]);
+  first.show();
+  skipTime(t, 12);
+  await runQueue();
+  assert.equal(read(`orders/${first.order}`).fiscalDocStatus, 'authorized');
+  assert.deepEqual(await pending(), [[first.order, 'cancel_note']]);
+
+  // Aparece depois de a loja ter lido que ela não valia: a consulta corrige.
+  const second = await cancelUnanswered();
+  skipTime(t, 25 * 60);
+  await runQueue();
+  const { fiscalDocId, fiscalDocStatus } = read(`orders/${second.order}`);
+  assert.deepEqual([fiscalDocStatus, (await pending()).length], ['rejected', 1]);
+  second.show();
+  const res = await call('GET', `${API}/documents/${fiscalDocId}?refresh=true`);
+  assert.equal((res.json?.document as Json).status, 'authorized', res.text);
+  assert.match(String(read(`fiscalDocuments/${fiscalDocId}`).xmlContent), /<Signature.*<protNFe/s);
+  assert.ok((await pending()).some(([order, kind]) => order === second.order && kind === 'cancel_note'));
 });
 
 test('AMB-06: nota de produção sem resposta é concluída em produção, mesmo com a loja de volta ao teste', async (t) => {
@@ -1285,8 +1342,8 @@ test('AMB-07: nota de produção que a SEFAZ não recebeu não é refeita sem a 
   const sent = h.gov.count('autorizacao');
   skipTime(t, 2);
   await runQueue();
-  assert.match((await listJobs())[0].lastError, /loja mudou.*ainda não respondeu/, 'logo depois do envio, ela ainda pode aparecer');
-  skipTime(t, 10);
+  assert.match((await listJobs())[0].lastError, /loja mudou.*ainda não reconhece/, 'logo depois do envio, ela ainda pode aparecer');
+  skipTime(t, 25 * 60);
   await runQueue();
   const [job] = await listJobs();
   assert.deepEqual([h.gov.count('autorizacao'), job.status, job.lastErrorCode], [sent, 'needs_action', 'FISCAL_JOB_SCOPE_CHANGED']);
@@ -1300,6 +1357,28 @@ test('AMB-07: nota de produção que a SEFAZ não recebeu não é refeita sem a 
   await call('POST', `${API}/jobs/run`, { jobId: back.id, confirmedScope: back.askedScope });
   assert.deepEqual([h.gov.count('autorizacao'), (await listJobs()).length], [sent, 1], 'produção também precisa ser confirmada');
   await call('POST', `${API}/jobs/run`, { jobId: back.id, confirmedScope: (await listJobs())[0].askedScope });
+  assert.deepEqual([readXmlTag(h.gov.lastNote, 'tpAmb'), read(`orders/${sale}`).fiscalDocStatus, (await listJobs()).length], ['1', 'authorized', 0]);
+});
+
+test('AMB-10: a loja que mudou decide o destino em minutos, e a nota enviada segue sendo conferida até outra sair', async (t) => {
+  await setFiscal({ environment: 'producao' });
+  goOffline(['autorizacao', 'consulta'], true);
+  const sale = orderId(await sell({ issueFiscalDoc: '65' }));
+  await call('PUT', `${API}/config`, { environment: 'homologacao' });
+  goOnline();
+  const sent = h.gov.count('autorizacao');
+  skipTime(t, 12);
+  await runQueue();
+  const [job] = await listJobs();
+  assert.deepEqual([job.status, job.lastErrorCode], ['needs_action', 'FISCAL_JOB_SCOPE_CHANGED']);
+  assert.equal(read(`orders/${sale}`).fiscalDocStatus, 'pending_contingency');
+  const asked = h.gov.count('consulta');
+  await call('POST', `${API}/jobs/run`, { jobId: job.id, confirmedScope: job.askedScope });
+  assert.deepEqual([h.gov.count('autorizacao'), h.gov.count('consulta'), (await listJobs()).length], [sent, asked + 1, 1]);
+
+  // De volta ao destino em que a venda foi feita, a nota sai.
+  await call('PUT', `${API}/config`, { environment: 'producao' });
+  await call('POST', `${API}/jobs/run`, { jobId: job.id });
   assert.deepEqual([readXmlTag(h.gov.lastNote, 'tpAmb'), read(`orders/${sale}`).fiscalDocStatus, (await listJobs()).length], ['1', 'authorized', 0]);
 });
 
@@ -1395,10 +1474,14 @@ test('FIL-18: a pausa também segura a nota que substituiria um envio perdido', 
   await setFiscal({ emissionPaused: true });
   skipTime(t, 2);
   await runQueue();
-  assert.match((await listJobs())[0].lastError, /está pausada, e a SEFAZ ainda não respondeu/);
+  assert.match((await listJobs())[0].lastError, /está pausada, e a SEFAZ ainda não reconhece/);
+  const waiting = async () => [h.gov.count('autorizacao'), (await listJobs()).map((j) => [j.status, j.lastErrorCode])];
   skipTime(t, 10);
   await runQueue();
-  assert.deepEqual([h.gov.count('autorizacao'), (await listJobs()).map((j) => [j.status, j.lastErrorCode])], [sent, [['waiting', 'FISCAL_EMISSION_PAUSED']]]);
+  assert.deepEqual(await waiting(), [sent, [['waiting', 'FISCAL_NOTE_UNANSWERED']]]);
+  skipTime(t, 25 * 60);
+  await runQueue();
+  assert.deepEqual(await waiting(), [sent, [['waiting', 'FISCAL_EMISSION_PAUSED']]]);
   assert.match(String(records('fiscalDocuments')[0].friendlyError), /não recebeu/);
 
   await setFiscal({ emissionPaused: false });
@@ -1407,7 +1490,7 @@ test('FIL-18: a pausa também segura a nota que substituiria um envio perdido', 
   assert.deepEqual([h.gov.count('autorizacao'), records('fiscalDocuments')[0].status, (await listJobs()).length], [sent + 1, 'authorized', 0]);
 });
 
-test('FIL-19: com a cota do plano esgotada, o envio perdido é conferido, e outra nota espera o plano', async (t) => {
+test('FIL-19: com o plano encerrado, o envio perdido é conferido, e outra nota espera o plano', async (t) => {
   await turnOn('issue');
   goOffline(['autorizacao', 'consulta'], true);
   await sell();
@@ -1420,8 +1503,8 @@ test('FIL-19: com a cota do plano esgotada, o envio perdido é conferido, e outr
   invalidateOrganizationEntitlementCache();
   skipTime(t, 2);
   await runQueue();
-  assert.match((await listJobs())[0].lastError, /plano da loja não permite outra nota agora, e a SEFAZ ainda não respondeu/);
-  skipTime(t, 10);
+  assert.match((await listJobs())[0].lastError, /plano da loja não permite outra nota agora, e a SEFAZ ainda não reconhece/);
+  skipTime(t, 25 * 60);
   await runQueue();
   const [job] = await listJobs();
   assert.deepEqual([h.gov.count('autorizacao'), job.status], [sent, 'needs_action']);
@@ -1500,4 +1583,92 @@ test('AMB-09: nota de teste que chega atrasada não apaga a pendência nem o lug
   skipTime(t, 2);
   await runQueue();
   assert.deepEqual([real().status, read(`orders/${sale}`).fiscalDocStatus, (await listJobs()).length], ['authorized', 'authorized', 0]);
+});
+
+/** Falha ou espera na hora em que a fila reserva a nota para enviar. */
+function onClaim(t: TestContext, act: () => Promise<unknown>) {
+  const original = h.db.runTransaction.bind(h.db);
+  const restore = () => (h.db.runTransaction = original);
+  t.after(restore);
+  h.db.runTransaction = (async (run: Parameters<typeof original>[0]) => {
+    if (/LEASE_MS/.test(run.toString())) await act();
+    return original(run);
+  }) as typeof original;
+  return restore;
+}
+
+test('FIL-20: falha na emissão depois de gravar não faz a venda nem o pedido parecerem perdidos', async (t) => {
+  await turnOn('issue');
+  const order = await createOrder();
+  await h.db.doc(`${S}/orders/${order}`).update({ status: 'pronto_retirada' });
+  const restore = onClaim(t, () => Promise.reject(new Error('o banco caiu')));
+  const sale = await sell();
+  assert.deepEqual([sale.status, sale.json?.fiscalPending], [201, true], sale.text);
+  assert.match(String(sale.json?.fiscalWarning), /Venda gravada.*Pendências/);
+  assert.match(String((await setStatus(order, 'entregue')).fiscalMessage), /ainda não ficou pronta/);
+  restore();
+  assert.deepEqual(await runQueue(), { processed: 2, authorized: 2 });
+});
+
+test('FIL-21: venda cuja nota o relógio do servidor já está enviando responde que ela está a caminho', async (t) => {
+  await turnOn('issue');
+  let release = () => {};
+  const slow = new Promise<void>((resolve) => (release = resolve));
+  h.gov.onAuthorization(async (_request, answer) => {
+    await slow;
+    return answer();
+  });
+  let clock: Promise<unknown> | undefined;
+  onClaim(t, async () => {
+    if (clock) return;
+    clock = runQueue();
+    await waitFor(() => h.gov.count('autorizacao') === 1);
+  });
+  const sale = await sell();
+  assert.deepEqual([sale.status, sale.json?.fiscalPending], [201, true], sale.text);
+  assert.match(String(sale.json?.fiscalWarning), /continua sendo enviada/);
+  release();
+  await clock;
+  assert.deepEqual([read(`orders/${orderId(sale)}`).fiscalDocStatus, h.gov.notes.size, (await listJobs()).length], ['authorized', 1, 0]);
+
+  // Venda só com item fora da nota não tem o que esperar.
+  await h.db.doc(`${S}/productVariants/item_a`).update({ excludeFromFiscal: true });
+  const manual = await sell();
+  assert.deepEqual([manual.status, manual.json?.fiscalPending], [201, false], manual.text);
+  assert.match(String(manual.json?.fiscalWarning), /sem emissão fiscal/);
+});
+
+test('CAN-07: a nota autorizada, o pedido e o aviso de cancelamento não se separam quando o banco falha', async (t) => {
+  await turnOn('issue');
+  const unlinked = async () => {
+    const order = await createOrder();
+    await h.db.doc(`${S}/orders/${order}`).update({ status: 'pronto_retirada' });
+    return order;
+  };
+  const jobsOf = async (order: string) => (await listJobs()).filter((j) => j.orderId === order).map((j) => j.kind);
+  const failOnOrder = () => (h.db.failNextCommitPathSubstring = `${S}/orders/`);
+
+  // O pedido é cancelado enquanto a SEFAZ responde, e o banco falha ao ligar a nota a ele.
+  const first = await unlinked();
+  h.gov.onAuthorization(async (_request, answer) => {
+    await h.db.doc(`${S}/orders/${first}`).update({ status: 'cancelado' });
+    failOnOrder();
+    return answer();
+  });
+  await setStatus(first, 'entregue');
+  goOnline();
+  skipTime(t, 2);
+  await runQueue();
+  assert.deepEqual([read(`orders/${first}`).fiscalDocStatus, await jobsOf(first), h.gov.count('autorizacao')], ['authorized', ['cancel_note'], 1]);
+
+  // A consulta da tela grava a autorização, e o banco falha antes de o pedido saber.
+  const second = await unlinked();
+  authorizeInSilence().show();
+  await setStatus(second, 'entregue');
+  await h.db.doc(`${S}/orders/${second}`).update({ status: 'cancelado' });
+  failOnOrder();
+  assert.equal((await call('GET', `${API}/documents/${read(`orders/${second}`).fiscalDocId}?refresh=true`)).status, 500);
+  skipTime(t, 2);
+  await runQueue();
+  assert.deepEqual([read(`orders/${second}`).fiscalDocStatus, await jobsOf(second)], ['authorized', ['cancel_note']]);
 });

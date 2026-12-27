@@ -74,21 +74,27 @@ export function quotePlan({ planId, billingCycle, addons }: PlanSelection): Plan
 
 export const sumAddonPrices = (prices: AddonPrices): number => cents(Object.values(prices).reduce((sum, brl) => sum + Number(brl || 0), 0));
 
-/** Preço de hoje. O que já foi contratado vale pelo preço gravado na assinatura e na fatura. */
-export function priceAddons(addons: SelectedAddons | undefined): AddonPrices {
+/** Preço de hoje, ou o de uma tabela antiga. O que já foi contratado vale pelo preço gravado na assinatura e na fatura. */
+export function priceAddons(addons: SelectedAddons | undefined, formerPrices: AddonPrices = {}): AddonPrices {
   const known = Object.entries(sanitizeAddons(addons)) as Array<[AddonId, number]>;
-  return Object.fromEntries(known.map(([id, qty]) => [id, cents(ADDON_CATALOG[id].monthlyPriceBrl * qty)]));
+  return Object.fromEntries(known.map(([id, qty]) => [id, cents((formerPrices[id] ?? ADDON_CATALOG[id].monthlyPriceBrl) * qty)]));
 }
 
 type PricedSubscription = Pick<OrganizationSubscription, 'planId' | 'billingCycle' | 'addons' | 'addonsBrl' | 'monthlyRecurringBrl'>;
 
-/** Preço contratado de cada adicional. Na assinatura gravada antes desse campo, é o que ela paga além do plano. */
+/** Tabela em vigor quando a assinatura e a fatura ainda não guardavam o preço de cada adicional. */
+const PRICES_BEFORE_RECORD: AddonPrices = { addon_fiscal: 39.9, addon_extra_register: 49.9, addon_extra_store: 49.9 };
+
+/** Preço contratado de cada adicional. No registro anterior a esse campo, é a tabela que explica o que ele paga além do plano. */
 export function contractedAddonPrices(sub: PricedSubscription): AddonPrices {
   if (sub.addonsBrl) return sub.addonsBrl;
-  const listed = priceAddons(sub.addons);
-  const total = sumAddonPrices(listed);
-  const paid = Math.max(0, sub.monthlyRecurringBrl - calculateRecurringMonthlyBrl(sub.planId, sub.billingCycle));
-  return Object.fromEntries(Object.entries(listed).map(([id, brl]) => [id, cents((brl * paid) / total)]));
+  const paid = cents(Math.max(0, sub.monthlyRecurringBrl - calculateRecurringMonthlyBrl(sub.planId, sub.billingCycle)));
+  const today = priceAddons(sub.addons);
+  const exact = [today, priceAddons(sub.addons, PRICES_BEFORE_RECORD)].find((prices) => sumAddonPrices(prices) === paid);
+  if (exact) return exact;
+  // Valor combinado à parte: reparte na proporção dos preços de hoje.
+  const total = sumAddonPrices(today);
+  return Object.fromEntries(Object.entries(today).map(([id, brl]) => [id, cents((brl * paid) / total)]));
 }
 
 /** A assinatura depois de um adicional entrar ou sair. O plano e os outros adicionais continuam pelo preço contratado. */

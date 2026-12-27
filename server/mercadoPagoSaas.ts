@@ -48,7 +48,7 @@ export class MercadoPagoError extends PaymentError {
 export async function requestMercadoPago<T>(
   method: 'GET' | 'POST' | 'PUT',
   path: string,
-  options: { body?: Record<string, unknown>; idempotencyKey?: string; correlationId: string; failure?: string },
+  options: { body?: Record<string, unknown>; idempotencyKey?: string; headers?: Record<string, string>; correlationId: string; failure?: string },
 ): Promise<{ status: number; data: T }> {
   const cfg = getMpSaasConfig();
   let status = 0;
@@ -60,6 +60,7 @@ export async function requestMercadoPago<T>(
         Authorization: `Bearer ${cfg.accessToken}`,
         ...(options.body ? { 'Content-Type': 'application/json' } : {}),
         ...(options.idempotencyKey ? { 'X-Idempotency-Key': options.idempotencyKey } : {}),
+        ...options.headers,
       },
       ...(options.body ? { body: JSON.stringify(options.body) } : {}),
       signal: AbortSignal.timeout(cfg.timeoutMs),
@@ -272,16 +273,20 @@ export async function readPaidAndReturned(paymentId: string, correlationId: stri
  */
 export async function refundPayment(params: { paymentId: string; amountBrl?: number; key: string; correlationId: string }): Promise<void> {
   const failure = 'O Mercado Pago não confirmou a devolução. Confira o saldo da conta no Mercado Pago e tente de novo.';
-  const { data } = await requestMercadoPago<{ status?: string }>(
+  const { status, data } = await requestMercadoPago<{ status?: string }>(
     'POST',
     `/v1/payments/${encodeURIComponent(params.paymentId)}/refunds`,
     {
       correlationId: params.correlationId,
       idempotencyKey: params.key,
+      // Sem isto, a devolução de Pix que entra em análise volta como erro 400, igual a uma recusa.
+      headers: { 'X-Render-In-Process-Refunds': 'true' },
       body: params.amountBrl === undefined ? {} : { amount: params.amountBrl },
       failure,
     },
   );
   // "in_process" também serve: a devolução foi aceita e o aviso confirma quando terminar.
-  if (data.status !== 'approved' && data.status !== 'in_process') throw new MercadoPagoError(failure, true);
+  if (data.status === 'approved' || data.status === 'in_process') return;
+  // Resposta cortada ou sem a situação não é recusa: a devolução pode ter sido feita.
+  throw new MercadoPagoError(failure, status === 404 || data.status === 'rejected' || data.status === 'cancelled');
 }

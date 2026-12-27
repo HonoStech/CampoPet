@@ -18,7 +18,7 @@ import {
   getMpSaasConfig,
 } from './mercadoPagoSaas.ts';
 import { PaymentError } from './paymentAdapters.ts';
-import { refundInvoice, REFUND_RETRY_MS } from './planCancellation.ts';
+import { boughtAddons, currentPurchases, recentInvoices, refundInvoice, REFUND_RETRY_MS } from './planCancellation.ts';
 import {
   closeCharge,
   closeContract,
@@ -32,6 +32,7 @@ import {
   syncRecurringAmount,
   writeCanceledInvoice,
 } from './saasSettlement.ts';
+import { stripUndefined } from './stripUndefined.ts';
 
 export type CheckoutMode = 'mercadopago_live' | 'sandbox_simulation';
 
@@ -217,7 +218,8 @@ export async function checkOpenCharges(correlationId: string, limit = 5): Promis
     const ref = invoiceRef(organizationId, doc.id);
     const read = async () => ({ ...((await ref.get()).data() as BillingInvoice), id: doc.id });
     // Marca a próxima antes de consultar: se o Mercado Pago falhar, esta fatura não segura as outras.
-    await doc.ref.update({ nextCheckAt: now + (hasRefundPending ? REFUND_RETRY_MS : LOOKUP_EVERY_MS) });
+    const nextCheckAt = now + (hasRefundPending ? REFUND_RETRY_MS : LOOKUP_EVERY_MS);
+    await doc.ref.update({ nextCheckAt });
     try {
       if (hasRefundPending) {
         if (!(await refundInvoice(await read(), correlationId)) && now < closesAt) continue;
@@ -233,7 +235,11 @@ export async function checkOpenCharges(correlationId: string, limit = 5): Promis
         if (invoice.status === 'canceled') await closeLatePayments(invoice, correlationId);
       }
       await syncRecurrences(organizationId, correlationId);
-      await doc.ref.update({ nextCheckAt: FieldValue.delete(), hasRefundPending: FieldValue.delete() });
+      await adminDb.runTransaction(async (tx) => {
+        // A desistência ou o cancelamento pedido durante a consulta marcou a própria conferência: essa fica.
+        if ((await tx.get(doc.ref)).data()?.nextCheckAt !== nextCheckAt) return;
+        tx.update(doc.ref, { nextCheckAt: FieldValue.delete(), hasRefundPending: FieldValue.delete() });
+      });
     } catch (err) {
       logStructured('warn', 'saas_billing.lookup_failed', correlationId, {
         invoiceId: doc.id,
@@ -273,8 +279,78 @@ function daysLeftInPaidPeriod(subscription: OrganizationSubscription): number {
 }
 
 /**
+ * A assinatura sem uma unidade do adicional, que é a comprada por último, e as compras que a pagaram: a do adicional ou
+ * do plano e as renovações feitas depois. Os dias já pagos dela viram dias a mais do plano.
+ */
+function withoutAddonUnit(sub: OrganizationSubscription, purchases: BillingInvoice[], id: AddonId) {
+  const isPaidPeriod = sub.status === 'active' && sub.expirationEnforced === true;
+  const converted: Array<Pick<BillingInvoice, 'id' | 'convertedAddons'>> = [];
+  // Sai pelo preço da própria compra. Na compra sem o preço gravado, pela média do que a loja contratou, e não pelo de hoje.
+  let unitBrl = Number(contractedAddonPrices(sub)[id] || 0) / Number(sub.addons?.[id] || 1);
+  for (const invoice of isPaidPeriod ? purchases : []) {
+    const unit = boughtAddons(invoice).find((bought) => bought.id === id);
+    if (!unit || unit.converted >= unit.qty) continue;
+    if (converted.length === 0 && invoice.addonsBrl) unitBrl = unit.unitBrl;
+    converted.push({ id: invoice.id, convertedAddons: { ...invoice.convertedAddons, [id]: unit.converted + 1 } });
+    if (invoice.kind === 'addon') break;
+  }
+  const change = changeAddonUnits(sub, id, -1, -unitBrl);
+  const extraDays = isPaidPeriod ? Math.floor((Math.max(0, getDaysUntilPeriodEnd(sub)) * unitBrl) / change.monthlyRecurringBrl) : 0;
+  const subscription: OrganizationSubscription = {
+    ...sub,
+    ...change,
+    ...(extraDays > 0
+      ? { currentPeriodEnd: addDaysIso(sub.currentPeriodEnd, extraDays), addonDays: (sub.addonDays || 0) + extraDays }
+      : {}),
+  };
+  return { subscription, converted };
+}
+
+/** Desliga uma unidade do adicional. Vale na hora. */
+async function turnOffAddon(
+  organizationId: string,
+  asked: OrganizationSubscription,
+  id: AddonId,
+  correlationId: string,
+): Promise<OrganizationSubscription> {
+  const subRef = adminDb.doc(`organizations/${organizationId}/subscriptions/current`);
+  const recent = recentInvoices(organizationId);
+  const planned = withoutAddonUnit(asked, currentPurchases(asked, await recent.get()), id).subscription;
+  // O valor do cartão muda antes: se o Mercado Pago falhar, a loja não perde o adicional pagando o preço cheio.
+  await syncRecurringAmount(planned, correlationId);
+  const updated = await adminDb.runTransaction(async (tx) => {
+    const [subSnap, found] = await Promise.all([tx.get(subRef), tx.get(recent)]);
+    const now = subSnap.data() as OrganizationSubscription;
+    // Dois toques no botão pedem a mesma unidade: o segundo não tira outra.
+    const { subscription, converted } =
+      now.addons?.[id] === asked.addons?.[id]
+        ? withoutAddonUnit(now, currentPurchases(now, found), id)
+        : { subscription: now, converted: [] };
+    const { addons, addonsBrl, monthlyRecurringBrl, currentPeriodEnd, addonDays } = subscription;
+    tx.update(
+      subRef,
+      stripUndefined({
+        addons,
+        addonsBrl,
+        monthlyRecurringBrl,
+        currentPeriodEnd,
+        addonDays,
+        // Outra mudança entrou no meio: o valor enviado ao cartão não vale mais.
+        recurringAmountPending: monthlyRecurringBrl === planned.monthlyRecurringBrl ? undefined : true,
+        updatedAt: FieldValue.serverTimestamp(),
+      }),
+    );
+    for (const { id: invoiceId, convertedAddons } of converted) tx.update(invoiceRef(organizationId, invoiceId), { convertedAddons });
+    return subscription;
+  });
+  if (updated.monthlyRecurringBrl !== planned.monthlyRecurringBrl) await syncRecurrences(organizationId, correlationId);
+  invalidateOrganizationEntitlementCache(organizationId);
+  return updated;
+}
+
+/**
  * Liga ou desliga um adicional. Ligar gera uma cobrança Pix proporcional aos dias que faltam do período e só libera
- * depois do pagamento. Desligar vale na hora.
+ * depois do pagamento.
  */
 export async function changeSubscriptionAddon(params: {
   storeId: string;
@@ -295,32 +371,18 @@ export async function changeSubscriptionAddon(params: {
   const { organization, subscription } = await ensureOrganizationStateForStore(params.storeId, params.store);
   const currentQty = Number(subscription.addons?.[params.addonId] || 0);
 
-  if (params.delta < 0 || params.store.isDemo) {
-    if (params.delta < 0 ? currentQty === 0 : currentQty >= (def.repeatable ? 20 : 1)) return { subscription };
-    // O módulo sai pelo preço que a loja contratou, e não pelo de hoje.
-    const unitBrl = params.delta < 0 ? Number(contractedAddonPrices(subscription)[params.addonId] || 0) / currentQty : def.monthlyPriceBrl;
-    const change = changeAddonUnits(subscription, params.addonId, params.delta, params.delta * unitBrl);
-    // Os dias já pagos do módulo desligado viram dias a mais do plano.
-    const isPaidPeriod = subscription.status === 'active' && subscription.expirationEnforced === true;
-    const paidDays = params.delta < 0 && isPaidPeriod ? Math.max(0, getDaysUntilPeriodEnd(subscription)) : 0;
-    const extraDays = Math.floor((paidDays * unitBrl) / change.monthlyRecurringBrl);
-    const updated: OrganizationSubscription = {
-      ...subscription,
-      ...change,
-      ...(extraDays > 0
-        ? { currentPeriodEnd: addDaysIso(subscription.currentPeriodEnd, extraDays), addonDays: (subscription.addonDays || 0) + extraDays }
-        : {}),
-    };
-    // O valor do cartão muda antes: se o Mercado Pago falhar, a loja não perde o adicional pagando o preço cheio.
-    await syncRecurringAmount(updated, params.correlationId);
-    await adminDb.doc(`organizations/${organization.id}/subscriptions/current`).update({
-      ...change,
-      currentPeriodEnd: updated.currentPeriodEnd,
-      ...(updated.addonDays ? { addonDays: updated.addonDays } : {}),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
+  if (params.delta < 0) {
+    if (currentQty === 0) return { subscription };
+    return { subscription: await turnOffAddon(organization.id, subscription, params.addonId, params.correlationId) };
+  }
+  if (params.store.isDemo) {
+    if (currentQty >= (def.repeatable ? 20 : 1)) return { subscription };
+    const change = changeAddonUnits(subscription, params.addonId, 1, def.monthlyPriceBrl);
+    await adminDb
+      .doc(`organizations/${organization.id}/subscriptions/current`)
+      .update({ ...change, updatedAt: FieldValue.serverTimestamp() });
     invalidateOrganizationEntitlementCache(organization.id);
-    return { subscription: updated };
+    return { subscription: { ...subscription, ...change } };
   }
 
   if (!def.eligiblePlans.includes(subscription.effectivePlanId || subscription.planId)) {

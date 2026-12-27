@@ -62,7 +62,6 @@ import { fiscalJobRef, type FiscalJob } from './fiscalJobs.ts';
 import { hasOpenNote } from './fiscalProvider.ts';
 import { startServerClock } from './serverClock.ts';
 import {
-  hasNoteToCancel,
   issueQueuedSale,
   loadIssueSettings,
   modelForOrder,
@@ -775,7 +774,7 @@ export function createApiApp(): express.Express {
         },
         invoices: invoices.map((d) => {
           const invoice = { ...(d.data() as BillingInvoice), id: d.id };
-          return canWithdraw(invoice, state.subscription) ? { ...invoice, withdrawUntil: withdrawalDeadline(String(invoice.paidAt)) } : invoice;
+          return canWithdraw(invoice) ? { ...invoice, withdrawUntil: withdrawalDeadline(String(invoice.paidAt)) } : invoice;
         }),
         contracts,
         isStoreSuspended: store.status === 'suspended',
@@ -2043,8 +2042,9 @@ export function createApiApp(): express.Express {
       if (txRes.idempotentReplay && txRes.order?.fiscalDocId) {
         const docSnap = await adminDb
           .doc(`stores/${storeId}/fiscalDocuments/${txRes.order.fiscalDocId}`)
-          .get();
-        if (docSnap.exists) {
+          .get()
+          .catch(() => null);
+        if (docSnap?.exists) {
           fiscalDoc = { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
         }
       }
@@ -2054,7 +2054,7 @@ export function createApiApp(): express.Express {
         const issued = await issueQueuedSale(storeId, txRes.order.id, correlationId, { isForced: true });
         if (issued === 'pending') {
           isFiscalPending = true;
-          fiscalWarning = 'Venda gravada. A SEFAZ está demorando a responder: a nota continua sendo enviada e aparece em Pendências.';
+          fiscalWarning = 'Venda gravada. A nota ainda não ficou pronta: ela continua sendo enviada e aparece em Pendências.';
         } else if (issued) {
           // Nota rejeitada ou em contingência já existe e fica visível no recibo.
           fiscalDoc = issued.document;
@@ -2457,7 +2457,8 @@ export function createApiApp(): express.Express {
                 actor: { uid: decoded.uid, email: decoded.email || '', role: actorRole },
               })
             : null;
-        if (nextStatus === 'cancelado') {
+        const isNoteStillValid =
+          nextStatus === 'cancelado' &&
           settleCanceledOrder(tx, {
             storeId,
             orderId,
@@ -2466,7 +2467,6 @@ export function createApiApp(): express.Express {
             job: jobSnap.data() as FiscalJob | undefined,
             hasOpenNote: isNoteOpen,
           });
-        }
 
         if (actorRole !== 'customer') {
           tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
@@ -2486,6 +2486,7 @@ export function createApiApp(): express.Express {
           previousStatus: order.status,
           status: nextStatus,
           isNoteQueued: Boolean(queued?.isQueued),
+          isNoteStillValid,
           fiscalNotice: queued?.notice || '',
         };
       });
@@ -2493,7 +2494,7 @@ export function createApiApp(): express.Express {
       let fiscalMessage = updated.fiscalNotice;
       if (nextStatus === 'cancelado') {
         publicCatalogCache.invalidate(storeId);
-        if (actorRole !== 'customer' && (await hasNoteToCancel(storeId, orderId))) {
+        if (actorRole !== 'customer' && updated.isNoteStillValid) {
           fiscalMessage = 'A nota deste pedido continua valendo. Cancele a nota no Hub Fiscal, em Pendências, ou faça a devolução.';
         }
       }
@@ -2501,7 +2502,7 @@ export function createApiApp(): express.Express {
         const issued = await issueQueuedSale(storeId, orderId, correlationId);
         fiscalMessage =
           issued === 'pending'
-            ? 'A nota do pedido está sendo enviada à SEFAZ.'
+            ? 'A nota do pedido ainda não ficou pronta: ela continua sendo enviada e aparece em Pendências.'
             : issued?.problem
               ? `A nota do pedido ainda não saiu: ${issued.problem}`
               : issued?.document
@@ -2509,7 +2510,7 @@ export function createApiApp(): express.Express {
                 : fiscalMessage;
       }
 
-      const { isNoteQueued: _isNoteQueued, fiscalNotice: _fiscalNotice, ...result } = updated;
+      const { isNoteQueued: _isNoteQueued, isNoteStillValid: _isNoteStillValid, fiscalNotice: _fiscalNotice, ...result } = updated;
       res.status(200).json({ ok: true, ...result, ...(fiscalMessage ? { fiscalMessage } : {}), correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'ORDER_STATUS_ERROR', 'Erro ao atualizar pedido.', correlationId);

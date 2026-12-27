@@ -8,6 +8,7 @@ export interface TestCertificateOptions {
   validFrom?: Date;
   validUntil?: Date;
   algorithm?: '3des' | 'aes256';
+  serialNumber?: string;
 }
 
 let sharedKeys: forge.pki.rsa.KeyPair | null = null;
@@ -23,7 +24,7 @@ export function createTestPfx(options: TestCertificateOptions): Buffer {
   const keys = testKeys();
   const cert = forge.pki.createCertificate();
   cert.publicKey = keys.publicKey;
-  cert.serialNumber = '01';
+  cert.serialNumber = options.serialNumber || '01';
   cert.validity.notBefore = options.validFrom || new Date(Date.now() - 24 * 3600 * 1000);
   cert.validity.notAfter = options.validUntil || new Date(Date.now() + 300 * 24 * 3600 * 1000);
   const subject = [

@@ -1,6 +1,6 @@
 /** O que o cliente pede depois de contratar: desistir em 7 dias, parar a cobrança automática ou encerrar o plano anual. */
 import { FieldValue } from 'firebase-admin/firestore';
-import { priceAddons, sumAddonPrices } from '../src/lib/contracting.ts';
+import { contractedAddonPrices, priceAddons } from '../src/lib/contracting.ts';
 import type { AddonId, BillingInvoice, BillingIssue, OrganizationSubscription } from '../src/types/domain.ts';
 import { closeIssue, issueRecord, issueRef, readOpenIssue } from './billingIssues.ts';
 import { addDaysIso, addMonthsIso, daysBetweenIso, isoToday, nextBusinessDay, unusedWholeMonths } from './brDates.ts';
@@ -27,6 +27,7 @@ const REFUND_RETRY_DAYS = 5;
 const br = (iso: string) => iso.split('-').reverse().join('/');
 const orgDoc = (organizationId: string, path: string) => adminDb.doc(`organizations/${organizationId}/${path}`);
 const toCents = (brl: number) => Math.round((brl + Number.EPSILON) * 100);
+const returnedCents = (invoice: BillingInvoice) => Object.values(invoice.refunds || {}).reduce((sum, brl) => sum + toCents(brl), 0);
 const monthsLabel = (months: number) => `${months} ${months === 1 ? 'mês' : 'meses'}`;
 
 /** Último dia para desistir: 7 dias depois do pagamento ou, se cair em dia sem expediente, o próximo dia útil. */
@@ -35,15 +36,45 @@ export function withdrawalDeadline(paidAt: string): string {
 }
 
 /** Fatura que ainda pode ser devolvida por desistência. */
-export function canWithdraw(invoice: BillingInvoice, subscription: OrganizationSubscription | undefined): boolean {
+export function canWithdraw(invoice: BillingInvoice): boolean {
   if (invoice.status !== 'paid' || invoice.withdrawal || !invoice.paidAt || isSimulatedInvoice(invoice)) return false;
-  if (isoToday() > withdrawalDeadline(invoice.paidAt)) return false;
-  return invoice.kind !== 'addon' || canStillUse(invoice, subscription);
+  return isoToday() <= withdrawalDeadline(invoice.paidAt) && !isConvertedAddon(invoice);
 }
 
 /** Adicional já desligado virou dias a mais do plano: devolver também o dinheiro daria as duas coisas. */
-function canStillUse(invoice: BillingInvoice, subscription: OrganizationSubscription | undefined): boolean {
-  return Object.entries(invoice.addons || {}).every(([id, qty]) => Number(subscription?.addons?.[id as AddonId] || 0) >= Number(qty || 0));
+const isConvertedAddon = (invoice: BillingInvoice) =>
+  invoice.kind === 'addon' && Object.values(invoice.convertedAddons || {}).some((units) => Number(units) > 0);
+
+export const recentInvoices = (organizationId: string) =>
+  adminDb.collection(`organizations/${organizationId}/invoices`).orderBy('issuedAt', 'desc').limit(50);
+
+/** Compras que sustentam a assinatura de agora, da mais nova para a mais antiga: o plano, as renovações dele e os adicionais. */
+export function currentPurchases(sub: OrganizationSubscription, found: FirebaseFirestore.QuerySnapshot): BillingInvoice[] {
+  const paidMs = (i: BillingInvoice) => i.paidAtMs ?? Date.parse(`${i.paidAt}T00:00:00-03:00`);
+  return found.docs
+    .map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }))
+    .filter((i) => i.status === 'paid' && !i.isUndone && i.paidAt && !isSimulatedInvoice(i))
+    .filter((i) =>
+      i.kind === 'addon'
+        ? // O comprado antes da troca de plano, no mesmo dia, já virou dias do plano novo.
+          String(i.paidAt) > sub.currentPeriodStart || (i.paidAt === sub.currentPeriodStart && i.contractId === sub.contractId)
+        : i.billingCycle === sub.billingCycle && (!sub.chainId || i.chainId === sub.chainId),
+    )
+    .sort((a, b) => paidMs(b) - paidMs(a));
+}
+
+/** Adicionais da compra: unidades, quantas já viraram dias do plano e quanto cada uma custa por mês, pelo preço da compra. */
+export function boughtAddons(invoice: BillingInvoice): Array<{ id: AddonId; qty: number; converted: number; unitBrl: number }> {
+  const months = invoice.billingCycle === 'annual' ? 12 : 1;
+  // O adicional avulso é cobrado pelos dias que faltam: o valor dele não diz o preço do mês.
+  const prices =
+    invoice.kind === 'addon'
+      ? invoice.addonsBrl || priceAddons(invoice.addons)
+      : contractedAddonPrices({ ...invoice, addons: invoice.addons || {}, monthlyRecurringBrl: invoice.amountBrl / months });
+  return (Object.entries(prices) as Array<[AddonId, number]>).map(([id, brl]) => {
+    const qty = Number(invoice.addons?.[id] || 1);
+    return { id, qty, converted: Number(invoice.convertedAddons?.[id] || 0), unitBrl: brl / qty };
+  });
 }
 
 /**
@@ -69,7 +100,7 @@ export async function requestWithdrawal(params: {
     const saved = { ...(invoiceSnap.data() as BillingInvoice), id: invoiceId, organizationId };
     const sub = subSnap.data() as OrganizationSubscription | undefined;
     if (saved.withdrawal) return saved;
-    if (!canWithdraw(saved, sub)) {
+    if (!canWithdraw(saved)) {
       throw new PaymentError(
         409,
         'WITHDRAWAL_NOT_ALLOWED',
@@ -80,7 +111,8 @@ export async function requestWithdrawal(params: {
     }
     const withdrawal = { requestedAt: new Date().toISOString(), uid: params.uid, name: params.name.slice(0, 120) };
     tx.update(invoiceRef, { withdrawal, isUndone: true, updatedAt: FieldValue.serverTimestamp() });
-    if (sub) undoWithdrawnInvoice(tx, saved, sub, stores);
+    // O fim do plano anual já pode ter tirado este período: tirar de novo cortaria o mês que continua pago.
+    if (sub && !saved.isUndone) undoWithdrawnInvoice(tx, saved, sub, stores);
     tx.set(
       issueRef('refund_due', invoiceId),
       issueRecord({
@@ -242,24 +274,12 @@ interface AnnualEnd {
   refunds: Array<{ invoice: BillingInvoice; months: number; amountBrl: number }>;
 }
 
-/** Adicionais da compra pelo preço que ela pagou, e não pelo de hoje. */
-const boughtAddons = (invoice: BillingInvoice) =>
-  (Object.entries(invoice.addonsBrl || priceAddons(invoice.addons)) as Array<[AddonId, number]>).map(([id, brl]) => ({
-    id,
-    brl,
-    qty: Number(invoice.addons?.[id] || 1),
-  }));
-
 /**
  * Conta do fim antecipado: os meses inteiros que faltam, da fatura mais nova para a mais antiga. Quem renovou adiantado
  * recebe das duas. O adicional comprado no meio do período tem cobrança própria e volta na mesma proporção.
- * O adicional desligado já virou dias a mais do plano: devolver também o dinheiro daria as duas coisas.
  */
-function computeAnnualEnd(sub: OrganizationSubscription, invoices: BillingInvoice[]): AnnualEnd {
-  const paid = invoices
-    .filter((i) => i.status === 'paid' && !i.isUndone && i.paidAt && !isSimulatedInvoice(i))
-    .sort((a, b) => String(b.paidAt).localeCompare(String(a.paidAt)));
-  const plans = paid.filter((i) => i.kind !== 'addon' && i.billingCycle === 'annual' && (!sub.chainId || i.chainId === sub.chainId));
+function computeAnnualEnd(sub: OrganizationSubscription, purchases: BillingInvoice[]): AnnualEnd {
+  const plans = purchases.filter((i) => i.kind !== 'addon');
   if (sub.status !== 'active' || sub.billingCycle !== 'annual' || plans.length === 0) {
     throw new PaymentError(409, 'NOT_ANNUAL', 'Só o plano anual pago tem devolução de meses não usados.');
   }
@@ -270,34 +290,23 @@ function computeAnnualEnd(sub: OrganizationSubscription, invoices: BillingInvoic
   const accessUntil = addMonthsIso(sub.currentPeriodEnd, -months);
   const refunds: AnnualEnd['refunds'] = [];
   const add = (invoice: BillingInvoice, count: number, monthlyBrl: number) => {
-    const returned = Object.values(invoice.refunds || {}).reduce((sum, value) => sum + toCents(value), 0);
-    const amountBrl = Math.min(toCents(invoice.amountBrl) - returned, toCents(monthlyBrl * count)) / 100;
+    const amountBrl = Math.min(toCents(invoice.amountBrl) - returnedCents(invoice), toCents(monthlyBrl * count)) / 100;
     if (count > 0 && amountBrl > 0) refunds.push({ invoice, months: count, amountBrl });
   };
-  const unitsOn = (id: AddonId) => Number(sub.addons?.[id] || 0);
 
   let left = months;
   for (const invoice of plans) {
     const count = Math.min(12, left);
     left -= count;
-    const turnedOffBrl = boughtAddons(invoice).reduce((sum, { id, brl, qty }) => sum + (brl * Math.max(0, qty - unitsOn(id))) / qty, 0);
-    add(invoice, count, invoice.amountBrl / 12 - turnedOffBrl);
+    // O adicional desligado já virou dias a mais do plano: devolver também o dinheiro daria as duas coisas.
+    const convertedBrl = boughtAddons(invoice).reduce((sum, { unitBrl, converted }) => sum + unitBrl * converted, 0);
+    add(invoice, count, invoice.amountBrl / 12 - convertedBrl);
   }
 
-  const counted: Partial<Record<AddonId, number>> = {};
-  const boughtLater = paid.filter(
-    (i) =>
-      i.kind === 'addon' &&
-      // O comprado antes da troca de plano, no mesmo dia, já virou dias do plano novo.
-      (String(i.paidAt) > sub.currentPeriodStart || (i.paidAt === sub.currentPeriodStart && i.contractId === sub.contractId)),
-  );
-  for (const invoice of boughtLater) {
-    const planThen = plans.find((plan) => String(plan.paidAt) <= String(invoice.paidAt));
-    const units = boughtAddons(invoice);
-    if (units.some(({ id, qty }) => Number(planThen?.addons?.[id] || 0) + (counted[id] || 0) + qty > unitsOn(id))) continue;
-    for (const { id, qty } of units) counted[id] = (counted[id] || 0) + qty;
+  for (const invoice of purchases) {
+    if (invoice.kind !== 'addon' || isConvertedAddon(invoice)) continue;
     // A cobrança foi proporcional aos dias que faltavam: o valor diz quantos meses de 30 dias ela cobriu.
-    const monthlyBrl = sumAddonPrices(invoice.addonsBrl || priceAddons(invoice.addons));
+    const monthlyBrl = boughtAddons(invoice).reduce((sum, { unitBrl, qty }) => sum + unitBrl * qty, 0);
     const usedMonths = daysBetweenIso(String(invoice.paidAt), accessUntil) / 30;
     add(invoice, Math.min(months, Math.floor(invoice.amountBrl / monthlyBrl - usedMonths + 0.2)), monthlyBrl);
   }
@@ -322,12 +331,11 @@ export async function requestAnnualEnd(
   { isPreview = false } = {},
 ): Promise<NonNullable<OrganizationSubscription['endRequest']>> {
   const subRef = orgDoc(organizationId, 'subscriptions/current');
-  const recent = adminDb.collection(`organizations/${organizationId}/invoices`).orderBy('issuedAt', 'desc').limit(50);
-  const invoicesOf = (found: FirebaseFirestore.QuerySnapshot) => found.docs.map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }));
+  const recent = recentInvoices(organizationId);
 
   const asked = await readSubscription(organizationId);
   if (asked.endRequest) return asked.endRequest;
-  const preview = computeAnnualEnd(asked, invoicesOf(await recent.get()));
+  const preview = computeAnnualEnd(asked, currentPurchases(asked, await recent.get()));
   if (isPreview) return preview.endRequest;
   if (hasActiveRecurrence(asked)) await stopAutomaticCharge(organizationId, correlationId);
 
@@ -339,7 +347,7 @@ export async function requestAnnualEnd(
     if (sub.chainId !== asked.chainId || sub.planId !== asked.planId) {
       throw new PaymentError(409, 'PLAN_CHANGED', 'O plano mudou enquanto você pedia o encerramento. Atualize a tela e confira antes de pedir de novo.');
     }
-    const result = computeAnnualEnd(sub, invoicesOf(found));
+    const result = computeAnnualEnd(sub, currentPurchases(sub, found));
     tx.update(subRef, {
       endRequest: result.endRequest,
       currentPeriodEnd: result.endRequest.accessUntil,
@@ -358,8 +366,10 @@ export async function requestAnnualEnd(
           detail: `${item} a pedido em ${br(isoToday())}: devolver ${monthsLabel(months)} em até 10 dias.`,
         }),
       );
-      // Devolvida inteira, a fatura tiraria o período outra vez quando o Mercado Pago confirmasse.
-      if (toCents(amountBrl) === toCents(invoice.amountBrl)) tx.update(orgDoc(organizationId, `invoices/${invoice.id}`), { isUndone: true });
+      // Devolvida inteira, contando o que já voltou antes, a fatura tiraria o período outra vez quando o Mercado Pago confirmasse.
+      if (toCents(amountBrl) + returnedCents(invoice) >= toCents(invoice.amountBrl)) {
+        tx.update(orgDoc(organizationId, `invoices/${invoice.id}`), { isUndone: true });
+      }
     }
     return result.endRequest;
   });

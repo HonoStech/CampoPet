@@ -6,9 +6,10 @@ import { formatBRL } from '../src/lib/utils.ts';
 import type { FiscalDocument, FiscalIssueTriggers, FiscalJobTrigger, OrderStatus, StoreOrder } from '../src/types/domain.ts';
 import { readTriggers } from './fiscalConsent.ts';
 import { automationScope, isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
-import { cancelJobRef, fiscalJobRef, queueIssue, queueNoteToCancel, type FiscalJob } from './fiscalJobs.ts';
+import { fiscalJobRef, queueIssue, queueNoteToCancel, type FiscalJob } from './fiscalJobs.ts';
 import { runFiscalJob, type FiscalJobResult } from './fiscalQueue.ts';
 import { adminDb } from './firebaseAdmin.ts';
+import { logStructured } from './logger.ts';
 import { makeServerId } from './serverIds.ts';
 
 /** O caixa não fica preso esperando a SEFAZ: passado esse tempo, a nota segue na fila. */
@@ -143,39 +144,47 @@ export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueu
   };
 }
 
-/** Pedido cancelado: a nota pendente é dispensada e a nota autorizada vira aviso para a loja decidir. */
+/** Pedido cancelado: a nota pendente é dispensada, e a autorizada vira aviso para a loja decidir. Devolve se há nota valendo. */
 export function settleCanceledOrder(
   tx: Transaction,
   input: { storeId: string; orderId: string; orderNumber: string; note: FiscalDocument | null; job: FiscalJob | undefined; hasOpenNote: boolean },
-): void {
+): boolean {
   const { storeId, orderId, orderNumber, note, job, hasOpenNote } = input;
   if (note?.status === 'authorized') {
     queueNoteToCancel(adminDb, tx, { storeId, orderId, orderNumber, fiscalDocId: note.id });
-    return;
+    return true;
   }
   // Nota que já saiu, ou que está saindo agora, continua na fila até ter resposta.
   const isOnItsWay = hasOpenNote || note?.status === 'processing' || note?.status === 'pending_contingency' || job?.status === 'running';
   if (!isOnItsWay) tx.delete(fiscalJobRef(adminDb, storeId, orderId));
+  return false;
 }
 
-export async function hasNoteToCancel(storeId: string, orderId: string): Promise<boolean> {
-  return (await cancelJobRef(adminDb, storeId, orderId).get()).exists;
-}
-
-/** Tenta emitir agora, enquanto o operador espera. O que não terminar a tempo continua na fila. */
+/**
+ * Tenta emitir agora, enquanto o operador espera. O que não terminar a tempo continua na fila. A venda já está gravada:
+ * uma falha aqui não pode chegar ao operador como falha da venda, porque ele a faria de novo.
+ */
 export async function issueQueuedSale(
   storeId: string,
   orderId: string,
   correlationId: string,
   options: { isForced?: boolean } = {},
 ): Promise<FiscalJobResult | 'pending' | null> {
-  const job = runFiscalJob(fiscalJobRef(adminDb, storeId, orderId).id, correlationId, options);
+  const ref = fiscalJobRef(adminDb, storeId, orderId);
+  const issue = async () => {
+    const result = await runFiscalJob(ref.id, correlationId, options);
+    // Sem resultado e com a pendência na fila: outro processo está enviando esta mesma nota.
+    return result || ((await ref.get()).exists ? ('pending' as const) : null);
+  };
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<'pending'>((resolve) => {
     timer = setTimeout(() => resolve('pending'), CHECKOUT_WAIT_MS);
   });
   try {
-    return await Promise.race([job, timeout]);
+    return await Promise.race([issue(), timeout]);
+  } catch (err) {
+    logStructured('error', 'fiscal.issue.failed', correlationId, { jobId: ref.id, message: err instanceof Error ? err.message : 'erro' });
+    return 'pending';
   } finally {
     clearTimeout(timer);
   }
