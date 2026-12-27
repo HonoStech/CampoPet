@@ -1,4 +1,5 @@
 /** Processa a fila de notas: na hora da venda, pelo relógio do servidor (`serverClock.ts`) e pelo endereço `/api/internal/fiscal/tick`. */
+import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import type { FiscalDocument } from '../src/types/domain.ts';
 import { EntitlementError } from './entitlementGuard.ts';
@@ -6,7 +7,7 @@ import { adminDb } from './firebaseAdmin.ts';
 import { automationScope, isIssueAutomatic, loadFiscalContext, type FiscalContext } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import { MAX_ATTEMPTS, nextAttemptDelay, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
-import { fiscalService, hasOpenNote } from './fiscalProvider.ts';
+import { fiscalService, findSentEnvironment, hasOpenNote } from './fiscalProvider.ts';
 import { logStructured } from './logger.ts';
 import { cityUfLabel } from './municipios.ts';
 import { loadRecipientFiscalData } from './recipientAddress.ts';
@@ -38,12 +39,23 @@ function claimJob(jobId: string, isForced: boolean): Promise<FiscalJob | null> {
     const isDue = Number(job.nextAttemptAtMs ?? Infinity) <= Date.now();
     if (!isDue && !(isForced && job.status !== 'running')) return null;
     const attempts = isForced && job.status === 'needs_action' ? 1 : (job.attempts || 0) + 1;
+    const claimId = crypto.randomUUID();
     tx.set(
       jobRef(jobId),
-      { status: 'running', attempts, nextAttemptAtMs: Date.now() + LEASE_MS, updatedAt: FieldValue.serverTimestamp() },
+      { status: 'running', attempts, claimId, nextAttemptAtMs: Date.now() + LEASE_MS, updatedAt: FieldValue.serverTimestamp() },
       { merge: true },
     );
-    return { ...job, attempts };
+    return { ...job, attempts, claimId };
+  });
+}
+
+/** Só quem ainda tem a vez grava: a nota pode ter passado para outro processo, ou já ter sido resolvida por ele. */
+function settleJob(jobId: string, job: FiscalJob, change: Record<string, unknown> | null): Promise<void> {
+  return adminDb.runTransaction(async (tx) => {
+    const current = (await tx.get(jobRef(jobId))).data() as FiscalJob | undefined;
+    if (current?.claimId !== job.claimId) return;
+    if (change) tx.update(jobRef(jobId), { ...change, updatedAt: FieldValue.serverTimestamp() });
+    else tx.delete(jobRef(jobId));
   });
 }
 
@@ -78,25 +90,19 @@ async function postpone(jobId: string, job: FiscalJob, err: unknown): Promise<Fi
       ? Boolean(err.recoverable) || ['FISCAL_EMISSION_IN_PROGRESS', 'FISCAL_EMISSION_PAUSED'].includes(err.code)
       : !(err instanceof EntitlementError) && !failure.statusCode;
   const needsAction = !isTemporary || job.attempts >= MAX_ATTEMPTS;
-  await jobRef(jobId).set(
-    {
-      status: needsAction ? 'needs_action' : 'waiting',
-      nextAttemptAtMs: needsAction ? FieldValue.delete() : Date.now() + nextAttemptDelay(job.attempts),
-      lastError: message.slice(0, 400),
-      lastErrorCode: String(failure.code || ''),
-      askedScope: failure.askedScope || FieldValue.delete(),
-      ...(failure.document?.id ? { fiscalDocId: failure.document.id } : {}),
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true },
-  );
+  await settleJob(jobId, job, {
+    status: needsAction ? 'needs_action' : 'waiting',
+    nextAttemptAtMs: needsAction ? FieldValue.delete() : Date.now() + nextAttemptDelay(job.attempts),
+    lastError: message.slice(0, 400),
+    lastErrorCode: String(failure.code || ''),
+    askedScope: failure.askedScope || FieldValue.delete(),
+    ...(failure.document?.id ? { fiscalDocId: failure.document.id } : {}),
+  });
   return { jobId, document: failure.document || null, problem: message, needsAction };
 }
 
 /** A loja mudou depois da venda: a nota só sai para o destino que o operador leu e confirmou. */
-function assertScope(job: FiscalJob, ctx: FiscalContext, confirmedScope: string | undefined): void {
-  const scope = automationScope(ctx);
-  if (job.scope === scope || confirmedScope === scope) return;
+function scopeError(ctx: FiscalContext): FiscalError {
   const value = ctx.environment === 'producao' ? 'em produção, com valor fiscal' : 'em homologação, sem valor fiscal';
   const issuer = [ctx.city && cityUfLabel(ctx.city), ctx.issuer.cnpj && `CNPJ ${ctx.issuer.cnpj}`].filter(Boolean).join(', ');
   const err = new FiscalError(
@@ -104,7 +110,7 @@ function assertScope(job: FiscalJob, ctx: FiscalContext, confirmedScope: string 
     SCOPE_CHANGED,
     `O ambiente, o município ou o CNPJ da loja mudou depois desta venda. Se ela foi só um teste, tire da lista. "Enviar agora" emite a nota ${value}${issuer ? `, por ${issuer}` : ''}.`,
   );
-  throw Object.assign(err, { askedScope: scope });
+  return Object.assign(err, { askedScope: automationScope(ctx) });
 }
 
 /** `isForced` antecipa a tentativa; só `confirmedScope` libera a venda feita em outro ambiente, município ou CNPJ. */
@@ -116,13 +122,21 @@ export async function runFiscalJob(
   const job = await claimJob(jobId, Boolean(options.isForced));
   if (!job?.request) return null;
   const { request } = job;
+  let current: FiscalContext | undefined;
   try {
-    const ctx = await loadFiscalContext(adminDb, request.storeId);
-    assertScope(job, ctx, options.confirmedScope);
-    // Nota já enviada precisa ser concluída mesmo com a rotina desligada.
-    if (!options.isForced && !job.fiscalDocId && job.trigger !== 'manual' && !isIssueAutomatic(ctx)) {
-      throw new FiscalError(409, 'FISCAL_AUTOMATION_OFF', 'A emissão automática está desligada. Emita esta nota manualmente.');
+    current = await loadFiscalContext(adminDb, request.storeId);
+    const scope = automationScope(current);
+    const isConfirmed = job.scope === scope || options.confirmedScope === scope;
+    const sentIn = await findSentEnvironment(request.storeId, { orderId: job.orderId, isReturn: request.isReturn, fiscalDocId: job.fiscalDocId });
+    // A nota que já saiu se conclui no ambiente em que foi enviada. A de teste, que não vale nada, cede lugar à que a loja confirmou.
+    const isResuming = sentIn === 'producao' || (sentIn !== undefined && (sentIn === current.environment || !isConfirmed));
+    if (!isResuming) {
+      if (!isConfirmed) throw scopeError(current);
+      if (!options.isForced && !job.fiscalDocId && job.trigger !== 'manual' && !isIssueAutomatic(current)) {
+        throw new FiscalError(409, 'FISCAL_AUTOMATION_OFF', 'A emissão automática está desligada. Emita esta nota manualmente.');
+      }
     }
+    const expectedScope = isConfirmed ? scope : String(job.scope || 'sem destino confirmado');
     const needsRecipient = (request.model === '55' || request.isDelivery) && !request.customerAddress && job.customerId;
     const recipient = needsRecipient ? await loadRecipientFiscalData(adminDb, request.storeId, String(job.customerId)) : {};
     const document = await fiscalService.emitDocument({
@@ -131,10 +145,12 @@ export async function runFiscalJob(
       customerDocument: request.customerDocument || recipient.customerDocument,
       actorUid: options.actorUid || request.actorUid,
       correlationId,
-      expectedScope: automationScope(ctx),
+      expectedScope,
+      sentIn: isResuming ? sentIn : undefined,
+      claimId: job.claimId,
     });
-    await syncJobWithDocument(adminDb, request, automationScope(ctx), document);
-    if (document.status === 'rejected' && (await isOrderCanceled(request.storeId, job.orderId))) await jobRef(jobId).delete();
+    await syncJobWithDocument(adminDb, request, expectedScope, document, { claimId: job.claimId });
+    if (document.status === 'rejected' && (await isOrderCanceled(request.storeId, job.orderId))) await settleJob(jobId, job, null);
     const isDone = document.status === 'authorized';
     return {
       jobId,
@@ -142,12 +158,14 @@ export async function runFiscalJob(
       problem: isDone ? '' : document.friendlyError || document.danfeSummary,
       needsAction: document.status === 'rejected',
     };
-  } catch (err) {
+  } catch (cause) {
+    // A nota enviada antes da mudança não existe na SEFAZ: outra, só para o destino que a loja confirmar.
+    const err = (cause as { code?: string }).code === 'FISCAL_STORE_CHANGED' && current ? scopeError(current) : cause;
     const isSettled = (err as { code?: string }).code === 'FISCAL_ORDER_CANCELED';
     const hasNote = !isSettled && Boolean(job.fiscalDocId || (err as { document?: FiscalDocument }).document);
     // A nota pode ter saído sem ter sido gravada: aí a pendência fica até ela ser concluída.
     if (!hasNote && (await isOrderCanceled(request.storeId, job.orderId)) && !(await hasOpenNote(null, request.storeId, job.orderId))) {
-      await jobRef(jobId).delete();
+      await settleJob(jobId, job, null);
       return null;
     }
     logStructured('warn', 'fiscal.job.postponed', correlationId, {
@@ -185,7 +203,7 @@ export async function runDueFiscalJobs(
 }
 
 /** Pararam por um motivo que não está na nota: basta tentar de novo depois de resolvido. */
-const RETRY_WITH_THE_REST = new Set(['PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED', SCOPE_CHANGED]);
+const RETRY_WITH_THE_REST = new Set(['PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED', 'FISCAL_STORE_SUSPENDED', SCOPE_CHANGED]);
 /** Com o último lote, ainda cabe na espera do navegador. */
 const RETRY_ALL_MS = 12_000;
 

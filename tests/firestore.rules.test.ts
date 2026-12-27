@@ -434,6 +434,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await assertSucceeds(getDocs(query(collection(dona, 'stores'), where('organizationId', '==', 'org_1'))));
       await assertSucceeds(getDoc(doc(as('gerencia'), 'stores', 'org_matriz', 'orders', 'ord_1')));
       await assertFails(getDoc(doc(as('gerencia'), 'stores', 'org_filial', 'orders', 'ord_1')));
+      await assertFails(getDocs(query(collection(as('gerencia'), 'stores'), where('organizationId', '==', 'org_1'))));
       await assertFails(getDoc(doc(as('caixa'), 'stores', 'org_filial', 'orders', 'ord_1')));
       await readsNothingOf('caixa', 'org_filial', 'org_1');
     });

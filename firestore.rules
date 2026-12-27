@@ -777,7 +777,7 @@ service cloud.firestore {
         (isVerifiedUser() && storeId == 'demo_campopet' && resource.data.get('isDemo', false) == true) ||
         hasStoreAccess(storeId)
       );
-      allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userOrgId() != '' && resource.data.get('organizationId', '') == userOrgId());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'admin' && userOrgId() != '' && resource.data.get('organizationId', '') == userOrgId());
       allow create: if isValidId(storeId)
         && isSuperAdmin()
         && isValidStoreTenant(incoming())

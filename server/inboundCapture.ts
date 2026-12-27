@@ -27,6 +27,11 @@ async function captureStore(storeId: string, correlationId: string): Promise<boo
   let ctx: FiscalContext | null = null;
   try {
     ctx = await loadFiscalContext(adminDb, storeId);
+    // Loja suspensa não usa o módulo fiscal: a busca volta sozinha quando ela for reativada.
+    if (ctx.isSuspended) {
+      await scheduleCapture(storeId, Date.now() + 60 * MINUTE);
+      return false;
+    }
     // Com a ciência do proprietário, a nota também entra no estoque quando o XML completo chega.
     if (isInboundAutomatic(ctx)) {
       await fiscalService.autoIntegrateInboundNfe({ storeId, actorUid: 'system', correlationId });

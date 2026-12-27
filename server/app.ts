@@ -239,7 +239,7 @@ async function resolveCallerAccess(
     throw err;
   }
 
-  const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
+  const store = { ...(storeSnap.data() as Omit<StoreTenant, 'id'>), id: storeSnap.id };
   if (store.status === 'suspended' && !options.allowSuspended) {
     const err = new Error('Loja temporariamente suspensa.');
     (err as Error & { statusCode?: number }).statusCode = 403;
@@ -325,7 +325,7 @@ async function resolveStorefrontCustomerAccess(
     throw err;
   }
 
-  const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
+  const store = { ...(storeSnap.data() as Omit<StoreTenant, 'id'>), id: storeSnap.id };
   if (store.status === 'suspended') {
     const err = new Error('Loja temporariamente suspensa.');
     (err as Error & { statusCode?: number }).statusCode = 403;
@@ -356,23 +356,8 @@ async function resolveStorefrontCustomerAccess(
     };
   }
 
-  if (
-    userProfile &&
-    userProfile.active === true &&
-    (userProfile.storeId === storeId ||
-      ((userProfile.role === 'admin' || userProfile.role === 'manager') &&
-        Boolean(userProfile.organizationId) &&
-        userProfile.organizationId === store.organizationId))
-  ) {
-    return {
-      effectiveRole: (userProfile.role as UserRole) || 'customer',
-      displayName: userProfile.displayName || emailLower || 'Cliente CampoPet',
-      store,
-    };
-  }
-
   return {
-    effectiveRole: 'customer',
+    effectiveRole: (await staffRole(userProfile, store)) || 'customer',
     displayName: userProfile?.displayName || emailLower.split('@')[0] || 'Cliente CampoPet',
     store,
   };
@@ -3004,7 +2989,7 @@ export function createApiApp(): express.Express {
             return { kind: 'not_found' as const };
           }
 
-          const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
+          const store = { ...(storeSnap.data() as Omit<StoreTenant, 'id'>), id: storeSnap.id };
           if (store.status === 'suspended') {
             return { kind: 'suspended' as const };
           }

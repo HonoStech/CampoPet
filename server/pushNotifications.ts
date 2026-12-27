@@ -140,7 +140,8 @@ export async function sendStorePush(
   const ordered = (onlyUid ? devices(storeId).where('uid', '==', onlyUid) : devices(storeId)).orderBy('__name__').limit(DEVICES_PER_PAGE);
   let snap = await ordered.get();
   if (snap.empty) return { sent: 0, failed: 0 };
-  const store = { id: storeId, ...(await adminDb.doc(`stores/${storeId}`).get()).data() } as StoreTenant;
+  const store = { ...(await adminDb.doc(`stores/${storeId}`).get()).data(), id: storeId } as StoreTenant;
+  if (store.status === 'suspended') return { sent: 0, failed: 0 };
   const access = new Map<string, Promise<boolean>>();
   const hasAccess = (uid: string) => {
     const known = access.get(uid);

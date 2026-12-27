@@ -836,3 +836,21 @@ test('PUSH-06: aviso que chega depois de a conta sair não mostra nada da loja e
   whileShowing = () => (isSignedOut = false);
   assert.deepEqual([(await push()).title, unsubscribed], ['CampoPet', 1]);
 });
+
+test('CAP-26: loja suspensa não busca nota, não dá ciência nem recebe aviso; reativada, volta sozinha', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
+  await turnOnAutomatic();
+  h.gov.inbound = [summary(2600)];
+  await h.db.doc(S).update({ status: 'suspended' });
+  assert.deepEqual(await runClock(), { captured: 0 });
+  assert.equal(h.gov.calls.length, 0);
+  const { sendStorePush } = await import('../../server/pushNotifications.ts');
+  assert.deepEqual(await sendStorePush(SYNTHETIC_STORE_1, { title: 'x', body: 'y', tag: 'z' }, 'corr_teste'), { sent: 0, failed: 0 });
+  assert.equal(stub.calls.length, 0);
+  await h.db.doc(S).update({ status: 'active' });
+  skipTime(t, 61 * 60_000);
+  assert.deepEqual(await runClock(), { captured: 1 });
+  assert.deepEqual(manifestCodes(), ['210210']);
+  await received(phone, 1);
+});

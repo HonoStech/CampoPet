@@ -172,8 +172,12 @@ export interface EmitDocumentInput {
   items: FiscalEmissionItem[];
   actorUid: string;
   correlationId: string;
-  /** CNPJ, município e ambiente para os quais o envio foi liberado. Se a loja mudar no meio, nada sai. */
+  /** CNPJ, município e ambiente para os quais o envio foi liberado. Se a loja mudar no meio, nada novo sai. */
   expectedScope?: string;
+  /** Ambiente da nota que já saiu para esta venda e continua sem resposta. */
+  sentIn?: FiscalEnvironment;
+  /** Vez da fila que pediu esta emissão. */
+  claimId?: string;
 }
 
 /** O que a nota gravada diz da venda, menos o que só a SEFAZ responde. */
@@ -241,6 +245,25 @@ export async function hasOpenNote(
   });
 }
 
+/** Ambiente da nota que saiu para esta venda e ficou sem resposta: ela precisa ser concluída lá, seja qual for a configuração de agora. */
+export async function findSentEnvironment(
+  storeId: string,
+  sale: { orderId: string; isReturn?: boolean; fiscalDocId?: string },
+): Promise<FiscalEnvironment | undefined> {
+  const locks = adminDb.collection(`stores/${storeId}/fiscalEmissionLocks`);
+  let found: FirebaseFirestore.DocumentSnapshot[] = [];
+  if (!sale.isReturn) {
+    found = (await locks.where('orderId', '==', sale.orderId).get()).docs;
+  } else if (sale.fiscalDocId) {
+    // A trava da devolução não leva o pedido: quem a indica é a própria nota.
+    const note = (await adminDb.doc(`stores/${storeId}/fiscalDocuments/${sale.fiscalDocId}`).get()).data() as FiscalDocument | undefined;
+    if (note?.emissionLockId) found = [await locks.doc(note.emissionLockId).get()];
+  }
+  const sent = found.map((d) => d.data() as StoredEmissionLock | undefined).filter((lock) => lock?.sentNotes?.length && lock.state !== 'completed');
+  // Havendo nas duas, a de produção é a que vale para o Fisco.
+  return sent.some((lock) => lock?.environment === 'producao') ? 'producao' : sent[0]?.environment;
+}
+
 type EmissionDecision =
   | { action: 'return_existing'; document: FiscalDocument }
   | { action: 'wait' }
@@ -254,6 +277,13 @@ type EmissionDecision =
       sentNotes: PreparedNote[];
       previousDoc?: FiscalDocument;
     };
+
+/** Por que a venda não pode ter outra nota enquanto a primeira está sem resposta. */
+const REFUSAL_REASONS: Record<string, string> = {
+  FISCAL_ORDER_CANCELED: 'O pedido foi cancelado',
+  FISCAL_STORE_SUSPENDED: 'A loja está suspensa',
+  FISCAL_STORE_CHANGED: 'A loja mudou depois do envio',
+};
 
 /** Depois disso, a emissão parada é retomada por quem pedir. */
 const IN_FLIGHT_MS = 60_000;
@@ -1580,10 +1610,12 @@ export class FiscalService {
   }
 
   async emitDocument(request: EmitDocumentInput): Promise<FiscalDocument> {
-    const ctx = await this.loadStoreFiscalContext(request.storeId);
-    if (request.expectedScope && request.expectedScope !== automationScope(ctx)) {
-      throw new FiscalError(409, 'FISCAL_STORE_CHANGED', 'O cadastro fiscal da loja mudou durante o envio. Nada foi emitido; tente de novo.', { recoverable: true });
-    }
+    const ctx = await loadFiscalContext(adminDb, request.storeId, request.sentIn);
+    const scope = request.expectedScope || automationScope(ctx);
+    const isSameStore = scope === automationScope(ctx) && ctx.environment === normalizeFiscalEnvironment(ctx.settings.environment);
+    const changedError = isSameStore
+      ? undefined
+      : new FiscalError(409, 'FISCAL_STORE_CHANGED', 'O cadastro fiscal da loja mudou durante o envio. Nada foi emitido; tente de novo.', { recoverable: true });
     const sale = await this.resolveSale(request, ctx);
     const { linked, order, orderRef, externalRef } = sale;
     if (linked) {
@@ -1625,20 +1657,24 @@ export class FiscalService {
     const lockRef = this.emissionLockRef(input.storeId, input.model, ctx.environment, externalRef);
     const otherLockRef = this.emissionLockRef(input.storeId, input.model === '55' ? '65' : '55', ctx.environment, externalRef);
     const lock = (await lockRef.get()).data() as StoredEmissionLock | undefined;
+    // Nota que já saiu só precisa ser concluída: plano, cota, pedido, cadastro e mudança da loja valem para emissão nova.
+    const isResuming = Boolean(lock?.sentNotes?.length) && lock?.state !== 'completed';
+    if (!isResuming && changedError) throw changedError;
     const legacy = await this.settleLegacyEmission(input, linked, lock, lockRef);
     if (legacy) {
       await this.linkOrderToDocument(orderRef, legacy);
       return legacy;
     }
 
-    // Nota que já saiu só precisa ser concluída: plano, cota, pedido e cadastro valem para emissão nova.
-    const isResuming = Boolean(lock?.sentNotes?.length) && lock?.state !== 'completed';
-    const canceledError =
+    /** O que impede uma nota nova para esta venda. */
+    const refusal =
       order?.status === 'cancelado'
         ? new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.')
-        : undefined;
+        : ctx.isSuspended
+          ? new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A nota sai quando ela for reativada.')
+          : changedError;
     if (!isResuming) {
-      if (canceledError) throw canceledError;
+      if (refusal) throw refusal;
       if (ctx.settings.emissionPaused) {
         throw new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
       }
@@ -1697,11 +1733,10 @@ export class FiscalService {
     /** A SEFAZ não conhece as notas enviadas antes, e já não dá mais tempo de elas aparecerem. */
     const isLost = () => decision.sentNotes.length > 0 && pending.length === 0;
     const build = () => {
-      if (canceledError && !isLost()) {
-        throw new FiscalError(503, 'FISCAL_NOTE_UNANSWERED', 'O pedido foi cancelado, e a SEFAZ ainda não respondeu se a nota existe.', { recoverable: true });
+      if (refusal && !isLost()) {
+        throw new FiscalError(503, 'FISCAL_NOTE_UNANSWERED', `${REFUSAL_REASONS[refusal.code]}, e a SEFAZ ainda não respondeu se a nota existe.`, { recoverable: true });
       }
-      const refusal = canceledError || buildError;
-      if (refusal || !built) throw refusal;
+      if (refusal || !built) throw refusal || buildError;
       return { emission: { ...built.emission, serie, number }, content: built.content };
     };
 
@@ -1712,8 +1747,8 @@ export class FiscalService {
       document = applyRemote({ ...describe(note.content), issuedAt: note.issuedAt, contingency: note.contingency }, note, remote, label);
       if (history.length > 0) document.attemptsHistory = [...history, attemptEntry(attempt, document)];
     } catch (err) {
-      const isRecoverable = err instanceof FiscalError && (err.recoverable || err instanceof GovConnectionError);
-      if (!isRecoverable && (pending.length === 0 || err === buildError || err === canceledError)) {
+      const isRecoverable = err instanceof FiscalError && err !== refusal && (err.recoverable || err instanceof GovConnectionError);
+      if (!isRecoverable && (pending.length === 0 || err === buildError || err === refusal)) {
         await this.releaseEmission(ctx, lockRef, decision, isLost());
         throw err;
       }
@@ -1742,10 +1777,14 @@ export class FiscalService {
       summary: `${label} · ${saved.status}${saved.sefazCode ? ` (SEFAZ ${saved.sefazCode})` : ''}`,
     });
     await this.linkOrderToDocument(orderRef, saved, request);
-    const { correlationId: _correlationId, expectedScope: _expectedScope, ...jobRequest } = request;
+    const { correlationId: _correlationId, expectedScope: _expectedScope, sentIn: _sentIn, claimId, ...jobRequest } = request;
     // A pendência guarda o que foi mesmo enviado, com o modelo e o destinatário completos.
     const { model, customerDocument, customerAddress } = input;
-    await syncJobWithDocument(adminDb, { ...jobRequest, model, customerDocument, customerAddress }, automationScope(ctx), saved, failure || undefined);
+    await syncJobWithDocument(adminDb, request, scope, saved, {
+      request: { ...jobRequest, model, customerDocument, customerAddress },
+      claimId,
+      problem: failure || undefined,
+    });
     // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
     if (saved.status === 'authorized') await this.countInQuota(input.organizationId, saved);
     logStructured('info', 'fiscal.document.emitted', input.correlationId, {

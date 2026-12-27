@@ -7,7 +7,7 @@ import type { FiscalDocument, FiscalJobStatus, FiscalJobTrigger, FiscalJobView }
 import type { EmitDocumentInput } from './fiscalProvider.ts';
 import { stripUndefined } from './stripUndefined.ts';
 
-export type FiscalJobRequest = Omit<EmitDocumentInput, 'correlationId' | 'expectedScope'>;
+export type FiscalJobRequest = Omit<EmitDocumentInput, 'correlationId' | 'expectedScope' | 'sentIn' | 'claimId'>;
 
 export interface FiscalJob {
   storeId: string;
@@ -18,6 +18,8 @@ export interface FiscalJob {
   status: FiscalJobStatus;
   attempts: number;
   nextAttemptAtMs?: number;
+  /** Quem está processando agora. Se o prazo vencer e outro assumir, o anterior não mexe mais na pendência. */
+  claimId?: string;
   lastError?: string;
   lastErrorCode?: string;
   fiscalDocId?: string;
@@ -76,47 +78,55 @@ export function queueIssue(
   });
 }
 
-/** Mantém a pendência igual à situação da nota, qualquer que seja a tela de onde ela foi emitida. */
+/**
+ * Mantém a pendência igual à situação da nota, qualquer que seja a tela de onde ela foi emitida.
+ * `request` fica de fora quando a emissão já gravou o que foi mesmo enviado: aí vale o que está na pendência.
+ */
 export async function syncJobWithDocument(
   db: Firestore,
-  request: FiscalJobRequest,
+  sale: Pick<FiscalJobRequest, 'storeId' | 'orderOrSaleId' | 'isReturn'>,
   scope: string,
   doc: FiscalDocument,
-  problem?: { code: string; message: string },
+  options: { request?: FiscalJobRequest; claimId?: string; problem?: { code: string; message: string } } = {},
 ): Promise<void> {
-  const ref = fiscalJobRef(db, request.storeId, request.orderOrSaleId, request.isReturn);
-  if (['authorized', 'canceled', 'inutilized'].includes(doc.status)) {
-    await ref.delete();
-    return;
-  }
-  const existing = (await ref.get()).data() as FiscalJob | undefined;
-  const isRejected = doc.status === 'rejected';
-  // Rejeição na tela de quem emitiu já está visível lá; só vira pendência se a nota era esperada pela fila.
-  if (isRejected && !existing) return;
-  const attempts = Math.max(1, existing?.attempts || 0);
-  const isExhausted = attempts >= MAX_ATTEMPTS;
-  await ref.set(
-    {
-      ...stripUndefined({
-        storeId: request.storeId,
-        orderId: request.orderOrSaleId,
-        orderNumber: existing?.orderNumber || '',
-        kind: 'issue',
-        trigger: existing?.trigger || 'manual',
-        request,
-        scope,
-        createdAtMs: existing?.createdAtMs || Date.now(),
-      }),
-      attempts,
-      status: isRejected || isExhausted ? 'needs_action' : 'waiting',
-      nextAttemptAtMs: isRejected || isExhausted ? FieldValue.delete() : Date.now() + nextAttemptDelay(attempts),
-      lastError: (doc.friendlyError || problem?.message || doc.danfeSummary || '').slice(0, 400),
-      lastErrorCode: doc.sefazCode || problem?.code || '',
-      fiscalDocId: doc.id,
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true },
-  );
+  const { request, claimId, problem } = options;
+  const ref = fiscalJobRef(db, sale.storeId, sale.orderOrSaleId, sale.isReturn);
+  await db.runTransaction(async (tx) => {
+    const existing = (await tx.get(ref)).data() as FiscalJob | undefined;
+    if (['authorized', 'canceled', 'inutilized'].includes(doc.status)) {
+      if (existing) tx.delete(ref);
+      return;
+    }
+    const isRejected = doc.status === 'rejected';
+    const isTakenOver = claimId !== undefined && existing?.claimId !== claimId;
+    // Rejeição na tela de quem emitiu já está visível lá; só vira pendência se a nota era esperada pela fila.
+    if (isTakenOver || (!existing && (isRejected || !request))) return;
+    const attempts = Math.max(1, existing?.attempts || 0);
+    const isExhausted = attempts >= MAX_ATTEMPTS;
+    tx.set(
+      ref,
+      {
+        ...stripUndefined({
+          storeId: sale.storeId,
+          orderId: sale.orderOrSaleId,
+          orderNumber: existing?.orderNumber || '',
+          kind: 'issue',
+          trigger: existing?.trigger || 'manual',
+          request,
+          scope,
+          createdAtMs: existing?.createdAtMs || Date.now(),
+        }),
+        attempts,
+        status: isRejected || isExhausted ? 'needs_action' : 'waiting',
+        nextAttemptAtMs: isRejected || isExhausted ? FieldValue.delete() : Date.now() + nextAttemptDelay(attempts),
+        lastError: (doc.friendlyError || problem?.message || doc.danfeSummary || '').slice(0, 400),
+        lastErrorCode: doc.sefazCode || problem?.code || '',
+        fiscalDocId: doc.id,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  });
 }
 
 /** Pedido cancelado com nota autorizada: a nota só é cancelada por decisão da loja. */

@@ -59,3 +59,20 @@ test('ACC-03: cobranças só para quem administra a loja, e nada para o cliente 
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.cashierS1), [200, 0]);
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.customerS1), [403, undefined]);
 });
+
+test('ACC-04: quem não trabalha na loja não mexe no pedido dela, nem com o código da empresa no cadastro', async () => {
+  const order = (storeId: string) => h.db.doc(`stores/${storeId}/orders/ped_acc`);
+  const seed = { orderNumber: '1', customerUid: 'uid_cliente', status: 'aguardando_pagamento', fulfillmentType: 'retirada', itemsPayload: '[]', totalBrl: 10 };
+  await order(SYNTHETIC_STORE_1).set(seed);
+  const advance = (token: string, storeId: string) =>
+    h.request('POST', '/api/orders/ped_acc/status', { token, body: { storeId, nextStatus: 'em_preparo' } });
+  await h.db.doc('users/uid_admin_s2').update({ organizationId: SYNTHETIC_ORG_1 });
+  assert.equal((await advance(SYNTHETIC_TOKENS.adminS2, SYNTHETIC_STORE_1)).status, 403);
+
+  // Filial da mesma empresa: o administrador entra; o gerente da matriz, não.
+  await h.db.doc('stores/filial_acc').set({ ...(h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}`) as Record<string, unknown>), name: 'Filial' });
+  await order('filial_acc').set(seed);
+  assert.equal((await advance(SYNTHETIC_TOKENS.managerS1, 'filial_acc')).status, 403);
+  const moved = await advance(SYNTHETIC_TOKENS.adminS1, 'filial_acc');
+  assert.equal(moved.status, 200, moved.text);
+});

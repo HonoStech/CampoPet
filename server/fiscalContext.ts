@@ -97,6 +97,7 @@ export interface FiscalContext {
   settings: StoredFiscalSettings;
   environment: FiscalEnvironment;
   isDemo: boolean;
+  isSuspended: boolean;
   uf: string;
   city: Municipio | null;
   taxRegime: TaxRegime;
@@ -210,7 +211,8 @@ async function resolveCity(db: Firestore, storeId: string, settings: StoredFisca
   return inferred && (!settings.uf || settings.uf.toUpperCase() === inferred.uf) ? inferred : null;
 }
 
-export async function loadFiscalContext(db: Firestore, storeId: string): Promise<FiscalContext> {
+/** `sentIn`: ambiente de uma nota já enviada, que se conclui onde saiu mesmo que a loja tenha trocado de ambiente depois. */
+export async function loadFiscalContext(db: Firestore, storeId: string, sentIn?: FiscalEnvironment): Promise<FiscalContext> {
   const [storeSnap, settingsSnap, { certificate, unreadable }] = await Promise.all([
     db.doc(`stores/${storeId}`).get(),
     db.doc(`stores/${storeId}/settings/fiscal`).get(),
@@ -219,7 +221,7 @@ export async function loadFiscalContext(db: Firestore, storeId: string): Promise
   if (!storeSnap.exists) throw new FiscalError(404, 'STORE_NOT_FOUND', 'Loja não encontrada.');
   const storeData = (storeSnap.data() || {}) as Record<string, unknown>;
   const settings = (settingsSnap.data() || {}) as StoredFiscalSettings;
-  const environment = normalizeFiscalEnvironment(settings.environment);
+  const environment = sentIn || normalizeFiscalEnvironment(settings.environment);
   const isDemo = storeData.isDemo === true && storeId === 'demo_campopet';
   const taxRegime = resolveStoreTaxRegime(settings, storeData);
   const city = await resolveCity(db, storeId, settings, storeData);
@@ -249,6 +251,7 @@ export async function loadFiscalContext(db: Firestore, storeId: string): Promise
     settings,
     environment,
     isDemo,
+    isSuspended: storeData.status === 'suspended',
     uf,
     city,
     taxRegime,
