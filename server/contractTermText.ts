@@ -138,9 +138,8 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 9.6. Se a devolução atrasar por nossa causa, corrigimos o valor pelo IPCA e pagamos os juros previstos em lei.
 ## 10. Reajuste
 10.1. O preço não muda durante o período já pago.
-10.2. **Para quem renova sem interrupção, o preço pode ser reajustado uma vez a cada 12 meses, pela variação do IPCA no período.**
-10.3. Avisamos com pelo menos 30 dias de antecedência. Se você não concordar, pode não renovar ou cancelar, sem multa.
-10.4. No cartão com cobrança automática, o novo valor só é cobrado depois desse aviso.
+10.2. **No pagamento único, cada renovação é uma compra nova, pelo preço da data dela. Se o preço mudou, a tela mostra o novo valor e pede um novo aceite antes de você pagar.** Se você não concordar, basta não renovar. Não há multa.
+10.3. **No cartão com cobrança automática, o valor continua o que você autorizou. Ele só muda se você contratar ou desligar um adicional, ou se aceitar um novo contrato.**
 ## 11. Mudança de plano e adicionais
 11.1. Você pode mudar de plano ou de período quando quiser. A tela mostra o valor antes de você pagar.
 11.2. **A mudança começa um período novo na confirmação do pagamento, e o valor cobrado é o valor cheio do novo plano. Os dias já pagos que faltavam no plano anterior não são devolvidos em dinheiro: eles viram dias a mais no novo plano, na proporção dos preços.** Exemplo: 10 dias de um plano de R$ 100 por mês viram 5 dias de um plano de R$ 200 por mês.

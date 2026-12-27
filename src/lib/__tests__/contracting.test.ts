@@ -113,9 +113,10 @@ describe('Aviso sobre o plano', () => {
   it('no cartão, só o plano anual avisa, 30 dias antes e com o valor', () => {
     const card = { mpPreapprovalId: 'pre_1' };
     assert.equal(noticeAt('2027-03-28T12:00:00Z', card), null);
-    const annual = { ...card, billingCycle: 'annual' as const };
+    // R$ 110,00 é o preço contratado: o aviso não usa o do catálogo, que pode ter mudado.
+    const annual = { ...card, billingCycle: 'annual' as const, monthlyRecurringBrl: 110 };
     assert.equal(noticeAt('2027-02-20T12:00:00Z', annual), null);
-    assert.match(String(noticeAt('2027-03-01T12:00:00Z', annual)?.text), /31\/03\/2027, o cartão será cobrado em R\$\s1\.426,80/);
+    assert.match(String(noticeAt('2027-03-01T12:00:00Z', annual)?.text), /31\/03\/2027, o cartão será cobrado em R\$\s1\.320,00/);
     assert.match(String(noticeAt('2027-03-28T12:00:00Z', { ...annual, recurrenceStatus: 'cancelled' })?.text), /não renova sozinho/);
   });
 

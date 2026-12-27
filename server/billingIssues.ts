@@ -20,8 +20,10 @@ export function issueRecord(issue: NewBillingIssue): Record<string, unknown> {
 
 export async function openIssue(issue: NewBillingIssue): Promise<void> {
   const ref = issueRef(issue.kind, issue.chargeId || issue.invoiceId || 'geral');
-  if ((await ref.get()).exists) return;
-  await ref.set(issueRecord(issue));
+  // Dois avisos do mesmo assunto, ao mesmo tempo: o segundo não reabre o que alguém já resolveu.
+  await adminDb.runTransaction(async (tx) => {
+    if (!(await tx.get(ref)).exists) tx.set(ref, issueRecord(issue));
+  });
 }
 
 export async function readOpenIssue(id: string): Promise<BillingIssue | null> {

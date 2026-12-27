@@ -114,7 +114,15 @@ async function openCharge(request: OpenRequest): Promise<OpenedCharge> {
   const { selection, paymentMethod, company, signer, accepted, organizationId, storeId } = request;
   const requestHash = crypto
     .createHash('sha256')
-    .update(JSON.stringify([selection, paymentMethod, company, accepted?.terms.hash || request.currentContractId || '']))
+    .update(
+      JSON.stringify([
+        selection,
+        paymentMethod,
+        company,
+        // Outra pessoa, ou outro nome digitado, é outro aceite: a prova precisa dizer quem aceitou.
+        accepted ? [accepted.terms.hash, signer.uid, accepted.declaredName, accepted.jobTitle] : request.currentContractId || '',
+      ]),
+    )
     .digest('hex');
   const canReuse = (open: Awaited<ReturnType<typeof readOpenCharge>>) =>
     open?.lock.requestHash === requestHash &&
@@ -395,8 +403,10 @@ export async function giveUpContract(contract: ServiceContract, correlationId: s
 }
 
 export async function listContracts(organizationId: string): Promise<ServiceContract[]> {
-  const found = await adminDb.collection('contracts').where('organizationId', '==', organizationId).limit(50).get();
+  // Ordenar no banco pediria um índice próprio. O limite alto só protege a consulta: nenhuma loja aceita 500 contratos.
+  const found = await adminDb.collection('contracts').where('organizationId', '==', organizationId).limit(500).get();
   return found.docs
     .map((doc) => ({ ...(doc.data() as ServiceContract), id: doc.id }))
-    .sort((a, b) => b.acceptedAt.localeCompare(a.acceptedAt));
+    .sort((a, b) => b.acceptedAt.localeCompare(a.acceptedAt))
+    .slice(0, 50);
 }

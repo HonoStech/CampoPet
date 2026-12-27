@@ -1,8 +1,8 @@
 /** Cobranças do plano: contratação, troca de plano e adicionais. O pagamento confirmado é aplicado em `saasSettlement.ts`. */
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
-import { quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
-import { calculateRecurringMonthlyBrl, getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
+import { changeAddonUnits, contractedAddonPrices, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
+import { getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
 import type { AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
 import { addDaysIso, isoToday, unusedWholeMonths } from './brDates.ts';
@@ -22,11 +22,15 @@ import { refundInvoice, REFUND_RETRY_MS } from './planCancellation.ts';
 import {
   closeCharge,
   closeContract,
+  closeLatePayments,
+  findUnpaidContracts,
   hasActiveRecurrence,
   isSimulatedInvoice,
   processSaasWebhook,
   settleInvoice,
+  syncRecurrences,
   syncRecurringAmount,
+  writeCanceledInvoice,
 } from './saasSettlement.ts';
 
 export type CheckoutMode = 'mercadopago_live' | 'sandbox_simulation';
@@ -135,6 +139,7 @@ export async function createPlanCharge(params: {
     description,
     amountBrl: quote.chargeBrl,
     addons: selection.addons,
+    addonsBrl: priceAddons(selection.addons),
     status: 'pending',
     paymentMethod,
     contractId: params.contractId,
@@ -201,7 +206,7 @@ export async function refreshOpenInvoices(organizationId: string, correlationId:
 
 /**
  * Confere as faturas em aberto: acha o pagamento cujo aviso se perdeu, encerra o pedido que venceu sem pagamento e
- * insiste na devolução que falhou. Roda no relógio do servidor, poucas por vez.
+ * insiste no que falhou no Mercado Pago (devolução, link encerrado, cartão). Roda no relógio do servidor, poucas por vez.
  */
 export async function checkOpenCharges(correlationId: string, limit = 5): Promise<{ isFull: boolean }> {
   if (!getMpSaasConfig().accessToken) return { isFull: false };
@@ -215,16 +220,20 @@ export async function checkOpenCharges(correlationId: string, limit = 5): Promis
     await doc.ref.update({ nextCheckAt: now + (hasRefundPending ? REFUND_RETRY_MS : LOOKUP_EVERY_MS) });
     try {
       if (hasRefundPending) {
-        if ((await refundInvoice(await read(), correlationId)) || now >= closesAt) {
-          await doc.ref.update({ nextCheckAt: FieldValue.delete(), hasRefundPending: FieldValue.delete() });
+        if (!(await refundInvoice(await read(), correlationId)) && now < closesAt) continue;
+      } else {
+        await refreshPendingInvoice(await read(), correlationId);
+        const invoice = await read();
+        if (invoice.status === 'pending' && now < closesAt) continue;
+        if (invoice.status === 'pending' && !invoice.chainId) {
+          // O pedido encerrado marca a própria conferência, para daqui a pouco.
+          await cancelPendingInvoice(invoice, 'expired', correlationId);
+          continue;
         }
-        continue;
+        if (invoice.status === 'canceled') await closeLatePayments(invoice, correlationId);
       }
-      await refreshPendingInvoice(await read(), correlationId);
-      const invoice = await read();
-      if (invoice.status === 'pending' && now >= closesAt && !invoice.chainId) await cancelPendingInvoice(invoice, 'expired', correlationId);
-      else if (invoice.status === 'pending' && now < closesAt) continue;
-      await doc.ref.update({ nextCheckAt: FieldValue.delete() });
+      await syncRecurrences(organizationId, correlationId);
+      await doc.ref.update({ nextCheckAt: FieldValue.delete(), hasRefundPending: FieldValue.delete() });
     } catch (err) {
       logStructured('warn', 'saas_billing.lookup_failed', correlationId, {
         invoiceId: doc.id,
@@ -245,8 +254,9 @@ export async function cancelPendingInvoice(
   const wasCanceled = await adminDb.runTransaction(async (tx) => {
     const current = (await tx.get(ref)).data() as BillingInvoice | undefined;
     if (current?.status !== 'pending' || current.chainId) return false;
-    tx.update(ref, { status: 'canceled', updatedAt: FieldValue.serverTimestamp() });
-    if (current.contractId && current.kind !== 'addon') closeContract(tx, current.contractId, closedReason);
+    const unpaid = await findUnpaidContracts(tx, [current]);
+    writeCanceledInvoice(tx, { ...current, id: invoice.id, organizationId: invoice.organizationId });
+    for (const contractId of unpaid) closeContract(tx, contractId, closedReason);
     return true;
   });
   if (wasCanceled) await closeCharge(invoice, correlationId);
@@ -286,26 +296,27 @@ export async function changeSubscriptionAddon(params: {
   const currentQty = Number(subscription.addons?.[params.addonId] || 0);
 
   if (params.delta < 0 || params.store.isDemo) {
-    const nextQty = def.repeatable ? Math.max(0, Math.min(20, currentQty + params.delta)) : params.delta > 0 ? 1 : 0;
-    const addons = { ...(subscription.addons || {}), [params.addonId]: nextQty };
-    if (nextQty === 0) delete addons[params.addonId];
-    const monthlyRecurringBrl = calculateRecurringMonthlyBrl(subscription.planId, subscription.billingCycle, addons);
+    if (params.delta < 0 ? currentQty === 0 : currentQty >= (def.repeatable ? 20 : 1)) return { subscription };
+    // O módulo sai pelo preço que a loja contratou, e não pelo de hoje.
+    const unitBrl = params.delta < 0 ? Number(contractedAddonPrices(subscription)[params.addonId] || 0) / currentQty : def.monthlyPriceBrl;
+    const change = changeAddonUnits(subscription, params.addonId, params.delta, params.delta * unitBrl);
     // Os dias já pagos do módulo desligado viram dias a mais do plano.
     const isPaidPeriod = subscription.status === 'active' && subscription.expirationEnforced === true;
-    const paidDays = params.delta < 0 && currentQty > 0 && isPaidPeriod ? Math.max(0, getDaysUntilPeriodEnd(subscription)) : 0;
-    const extraDays = Math.floor((paidDays * def.monthlyPriceBrl) / monthlyRecurringBrl);
+    const paidDays = params.delta < 0 && isPaidPeriod ? Math.max(0, getDaysUntilPeriodEnd(subscription)) : 0;
+    const extraDays = Math.floor((paidDays * unitBrl) / change.monthlyRecurringBrl);
     const updated: OrganizationSubscription = {
       ...subscription,
-      addons,
-      monthlyRecurringBrl,
-      ...(extraDays > 0 ? { currentPeriodEnd: addDaysIso(subscription.currentPeriodEnd, extraDays) } : {}),
+      ...change,
+      ...(extraDays > 0
+        ? { currentPeriodEnd: addDaysIso(subscription.currentPeriodEnd, extraDays), addonDays: (subscription.addonDays || 0) + extraDays }
+        : {}),
     };
     // O valor do cartão muda antes: se o Mercado Pago falhar, a loja não perde o adicional pagando o preço cheio.
     await syncRecurringAmount(updated, params.correlationId);
     await adminDb.doc(`organizations/${organization.id}/subscriptions/current`).update({
-      addons,
-      monthlyRecurringBrl,
+      ...change,
       currentPeriodEnd: updated.currentPeriodEnd,
+      ...(updated.addonDays ? { addonDays: updated.addonDays } : {}),
       updatedAt: FieldValue.serverTimestamp(),
     });
     invalidateOrganizationEntitlementCache(organization.id);
@@ -352,6 +363,7 @@ export async function changeSubscriptionAddon(params: {
     description,
     amountBrl,
     addons: { [params.addonId]: 1 },
+    addonsBrl: { [params.addonId]: def.monthlyPriceBrl },
     status: 'pending',
     paymentMethod: 'pix',
     contractId: subscription.contractId,

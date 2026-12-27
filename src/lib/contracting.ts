@@ -2,11 +2,13 @@
  * O que a loja contrata e quanto paga. A página de planos, o termo de uso e a cobrança fazem a conta aqui,
  * para o valor aceito ser sempre o valor cobrado.
  */
-import type { AddonId, BillingCycle, BillingInvoice, PlanId, UserProfile } from '../types/domain.ts';
+import type { AddonId, BillingCycle, BillingInvoice, OrganizationSubscription, PlanId, UserProfile } from '../types/domain.ts';
 import { calculateRecurringMonthlyBrl } from './entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from './plans.ts';
 
 export type SelectedAddons = Partial<Record<AddonId, number>>;
+/** Preço mensal de cada adicional, somando as unidades. */
+export type AddonPrices = Partial<Record<AddonId, number>>;
 
 /** Checkout Pro paga um período por vez; no cartão recorrente, o Mercado Pago cobra sozinho a cada período. */
 export type PlanPaymentMethod = Extract<BillingInvoice['paymentMethod'], 'checkout_pro' | 'cartao_recorrente'>;
@@ -69,6 +71,47 @@ export function quotePlan({ planId, billingCycle, addons }: PlanSelection): Plan
   const monthlyBrl = calculateRecurringMonthlyBrl(planId, billingCycle, addons);
   return { lines, months, monthlyBrl, chargeBrl: cents(monthlyBrl * months) };
 }
+
+export const sumAddonPrices = (prices: AddonPrices): number => cents(Object.values(prices).reduce((sum, brl) => sum + Number(brl || 0), 0));
+
+/** Preço de hoje. O que já foi contratado vale pelo preço gravado na assinatura e na fatura. */
+export function priceAddons(addons: SelectedAddons | undefined): AddonPrices {
+  const known = Object.entries(sanitizeAddons(addons)) as Array<[AddonId, number]>;
+  return Object.fromEntries(known.map(([id, qty]) => [id, cents(ADDON_CATALOG[id].monthlyPriceBrl * qty)]));
+}
+
+type PricedSubscription = Pick<OrganizationSubscription, 'planId' | 'billingCycle' | 'addons' | 'addonsBrl' | 'monthlyRecurringBrl'>;
+
+/** Preço contratado de cada adicional. Na assinatura gravada antes desse campo, é o que ela paga além do plano. */
+export function contractedAddonPrices(sub: PricedSubscription): AddonPrices {
+  if (sub.addonsBrl) return sub.addonsBrl;
+  const listed = priceAddons(sub.addons);
+  const total = sumAddonPrices(listed);
+  const paid = Math.max(0, sub.monthlyRecurringBrl - calculateRecurringMonthlyBrl(sub.planId, sub.billingCycle));
+  return Object.fromEntries(Object.entries(listed).map(([id, brl]) => [id, cents((brl * paid) / total)]));
+}
+
+/** A assinatura depois de um adicional entrar ou sair. O plano e os outros adicionais continuam pelo preço contratado. */
+export function changeAddonUnits(
+  sub: PricedSubscription,
+  id: AddonId,
+  units: number,
+  unitsBrl: number,
+): Required<Pick<OrganizationSubscription, 'addons' | 'addonsBrl' | 'monthlyRecurringBrl'>> {
+  const { [id]: had = 0, ...addons } = sub.addons || {};
+  const { [id]: paid = 0, ...addonsBrl } = contractedAddonPrices(sub);
+  const qty = had + units;
+  const brl = qty > 0 ? Math.max(0, cents(paid + unitsBrl)) : 0;
+  return {
+    addons: qty > 0 ? { ...addons, [id]: qty } : addons,
+    addonsBrl: qty > 0 ? { ...addonsBrl, [id]: brl } : addonsBrl,
+    monthlyRecurringBrl: cents(sub.monthlyRecurringBrl - paid + brl),
+  };
+}
+
+/** Quanto o cartão cobra por período: o valor contratado, e não o preço de hoje. */
+export const recurringChargeBrl = (sub: Pick<OrganizationSubscription, 'billingCycle' | 'monthlyRecurringBrl'>): number =>
+  sub.billingCycle === 'annual' ? cents(sub.monthlyRecurringBrl * 12) : sub.monthlyRecurringBrl;
 
 /** Escolha na URL e entre o login e a volta: `essential.annual.addon_extra_register-2`. */
 export function encodeSelection({ planId, billingCycle, addons }: PlanSelection): string {

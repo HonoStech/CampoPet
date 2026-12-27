@@ -1,6 +1,6 @@
 /** Aviso sobre o plano que aparece no topo do sistema e em Meu Plano & Uso: vencimento, cobrança próxima e motivo de bloqueio. */
 import type { OrganizationSubscription } from '../types/domain.ts';
-import { quotePlan } from './contracting.ts';
+import { recurringChargeBrl } from './contracting.ts';
 import { getDaysUntilPeriodEnd, getSubscriptionPeriodState, isTrialExpired, SUBSCRIPTION_GRACE_DAYS } from './entitlements.ts';
 import { formatBRL, formatDateBR } from './utils.ts';
 
@@ -11,7 +11,7 @@ export interface PlanNotice {
 }
 
 const ENDED_REASON: Record<NonNullable<OrganizationSubscription['endedReason']>, string> = {
-  withdrawal: 'a contratação foi desfeita a pedido da loja, e o valor foi devolvido',
+  withdrawal: 'a contratação foi desfeita a pedido da loja. O valor volta pelo mesmo meio de pagamento',
   refunded: 'o pagamento do plano foi devolvido',
   charged_back: 'o banco devolveu o pagamento do plano depois de uma contestação no cartão',
   expired: 'o pagamento do plano no cartão não foi confirmado',
@@ -56,7 +56,7 @@ export function describePlanNotice(sub: OrganizationSubscription, nowMs = Date.n
   if (hasCardRecurrence(sub)) {
     if (sub.billingCycle !== 'annual' || daysLeft > ANNUAL_CHARGE_NOTICE_DAYS) return null;
     return {
-      text: `Em ${endsOn}, o cartão será cobrado em ${formatBRL(quotePlan(sub).chargeBrl)} pela renovação do plano anual. Para não renovar, cancele a cobrança automática antes dessa data.`,
+      text: `Em ${endsOn}, o cartão será cobrado em ${formatBRL(recurringChargeBrl(sub))} pela renovação do plano anual. Para não renovar, cancele a cobrança automática antes dessa data.`,
       isBlocked: false,
     };
   }

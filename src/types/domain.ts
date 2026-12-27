@@ -147,22 +147,29 @@ export interface OrganizationSubscription {
   recurrenceStatus?: 'paused' | 'cancelled';
   /** Recorrências de planos anteriores que ainda precisam ser canceladas no Mercado Pago. */
   preapprovalsToCancel?: string[];
+  /** Um adicional entrou ou saiu, e o valor cobrado no cartão ainda não foi atualizado no Mercado Pago. */
+  recurringAmountPending?: boolean;
   /** O plano para de funcionar após o vencimento e a tolerância. Gravado quando um pagamento real é confirmado. */
   expirationEnforced?: boolean;
   addons: Partial<Record<AddonId, number>>;
+  /** Preço mensal contratado, com os adicionais. O preço do catálogo pode mudar depois sem mudar este. */
   monthlyRecurringBrl: number;
+  /** Parte de cada adicional nesse preço, somando as unidades. */
+  addonsBrl?: Partial<Record<AddonId, number>>;
   /** Contrato aceito que vale para esta assinatura. */
   contractId?: string;
   /** Identifica o plano atual e as renovações dele: é a fatura que começou a sequência. */
   chainId?: string;
   /** Dias trazidos do plano anterior, já convertidos para o preço do plano atual. */
   carriedDays?: number;
+  /** Dias ganhos ao desligar um adicional já pago, também pelo preço do plano atual. */
+  addonDays?: number;
   /** Pedido de encerrar o plano anual antes do fim. O acesso já vai só até `accessUntil`; a devolução é feita pela plataforma. */
   endRequest?: { requestedAt: string; accessUntil: string; monthsToRefund: number; amountBrl: number };
   /** Por que a assinatura terminou antes do fim, para a tela explicar o bloqueio. */
   endedReason?: 'refunded' | 'charged_back' | 'withdrawal' | 'expired';
   /** Assinatura que valia antes do plano atual. Volta a valer se o pagamento do plano atual for devolvido. */
-  replaced?: Omit<OrganizationSubscription, 'replaced' | 'preapprovalsToCancel' | 'endRequest' | 'updatedAt'>;
+  replaced?: Omit<OrganizationSubscription, 'replaced' | 'preapprovalsToCancel' | 'recurringAmountPending' | 'endRequest' | 'updatedAt'>;
   updatedAt?: unknown;
 }
 
@@ -186,6 +193,8 @@ export interface BillingInvoice {
   description: string;
   amountBrl: number;
   addons?: Partial<Record<AddonId, number>>;
+  /** Preço mensal de cada adicional nesta compra, somando as unidades. */
+  addonsBrl?: Partial<Record<AddonId, number>>;
   /**
    * refund_required: pagamento recebido que não virou período de uso (cobrança repetida ou contratação já trocada).
    * refunded e charged_back: o dinheiro voltou para quem pagou e o período correspondente saiu da assinatura.
@@ -218,6 +227,8 @@ export interface BillingInvoice {
   refunds?: Record<string, number>;
   /** Pedido de desistência. A devolução pode terminar depois, mas o pedido já vale. */
   withdrawal?: { requestedAt: string; uid: string; name: string };
+  /** O período ou o adicional pago por esta fatura já saiu da assinatura, antes de a devolução terminar. */
+  isUndone?: boolean;
   /** Último dia para desistir desta compra. Calculado na resposta do servidor, não fica gravado. */
   withdrawUntil?: string;
   issuedAt: string;
@@ -238,6 +249,10 @@ export interface BillingIssue {
   invoiceId?: string;
   chargeId?: string;
   amountBrl?: number;
+  /** Quanto devolver de cada pagamento e quanto dele já tinha voltado. Gravado antes da primeira tentativa. */
+  refundParts?: Array<{ paymentId: string; amountBrl: number; returnedBefore: number }>;
+  /** Vezes em que o Mercado Pago recusou a devolução. */
+  refusedRefunds?: number;
   createdAt: string;
   resolvedAt?: string;
 }

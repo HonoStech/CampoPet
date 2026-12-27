@@ -26,20 +26,27 @@ export class FakeMercadoPago {
   readonly payments = new Map<string, FakePayment>();
   readonly preapprovals = new Map<string, { id: string; status: string; external_reference: string; auto_recurring: { transaction_amount: number } }>();
   readonly refunds: Array<{ paymentId: string; amountBrl: number; key: string }> = [];
-  /** Sem saldo na conta, o Mercado Pago recusa a devolução. */
+  /** Sem saldo na conta, o Mercado Pago recusa a devolução. A recusa fica presa à chave do pedido. */
   hasBalance = true;
   isDown = false;
+  /** Só estes pedidos ficam sem resposta, no formato "PUT /preapproval/123". */
+  broken: RegExp | null = null;
+  /** Roda antes de responder: serve para mudar algo no meio de um pedido. */
+  onCall: ((method: string, pathname: string) => Promise<void> | void) | null = null;
+  private readonly refusedKeys = new Set<string>();
   private nextId = 5000;
 
-  readonly handle = (call: ProviderCall): { status?: number; body?: unknown } | undefined => {
-    if (this.isDown) return { status: 503, body: { error: 'unavailable' } };
+  readonly handle = async (call: ProviderCall): Promise<{ status?: number; body?: unknown } | undefined> => {
     const { pathname, searchParams } = new URL(call.url);
+    await this.onCall?.(call.method, pathname);
+    if (this.isDown || this.broken?.test(`${call.method} ${pathname}`)) return { status: 503, body: { error: 'unavailable' } };
     const body = call.body || {};
     const [, resource = '', second = '', third = '', action = ''] = pathname.split('/');
     if (resource === 'checkout') return third ? this.closePreference(third) : this.createPreference(body);
     if (resource === 'merchant_orders') return this.readOrder(second);
     if (resource === 'preapproval') return this.preapproval(call.method, second, body);
     if (resource !== 'v1' || second !== 'payments') return undefined;
+    if (call.method === 'POST' && !third) return this.createPix(body);
     if (third === 'search') {
       const reference = searchParams.get('external_reference');
       return { body: { results: [...this.payments.values()].filter((p) => p.external_reference === reference).reverse() } };
@@ -53,6 +60,12 @@ export class FakeMercadoPago {
     }
     return { body: payment };
   };
+
+  /** Pix com o código na tela, sem passar pelo link. */
+  private createPix(body: Record<string, unknown>) {
+    const made = this.pay(String(body.external_reference), { status: 'pending', transaction_amount: Number(body.transaction_amount) });
+    return { status: 201, body: { ...made, point_of_interaction: { transaction_data: { qr_code: '000201PIXTESTE' } } } };
+  }
 
   private createPreference(body: Record<string, unknown>) {
     const items = body.items as Array<{ unit_price: number; quantity: number }>;
@@ -92,14 +105,20 @@ export class FakeMercadoPago {
     }
     const saved = this.preapprovals.get(id);
     if (!saved) return { status: 404, body: {} };
-    if (method === 'PUT') Object.assign(saved, body);
+    if (method !== 'PUT') return { body: saved };
+    // Recorrência cancelada não aceita mais nenhuma mudança.
+    if (saved.status === 'cancelled') return { status: 400, body: { error: 'bad_request' } };
+    Object.assign(saved, body, body.auto_recurring ? { auto_recurring: { ...saved.auto_recurring, ...(body.auto_recurring as object) } } : {});
     return { body: saved };
   }
 
   private refund(payment: FakePayment, body: Record<string, unknown>, key: string) {
     const left = payment.transaction_amount - payment.transaction_amount_refunded;
     const amount = Number(body.amount ?? left);
-    if (!this.hasBalance || amount <= 0 || amount > left + 0.001) return { status: 400, body: { error: 'insufficient_amount' } };
+    if (!this.hasBalance || this.refusedKeys.has(key) || amount <= 0 || amount > left + 0.001) {
+      this.refusedKeys.add(key);
+      return { status: 400, body: { error: 'insufficient_amount' } };
+    }
     if (!this.refunds.some((r) => r.key === key)) {
       this.refunds.push({ paymentId: payment.id, amountBrl: amount, key });
       payment.transaction_amount_refunded = Math.round((payment.transaction_amount_refunded + amount) * 100) / 100;

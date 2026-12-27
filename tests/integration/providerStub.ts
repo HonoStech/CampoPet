@@ -11,7 +11,8 @@ export interface ProviderCall {
   bytes?: Uint8Array;
 }
 
-export type ProviderHandler = (call: ProviderCall) => { status?: number; body?: unknown } | undefined;
+type ProviderAnswer = { status?: number; body?: unknown } | undefined;
+export type ProviderHandler = (call: ProviderCall) => ProviderAnswer | Promise<ProviderAnswer>;
 
 export interface ProviderStub {
   calls: ProviderCall[];
@@ -48,7 +49,7 @@ export function installProviderStub(): ProviderStub {
       ...(init?.body instanceof Uint8Array ? { bytes: init.body } : {}),
     };
     stub.calls.push(call);
-    const out = stub.handler(call);
+    const out = await stub.handler(call);
     if (!out) throw new Error(`Chamada externa não simulada no teste: ${call.method} ${url}`);
     return new Response(JSON.stringify(out.body ?? {}), {
       status: out.status ?? 200,

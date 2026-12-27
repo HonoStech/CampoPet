@@ -1,14 +1,23 @@
 /** O que o cliente pede depois de contratar: desistir em 7 dias, parar a cobrança automática ou encerrar o plano anual. */
 import { FieldValue } from 'firebase-admin/firestore';
+import { priceAddons, sumAddonPrices } from '../src/lib/contracting.ts';
 import type { AddonId, BillingInvoice, BillingIssue, OrganizationSubscription } from '../src/types/domain.ts';
 import { closeIssue, issueRecord, issueRef, readOpenIssue } from './billingIssues.ts';
-import { addDaysIso, addMonthsIso, isoToday, nextBusinessDay, unusedWholeMonths } from './brDates.ts';
+import { addDaysIso, addMonthsIso, daysBetweenIso, isoToday, nextBusinessDay, unusedWholeMonths } from './brDates.ts';
 import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
-import { cancelRecurrence, refundPayment } from './mercadoPagoSaas.ts';
+import { cancelRecurrence, MercadoPagoError, readPaidAndReturned, refundPayment } from './mercadoPagoSaas.ts';
 import { PaymentError } from './paymentAdapters.ts';
-import { hasActiveRecurrence, isLivePreapproval, isSimulatedInvoice, processSaasWebhook } from './saasSettlement.ts';
+import {
+  daysWithoutCharge,
+  hasActiveRecurrence,
+  isLivePreapproval,
+  isSimulatedInvoice,
+  processSaasWebhook,
+  syncRecurrences,
+  undoWithdrawnInvoice,
+} from './saasSettlement.ts';
 
 const WITHDRAWAL_DAYS = 7;
 /** O servidor insiste na devolução de hora em hora, por 5 dias. Depois disso, só pela tela do administrador geral. */
@@ -17,6 +26,8 @@ const REFUND_RETRY_DAYS = 5;
 
 const br = (iso: string) => iso.split('-').reverse().join('/');
 const orgDoc = (organizationId: string, path: string) => adminDb.doc(`organizations/${organizationId}/${path}`);
+const toCents = (brl: number) => Math.round((brl + Number.EPSILON) * 100);
+const monthsLabel = (months: number) => `${months} ${months === 1 ? 'mês' : 'meses'}`;
 
 /** Último dia para desistir: 7 dias depois do pagamento ou, se cair em dia sem expediente, o próximo dia útil. */
 export function withdrawalDeadline(paidAt: string): string {
@@ -27,16 +38,17 @@ export function withdrawalDeadline(paidAt: string): string {
 export function canWithdraw(invoice: BillingInvoice, subscription: OrganizationSubscription | undefined): boolean {
   if (invoice.status !== 'paid' || invoice.withdrawal || !invoice.paidAt || isSimulatedInvoice(invoice)) return false;
   if (isoToday() > withdrawalDeadline(invoice.paidAt)) return false;
-  // Adicional já desligado virou dias a mais do plano: devolver também o dinheiro daria as duas coisas.
-  return (
-    invoice.kind !== 'addon' ||
-    Object.entries(invoice.addons || {}).every(([id, qty]) => Number(subscription?.addons?.[id as AddonId] || 0) >= Number(qty || 0))
-  );
+  return invoice.kind !== 'addon' || canStillUse(invoice, subscription);
+}
+
+/** Adicional já desligado virou dias a mais do plano: devolver também o dinheiro daria as duas coisas. */
+function canStillUse(invoice: BillingInvoice, subscription: OrganizationSubscription | undefined): boolean {
+  return Object.entries(invoice.addons || {}).every(([id, qty]) => Number(subscription?.addons?.[id as AddonId] || 0) >= Number(qty || 0));
 }
 
 /**
- * Registra a desistência e pede a devolução ao Mercado Pago. O registro vem primeiro e vale mesmo que a devolução falhe:
- * o relógio do servidor tenta de novo, e o pedido aparece para a equipe do CampoPet.
+ * Registra a desistência, encerra o que a compra liberou e pede a devolução ao Mercado Pago. O registro vem primeiro e
+ * vale mesmo que a devolução falhe: o relógio do servidor tenta de novo, e o pedido aparece para a equipe do CampoPet.
  */
 export async function requestWithdrawal(params: {
   organizationId: string;
@@ -48,11 +60,16 @@ export async function requestWithdrawal(params: {
   const { organizationId, invoiceId } = params;
   const invoiceRef = orgDoc(organizationId, `invoices/${invoiceId}`);
   const invoice = await adminDb.runTransaction(async (tx) => {
-    const [invoiceSnap, subSnap] = await Promise.all([tx.get(invoiceRef), tx.get(orgDoc(organizationId, 'subscriptions/current'))]);
+    const [invoiceSnap, subSnap, stores] = await Promise.all([
+      tx.get(invoiceRef),
+      tx.get(orgDoc(organizationId, 'subscriptions/current')),
+      tx.get(adminDb.collection('stores').where('organizationId', '==', organizationId)),
+    ]);
     if (!invoiceSnap.exists) throw new PaymentError(404, 'INVOICE_NOT_FOUND', 'Pagamento não encontrado.');
-    const saved = { ...(invoiceSnap.data() as BillingInvoice), id: invoiceId };
+    const saved = { ...(invoiceSnap.data() as BillingInvoice), id: invoiceId, organizationId };
+    const sub = subSnap.data() as OrganizationSubscription | undefined;
     if (saved.withdrawal) return saved;
-    if (!canWithdraw(saved, subSnap.data() as OrganizationSubscription | undefined)) {
+    if (!canWithdraw(saved, sub)) {
       throw new PaymentError(
         409,
         'WITHDRAWAL_NOT_ALLOWED',
@@ -62,7 +79,8 @@ export async function requestWithdrawal(params: {
       );
     }
     const withdrawal = { requestedAt: new Date().toISOString(), uid: params.uid, name: params.name.slice(0, 120) };
-    tx.update(invoiceRef, { withdrawal, updatedAt: FieldValue.serverTimestamp() });
+    tx.update(invoiceRef, { withdrawal, isUndone: true, updatedAt: FieldValue.serverTimestamp() });
+    if (sub) undoWithdrawnInvoice(tx, saved, sub, stores);
     tx.set(
       issueRef('refund_due', invoiceId),
       issueRecord({
@@ -84,22 +102,34 @@ export async function requestWithdrawal(params: {
       },
       { merge: true },
     );
-    return { ...saved, withdrawal };
+    return { ...saved, withdrawal, isUndone: true };
   });
+  invalidateOrganizationEntitlementCache(organizationId);
   return { isRefunded: await refundInvoice(invoice, params.correlationId) };
+}
+
+/** Devolve o que resta do pagamento. Uma chave por tentativa: a recusa por falta de saldo ficaria presa à chave antiga. */
+async function refundWhole(paymentId: string, correlationId: string): Promise<void> {
+  // Sem perigo de devolver duas vezes: depois da primeira, não resta valor no pagamento.
+  await refundPayment({ paymentId, key: `total-${paymentId}-${Date.now()}`, correlationId });
 }
 
 /** Devolve tudo o que quitou a fatura e aplica o resultado. Pode ser repetido: o que já voltou não volta de novo. */
 export async function refundInvoice(invoice: BillingInvoice, correlationId: string): Promise<boolean> {
+  const isOver = (status: BillingInvoice['status'] | undefined) => status === 'refunded' || status === 'charged_back';
+  if (isOver(invoice.status)) return true;
   const payments = invoice.paidBy || (invoice.mpPaymentId ? [invoice.mpPaymentId] : []);
   try {
+    // O cartão primeiro: a recorrência desta compra termina, e a do plano deixa de cobrar o adicional devolvido.
+    await syncRecurrences(invoice.organizationId, correlationId);
     if (isLivePreapproval(invoice.mpPreapprovalId)) await cancelRecurrence(invoice.mpPreapprovalId, correlationId);
     for (const paymentId of payments) {
       // Com a contestação aberta no cartão, devolver agora poderia pagar duas vezes.
       if (await readOpenIssue(issueRef('dispute', paymentId).id)) return false;
-      // Uma chave por tentativa: a recusa por falta de saldo ficaria presa à chave antiga. O valor inteiro só volta uma vez.
-      const refund = refundPayment({ paymentId, key: `total-${paymentId}-${Date.now()}`, correlationId });
-      const failure = await refund.then(() => null, (err: unknown) => err);
+      // Na compra dividida em dois pagamentos, um pode ter voltado e o outro não: só se pede o que falta.
+      const { paidBrl, returnedBrl } = await readPaidAndReturned(paymentId, correlationId);
+      const isBack = toCents(returnedBrl) >= toCents(paidBrl);
+      const failure = isBack ? null : await refundWhole(paymentId, correlationId).then(() => null, (err: unknown) => err);
       await processSaasWebhook({ eventType: 'payment', resourceId: paymentId, correlationId });
       if (failure) throw failure;
     }
@@ -110,7 +140,7 @@ export async function refundInvoice(invoice: BillingInvoice, correlationId: stri
     });
   }
   const now = (await orgDoc(invoice.organizationId, `invoices/${invoice.id}`).get()).data() as BillingInvoice | undefined;
-  return now?.status === 'refunded' || now?.status === 'charged_back';
+  return isOver(now?.status);
 }
 
 /** Devolve pelo Mercado Pago o valor de uma pendência e a encerra. */
@@ -123,15 +153,63 @@ export async function refundIssue(issue: BillingIssue, correlationId: string): P
     if (invoice && (await refundInvoice({ ...invoice, id: issue.invoiceId }, correlationId))) return;
     throw new PaymentError(502, 'REFUND_PENDING', 'O Mercado Pago não confirmou a devolução. Confira o saldo da conta e tente de novo.');
   }
-  // Só o fim do plano anual devolve uma parte; os outros casos devolvem o pagamento inteiro.
-  await refundPayment({
-    paymentId: issue.chargeId,
-    amountBrl: issue.kind === 'annual_end' ? issue.amountBrl : undefined,
-    key: issue.id,
-    correlationId,
-  });
-  await processSaasWebhook({ eventType: 'payment', resourceId: issue.chargeId, correlationId });
+  if (issue.kind === 'annual_end') await refundUnusedMonths(issue, correlationId);
+  else {
+    await refundWhole(issue.chargeId, correlationId);
+    await processSaasWebhook({ eventType: 'payment', resourceId: issue.chargeId, correlationId });
+  }
   await closeIssue(issue.id);
+}
+
+/** Reparte a devolução entre os pagamentos da compra: quem dividiu em dois meios recebe conforme o que resta em cada um. */
+async function splitRefund(issue: BillingIssue, correlationId: string): Promise<NonNullable<BillingIssue['refundParts']>> {
+  const invoice = (await orgDoc(String(issue.organizationId), `invoices/${issue.invoiceId}`).get()).data() as BillingInvoice | undefined;
+  const parts: NonNullable<BillingIssue['refundParts']> = [];
+  let left = toCents(Number(issue.amountBrl || 0));
+  for (const paymentId of invoice?.paidBy || [String(issue.chargeId)]) {
+    const { paidBrl, returnedBrl } = await readPaidAndReturned(paymentId, correlationId);
+    const cents = Math.min(left, toCents(paidBrl - returnedBrl));
+    if (cents <= 0) continue;
+    parts.push({ paymentId, amountBrl: cents / 100, returnedBefore: returnedBrl });
+    left -= cents;
+  }
+  if (left > 0 || parts.length === 0) {
+    throw new PaymentError(
+      409,
+      'REFUND_ABOVE_BALANCE',
+      'O pagamento não tem mais todo o valor a devolver. Confira no painel do Mercado Pago quanto já voltou para o cliente.',
+    );
+  }
+  return parts;
+}
+
+/** Devolve os meses não usados do plano anual. Pode ser repetido: a divisão fica gravada, e o que já voltou não volta de novo. */
+async function refundUnusedMonths(issue: BillingIssue, correlationId: string): Promise<void> {
+  const ref = adminDb.doc(`billingIssues/${issue.id}`);
+  const split = issue.refundParts || (await splitRefund(issue, correlationId));
+  const parts = await adminDb.runTransaction(async (tx) => {
+    const saved = ((await tx.get(ref)).data() as BillingIssue | undefined)?.refundParts;
+    if (!saved) tx.update(ref, { refundParts: split });
+    return saved || split;
+  });
+  for (const { paymentId, amountBrl, returnedBefore } of parts) {
+    if (await readOpenIssue(issueRef('dispute', paymentId).id)) {
+      throw new PaymentError(409, 'PAYMENT_IN_DISPUTE', 'O cliente contestou este pagamento no cartão. Espere a decisão do banco antes de devolver.');
+    }
+    const { returnedBrl } = await readPaidAndReturned(paymentId, correlationId);
+    if (toCents(returnedBrl) < toCents(returnedBefore + amountBrl)) {
+      const refused = issue.refusedRefunds || 0;
+      try {
+        await refundPayment({ paymentId, amountBrl, key: `${issue.id}-${paymentId}-${refused}`, correlationId });
+      } catch (err) {
+        // Recusado, a próxima tentativa usa outra chave, ou receberia a resposta antiga. Sem resposta, a chave é a mesma:
+        // o Mercado Pago pode ter devolvido, e uma chave nova devolveria outra vez.
+        if (err instanceof MercadoPagoError && err.refused) await ref.update({ refusedRefunds: refused + 1 });
+        throw err;
+      }
+    }
+    await processSaasWebhook({ eventType: 'payment', resourceId: paymentId, correlationId });
+  }
 }
 
 async function readSubscription(organizationId: string): Promise<OrganizationSubscription> {
@@ -142,12 +220,96 @@ async function readSubscription(organizationId: string): Promise<OrganizationSub
 
 /** Para a cobrança automática no cartão. O período já pago continua valendo até o fim. */
 export async function stopAutomaticCharge(organizationId: string, correlationId: string): Promise<void> {
-  const sub = await readSubscription(organizationId);
-  if (!hasActiveRecurrence(sub) || !sub.mpPreapprovalId) {
+  const { mpPreapprovalId, ...sub } = await readSubscription(organizationId);
+  if (!mpPreapprovalId || !hasActiveRecurrence({ ...sub, mpPreapprovalId })) {
     throw new PaymentError(409, 'NO_AUTOMATIC_CHARGE', 'Não há cobrança automática ativa nesta assinatura.');
   }
-  await cancelRecurrence(sub.mpPreapprovalId, correlationId);
-  await processSaasWebhook({ eventType: 'subscription_preapproval', resourceId: sub.mpPreapprovalId, correlationId });
+  await cancelRecurrence(mpPreapprovalId, correlationId);
+  await processSaasWebhook({ eventType: 'subscription_preapproval', resourceId: mpPreapprovalId, correlationId });
+  // A recorrência que o Mercado Pago já apagou não tem aviso para processar: a situação é gravada aqui.
+  const ref = orgDoc(organizationId, 'subscriptions/current');
+  await adminDb.runTransaction(async (tx) => {
+    const now = (await tx.get(ref)).data() as OrganizationSubscription | undefined;
+    if (now?.mpPreapprovalId === mpPreapprovalId && !now.recurrenceStatus) {
+      tx.update(ref, { recurrenceStatus: 'cancelled', updatedAt: FieldValue.serverTimestamp() });
+    }
+  });
+  invalidateOrganizationEntitlementCache(organizationId);
+}
+
+interface AnnualEnd {
+  endRequest: NonNullable<OrganizationSubscription['endRequest']>;
+  refunds: Array<{ invoice: BillingInvoice; months: number; amountBrl: number }>;
+}
+
+/** Adicionais da compra pelo preço que ela pagou, e não pelo de hoje. */
+const boughtAddons = (invoice: BillingInvoice) =>
+  (Object.entries(invoice.addonsBrl || priceAddons(invoice.addons)) as Array<[AddonId, number]>).map(([id, brl]) => ({
+    id,
+    brl,
+    qty: Number(invoice.addons?.[id] || 1),
+  }));
+
+/**
+ * Conta do fim antecipado: os meses inteiros que faltam, da fatura mais nova para a mais antiga. Quem renovou adiantado
+ * recebe das duas. O adicional comprado no meio do período tem cobrança própria e volta na mesma proporção.
+ * O adicional desligado já virou dias a mais do plano: devolver também o dinheiro daria as duas coisas.
+ */
+function computeAnnualEnd(sub: OrganizationSubscription, invoices: BillingInvoice[]): AnnualEnd {
+  const paid = invoices
+    .filter((i) => i.status === 'paid' && !i.isUndone && i.paidAt && !isSimulatedInvoice(i))
+    .sort((a, b) => String(b.paidAt).localeCompare(String(a.paidAt)));
+  const plans = paid.filter((i) => i.kind !== 'addon' && i.billingCycle === 'annual' && (!sub.chainId || i.chainId === sub.chainId));
+  if (sub.status !== 'active' || sub.billingCycle !== 'annual' || plans.length === 0) {
+    throw new PaymentError(409, 'NOT_ANNUAL', 'Só o plano anual pago tem devolução de meses não usados.');
+  }
+  const months = unusedWholeMonths(isoToday(), addDaysIso(sub.currentPeriodEnd, -daysWithoutCharge(sub)));
+  if (months < 1) {
+    throw new PaymentError(409, 'NO_WHOLE_MONTH', `Falta menos de um mês inteiro. O plano vale até ${br(sub.currentPeriodEnd)}.`);
+  }
+  const accessUntil = addMonthsIso(sub.currentPeriodEnd, -months);
+  const refunds: AnnualEnd['refunds'] = [];
+  const add = (invoice: BillingInvoice, count: number, monthlyBrl: number) => {
+    const returned = Object.values(invoice.refunds || {}).reduce((sum, value) => sum + toCents(value), 0);
+    const amountBrl = Math.min(toCents(invoice.amountBrl) - returned, toCents(monthlyBrl * count)) / 100;
+    if (count > 0 && amountBrl > 0) refunds.push({ invoice, months: count, amountBrl });
+  };
+  const unitsOn = (id: AddonId) => Number(sub.addons?.[id] || 0);
+
+  let left = months;
+  for (const invoice of plans) {
+    const count = Math.min(12, left);
+    left -= count;
+    const turnedOffBrl = boughtAddons(invoice).reduce((sum, { id, brl, qty }) => sum + (brl * Math.max(0, qty - unitsOn(id))) / qty, 0);
+    add(invoice, count, invoice.amountBrl / 12 - turnedOffBrl);
+  }
+
+  const counted: Partial<Record<AddonId, number>> = {};
+  const boughtLater = paid.filter(
+    (i) =>
+      i.kind === 'addon' &&
+      // O comprado antes da troca de plano, no mesmo dia, já virou dias do plano novo.
+      (String(i.paidAt) > sub.currentPeriodStart || (i.paidAt === sub.currentPeriodStart && i.contractId === sub.contractId)),
+  );
+  for (const invoice of boughtLater) {
+    const planThen = plans.find((plan) => String(plan.paidAt) <= String(invoice.paidAt));
+    const units = boughtAddons(invoice);
+    if (units.some(({ id, qty }) => Number(planThen?.addons?.[id] || 0) + (counted[id] || 0) + qty > unitsOn(id))) continue;
+    for (const { id, qty } of units) counted[id] = (counted[id] || 0) + qty;
+    // A cobrança foi proporcional aos dias que faltavam: o valor diz quantos meses de 30 dias ela cobriu.
+    const monthlyBrl = sumAddonPrices(invoice.addonsBrl || priceAddons(invoice.addons));
+    const usedMonths = daysBetweenIso(String(invoice.paidAt), accessUntil) / 30;
+    add(invoice, Math.min(months, Math.floor(invoice.amountBrl / monthlyBrl - usedMonths + 0.2)), monthlyBrl);
+  }
+  return {
+    endRequest: {
+      requestedAt: new Date().toISOString(),
+      accessUntil,
+      monthsToRefund: months,
+      amountBrl: refunds.reduce((sum, r) => sum + toCents(r.amountBrl), 0) / 100,
+    },
+    refunds,
+  };
 }
 
 /**
@@ -159,47 +321,48 @@ export async function requestAnnualEnd(
   correlationId: string,
   { isPreview = false } = {},
 ): Promise<NonNullable<OrganizationSubscription['endRequest']>> {
-  const sub = await readSubscription(organizationId);
-  if (sub.endRequest) return sub.endRequest;
-  const invoices = (await adminDb.collection(`organizations/${organizationId}/invoices`).orderBy('issuedAt', 'desc').limit(50).get()).docs.map(
-    (doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }),
-  );
-  const paid = invoices.find(
-    (i) => i.status === 'paid' && i.kind !== 'addon' && i.billingCycle === 'annual' && !isSimulatedInvoice(i) && (!sub.chainId || i.chainId === sub.chainId),
-  );
-  if (sub.status !== 'active' || sub.billingCycle !== 'annual' || !paid) {
-    throw new PaymentError(409, 'NOT_ANNUAL', 'Só o plano anual pago tem devolução de meses não usados.');
-  }
-  const months = unusedWholeMonths(isoToday(), addDaysIso(sub.currentPeriodEnd, -(sub.carriedDays || 0)));
-  if (months < 1) {
-    throw new PaymentError(409, 'NO_WHOLE_MONTH', `Falta menos de um mês inteiro. O plano vale até ${br(sub.currentPeriodEnd)}.`);
-  }
-  const endRequest = {
-    requestedAt: new Date().toISOString(),
-    accessUntil: addMonthsIso(sub.currentPeriodEnd, -months),
-    monthsToRefund: months,
-    amountBrl: Math.round(((paid.amountBrl * months) / 12) * 100) / 100,
-  };
-  if (isPreview) return endRequest;
-  if (hasActiveRecurrence(sub)) await stopAutomaticCharge(organizationId, correlationId);
-  const batch = adminDb.batch();
-  batch.update(orgDoc(organizationId, 'subscriptions/current'), {
-    endRequest,
-    currentPeriodEnd: endRequest.accessUntil,
-    updatedAt: FieldValue.serverTimestamp(),
+  const subRef = orgDoc(organizationId, 'subscriptions/current');
+  const recent = adminDb.collection(`organizations/${organizationId}/invoices`).orderBy('issuedAt', 'desc').limit(50);
+  const invoicesOf = (found: FirebaseFirestore.QuerySnapshot) => found.docs.map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }));
+
+  const asked = await readSubscription(organizationId);
+  if (asked.endRequest) return asked.endRequest;
+  const preview = computeAnnualEnd(asked, invoicesOf(await recent.get()));
+  if (isPreview) return preview.endRequest;
+  if (hasActiveRecurrence(asked)) await stopAutomaticCharge(organizationId, correlationId);
+
+  // A conta é refeita aqui dentro: um pagamento confirmado enquanto o cartão era cancelado mudaria o vencimento.
+  const endRequest = await adminDb.runTransaction(async (tx) => {
+    const [subSnap, found] = await Promise.all([tx.get(subRef), tx.get(recent)]);
+    const sub = subSnap.data() as OrganizationSubscription;
+    if (sub.endRequest) return sub.endRequest;
+    if (sub.chainId !== asked.chainId || sub.planId !== asked.planId) {
+      throw new PaymentError(409, 'PLAN_CHANGED', 'O plano mudou enquanto você pedia o encerramento. Atualize a tela e confira antes de pedir de novo.');
+    }
+    const result = computeAnnualEnd(sub, invoicesOf(found));
+    tx.update(subRef, {
+      endRequest: result.endRequest,
+      currentPeriodEnd: result.endRequest.accessUntil,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    for (const { invoice, months, amountBrl } of result.refunds) {
+      const item = invoice.kind === 'addon' ? 'Adicional do plano anual encerrado' : 'Plano anual encerrado';
+      tx.set(
+        issueRef('annual_end', invoice.id),
+        issueRecord({
+          kind: 'annual_end',
+          organizationId,
+          invoiceId: invoice.id,
+          chargeId: invoice.paidBy?.[0] || invoice.mpPaymentId,
+          amountBrl,
+          detail: `${item} a pedido em ${br(isoToday())}: devolver ${monthsLabel(months)} em até 10 dias.`,
+        }),
+      );
+      // Devolvida inteira, a fatura tiraria o período outra vez quando o Mercado Pago confirmasse.
+      if (toCents(amountBrl) === toCents(invoice.amountBrl)) tx.update(orgDoc(organizationId, `invoices/${invoice.id}`), { isUndone: true });
+    }
+    return result.endRequest;
   });
-  batch.set(
-    issueRef('annual_end', paid.id),
-    issueRecord({
-      kind: 'annual_end',
-      organizationId,
-      invoiceId: paid.id,
-      chargeId: paid.paidBy?.[0] || paid.mpPaymentId,
-      amountBrl: endRequest.amountBrl,
-      detail: `Plano anual encerrado a pedido em ${br(isoToday())}: devolver ${months} ${months === 1 ? 'mês' : 'meses'} em até 10 dias.`,
-    }),
-  );
-  await batch.commit();
   invalidateOrganizationEntitlementCache(organizationId);
   return endRequest;
 }

@@ -35,6 +35,16 @@ export function verifySaasMercadoPagoWebhookSignature(options: {
   return verifyMercadoPagoSignature({ ...options, secret });
 }
 
+/** O Mercado Pago recusou ou não respondeu. `refused` diz que ele respondeu e não fez; sem resposta, ele pode ter feito. */
+export class MercadoPagoError extends PaymentError {
+  readonly refused: boolean;
+
+  constructor(message: string, refused: boolean) {
+    super(502, 'BILLING_PROVIDER_ERROR', message);
+    this.refused = refused;
+  }
+}
+
 export async function requestMercadoPago<T>(
   method: 'GET' | 'POST' | 'PUT',
   path: string,
@@ -67,15 +77,13 @@ export async function requestMercadoPago<T>(
     });
   }
   logStructured('error', 'saas_billing.mp_error', options.correlationId, { status, mpError });
-  throw new PaymentError(
-    502,
-    'BILLING_PROVIDER_ERROR',
+  throw new MercadoPagoError(
     options.failure || 'Não recebemos a confirmação do Mercado Pago. Tente de novo em alguns minutos.',
+    status >= 400 && status < 500 && status !== 408 && status !== 409,
   );
 }
 
-const incompleteAnswer = () =>
-  new PaymentError(502, 'BILLING_PROVIDER_ERROR', 'O Mercado Pago respondeu sem os dados da cobrança. Tente de novo.');
+const incompleteAnswer = () => new MercadoPagoError('O Mercado Pago respondeu sem os dados da cobrança. Tente de novo.', false);
 
 /**
  * Endereço dos avisos pedido em cada cobrança. Ele passa na frente do cadastrado no painel do Mercado Pago, e só o do
@@ -194,7 +202,10 @@ export async function createCheckoutPreference(params: {
   return { mpPreferenceId: data.id, checkoutUrl: data.init_point, checkoutExpiresAt: new Date(linkEndsMs).toISOString() };
 }
 
-/** Encerra o link. O Pix ou boleto que já saiu dele continua valendo até ser cancelado. */
+/**
+ * Encerra o link. O Mercado Pago só aceita um horário futuro, então ele ainda abre por um minuto.
+ * O Pix ou boleto que saiu dele continua valendo até ser cancelado.
+ */
 export async function closeCheckoutPreference(preferenceId: string, correlationId: string): Promise<void> {
   await requestMercadoPago('PUT', `/checkout/preferences/${encodeURIComponent(preferenceId)}`, {
     correlationId,
@@ -230,18 +241,29 @@ export async function cancelPayment(paymentId: string, correlationId: string): P
   });
 }
 
-/** Cancela a cobrança automática no cartão. */
+/** Cancela a cobrança automática no cartão. Pode ser repetido. */
 export async function cancelRecurrence(preapprovalId: string, correlationId: string): Promise<void> {
-  const { status, data } = await requestMercadoPago<{ status?: string }>(
-    'PUT',
-    `/preapproval/${encodeURIComponent(preapprovalId)}`,
-    { correlationId, body: { status: 'cancelled' }, failure: 'O Mercado Pago não confirmou o cancelamento da cobrança automática.' },
-  );
+  const path = `/preapproval/${encodeURIComponent(preapprovalId)}`;
+  const failure = 'O Mercado Pago não confirmou o cancelamento da cobrança automática.';
   // 404: a recorrência não existe mais, então não há o que cancelar.
-  if (status !== 404 && data.status !== 'cancelled') {
-    logStructured('error', 'saas_billing.preapproval_not_cancelled', correlationId, { preapprovalId, status: data.status });
-    throw new PaymentError(502, 'BILLING_PROVIDER_ERROR', 'O Mercado Pago não confirmou o cancelamento da cobrança automática.');
-  }
+  const isOver = (answer: { status: number; data: { status?: string } }) => answer.status === 404 || answer.data.status === 'cancelled';
+  const answer = await requestMercadoPago<{ status?: string }>('PUT', path, { correlationId, body: { status: 'cancelled' }, failure }).catch(
+    // Cancelar de novo o que já está cancelado pode ser recusado: vale a situação gravada no Mercado Pago.
+    () => requestMercadoPago<{ status?: string }>('GET', path, { correlationId, failure }),
+  );
+  if (isOver(answer)) return;
+  logStructured('error', 'saas_billing.preapproval_not_cancelled', correlationId, { preapprovalId, status: answer.data.status });
+  throw new MercadoPagoError(failure, true);
+}
+
+/** Quanto foi pago e quanto já voltou para quem pagou. */
+export async function readPaidAndReturned(paymentId: string, correlationId: string): Promise<{ paidBrl: number; returnedBrl: number }> {
+  const { data } = await requestMercadoPago<{ transaction_amount?: number; transaction_amount_refunded?: number }>(
+    'GET',
+    `/v1/payments/${encodeURIComponent(paymentId)}`,
+    { correlationId, failure: 'O Mercado Pago não respondeu à consulta do pagamento.' },
+  );
+  return { paidBrl: Number(data.transaction_amount || 0), returnedBrl: Number(data.transaction_amount_refunded || 0) };
 }
 
 /**
@@ -261,5 +283,5 @@ export async function refundPayment(params: { paymentId: string; amountBrl?: num
     },
   );
   // "in_process" também serve: a devolução foi aceita e o aviso confirma quando terminar.
-  if (data.status !== 'approved' && data.status !== 'in_process') throw new PaymentError(502, 'BILLING_PROVIDER_ERROR', failure);
+  if (data.status !== 'approved' && data.status !== 'in_process') throw new MercadoPagoError(failure, true);
 }

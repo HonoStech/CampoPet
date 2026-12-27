@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test, { after, before, beforeEach, type TestContext } from 'node:test';
+import { FieldValue } from 'firebase-admin/firestore';
 import { FakeMercadoPago, signedNotice } from './fakeMercadoPago.ts';
 import {
   startFiscalIntegrationHarness,
@@ -467,12 +468,16 @@ test('CTR-12: passado o prazo, a desistência é recusada com a data; o fim de s
 test('CTR-13: sem saldo no Mercado Pago, a desistência vale na hora e o servidor devolve depois', async (t) => {
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
-  const { organizationId, storeId, invoiceId } = await contractAndPay();
+  const { organizationId, storeId, invoiceId, contractId } = await contractAndPay();
   mp.hasBalance = false;
   const res = await post('/api/billing/withdraw', visitor, { storeId, invoiceId });
   assert.deepEqual([res.status, res.json?.isRefunded], [200, false], res.text);
   assert.ok(((await read(`organizations/${organizationId}/invoices/${invoiceId}`)) as Json).withdrawal, 'o pedido fica registrado');
   assert.deepEqual((await openIssues()).map((i) => i.kind), ['refund_due']);
+  const ended = await subscriptionOf(organizationId);
+  assert.deepEqual([ended.status, ended.endedReason], ['canceled', 'withdrawal'], 'o plano termina no pedido, e não na devolução');
+  const closed = (await read(`contracts/${contractId}`)) as Json;
+  assert.deepEqual([closed.status, closed.closedReason], ['canceled', 'withdrawal']);
 
   mp.hasBalance = true;
   await billingClock();
@@ -701,4 +706,403 @@ test('CTR-23: "Já paguei, conferir" acha o pagamento sem esperar o aviso, e só
   const checked = await h.request('GET', `/api/org/billing?storeId=${storeId}&check=1`, { token: visitor });
   assert.equal(checked.status, 200, checked.text);
   assert.equal(await status(), 'paid');
+});
+
+// ---------------------------------------------------------------------------- O que não pode sair duas vezes
+
+const PRO: PlanSelection = { planId: 'pro', billingCycle: 'monthly', addons: {} };
+const ANNUAL: PlanSelection = { ...ESSENTIAL, billingCycle: 'annual' };
+
+/** Abre um pedido na loja que já existe, com o aceite quando o termo é novo. */
+async function order(storeId: string, selection: PlanSelection, extra: Json = {}, token = visitor) {
+  const method = extra.paymentMethod === 'cartao_recorrente' ? '&method=cartao_recorrente' : '';
+  const asked = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(selection)}${method}`, { token });
+  const terms = asked.json?.terms as Terms | null;
+  const res = await post('/api/billing/checkout', token, {
+    storeId,
+    targetPlanId: selection.planId,
+    billingCycle: selection.billingCycle,
+    addons: selection.addons,
+    ...(terms ? await acceptanceOf(terms) : {}),
+    ...extra,
+  });
+  assert.equal(res.status, 200, res.text);
+  return { ...(res.json?.invoice as { id: string; amountBrl: number; mpPreapprovalId?: string }), contractId: res.json?.contractId as string | undefined };
+}
+
+async function orderAndPay(storeId: string, selection: PlanSelection) {
+  const invoice = await order(storeId, selection);
+  const payment = mp.pay(invoice.id);
+  assert.equal((await notice('payment', payment.id)).status, 200);
+  return { ...invoice, payment };
+}
+
+/** Passa a loja para o cartão com cobrança automática. */
+async function payByCard(storeId: string, selection: PlanSelection = ESSENTIAL) {
+  const invoice = await order(storeId, selection, { paymentMethod: 'cartao_recorrente' });
+  const recurrence = mp.preapprovals.get(String(invoice.mpPreapprovalId))!;
+  recurrence.status = 'authorized';
+  assert.equal((await notice('subscription_preapproval', recurrence.id)).status, 200);
+  const payment = mp.pay(invoice.id, { transaction_amount: invoice.amountBrl, payment_type_id: 'credit_card' });
+  assert.equal((await notice('payment', payment.id)).status, 200);
+  return { invoice, recurrence, payment };
+}
+
+/** Compra um módulo por Pix. O pagamento já sai aprovado, mas o aviso dele fica para o teste mandar. */
+async function buyAddon(storeId: string, addonId: string) {
+  const res = await post('/api/billing/addons', visitor, { storeId, addonId, delta: 1 });
+  assert.equal(res.status, 200, res.text);
+  const { id, amountBrl } = res.json?.invoice as { id: string; amountBrl: number };
+  const payment = [...mp.payments.values()].find((p) => p.external_reference === id)!;
+  payment.status = 'approved';
+  return { id, amountBrl, payment };
+}
+
+const withdraw = (storeId: string, invoiceId: string) => post('/api/billing/withdraw', visitor, { storeId, invoiceId });
+const endAnnual = (storeId: string, extra: Json = {}) => post('/api/billing/end-annual', visitor, { storeId, ...extra });
+const cents = (value: unknown) => Math.round(Number(value) * 100) / 100;
+
+test('CTR-24: o valor do cartão acompanha o adicional que entra e o que é devolvido, mesmo se o Mercado Pago falhar', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  const { recurrence } = await payByCard(storeId);
+  const plan = recurrence.auto_recurring.transaction_amount;
+  const { payment, ...addon } = await buyAddon(storeId, 'addon_extra_register');
+
+  mp.broken = /^PUT \/preapproval/;
+  assert.equal((await notice('payment', payment.id)).status, 500, 'pede o reenvio');
+  assert.equal(((await subscriptionOf(organizationId)).addons as Json).addon_extra_register, 1, 'o módulo já está pago e liberado');
+  assert.equal(recurrence.auto_recurring.transaction_amount, plan);
+  mp.broken = null;
+  assert.equal((await notice('payment', payment.id)).status, 200);
+  assert.equal(recurrence.auto_recurring.transaction_amount, cents(plan + 49.9));
+  assert.equal((await subscriptionOf(organizationId)).recurringAmountPending, undefined);
+
+  // Desiste do adicional sem saldo na conta e com o Mercado Pago recusando a mudança: o relógio acerta o valor antes de devolver.
+  mp.hasBalance = false;
+  mp.broken = /^PUT \/preapproval/;
+  assert.equal((await withdraw(storeId, addon.id)).json?.isRefunded, false);
+  const without = await subscriptionOf(organizationId);
+  assert.deepEqual([without.addons, without.monthlyRecurringBrl, without.status], [{}, plan, 'active'], 'o módulo sai no pedido');
+  assert.equal(recurrence.auto_recurring.transaction_amount, cents(plan + 49.9));
+  mp.broken = null;
+  at(t, '2027-02-01T16:05:00Z');
+  await billingClock();
+  assert.equal(recurrence.auto_recurring.transaction_amount, plan, 'a próxima cobrança já vem sem o módulo');
+  assert.equal(mp.refunds.length, 0);
+  mp.hasBalance = true;
+  at(t, '2027-02-01T17:10:00Z');
+  await billingClock();
+  assert.deepEqual(mp.refunds.map((r) => r.amountBrl), [addon.amountBrl]);
+  const after = await subscriptionOf(organizationId);
+  assert.deepEqual([after.addons, after.monthlyRecurringBrl, after.recurringAmountPending], [{}, plan, undefined]);
+  assert.equal(recurrence.status, 'authorized', 'o cartão do plano continua');
+});
+
+test('CTR-25: aviso que falhou no cartão é refeito pelo relógio, sem depender do reenvio', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  const { recurrence } = await payByCard(storeId);
+  const plan = recurrence.auto_recurring.transaction_amount;
+  const addon = await buyAddon(storeId, 'addon_extra_register');
+  mp.broken = /^PUT \/preapproval/;
+  await notice('payment', addon.payment.id);
+  mp.broken = null;
+  at(t, '2027-02-01T15:11:00Z');
+  await billingClock();
+  assert.equal(recurrence.auto_recurring.transaction_amount, cents(plan + 49.9));
+  assert.equal((await subscriptionOf(organizationId)).recurringAmountPending, undefined);
+});
+
+test('CTR-26: devolvido o plano que a loja já trocou, saem os dias que ele levou para o plano novo, e ele não volta', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const first = await contractAndPay();
+  at(t, '2027-02-03T15:00:00Z');
+  const second = await orderAndPay(first.storeId, PRO);
+  const switched = await subscriptionOf(first.organizationId);
+  assert.deepEqual([switched.planId, switched.carriedDays], ['pro', 14], '26 dias de R$ 144,40 valem 14 de R$ 254,90');
+  assert.equal(switched.currentPeriodEnd, '2027-03-17');
+
+  assert.equal((await withdraw(first.storeId, first.invoiceId)).json?.isRefunded, true);
+  const kept = await subscriptionOf(first.organizationId);
+  assert.deepEqual([kept.planId, kept.status, kept.currentPeriodEnd, kept.carriedDays, kept.replaced], ['pro', 'active', '2027-03-03', undefined, undefined]);
+  assert.equal(((await read(`contracts/${first.contractId}`)) as Json).closedReason, 'withdrawal');
+
+  // Sem o plano antigo, desistir também do novo encerra a assinatura.
+  assert.equal((await withdraw(first.storeId, second.id)).json?.isRefunded, true);
+  assert.equal((await subscriptionOf(first.organizationId)).status, 'canceled');
+  assert.deepEqual(mp.refunds.map((r) => r.amountBrl), [first.payment.transaction_amount, second.payment.transaction_amount]);
+});
+
+test('CTR-27: do plano trocado com duas mensalidades, devolver uma tira só os dias dela', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const first = await contractAndPay();
+  const renewal = await orderAndPay(first.storeId, ESSENTIAL);
+  assert.equal((await subscriptionOf(first.organizationId)).currentPeriodEnd, '2027-04-01');
+  at(t, '2027-02-03T15:00:00Z');
+  const second = await orderAndPay(first.storeId, PRO);
+  assert.equal((await subscriptionOf(first.organizationId)).carriedDays, 32, '57 dias viram 32');
+
+  assert.equal((await withdraw(first.storeId, renewal.id)).json?.isRefunded, true);
+  const kept = await subscriptionOf(first.organizationId);
+  assert.deepEqual([kept.carriedDays, kept.currentPeriodEnd, (kept.replaced as Json).currentPeriodEnd], [14, '2027-03-17', '2027-03-01']);
+  assert.notEqual(((await read(`contracts/${first.contractId}`)) as Json).status, 'canceled', 'a primeira mensalidade continua paga');
+  assert.equal((await withdraw(first.storeId, second.id)).json?.isRefunded, true);
+  const back = await subscriptionOf(first.organizationId);
+  assert.deepEqual([back.planId, back.status, back.currentPeriodEnd], ['essential', 'active', '2027-03-01']);
+});
+
+test('CTR-28: plano anual renovado adiantado: os 23 meses sem uso voltam das duas compras', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const first = await contractAndPay(ANNUAL);
+  const renewal = await orderAndPay(first.storeId, ANNUAL);
+  assert.equal((await subscriptionOf(first.organizationId)).currentPeriodEnd, '2029-02-01');
+  at(t, '2027-02-20T15:00:00Z');
+  const res = await endAnnual(first.storeId);
+  const end = res.json?.endRequest as Json;
+  assert.deepEqual([end.monthsToRefund, end.amountBrl, end.accessUntil], [23, 2734.7, '2027-03-01'], res.text);
+  const issues = (await openIssues()).map((i) => [i.invoiceId, i.amountBrl]).sort((a, b) => Number(b[1]) - Number(a[1]));
+  assert.deepEqual(issues.map(([, amount]) => amount), [1426.8, 1307.9]);
+
+  for (const issue of await openIssues()) {
+    assert.equal((await post(`/api/super-admin/billing-issues/${String(issue.id)}/refund`, superAdmin, {})).status, 200);
+  }
+  assert.deepEqual(mp.refunds.map((r) => r.amountBrl).sort((a, b) => b - a), [1426.8, 1307.9]);
+  assert.deepEqual(await openIssues(), []);
+  const sub = await subscriptionOf(first.organizationId);
+  assert.deepEqual([sub.status, sub.currentPeriodEnd], ['active', '2027-03-01'], 'a compra devolvida inteira não corta o mês em curso');
+  const saved = await readAll(`organizations/${first.organizationId}/invoices`);
+  assert.deepEqual(saved.map((i) => i.status).sort(), ['paid', 'refunded']);
+  assert.ok([first.payment.id, renewal.payment.id].every((id) => mp.refunds.some((r) => r.paymentId === id)));
+});
+
+test('CTR-29: compra anual paga em dois meios: a devolução se reparte, e repetir não devolve de novo', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const res = await contract(ANNUAL);
+  const saved = (await read(`contracts/${String(res.json?.contractId)}`)) as Json;
+  const pair = { id: 'ordem_9' };
+  const small = mp.pay(String(saved.invoiceId), { transaction_amount: 50, order: pair });
+  await notice('payment', small.id);
+  const large = mp.pay(String(saved.invoiceId), { transaction_amount: 1376.8, order: pair });
+  await notice('payment', large.id);
+  at(t, '2027-06-20T15:00:00Z');
+  assert.equal(((await endAnnual(String(saved.storeId))).json?.endRequest as Json).amountBrl, 832.3);
+  const [issue] = await openIssues();
+  const refund = () => post(`/api/super-admin/billing-issues/${String(issue.id)}/refund`, superAdmin, {});
+
+  // O primeiro volta, o segundo é recusado por falta de saldo e volta na tentativa seguinte.
+  mp.onCall = (method, path) => {
+    if (method === 'POST' && path.endsWith('/refunds')) mp.hasBalance = path.includes(small.id);
+  };
+  assert.equal((await refund()).status, 502);
+  assert.deepEqual(mp.refunds.map((r) => [r.paymentId, r.amountBrl]), [[small.id, 50]]);
+  mp.onCall = null;
+  mp.hasBalance = true;
+  assert.equal((await refund()).status, 200);
+  assert.deepEqual(mp.refunds.map((r) => [r.paymentId, r.amountBrl]), [[small.id, 50], [large.id, 782.3]]);
+  assert.deepEqual(await openIssues(), []);
+  const sub = await subscriptionOf(String(saved.organizationId));
+  assert.deepEqual([sub.status, sub.currentPeriodEnd], ['active', '2027-07-01']);
+});
+
+test('CTR-30: adicional no plano anual: o desligado não volta em dinheiro, e o comprado depois volta com o plano', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay({ ...ANNUAL, addons: { addon_extra_register: 1 } });
+  // O módulo desligado no primeiro dia vira meses a mais do plano.
+  const off = await post('/api/billing/addons', visitor, { storeId, addonId: 'addon_extra_register', delta: -1 });
+  assert.equal(off.status, 200, off.text);
+  const longer = await subscriptionOf(organizationId);
+  assert.equal(longer.currentPeriodEnd, '2028-07-03');
+  at(t, '2027-02-10T15:00:00Z');
+  const preview = (await endAnnual(storeId, { preview: true })).json?.endRequest as Json;
+  assert.deepEqual([preview.monthsToRefund, preview.amountBrl], [11, 1307.9], 'só os 11 meses do plano, sem o que já virou dias');
+
+  // O adicional comprado de novo, com cobrança própria, volta pelos meses que faltam.
+  const addon = await buyAddon(storeId, 'addon_extra_register');
+  await notice('payment', addon.payment.id);
+  const both = (await endAnnual(storeId, { preview: true })).json?.endRequest as Json;
+  assert.equal(both.amountBrl, cents(1307.9 + 11 * 49.9), `o módulo custou ${addon.amountBrl}`);
+});
+
+test('CTR-31: o plano mudou enquanto o fim do anual era pedido: nada é encurtado nem devolvido', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  await payByCard(storeId, ANNUAL);
+  at(t, '2027-06-20T15:00:00Z');
+  // O pagamento de outro plano é confirmado enquanto o cartão é cancelado no Mercado Pago.
+  const pro = await order(storeId, PRO);
+  mp.onCall = async (method, path) => {
+    if (method !== 'PUT' || !path.startsWith('/preapproval/')) return;
+    mp.onCall = null;
+    assert.equal((await notice('payment', mp.pay(pro.id).id)).status, 200);
+  };
+  const res = await endAnnual(storeId);
+  assert.deepEqual([res.status, res.json?.error], [409, 'PLAN_CHANGED'], res.text);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.planId, sub.endRequest], ['pro', undefined]);
+  assert.ok(String(sub.currentPeriodEnd) > '2027-07-20');
+  assert.deepEqual(await openIssues(), []);
+});
+
+test('CTR-32: renovação que não foi paga vence sem encerrar o contrato em vigor', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { storeId, contractId, organizationId } = await contractAndPay();
+  const renewal = await order(storeId, ESSENTIAL);
+  assert.equal(renewal.contractId, contractId, 'renova o mesmo contrato');
+  at(t, '2027-02-13T15:00:00Z');
+  await billingClock();
+  assert.equal(((await read(`organizations/${organizationId}/invoices/${renewal.id}`)) as Json).status, 'canceled');
+  const kept = (await read(`contracts/${contractId}`)) as Json;
+  assert.deepEqual([kept.status, kept.closedReason], ['active', undefined]);
+
+  // Renovação aberta, e a loja paga outro plano: o contrato antigo foi trocado, e não cancelado.
+  await order(storeId, ESSENTIAL);
+  await orderAndPay(storeId, PRO);
+  const replaced = (await read(`contracts/${contractId}`)) as Json;
+  assert.deepEqual([replaced.status, replaced.closedReason], ['replaced', undefined]);
+});
+
+test('CTR-33: cada pessoa que aceita tem a própria prova, mesmo no mesmo pedido', async () => {
+  await openContracting();
+  const { storeId } = await contractAndPay();
+  const partner = h.addAccount({ uid: `uid_socio_${visitorUid}`, email: 'socio@gmail.test', name: 'Rui Prado' });
+  await h.db.doc(`users/uid_socio_${visitorUid}`).set({ uid: `uid_socio_${visitorUid}`, email: 'socio@gmail.test', role: 'admin', storeId, active: true });
+  const one = await order(storeId, PRO);
+  assert.equal((await order(storeId, PRO)).id, one.id, 'a mesma pessoa volta para o mesmo pedido');
+  const two = await order(storeId, PRO, { declaredName: 'Rui Prado', jobTitle: 'Sócio' }, partner);
+  assert.notEqual(two.contractId, one.contractId);
+  const proofs = (await readAll('contractAcceptances')).filter((a) => a.planId === 'pro');
+  assert.deepEqual(proofs.map((a) => a.declaredName).sort(), ['Marina Prado', 'Rui Prado']);
+  assert.equal(((await read(`contracts/${one.contractId}`)) as Json).closedReason, 'replaced');
+});
+
+test('CTR-34: recorrência que o Mercado Pago já apagou ou cancelou também para', async () => {
+  await openContracting();
+  const { organizationId, storeId } = await contractAndPay();
+  const { recurrence } = await payByCard(storeId);
+  mp.preapprovals.delete(recurrence.id);
+  assert.equal((await post('/api/billing/cancel-recurrence', visitor, { storeId })).status, 200);
+  assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, 'cancelled');
+
+  const again = await payByCard(storeId, PRO);
+  again.recurrence.status = 'cancelled';
+  assert.equal((await post('/api/billing/cancel-recurrence', visitor, { storeId })).status, 200, 'a recusa de cancelar de novo não prende a loja');
+  assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, 'cancelled');
+});
+
+test('CTR-35: o Pix gerado no último minuto do link encerrado é cancelado; o que já foi pago vira devolução', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const first = await contract();
+  const old = (await read(`contracts/${String(first.json?.contractId)}`)) as Json;
+  await contract(ANNUAL);
+  const lateId = String(old.invoiceId);
+  const pix = mp.pay(lateId, { status: 'pending' });
+  const paid = mp.pay(lateId);
+  at(t, '2027-02-01T15:04:00Z');
+  await billingClock();
+  assert.equal(pix.status, 'cancelled');
+  assert.deepEqual((await openIssues()).map((i) => [i.kind, i.chargeId]), [['refund_due', paid.id]]);
+  assert.equal((await read(`billingCharges/${lateId}`))?.nextCheckAt, undefined, 'conferido uma vez');
+});
+
+test('CTR-36: dois avisos do mesmo problema, ao mesmo tempo, abrem uma pendência só', async () => {
+  const { openIssue, closeIssue, issueRef } = await import('../../server/billingIssues.ts');
+  const issue = { kind: 'unknown_payment' as const, chargeId: '900', detail: 'Teste.' };
+  await openIssue(issue);
+  const { id } = issueRef('unknown_payment', '900');
+  // O segundo aviso leu antes de alguém resolver a pendência e grava depois.
+  const late = openIssue(issue);
+  await closeIssue(id);
+  await late;
+  assert.deepEqual(await openIssues(), []);
+});
+
+/** Muda o preço de um adicional no catálogo, como quem edita `plans.ts` e publica o site. */
+async function setAddonPrice(t: TestContext, id: 'addon_fiscal' | 'addon_extra_register', brl: number) {
+  const { ADDON_CATALOG } = await import('../../src/lib/plans.ts');
+  const before = ADDON_CATALOG[id].monthlyPriceBrl;
+  ADDON_CATALOG[id].monthlyPriceBrl = brl;
+  t.after(() => {
+    ADDON_CATALOG[id].monthlyPriceBrl = before;
+  });
+}
+
+test('CTR-37: o preço do adicional sobe: quem já contratou segue pelo preço combinado até renovar', async (t) => {
+  await openContracting();
+  await setAddonPrice(t, 'addon_fiscal', 39.9);
+  at(t, '2027-02-01T15:00:00Z');
+  const starter: PlanSelection = { planId: 'starter', billingCycle: 'monthly', addons: { addon_fiscal: 1 } };
+  const { organizationId, storeId } = await contractAndPay(starter);
+  const { recurrence } = await payByCard(storeId, starter);
+  assert.equal(recurrence.auto_recurring.transaction_amount, 116.3);
+
+  await setAddonPrice(t, 'addon_fiscal', 89.9);
+  // Outro adicional entra: o cartão soma só o que foi comprado agora.
+  const addon = await buyAddon(storeId, 'addon_extra_register');
+  assert.equal((await notice('payment', addon.payment.id)).status, 200);
+  assert.equal(recurrence.auto_recurring.transaction_amount, 166.2, 'R$ 116,30 combinados mais R$ 49,90');
+  // A cobrança do mês seguinte chega pelo valor combinado e não muda o preço gravado.
+  at(t, '2027-03-20T15:00:00Z');
+  const second = mp.pay(recurrence.external_reference, { transaction_amount: 166.2, payment_type_id: 'credit_card' });
+  assert.equal((await notice('payment', second.id)).status, 200);
+  assert.equal((await subscriptionOf(organizationId)).monthlyRecurringBrl, 166.2);
+
+  // Desligado, ele devolve em dias o que custou: 42 dias de R$ 39,90 num plano de R$ 126,30.
+  const before = await subscriptionOf(organizationId);
+  assert.equal(before.currentPeriodEnd, '2027-05-01');
+  const off = await post('/api/billing/addons', visitor, { storeId, addonId: 'addon_fiscal', delta: -1 });
+  assert.equal(off.status, 200, off.text);
+  const after = await subscriptionOf(organizationId);
+  assert.deepEqual([after.monthlyRecurringBrl, after.addonDays, after.currentPeriodEnd], [126.3, 13, '2027-05-14']);
+  assert.equal(recurrence.auto_recurring.transaction_amount, 126.3);
+
+  // Quem renova ou contrata de novo vê o preço de hoje e aceita outra vez.
+  const terms = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(starter)}`, { token: visitor });
+  assert.match((terms.json?.terms as Terms).text, /89,90 por mês/);
+  assert.equal((await order(storeId, starter)).amountBrl, 166.3);
+});
+
+test('CTR-38: preço que muda entre o pedido e o pagamento não entra na assinatura; adicional pago duas vezes é devolvido', async (t) => {
+  await openContracting();
+  await setAddonPrice(t, 'addon_fiscal', 39.9);
+  at(t, '2027-02-01T15:00:00Z');
+  const starter: PlanSelection = { planId: 'starter', billingCycle: 'annual', addons: { addon_fiscal: 1 } };
+  const res = await contract(starter);
+  await setAddonPrice(t, 'addon_fiscal', 89.9);
+  const saved = (await read(`contracts/${String(res.json?.contractId)}`)) as Json;
+  assert.equal((await notice('payment', mp.pay(String(saved.invoiceId)).id)).status, 200);
+  const organizationId = String(saved.organizationId);
+  const storeId = String(saved.storeId);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.monthlyRecurringBrl, sub.addonsBrl], [103.5, { addon_fiscal: 39.9 }], '63,60 do plano anual e 39,90 do adicional');
+
+  // Encerrado antes, devolve pelo que foi pago: 7 de 12 meses de R$ 1.242,00.
+  at(t, '2027-06-20T15:00:00Z');
+  assert.equal(((await endAnnual(storeId, { preview: true })).json?.endRequest as Json).amountBrl, 724.5);
+
+  // Assinatura gravada antes do preço por adicional: vale o que ela paga além do plano.
+  await h.db.doc(`organizations/${organizationId}/subscriptions/current`).update({ addonsBrl: FieldValue.delete() });
+  invalidateOrganizationEntitlementCache(organizationId);
+  const off = await post('/api/billing/addons', visitor, { storeId, addonId: 'addon_fiscal', delta: -1 });
+  assert.equal(off.status, 200, off.text);
+  assert.equal((await subscriptionOf(organizationId)).monthlyRecurringBrl, 63.6);
+
+  // Dois códigos Pix do mesmo adicional, os dois pagos.
+  const one = await buyAddon(storeId, 'addon_fiscal');
+  const two = await buyAddon(storeId, 'addon_fiscal');
+  assert.notEqual(one.id, two.id);
+  assert.equal((await notice('payment', one.payment.id)).status, 200);
+  assert.equal((await notice('payment', two.payment.id)).status, 200);
+  assert.deepEqual((await subscriptionOf(organizationId)).addons, { addon_fiscal: 1 });
+  assert.deepEqual((await openIssues()).map((i) => [i.kind, i.chargeId]), [['refund_due', two.payment.id]]);
 });
