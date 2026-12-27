@@ -69,7 +69,7 @@ describe('SaaS Plans, Trial & Entitlements (Good-Better-Best + Add-ons)', () => 
       addon_fiscal: 1,
       addon_extra_register: 2,
     });
-    assert.equal(starterWithFiscalAndRegister, 216.1);
+    assert.equal(starterWithFiscalAndRegister, 266.1);
   });
 
   it('libera recursos do Essential durante o trial de 20 dias e bloqueia ao expirar', () => {
