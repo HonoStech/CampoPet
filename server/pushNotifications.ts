@@ -15,6 +15,7 @@ import { decryptSecret, encryptSecret } from './secretVault.ts';
 export const INBOUND_ROLES = ['admin', 'manager', 'stockist'] as const;
 const MAX_DEVICES_PER_USER = 10;
 const TTL_SECONDS = 24 * 60 * 60;
+const DEVICES_PER_PAGE = 100;
 /** Serviços dos navegadores. O endereço vem do aparelho: fora desta lista, o servidor não envia nada. */
 const PUSH_HOSTS = [/^fcm\.googleapis\.com$/, /(^|\.)push\.services\.mozilla\.com$/, /(^|\.)push\.apple\.com$/, /(^|\.)notify\.windows\.com$/];
 
@@ -95,6 +96,16 @@ export async function removePushDevice(storeId: string, uid: string, endpoint: s
   if ((await ref.get()).data()?.uid === uid) await ref.delete();
 }
 
+/** Ao sair da conta. Cobre todas as lojas da pessoa, mesmo que o plano ou o cargo tenham mudado depois da inscrição. */
+export async function forgetPushDevice(uid: string, endpoint: string): Promise<void> {
+  const profile = (await adminDb.doc(`users/${uid}`).get()).data() as Partial<UserProfile> | undefined;
+  const siblings = profile?.organizationId
+    ? (await adminDb.collection('stores').where('organizationId', '==', profile.organizationId).get()).docs.map((d) => d.id)
+    : [];
+  const storeIds = new Set([...(profile?.storeId ? [profile.storeId] : []), ...siblings]);
+  await Promise.all([...storeIds].map((storeId) => removePushDevice(storeId, uid, endpoint)));
+}
+
 /** Papel de uma pessoa da equipe na loja, ou nulo para quem saiu, foi desativado ou é de outra empresa. */
 export function staffRole(profile: Partial<UserProfile> | null, store: StoreTenant): UserRole | null {
   if (!profile || profile.active !== true) return null;
@@ -110,48 +121,59 @@ export async function sendStorePush(
   correlationId: string,
   onlyUid?: string,
 ): Promise<{ sent: number; failed: number }> {
-  const snap = await (onlyUid ? devices(storeId).where('uid', '==', onlyUid) : devices(storeId)).limit(100).get();
+  const ordered = (onlyUid ? devices(storeId).where('uid', '==', onlyUid) : devices(storeId)).orderBy('__name__').limit(DEVICES_PER_PAGE);
+  let snap = await ordered.get();
   if (snap.empty) return { sent: 0, failed: 0 };
   const store = { id: storeId, ...(await adminDb.doc(`stores/${storeId}`).get()).data() } as StoreTenant;
-  const uids = [...new Set(snap.docs.map((d) => String(d.data().uid)))];
-  const profiles = await Promise.all(uids.map(async (uid) => (await adminDb.doc(`users/${uid}`).get()).data() as UserProfile | undefined));
-  const allowed = new Set(uids.filter((_, i) => (INBOUND_ROLES as readonly string[]).includes(staffRole(profiles[i] || null, store) || '')));
+  const access = new Map<string, Promise<boolean>>();
+  const hasAccess = (uid: string) => {
+    const known = access.get(uid);
+    if (known) return known;
+    const checking = adminDb.doc(`users/${uid}`).get()
+      .then((profile) => (INBOUND_ROLES as readonly string[]).includes(staffRole((profile.data() as UserProfile | undefined) || null, store) || ''));
+    access.set(uid, checking);
+    return checking;
+  };
   const { publicKey, privateKey } = await loadKeys();
   // O serviço do navegador exige um contato de quem envia; o endereço do sistema basta.
   const subject = /^https:\/\//.test(process.env.APP_URL || '') ? String(process.env.APP_URL) : 'https://campopet.invalid';
   const payload = JSON.stringify({ ...message, storeId });
 
-  const results = await Promise.all(
-    snap.docs.map(async (doc) => {
-      const device = doc.data() as StoredDevice;
-      if (!allowed.has(device.uid)) {
+  const deliver = async (doc: FirebaseFirestore.QueryDocumentSnapshot): Promise<boolean> => {
+    const device = doc.data() as StoredDevice;
+    try {
+      if (!(await hasAccess(device.uid))) {
         await doc.ref.delete();
         return false;
       }
-      try {
-        const request = generateRequestDetails(
-          { endpoint: device.endpoint, keys: { p256dh: device.p256dh, auth: device.auth } },
-          payload,
-          { TTL: TTL_SECONDS, urgency: 'high', vapidDetails: { subject, publicKey, privateKey } },
-        );
-        const { 'Content-Length': _length, ...headers } = request.headers as Record<string, string>;
-        const res = await fetch(request.endpoint, {
-          method: 'POST',
-          headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, String(v)])),
-          body: new Uint8Array(request.body),
-          redirect: 'error',
-          signal: AbortSignal.timeout(10_000),
-        });
-        // Inscrição desfeita no aparelho.
-        if (res.status === 404 || res.status === 410) await doc.ref.delete();
-        if (!res.ok) logStructured('warn', 'push.refused', correlationId, { storeId, status: res.status });
-        return res.ok;
-      } catch (err) {
-        logStructured('warn', 'push.failed', correlationId, { storeId, message: err instanceof Error ? err.message : 'erro' });
-        return false;
-      }
-    }),
-  );
-  const sent = results.filter(Boolean).length;
-  return { sent, failed: results.length - sent };
+      const request = generateRequestDetails(
+        { endpoint: device.endpoint, keys: { p256dh: device.p256dh, auth: device.auth } },
+        payload,
+        { TTL: TTL_SECONDS, urgency: 'high', vapidDetails: { subject, publicKey, privateKey } },
+      );
+      const { 'Content-Length': _length, ...headers } = request.headers as Record<string, string>;
+      const res = await fetch(request.endpoint, {
+        method: 'POST',
+        headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, String(v)])),
+        body: new Uint8Array(request.body),
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+      // Inscrição desfeita no aparelho.
+      if (res.status === 404 || res.status === 410) await doc.ref.delete();
+      if (!res.ok) logStructured('warn', 'push.refused', correlationId, { storeId, status: res.status });
+      return res.ok;
+    } catch (err) {
+      logStructured('warn', 'push.failed', correlationId, { storeId, message: err instanceof Error ? err.message : 'erro' });
+      return false;
+    }
+  };
+
+  const result = { sent: 0, failed: 0 };
+  // Uma página por vez: todos os aparelhos recebem, sem abrir centenas de conexões juntas.
+  for (;;) {
+    for (const isSent of await Promise.all(snap.docs.map(deliver))) result[isSent ? 'sent' : 'failed'] += 1;
+    if (snap.size < DEVICES_PER_PAGE) return result;
+    snap = await ordered.startAfter(snap.docs[snap.size - 1]).get();
+  }
 }

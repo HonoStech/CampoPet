@@ -22,10 +22,10 @@ interface FiscalJobsPanelProps extends FiscalPanelProps {
 /** Notas que ainda não saíram ou que precisam ser canceladas. A venda já está valendo em todos os casos. */
 export const FiscalJobsPanel: React.FC<FiscalJobsPanelProps> = ({ storeId, busy, run, jobs, onChanged, onOpenNote }) => {
   const retry = (job: FiscalJobView) => {
-    if (job.lastErrorCode === 'FISCAL_JOB_SCOPE_CHANGED' && !window.confirm(`${job.lastError} Emitir a nota do pedido ${job.orderNumber}?`)) return;
+    if (job.askedScope && !window.confirm(`${job.lastError} Emitir a nota do pedido ${job.orderNumber}?`)) return;
     void run(async () => {
       try {
-        const { result } = await runFiscalJobsViaServer(storeId, job.id);
+        const { result } = await runFiscalJobsViaServer(storeId, { jobId: job.id, confirmedScope: job.askedScope });
         const text = result?.document ? describeFiscalOutcome(result.document) : result?.problem || '';
         return result?.document?.status === 'authorized' ? text : { problem: text || 'A nota ainda não saiu. Veja o motivo na lista.' };
       } finally {

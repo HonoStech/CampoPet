@@ -59,6 +59,8 @@ export interface TaxIncludedItem {
   /** ICMS destacado, que sai da base do IBS/CBS; 0 quando o item não destaca. */
   icmsPercent: number;
   reductionPercent: number;
+  /** As mesmas alíquotas do destaque do item: sem alíquota oficial no ano, cada produto pode ter a sua. */
+  rates: Required<IbsCbsRates>;
 }
 
 export interface TaxExclusiveItem {
@@ -79,11 +81,11 @@ export const percentOf = (cents: number, percent: number) => Math.round((cents *
  * Devolve os valores da nota cujo total é o que o cliente pagou, no máximo um centavo abaixo quando o arredondamento
  * não permite o valor exato; nunca acima, porque a SEFAZ rejeita pagamento menor que o total (rejeição 865).
  */
-export function splitTaxIncludedItems(items: TaxIncludedItem[], rates: Required<IbsCbsRates>): TaxExclusiveItem[] {
+export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveItem[] {
   const work = items.map((it) => {
     const target = it.grossCents - it.discountCents + it.freightCents + it.additionsCents;
     const keep = 1 - it.reductionPercent / 100;
-    const effective = [rates.ibsState, rates.ibsCity, rates.cbs].map((p) => p * keep);
+    const effective = [it.rates.ibsState, it.rates.ibsCity, it.rates.cbs].map((p) => p * keep);
     const totalFor = (base: number) => {
       const taxable = base - percentOf(base, it.icmsPercent);
       return base + effective.reduce((sum, p) => sum + percentOf(taxable, p), 0);

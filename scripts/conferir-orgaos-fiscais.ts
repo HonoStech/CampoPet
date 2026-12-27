@@ -11,6 +11,7 @@
  */
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { TLSSocket } from 'node:tls';
 import { getAnUrl, getSefazUrl, getSvcUrl, NFeCore } from '@brasil-fiscal/nfe';
 import { getAdnBaseUrl, getAdnServicoUrl } from '@brasil-fiscal/nfse';
@@ -41,7 +42,7 @@ function listHosts(): Map<string, Set<string>> {
   return hosts;
 }
 
-type Outcome = 'needs-certificate' | 'answered' | 'blocked' | 'untrusted' | 'silent';
+type Outcome = 'needs-certificate' | 'closed' | 'answered' | 'blocked' | 'untrusted' | 'silent';
 
 /** Confere a identidade do servidor e se ele atende. Sem o certificado da empresa, é até onde dá para ir. */
 function probeOnce(host: string): Promise<{ outcome: Outcome; detail: string }> {
@@ -67,17 +68,24 @@ function probeOnce(host: string): Promise<{ outcome: Outcome; detail: string }> 
       const code = err.code || '';
       if (code === 'ERR_PROXY_TUNNEL') done('blocked', 'NÃO TESTADO: a rede deste computador bloqueia o endereço');
       else if (UNTRUSTED_SERVER.test(code)) done('untrusted', `ATENÇÃO: identidade do servidor não confirmada (${code})`);
-      else if (isTrusted) done('needs-certificate', 'identidade confirmada; fecha a conexão de quem não apresenta o certificado da empresa');
-      // O servidor recusou antes de o Node conferir quem ele é.
-      else if (/alert/i.test(err.message)) done('needs-certificate', 'respondeu e exige o certificado da empresa; identidade ainda não conferida');
-      else done('silent', `SEM RESPOSTA (${code || err.message})`);
+      // Alerta TLS de certificado. Pode chegar antes de o Node conferir quem é o servidor.
+      else if (/alert/i.test(err.message)) {
+        done('needs-certificate', `exige o certificado da empresa; identidade ${isTrusted ? 'confirmada' : 'ainda não conferida'}`);
+      } else if (isTrusted && /^(ECONNRESET|EPIPE)$/.test(code)) {
+        done('closed', 'identidade confirmada; fechou a conexão sem responder, o comum quando falta o certificado da empresa');
+      } else done('silent', `SEM RESPOSTA (${code || err.message})${isTrusted ? '; identidade confirmada' : ''}`);
     });
   });
 }
 
+/** Alguns órgãos derrubam uma conexão ou outra e atendem em seguida. */
 async function probe(host: string): Promise<string> {
-  const first = await probeOnce(host);
-  return (first.outcome === 'silent' ? await probeOnce(host) : first).detail;
+  let result = await probeOnce(host);
+  for (let retry = 1; retry <= 2 && result.outcome === 'silent'; retry += 1) {
+    await sleep(2_000);
+    result = await probeOnce(host);
+  }
+  return result.detail;
 }
 
 async function askService(uf: string, model: '55' | '65', pfx: Buffer, password: string): Promise<string> {

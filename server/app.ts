@@ -58,6 +58,7 @@ import {
   verifyBearerToken,
 } from './firebaseAdmin.ts';
 import { fiscalJobRef, type FiscalJob } from './fiscalJobs.ts';
+import { hasOpenNote } from './fiscalProvider.ts';
 import { startFiscalClock } from './fiscalQueue.ts';
 import {
   hasNoteToCancel,
@@ -1824,6 +1825,14 @@ export function createApiApp(): express.Express {
         await assertEntitlementForStore(storeId, { feature: 'crediario_caderneta' }, access.store);
       }
 
+      const noteDocument = normalizeCpfOrCnpj(String(body.customerDocument || ''));
+      const registeredDocument =
+        noteDocument && VALID_ID_RE.test(customerId)
+          ? normalizeCpfOrCnpj(String((await adminDb.doc(`stores/${storeId}/customers/${customerId}`).get()).data()?.document || ''))
+          : '';
+      // O documento é de outra pessoa: o nome, a inscrição e o endereço do cliente da venda não podem ir na nota.
+      const isNoteForOther = registeredDocument !== '' && registeredDocument !== noteDocument;
+
       const items = Array.isArray(body.items) ? body.items : [];
       if (items.length === 0 || items.length > 80) {
         res.status(400).json({ error: 'INVALID_ITEMS', message: 'Carrinho PDV vazio.', correlationId });
@@ -2052,7 +2061,8 @@ export function createApiApp(): express.Express {
           customerUid: customerId || decoded.uid,
           customerName: (body.customerName || 'Consumidor Balcão').slice(0, 140),
           customerPhone: '',
-          ...(body.customerDocument ? { customerDocument: normalizeCpfOrCnpj(String(body.customerDocument)) } : {}),
+          ...(noteDocument ? { customerDocument: noteDocument } : {}),
+          ...(isNoteForOther ? { noteRecipientName: 'Consumidor Final' } : {}),
           fulfillmentType: 'retirada',
           deliveryAddress: `PDV Balcão · ${reg.registerName}`,
           paymentMethod: orderPayMethod,
@@ -2135,8 +2145,8 @@ export function createApiApp(): express.Express {
               order: orderDoc,
               trigger: isAutomaticIssue ? 'counter' : 'manual',
               model: issueModel,
-              customerId: VALID_ID_RE.test(customerId) ? customerId : undefined,
-              customerDocument: String(body.customerDocument || ''),
+              customerId: VALID_ID_RE.test(customerId) && !isNoteForOther ? customerId : undefined,
+              customerDocument: noteDocument,
               paymentMethod,
               scope: issueSettings.scope,
               actor: { uid: decoded.uid, email: decoded.email || '', role: access.effectiveRole },
@@ -2521,9 +2531,10 @@ export function createApiApp(): express.Express {
           (err as Error & { statusCode?: number }).statusCode = 403;
           throw err;
         }
-        const [noteSnap, jobSnap] = await Promise.all([
+        const [noteSnap, jobSnap, isNoteOpen] = await Promise.all([
           order.fiscalDocId ? tx.get(adminDb.doc(`stores/${storeId}/fiscalDocuments/${order.fiscalDocId}`)) : null,
           tx.get(fiscalJobRef(adminDb, storeId, orderId)),
+          nextStatus === 'cancelado' && hasOpenNote(tx, storeId, orderId),
         ]);
         const note = noteSnap?.exists ? { id: noteSnap.id, ...(noteSnap.data() as Omit<FiscalDocument, 'id'>) } : null;
 
@@ -2578,6 +2589,7 @@ export function createApiApp(): express.Express {
             orderNumber: order.orderNumber,
             note,
             job: jobSnap.data() as FiscalJob | undefined,
+            hasOpenNote: isNoteOpen,
           });
         }
 

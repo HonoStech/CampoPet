@@ -125,7 +125,7 @@ export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueu
       organizationId: input.organizationId,
       model: input.model,
       orderOrSaleId: orderId,
-      customerName: order.customerName,
+      customerName: order.noteRecipientName || order.customerName,
       customerDocument: input.customerDocument || order.customerDocument || '',
       customerAddress: order.deliveryFiscalAddress,
       isDelivery: input.trigger === 'delivery',
@@ -146,15 +146,15 @@ export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueu
 /** Pedido cancelado: a nota pendente é dispensada e a nota autorizada vira aviso para a loja decidir. */
 export function settleCanceledOrder(
   tx: Transaction,
-  input: { storeId: string; orderId: string; orderNumber: string; note: FiscalDocument | null; job: FiscalJob | undefined },
+  input: { storeId: string; orderId: string; orderNumber: string; note: FiscalDocument | null; job: FiscalJob | undefined; hasOpenNote: boolean },
 ): void {
-  const { storeId, orderId, orderNumber, note, job } = input;
+  const { storeId, orderId, orderNumber, note, job, hasOpenNote } = input;
   if (note?.status === 'authorized') {
     queueNoteToCancel(adminDb, tx, { storeId, orderId, orderNumber, fiscalDocId: note.id });
     return;
   }
   // Nota que já saiu, ou que está saindo agora, continua na fila até ter resposta.
-  const isOnItsWay = note?.status === 'processing' || note?.status === 'pending_contingency' || job?.status === 'running';
+  const isOnItsWay = hasOpenNote || note?.status === 'processing' || note?.status === 'pending_contingency' || job?.status === 'running';
   if (!isOnItsWay) tx.delete(fiscalJobRef(adminDb, storeId, orderId));
 }
 

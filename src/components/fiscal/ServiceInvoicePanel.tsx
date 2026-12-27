@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   cancelServiceInvoiceViaServer,
   checkServiceInvoiceViaServer,
@@ -29,6 +29,17 @@ const CANCEL_REASONS = [
 
 const EMPTY_FORM = { serviceKey: PET_SERVICES[0].key, description: '', total: '', customerName: '', customerDocument: '', customerEmail: '' };
 
+/**
+ * Envio de cada loja que ainda não virou nota. Fica fora da tela para sobreviver à troca de aba: repetir com os mesmos
+ * dados usa a mesma identificação e não gera outra nota.
+ */
+const openRequests = new Map<string, { id: string; content: string }>();
+
+const readOpenForm = (storeId: string): typeof EMPTY_FORM => {
+  const open = openRequests.get(storeId);
+  return open ? (JSON.parse(open.content) as typeof EMPTY_FORM) : EMPTY_FORM;
+};
+
 interface ServiceInvoicePanelProps extends FiscalPanelProps {
   config: SanitizedFiscalConfigDTO;
 }
@@ -38,11 +49,21 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
   const [rules, setRules] = useState<CityServiceRules | null>(null);
   const [rulesError, setRulesError] = useState('');
   const [invoices, setInvoices] = useState<ServiceInvoice[]>([]);
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [form, setForm] = useState(() => readOpenForm(storeId));
   const [canceling, setCanceling] = useState<ServiceInvoice | null>(null);
   const [cancelReason, setCancelReason] = useState({ code: 1, text: '' });
-  /** Envio que ainda não virou nota. Repetir com os mesmos dados usa a mesma identificação e não gera outra nota. */
-  const openRequestRef = useRef<{ id: string; content: string } | null>(null);
+
+  /** Com resposta, a identificação do envio não serve mais: o próximo serviço é outra nota. */
+  const settleRequest = useCallback(
+    (invoice: ServiceInvoice) => {
+      const open = openRequests.get(storeId);
+      if (open?.id !== invoice.id || invoice.status === 'processing') return;
+      openRequests.delete(storeId);
+      // O operador pode já estar digitando o próximo cliente.
+      if (invoice.status === 'authorized') setForm((current) => (JSON.stringify(current) === open.content ? EMPTY_FORM : current));
+    },
+    [storeId],
+  );
 
   const loadInvoices = useCallback(async () => {
     setInvoices((await fetchServiceInvoicesViaServer(storeId)).invoices);
@@ -58,12 +79,17 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
       })
       .catch((err: unknown) => !isStale && setRulesError(classifyError(err).userMessage));
     fetchServiceInvoicesViaServer(storeId)
-      .then((res) => !isStale && setInvoices(res.invoices))
+      .then((res) => {
+        if (isStale) return;
+        setInvoices(res.invoices);
+        // A resposta pode ter chegado com esta aba fechada.
+        res.invoices.forEach(settleRequest);
+      })
       .catch((err: unknown) => !isStale && setRulesError(classifyError(err).userMessage));
     return () => {
       isStale = true;
     };
-  }, [storeId, config.cityCode, config.environment, config.taxRegime]);
+  }, [storeId, settleRequest, config.cityCode, config.environment, config.taxRegime]);
 
   const service = PET_SERVICES.find((s) => s.key === form.serviceKey);
   const issRate = rules?.services.find((s) => s.key === form.serviceKey)?.issRate ?? null;
@@ -82,24 +108,15 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
     return { problem: invoice.message || 'A nota de serviço ainda não teve resposta. Consulte de novo em alguns minutos.' };
   };
 
-  /** Com resposta, a identificação do envio não serve mais: o próximo serviço é outra nota. */
-  const settleRequest = (invoice: ServiceInvoice) => {
-    const open = openRequestRef.current;
-    if (open?.id !== invoice.id || invoice.status === 'processing') return;
-    openRequestRef.current = null;
-    // O operador pode já estar digitando o próximo cliente.
-    if (invoice.status === 'authorized') setForm((current) => (JSON.stringify(current) === open.content ? EMPTY_FORM : current));
-  };
-
   const handleIssue = (e: React.FormEvent) => {
     e.preventDefault();
     if (total === null) return;
     const content = JSON.stringify(form);
-    const open = openRequestRef.current;
+    const open = openRequests.get(storeId);
     const isRepeat = open?.content === content;
     if (open && !isRepeat && !window.confirm('O envio anterior ainda está sem resposta e pode ter virado nota. Esta é a nota de outro serviço?')) return;
     const request = isRepeat ? open : { id: crypto.randomUUID(), content };
-    openRequestRef.current = request;
+    openRequests.set(storeId, request);
     void run(async () => {
       try {
         const { invoice } = await issueServiceInvoiceViaServer(storeId, {
@@ -116,7 +133,7 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
       } catch (err) {
         // Recusado antes de sair: nada ficou em aberto. Na repetição, a recusa não diz nada sobre o primeiro envio.
         const status = err instanceof AppOperationalError ? err.statusCode || 0 : 0;
-        if (!isRepeat && status >= 400 && status < 500) openRequestRef.current = null;
+        if (!isRepeat && status >= 400 && status < 500) openRequests.delete(storeId);
         throw err;
       } finally {
         await loadInvoices();

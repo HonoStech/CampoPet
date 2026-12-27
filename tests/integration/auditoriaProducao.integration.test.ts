@@ -26,6 +26,9 @@ test('AUD-01: a conferência encontra cada caso antigo, ignora os corretos e nã
   await nota('n6', { xmlContent: '<CRT>1</CRT><det nItem="1"><xProd>Coleira</xProd><NCM>23091000</NCM><CSOSN>102</CSOSN></det><det nItem="2"><xProd>Ração Boa</xProd><NCM>23091000</NCM></det>' });
   await nota('n7', { xmlContent: '<CRT>3</CRT><det nItem="1"><xProd>Ração Boa</xProd><NCM>23091000</NCM></det>' });
   await nota('n8', { xmlContent: '', environment: 'simulator' });
+  await nota('n9', { status: 'processing', provider: 'notaas', issuedAt: '2026-05-03T10:00:00Z' });
+  await nota('n10', { status: 'processing', provider: 'sefaz' });
+  await nota('n11', { status: 'pending_contingency', environment: 'simulator' });
   await put(`${S}/orders/o1`, { orderNumber: 'PED-1', status: 'em_preparo', itemsPayload: '[{"a":1},{"b"'.padEnd(1950, 'x') });
   await put(`${S}/orders/o2`, { orderNumber: 'PED-2', status: 'em_preparo', itemsPayload: '[{"a":1}]' });
   const lote = { productName: 'Vermífugo', batchCode: 'L1', nfeKey: 'k', createdAt: '2026-03-10T12:00:00Z' };
@@ -46,6 +49,7 @@ test('AUD-01: a conferência encontra cada caso antigo, ignora os corretos e nã
       `Mais de uma nota autorizada para a mesma venda | ${SYNTHETIC_STORE_1} | v1`,
       `Nota autorizada sem o XML guardado | ${SYNTHETIC_STORE_1} | modelo 65 série 1 nº 4`,
       `Nota do regime regular emitida como Simples | ${SYNTHETIC_STORE_1} | modelo 65 série 1 nº 6`,
+      `Nota do serviço antigo sem resposta | ${SYNTHETIC_STORE_1} | modelo 65, venda n9`,
       `Pedido com a lista de itens cortada | ${SYNTHETIC_STORE_1} | PED-1`,
       `Plano ativo sem fatura paga | ${SYNTHETIC_ORG_1} | plano pro`,
     ],

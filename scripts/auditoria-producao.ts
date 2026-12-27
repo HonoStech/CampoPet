@@ -12,6 +12,8 @@ import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { applicationDefault } from 'firebase-admin/app';
 import type { Firestore, Query, QueryDocumentSnapshot } from 'firebase-admin/firestore';
+import { isUnansweredLegacyNote } from '../src/lib/fiscalAutomation.ts';
+import type { FiscalDocument } from '../src/types/domain.ts';
 
 export interface Achado {
   conferencia: string;
@@ -56,6 +58,18 @@ async function auditarLoja(db: Firestore, loja: string): Promise<Achado[]> {
   for await (const doc of pages(db.collection(`${base}/products`))) {
     const p = doc.data() as Json;
     ncmByProduct.set(text(p.name).trim().toLowerCase(), text(p.ncm).replace(/\D/g, ''));
+  }
+
+  for (const status of ['processing', 'pending_contingency'] as const) {
+    for await (const doc of pages(db.collection(`${base}/fiscalDocuments`).where('status', '==', status))) {
+      const nota = doc.data();
+      if (!isUnansweredLegacyNote(nota as FiscalDocument)) continue;
+      add(
+        'Nota do serviço antigo sem resposta',
+        `modelo ${text(nota.model)}, venda ${text(nota.orderOrSaleId) || doc.id}`,
+        `enviada em ${text(nota.issuedAt || nota.createdAt).slice(0, 10)}, R$ ${Number(nota.totalBrl || 0).toFixed(2)}; veja no painel antigo se ela foi emitida e informe a chave no Hub Fiscal`,
+      );
+    }
   }
 
   const notesBySale = new Map<string, string[]>();

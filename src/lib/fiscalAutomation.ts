@@ -940,6 +940,10 @@ export function canTransitionFiscalStatus(
   }
 }
 
+/** Nota que o serviço antigo recebeu e não respondeu. Sem a chave, que só o painel dele tem, a SEFAZ não pode ser consultada. */
+export const isUnansweredLegacyNote = (doc: Pick<FiscalDocument, 'provider' | 'environment' | 'status'>) =>
+  doc.provider !== 'sefaz' && doc.environment !== 'simulator' && ['processing', 'pending_contingency'].includes(doc.status);
+
 // =============================================================================
 // F22 — COMPETÊNCIA MENSAL COM FUSO AMERICA/SAO_PAULO
 // =============================================================================

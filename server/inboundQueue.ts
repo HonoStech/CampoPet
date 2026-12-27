@@ -50,7 +50,7 @@ export async function openInboundQueue(ctx: FiscalContext): Promise<{ queue: Inb
           ...queue,
           inboundScope: scope,
           ...(isSame || !saved.inboundScope ? {} : { inboundParked: { [saved.inboundScope]: current } }),
-          ...(canSearch ? { inboundSearchingUntilMs: Date.now() + LEASE_MS } : {}),
+          ...(canSearch ? { inboundSearchingUntilMs: Date.now() + LEASE_MS, inboundSearchingScope: scope } : {}),
         },
         { merge: true },
       );
@@ -68,7 +68,8 @@ export async function saveInboundQueue(ctx: FiscalContext, patch: Partial<Inboun
       settingsRef(ctx),
       {
         ...(saved.inboundScope === scope ? patch : { inboundParked: { [scope]: patch } }),
-        inboundSearchingUntilMs: isSearching ? Date.now() + LEASE_MS : 0,
+        // A reserva pode já ser de outra fila, que começou a buscar depois da troca.
+        ...((saved.inboundSearchingScope ?? scope) === scope ? { inboundSearchingUntilMs: isSearching ? Date.now() + LEASE_MS : 0 } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true },

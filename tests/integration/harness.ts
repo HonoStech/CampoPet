@@ -9,6 +9,7 @@
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import zlib from 'node:zlib';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import type { DecodedIdToken } from 'firebase-admin/auth';
@@ -61,8 +62,8 @@ function applyArrayTransform(val: unknown, existing: unknown): unknown[] | null 
   const elements = (val as { elements: unknown[] }).elements;
   const prev = Array.isArray(existing) ? existing : [];
   return name === 'ArrayUnionTransform'
-    ? [...prev, ...elements.filter((e) => !prev.includes(e))]
-    : prev.filter((e) => !elements.includes(e));
+    ? [...prev, ...elements.filter((e) => !prev.some((p) => isDeepStrictEqual(p, e)))]
+    : prev.filter((p) => !elements.some((e) => isDeepStrictEqual(p, e)));
 }
 
 function isSpecialFirestoreValue(val: unknown): boolean {
@@ -279,6 +280,10 @@ class FakeDocRef {
   readonly path: string;
   readonly id: string;
   private readonly db: InMemoryFirestore;
+
+  get firestore(): InMemoryFirestore {
+    return this.db;
+  }
 
   constructor(db: InMemoryFirestore, rawPath: string) {
     this.db = db;

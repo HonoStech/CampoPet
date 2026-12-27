@@ -7,7 +7,7 @@ import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
 import { captureWhenDue } from '../inboundCapture.ts';
 import { confirmInboundNotices, loadInboundNotices } from '../inboundNotices.ts';
 import { logStructured, newCorrelationId } from '../logger.ts';
-import { getPushStatus, INBOUND_ROLES, removePushDevice, savePushDevice, sendStorePush } from '../pushNotifications.ts';
+import { forgetPushDevice, getPushStatus, INBOUND_ROLES, removePushDevice, savePushDevice, sendStorePush } from '../pushNotifications.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
 export function registerPushRoutes(app: Express, ctx: RouteContext): void {
@@ -33,6 +33,18 @@ export function registerPushRoutes(app: Express, ctx: RouteContext): void {
         ctx.sendErrorResponse(res, err, 'INBOUND_NOTICE_ERROR', 'Não foi possível consultar os avisos de notas.', correlationId);
       }
     });
+
+  // Sair da conta não depende do plano nem do cargo: a pessoa pode ter perdido o acesso depois de ligar os avisos.
+  app.delete('/api/push/device', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const { uid } = await verifyBearerToken(req.headers.authorization);
+      await forgetPushDevice(uid, String((req.body as { endpoint?: unknown } | undefined)?.endpoint || ''));
+      res.status(200).json({ ok: true, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'PUSH_FORGET_ERROR', 'Não foi possível desligar as notificações deste aparelho.', correlationId);
+    }
+  });
 
   // As telas consultam de tempos em tempos, e a consulta também faz a busca que estiver vencida.
   route('get', '/fiscal/inbound/notices', async ({ storeId }, _req, correlationId) => {

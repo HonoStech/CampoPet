@@ -4,6 +4,7 @@ import {
   refreshFiscalDocumentStatusViaServer,
 } from './apiClient.ts';
 import { AppOperationalError } from './errorHandling.ts';
+import { isUnansweredLegacyNote } from './fiscalAutomation.ts';
 import type { DeliveryFiscalAddress, FiscalDocument, StoreOrder } from '../types/domain.ts';
 
 /** Dados que o operador completa quando o pedido não os trouxe. */
@@ -43,7 +44,7 @@ export async function withResendConfirmation<T>(request: (confirmResend: boolean
  */
 export async function issueOrResumeOrderNote(
   storeId: string,
-  order: Pick<StoreOrder, 'id' | 'customerName' | 'paymentMethod' | 'fiscalDocId'>,
+  order: Pick<StoreOrder, 'id' | 'customerName' | 'noteRecipientName' | 'paymentMethod' | 'fiscalDocId'>,
   recipient?: OrderNoteRecipient,
 ): Promise<FiscalDocument> {
   const { fiscalDocId } = order;
@@ -54,13 +55,14 @@ export async function issueOrResumeOrderNote(
       if (stored?.document.status !== 'authorized' && stored?.document.status !== 'processing') throw err;
       return stored;
     });
-    if (document.status === 'authorized' || document.status === 'processing') return document;
+    // A do serviço antigo não vai se resolver sozinha: segue para o aviso que explica o que conferir.
+    if (document.status === 'authorized' || (document.status === 'processing' && !isUnansweredLegacyNote(document))) return document;
   }
   const { document } = await withResendConfirmation((confirmResend) =>
     issueFiscalDocViaServer({
       storeId,
       orderOrSaleId: order.id,
-      customerName: order.customerName || 'Consumidor Final',
+      customerName: order.noteRecipientName || order.customerName || 'Consumidor Final',
       paymentMethod: order.paymentMethod,
       ...recipient,
       confirmResend,

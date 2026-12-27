@@ -102,12 +102,15 @@ export function openGovConnection(options: { ca?: string[] } = {}): GovConnectio
         settle();
       };
       const fail = (err: NodeJS.ErrnoException) => finish(() => reject(toConnectionError(err, url.hostname, sent)));
+      const limitMs = timeoutMs();
 
       const req = https.request(
         url,
         {
           method: request.method,
           agent,
+          // Vale para o túnel do proxy, que o Node só encerra por este prazo.
+          timeout: limitMs,
           headers: { ...request.headers, ...(body ? { 'Content-Length': String(body.length) } : {}) },
         },
         (res) => {
@@ -122,7 +125,11 @@ export function openGovConnection(options: { ca?: string[] } = {}): GovConnectio
           res.on('error', fail);
         },
       );
-      const deadline = setTimeout(() => req.destroy(new Error('tempo esgotado')), timeoutMs());
+      // Enquanto o proxy não abre o túnel, encerrar o pedido não avisa ninguém: a resposta sai daqui.
+      const deadline = setTimeout(() => {
+        fail(new Error('tempo esgotado'));
+        req.destroy();
+      }, limitMs);
       req.on('error', fail);
       req.on('socket', (socket) => {
         // Só depois do TLS concluído o pedido começa a sair. Atrás de proxy, o socket já chega com o TLS pronto.

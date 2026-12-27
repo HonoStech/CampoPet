@@ -1,5 +1,5 @@
 /** Notificações no aparelho: pergunta ao navegador, inscreve e desfaz a inscrição. */
-import { fetchPushStatusViaServer, removePushDeviceViaServer, savePushDeviceViaServer } from './apiClient.ts';
+import { fetchPushStatusViaServer, forgetPushDeviceViaServer, removePushDeviceViaServer, savePushDeviceViaServer } from './apiClient.ts';
 
 export type PushState =
   /** O navegador não tem notificações, ou o sistema não foi publicado com elas. */
@@ -35,12 +35,17 @@ function usesKey(subscription: PushSubscription, publicKey: string): boolean {
   return !key || toBase64Url(key) === publicKey;
 }
 
+/** Marca que a conta saiu deste aparelho. Fica no Cache, que o service worker também lê; os nomes se repetem em public/push-sw.js. */
+const SIGNED_OUT = { cache: 'campopet-push', url: '/push-signed-out' };
+const markSignedOut = async () => (await caches.open(SIGNED_OUT.cache)).put(SIGNED_OUT.url, new Response('1'));
+const isSignedOut = async () => Boolean(await caches.match(SIGNED_OUT.url, { cacheName: SIGNED_OUT.cache }));
+
 export async function readPushState(storeId: string): Promise<PushState> {
   const registration = await findRegistration();
   if (!registration) return isAppleOutsideApp() ? 'needs-install' : 'unsupported';
   if (Notification.permission === 'denied') return 'blocked';
   const subscription = await registration.pushManager.getSubscription();
-  if (!subscription || Notification.permission !== 'granted') return 'off';
+  if (!subscription || Notification.permission !== 'granted' || (await isSignedOut())) return 'off';
   const { publicKey, isActive } = await fetchPushStatusViaServer(storeId, await hash(subscription.endpoint));
   return isActive && usesKey(subscription, publicKey) ? 'on' : 'off';
 }
@@ -53,12 +58,14 @@ export async function turnOnPush(storeId: string): Promise<PushState> {
   if (!registration) return 'unsupported';
   const { publicKey } = await fetchPushStatusViaServer(storeId, '');
   let subscription = await registration.pushManager.getSubscription();
-  if (subscription && !usesKey(subscription, publicKey)) {
+  // Inscrição que sobrou de uma saída sem internet pode ainda receber os avisos da conta anterior: começa outra.
+  if (subscription && (!usesKey(subscription, publicKey) || (await isSignedOut()))) {
     await subscription.unsubscribe();
     subscription = null;
   }
   subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicKey });
   await savePushDeviceViaServer(storeId, subscription.toJSON());
+  await caches.delete(SIGNED_OUT.cache);
   return 'on';
 }
 
@@ -68,10 +75,20 @@ export async function turnOffPush(storeId: string): Promise<void> {
   if (subscription) await removePushDeviceViaServer(storeId, subscription.endpoint);
 }
 
-/** Ao sair da conta, o aparelho para de receber os avisos: quem entrar depois não os vê. */
+/**
+ * Ao sair da conta, o aparelho para de receber os avisos e os que estão na tela somem: quem entrar depois não os vê.
+ * Cada passo vale sozinho, porque sem internet só os locais funcionam.
+ */
 export async function forgetPushDevice(): Promise<void> {
-  const leave = findRegistration()
-    .then((registration) => registration?.pushManager.getSubscription())
-    .then((subscription) => subscription?.unsubscribe());
-  await Promise.race([leave, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+  const leave = async () => {
+    const registration = await findRegistration();
+    if (!registration) return;
+    const closeShown = async () => (await registration.getNotifications()).forEach((notification) => notification.close());
+    const subscription = await registration.pushManager.getSubscription().catch(() => null);
+    await Promise.allSettled([
+      closeShown(),
+      ...(subscription ? [markSignedOut(), forgetPushDeviceViaServer(subscription.endpoint), subscription.unsubscribe()] : []),
+    ]);
+  };
+  await Promise.race([leave(), new Promise((resolve) => setTimeout(resolve, 3_000))]).catch(() => undefined);
 }

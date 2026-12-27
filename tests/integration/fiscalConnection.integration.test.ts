@@ -152,8 +152,20 @@ test('CON-05: atrás de proxy, a nota sem resposta continua sendo tratada como p
   assert.equal((await failure(connect(post(silent.url), certificate))).sent, true);
   assert.equal(silent.received.length, 1);
 
-  setEnv(t, { HTTPS_PROXY: blocked.url, https_proxy: blocked.url });
+  // Um segundo setEnv desfaria na ordem errada e deixaria o proxy, já fechado, para os testes seguintes.
+  Object.assign(process.env, { HTTPS_PROXY: blocked.url, https_proxy: blocked.url });
   assert.equal((await failure(connect(post(server.url), certificate))).sent, false);
+});
+
+test('CON-09: proxy que não responde ao pedido de conexão não prende a emissão', async (t) => {
+  const proxy = await startProxy({ isSilent: true });
+  t.after(proxy.close);
+  setEnv(t, { HTTPS_PROXY: proxy.url, https_proxy: proxy.url, NO_PROXY: '', no_proxy: '', FISCAL_HTTP_TIMEOUT_MS: '400' });
+  const startedAt = performance.now();
+  const err = await failure(connect(post('https://localhost:1/servico'), certificate));
+  assert.equal(err.sent, false, 'a nota não chegou a sair');
+  assert.ok(performance.now() - startedAt < 3_000);
+  assert.equal(proxy.tunnels.length, 1);
 });
 
 test('CON-06: página de erro do servidor não é confundida com resposta da SEFAZ', async (t) => {

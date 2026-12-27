@@ -24,11 +24,20 @@ const REMINDER_MS = 15 * 24 * 60 * 60 * 1000;
 const STUCK_MS = 5 * 24 * 60 * 60 * 1000;
 const MAX_NOTES = 500;
 
+/** Lê até juntar as notas da fila atual: as de outro ambiente ou CNPJ não podem esconder as que valem. */
 async function readNotes(ctx: FiscalContext, query: FirebaseFirestore.Query): Promise<InboundDfeDocument[]> {
-  const snap = await query.limit(MAX_NOTES).get();
-  return snap.docs
-    .map((d) => ({ ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id }))
-    .filter((n) => n.captureScope === captureScope(ctx) && !n.canceledBySupplier);
+  const notes: InboundDfeDocument[] = [];
+  let page = query.limit(MAX_NOTES);
+  while (notes.length < MAX_NOTES) {
+    const { docs } = await page.get();
+    for (const d of docs) {
+      const note = { ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id };
+      if (note.captureScope === captureScope(ctx) && !note.canceledBySupplier) notes.push(note);
+    }
+    if (docs.length < MAX_NOTES) break;
+    page = query.startAfter(docs[docs.length - 1]).limit(MAX_NOTES);
+  }
+  return notes;
 }
 
 /** Notas sem nenhuma resposta da loja e ainda no prazo da ciência, da que vence antes para a que vence depois. */

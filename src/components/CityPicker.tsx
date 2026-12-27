@@ -105,7 +105,8 @@ export const CityPicker: React.FC<CityPickerProps> = ({
         )}
         <select
           id={`${id}-city`}
-          disabled={disabled || !uf || isLoading}
+          // Enquanto a lista carrega, o campo continua ativo: desativado, o navegador deixaria salvar sem município.
+          disabled={disabled}
           required={required}
           value={value.code}
           onChange={(e) => {

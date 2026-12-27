@@ -19,7 +19,7 @@ import { loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts'
 import { FiscalError } from '../fiscalErrors.ts';
 import { listFiscalJobs } from '../fiscalJobs.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
-import { retryStoreJobs, runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
+import { dismissFiscalJob, retryStoreJobs, runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
 import type { FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
 import { resolveOrderModel } from '../fiscalSales.ts';
 import { runDueInboundCaptures } from '../inboundCapture.ts';
@@ -33,6 +33,7 @@ import {
   downloadServiceInvoice,
   getCityServiceRules,
   issueServiceInvoice,
+  hasServiceInvoice,
   listServiceInvoices,
   serviceInvoiceSummary,
 } from '../nfse.ts';
@@ -276,14 +277,19 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
-      const jobId = String((req.body as { jobId?: unknown } | undefined)?.jobId || '');
+      const body = (req.body || {}) as { jobId?: unknown; confirmedScope?: unknown };
+      const jobId = String(body.jobId || '');
       if (!jobId) {
         res.status(200).json({ ok: true, ...(await retryStoreJobs(storeId, correlationId, decoded.uid)), correlationId });
         return;
       }
       const jobs = await listFiscalJobs(adminDb, storeId);
       if (!jobs.some((j) => j.id === jobId)) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
-      const result = await runFiscalJob(jobId, correlationId, { isForced: true, actorUid: decoded.uid });
+      const result = await runFiscalJob(jobId, correlationId, {
+        isForced: true,
+        actorUid: decoded.uid,
+        confirmedScope: String(body.confirmedScope || ''),
+      });
       res.status(200).json({ ok: true, result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_JOBS_RUN_ERROR', 'Erro ao tentar emitir a nota pendente.', correlationId);
@@ -295,14 +301,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const job = (await listFiscalJobs(adminDb, storeId)).find((j) => j.id === req.params.jobId);
-      if (!job) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
-      if (job.kind === 'issue' && job.fiscalDocId && job.status !== 'needs_action') {
-        throw new FiscalError(409, 'FISCAL_JOB_IN_PROGRESS', 'Esta nota já saiu para a SEFAZ e precisa ser concluída.');
-      }
-      await adminDb.doc(`fiscalJobs/${job.id}`).delete();
-      const orderRef = adminDb.doc(`stores/${storeId}/orders/${job.orderId.replace(/\//g, '_')}`);
-      if (job.kind === 'issue' && (await orderRef.get()).exists) await orderRef.update({ fiscalNoteDismissed: true });
+      const job = await dismissFiscalJob(storeId, String(req.params.jobId || ''));
       await fiscalService.writeAudit(storeId, decoded.uid, {
         action: 'fiscal.job.dismiss',
         entityType: 'fiscalJob',
@@ -711,6 +710,27 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
+  // 13b. POST /api/stores/:storeId/fiscal/documents/:idOrKey/legacy — encerra a nota que o serviço antigo não respondeu
+  app.post('/api/stores/:storeId/fiscal/documents/:idOrKey/legacy', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const body = (req.body || {}) as { accessKey?: string; notIssued?: boolean };
+      const document = await fiscalService.settleLegacyNote({
+        storeId,
+        idOrKey: String(req.params.idOrKey || '').trim(),
+        accessKey: String(body.accessKey || ''),
+        isNotIssued: body.notIssued === true,
+        actorUid: decoded.uid,
+        correlationId,
+      });
+      res.status(200).json({ ok: true, document, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_LEGACY_ERROR', 'Erro ao encerrar a nota do serviço antigo.', correlationId);
+    }
+  });
+
   // 14. POST /api/stores/:storeId/fiscal/documents/:idOrKey/cancel — cancelamento (>= 15 chars)
   app.post('/api/stores/:storeId/fiscal/documents/:idOrKey/cancel', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
@@ -826,11 +846,12 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
-      await assertStoreEntitlement(storeId, 'fiscal', { checkQuota: true });
       const body = (req.body || {}) as Record<string, unknown>;
       const text = (field: string) => (typeof body[field] === 'string' ? String(body[field]).trim() : '');
       const requestId = text('requestId');
       if (!ctx.validIdempotencyRe.test(requestId)) throw new FiscalError(400, 'INVALID_IDEMPOTENCY_KEY', 'Identificação do envio inválida.');
+      // Repetir um envio que já virou nota não gasta outra da cota do mês.
+      await assertStoreEntitlement(storeId, 'fiscal', { checkQuota: !(await hasServiceInvoice(adminDb, storeId, requestId)) });
       const invoice = await issueServiceInvoice(adminDb, {
         storeId,
         requestId,

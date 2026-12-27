@@ -401,8 +401,8 @@ export interface FiscalDocument {
   sefazMessage?: string;
   friendlyError?: string;
   cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string; xml?: string }>;
-  /** Carta enviada à SEFAZ e ainda sem resposta. */
-  pendingCorrection?: { seq: number; text: string };
+  /** Cartas enviadas à SEFAZ e ainda sem resposta. */
+  pendingCorrections?: Array<{ seq: number; text: string }>;
   cancellationReason?: string;
   cancellationProtocol?: string;
   /** Evento de cancelamento com o protocolo da SEFAZ. */
@@ -569,6 +569,8 @@ export interface FiscalJobView {
   nextAttemptAt: string;
   lastError: string;
   lastErrorCode: string;
+  /** CNPJ, município e ambiente citados no aviso de que a loja mudou; volta ao servidor quando o operador confirma. */
+  askedScope: string;
   fiscalDocId: string;
   createdAt: string;
 }
@@ -1094,6 +1096,8 @@ export interface StoreOrder {
   deliveryAddress: string;
   /** CPF ou CNPJ e endereço em campos: a nota de uma venda com entrega exige os dois. */
   customerDocument?: string;
+  /** O CPF ou CNPJ pedido no caixa é de outra pessoa: a nota sai com este nome, e não com o do cliente da venda. */
+  noteRecipientName?: string;
   deliveryFiscalAddress?: DeliveryFiscalAddress;
   paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto' | 'a_prazo';
   paymentStatus?: PaymentStatus;

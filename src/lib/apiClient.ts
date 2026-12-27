@@ -693,7 +693,7 @@ export function fetchFiscalJobsViaServer(storeId: string): Promise<{ ok: boolean
 /** Sem `jobId`, tenta todas as notas pendentes que não dependem de correção. */
 export function runFiscalJobsViaServer(
   storeId: string,
-  jobId?: string,
+  job?: { jobId: string; confirmedScope: string },
 ): Promise<{
   ok: boolean;
   processed?: number;
@@ -705,7 +705,7 @@ export function runFiscalJobsViaServer(
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/jobs/run`, {
     method: 'POST',
     timeoutMs: FISCAL_TIMEOUT_MS,
-    body: jobId ? { jobId } : {},
+    body: job || {},
   });
 }
 
@@ -870,6 +870,19 @@ export function refreshFiscalDocumentStatusViaServer(
   );
 }
 
+/** Encerra a nota que o serviço antigo não respondeu: pela chave do painel dele, ou declarando que ela não existe lá. */
+export function settleLegacyNoteViaServer(
+  storeId: string,
+  id: string,
+  answer: { accessKey: string } | { notIssued: true },
+): Promise<{ ok: boolean; document: FiscalDocument }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(id)}/legacy`, {
+    method: 'POST',
+    body: answer,
+    timeoutMs: FISCAL_TIMEOUT_MS,
+  });
+}
+
 /** Nota como está gravada, sem consultar a SEFAZ. */
 export function fetchStoredFiscalDocumentViaServer(
   storeId: string,
@@ -987,6 +1000,11 @@ export function removePushDeviceViaServer(storeId: string, endpoint: string): Pr
   return apiFetch(pushPath(storeId), { method: 'DELETE', body: { endpoint } });
 }
 
+/** Desliga o aparelho em todas as lojas da pessoa. */
+export function forgetPushDeviceViaServer(endpoint: string): Promise<{ ok: boolean }> {
+  return apiFetch('/api/push/device', { method: 'DELETE', body: { endpoint }, timeoutMs: 5_000 });
+}
+
 export function sendTestPushViaServer(storeId: string): Promise<{ ok: boolean; sent: number; failed: number }> {
   return apiFetch(`${pushPath(storeId)}/test`, { method: 'POST', body: {} });
 }
@@ -1028,6 +1046,7 @@ export function autoIntegrateInboundDfeViaServer(
   waitingManualCount?: number;
   /** Compras de que a SEFAZ só mandou o resumo: o XML completo vem depois da ciência. */
   waitingXmlCount?: number;
+  beingAnsweredCount?: number;
   skippedAlreadyIntegratedCount: number;
   updatedTaxNotesCount: number;
   totalItemsIntegrated: number;

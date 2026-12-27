@@ -164,15 +164,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const handleIssueFiscal = async (order: StoreOrder, recipient?: OrderNoteRecipient) => {
     if (readOnly || !onIssueFiscalForOrder) return;
     if (!recipient && needsRecipientReview(order)) {
+      setErrorMsg(null);
       setNoteOrder(order);
       return;
     }
-    setNoteOrder(null);
     setUpdatingId(order.id);
     setFeedback(null);
     setErrorMsg(null);
     try {
       setFeedback(await onIssueFiscalForOrder(order, recipient));
+      // Se falhar, a janela continua aberta com o que foi digitado.
+      setNoteOrder(null);
     } catch (err) {
       const classified = classifyError(err);
       setErrorMsg(err instanceof Error ? err.message : classified.userMessage);
@@ -568,6 +570,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         <OrderNoteModal
           order={noteOrder}
           busy={updatingId !== null}
+          errorMsg={errorMsg}
           onClose={() => setNoteOrder(null)}
           onSubmit={(recipient) => void handleIssueFiscal(noteOrder, recipient)}
         />

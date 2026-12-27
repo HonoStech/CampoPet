@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { FiscalAutomationTerm } from '../../types/domain.ts';
 import { FIELD, LABEL, PRIMARY, SECONDARY } from './panel.ts';
 
@@ -15,6 +15,12 @@ export const AutomationTermModal: React.FC<AutomationTermModalProps> = ({ term, 
   const [checks, setChecks] = useState(() => term.confirmations.map(() => false));
   const [name, setName] = useState('');
   const title = term.kind === 'issue' ? 'Ligar a emissão automática' : 'Ligar a entrada automática de notas';
+
+  useEffect(() => {
+    const closeOnEscape = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [onClose]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();

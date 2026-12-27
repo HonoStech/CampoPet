@@ -26,7 +26,7 @@
     "test:load:300vus": "mkdir -p tests/k6/results && K6_SCENARIO=load k6 run --summary-export=tests/k6/results/summary-300vus-15m.json tests/k6/load-300vus-15m.js"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": "^22.21.0 || >=24.5.0"
   },
   "dependencies": {
     "@brasil-fiscal/core": "1.9.0",

@@ -3,17 +3,18 @@ import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import type { OrderNoteRecipient } from '../lib/fiscalEmission.ts';
 import type { StoreOrder } from '../types/domain.ts';
 import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
-import { CARD, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
+import { CARD, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING } from './fiscal/panel.ts';
 
 interface OrderNoteModalProps {
   order: StoreOrder;
   busy: boolean;
+  errorMsg: string | null;
   onClose: () => void;
   onSubmit: (recipient: OrderNoteRecipient) => void;
 }
 
 /** Completa o que a nota de uma entrega exige: modelo, CPF ou CNPJ e endereço em campos. */
-export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, onClose, onSubmit }) => {
+export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, errorMsg, onClose, onSubmit }) => {
   const [model, setModel] = useState<'65' | '55'>(order.fiscalDocModel || '65');
   const [customerName, setCustomerName] = useState(order.customerName);
   const [customerDocument, setCustomerDocument] = useState(order.customerDocument || '');
@@ -55,6 +56,11 @@ export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, onC
           {customerDocument && !isDocumentValid && <span className="mt-1 block font-normal text-[#964427] dark:text-[#F2A990]">Confira o número.</span>}
         </label>
         <AddressFields value={customerAddress} onChange={setCustomerAddress} required />
+        {errorMsg && (
+          <p role="alert" className={WARNING}>
+            {errorMsg}
+          </p>
+        )}
         <div className="flex justify-end gap-2">
           <button type="button" onClick={onClose} className={SECONDARY}>
             Voltar

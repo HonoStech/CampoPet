@@ -397,7 +397,6 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     const target = (...path: string[]) => doc(adminA, 'stores', 'store_a', ...path);
     for (const [collection, id] of [
       ['fiscalAutomationConsents', 'consent_1'],
-      ['fiscalJobs', 'ord_prep'],
       ['fiscalEmissionLocks', 'lock_1'],
       ['serviceInvoices', 'nfse_1'],
       ['private_secrets', 'fiscalCertificate'],
@@ -406,10 +405,10 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await assertFails(getDoc(target(collection, id)));
       await assertFails(setDoc(target(collection, id), { status: 'active' }));
     }
-    // Agenda da busca de notas e chaves das notificações: fora do alcance de qualquer tela.
-    for (const [collection, id] of [['fiscalInboundSchedule', 'store_a'], ['platformPrivate', 'webPush']]) {
+    // Fila de notas, agenda da busca e chaves das notificações: fora do alcance de qualquer tela.
+    for (const [collection, id] of [['fiscalJobs', 'store_a__ord_prep'], ['fiscalInboundSchedule', 'store_a'], ['platformPrivate', 'webPush']]) {
       await assertFails(getDoc(doc(adminA, collection, id)));
-      await assertFails(setDoc(doc(adminA, collection, id), { nextAtMs: 0 }));
+      await assertFails(setDoc(doc(adminA, collection, id), { storeId: 'store_a', nextAtMs: 0 }));
     }
     await assertFails(setDoc(target('fiscalInbound', 'dfe_1'), { manifestStatus: 'ciencia' }));
     await assertFails(setDoc(target('settings', 'fiscal'), { saleEmissionMode: 'automatic' }));

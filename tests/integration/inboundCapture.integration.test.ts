@@ -3,12 +3,15 @@
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test, { after, before, beforeEach, type TestContext } from 'node:test';
+import vm from 'node:vm';
 import type { FiscalAutomationTerm, InboundNotices } from '../../src/types/domain.ts';
 import {
   buildSupplierNfeXml,
   makeValidAccessKey,
   startFiscalIntegrationHarness,
+  SYNTHETIC_ORG_1,
   SYNTHETIC_STORE_1,
   SYNTHETIC_STORE_1_CNPJ,
   SYNTHETIC_STORE_2,
@@ -703,4 +706,110 @@ test('PUSH-03: inscrição desfeita sai da lista, falha passageira não, e o tes
   h.gov.inbound = [summary(220)];
   assert.deepEqual(await runClock(), { captured: 1 }, 'falha no aviso não atrapalha a captação');
   assert.equal((await notices()).awaiting.length, 1);
+});
+
+test('CAP-23: centenas de notas de outro ambiente não escondem as que esperam resposta', async () => {
+  h.gov.inbound = [summary(2500)];
+  await runClock();
+  const [note] = records('fiscalInbound');
+  for (let i = 0; i < 520; i += 1) {
+    const id = `dfe_00${String(i).padStart(4, '0')}`;
+    h.db.writeDoc(`${S}/fiscalInbound/${id}`, 'set', { ...note, id, captureScope: 'outra fila' }, false);
+  }
+  assert.deepEqual((await notices()).awaiting.map((n) => n.number), ['2500']);
+});
+
+test('CAP-24: a busca antiga, ao terminar, não solta a reserva da fila que começou depois da troca', async () => {
+  const [{ loadFiscalContext }, { openInboundQueue, saveInboundQueue }, { adminDb }] = await Promise.all([
+    import('../../server/fiscalContext.ts'), import('../../server/inboundQueue.ts'), import('../../server/firebaseAdmin.ts'),
+  ]);
+  const load = () => loadFiscalContext(adminDb, SYNTHETIC_STORE_1);
+  const old = await load();
+  assert.equal((await openInboundQueue(old)).canSearch, true);
+  // A reserva antiga venceu, a loja foi para produção e a busca nova começou.
+  await setFiscal({ environment: 'producao', inboundSearchingUntilMs: 0 });
+  const current = await load();
+  assert.equal((await openInboundQueue(current)).canSearch, true);
+  await saveInboundQueue(old, { lastInboundNsu: '7' }, false);
+  assert.equal((await openInboundQueue(current)).canSearch, false, 'duas buscas juntas contam como excesso para a SEFAZ');
+  await saveInboundQueue(current, { lastInboundNsu: '3' }, false);
+  assert.equal((await openInboundQueue(current)).canSearch, true);
+  assert.equal(read('settings/fiscal').lastInboundNsu, '3');
+});
+
+test('CAP-25: nota com resposta a caminho da SEFAZ espera para entrar no estoque', async (t) => {
+  await turnOnAutomatic();
+  h.gov.inbound = [fullNote(2600, 'Em Resposta')];
+  h.gov.handler = async (request, answer) => {
+    const reply = answer();
+    if (request.service === 'distribuicao') h.db.writeDoc(`${S}/fiscalInbound/dfe_${keyOf(2600)}`, 'set', { answeringUntilMs: Date.now() + 5 * 60_000 }, true);
+    return reply;
+  };
+  await runClock();
+  const asked = await call('POST', '/fiscal/inbound/auto-integrate', {});
+  assert.deepEqual([asked.json?.beingAnsweredCount, asked.json?.skippedAlreadyIntegratedCount], [1, 0], asked.text);
+  assert.equal(records('fiscalInbound')[0].importedToStock, false);
+  h.gov.handler = null;
+  skipTime(t, 61 * 60_000);
+  await runClock();
+  assert.equal(records('fiscalInbound')[0].importedToStock, true);
+});
+
+test('PUSH-04: sair da conta desliga o aparelho em todas as lojas da pessoa, mesmo sem acesso ao módulo', async () => {
+  const [mine, spare] = [makeDevice(), makeDevice()];
+  await register(mine);
+  await register(spare);
+  const branch = 'stores/store_alpha_filial';
+  await h.db.doc(branch).set({ name: 'Filial', organizationId: SYNTHETIC_ORG_1 });
+  const saved = h.db.dumpDoc(`${S}/pushDevices/${mine.id}`)!;
+  await h.db.doc(`${branch}/pushDevices/${mine.id}`).set(saved);
+  await h.db.doc('users/uid_admin_s1').update({ role: 'cashier' });
+  const forget = (endpoint: string, token: string | undefined) => h.request('DELETE', '/api/push/device', { token, body: { endpoint } });
+  assert.equal((await forget(mine.endpoint, undefined)).status, 401);
+  assert.equal((await forget(mine.endpoint, SYNTHETIC_TOKENS.managerS1)).status, 200);
+  assert.equal(records('pushDevices').length, 2, 'ninguém desliga o aparelho de outra pessoa');
+  assert.equal((await forget(mine.endpoint, SYNTHETIC_TOKENS.adminS1)).status, 200);
+  assert.deepEqual(h.db.listEntries(`${S}/pushDevices`, false).map((e) => e.path.split('/').pop()), [spare.id]);
+  assert.equal(h.db.dumpDoc(`${branch}/pushDevices/${mine.id}`), undefined);
+});
+
+test('PUSH-05: loja com mais de cem aparelhos avisa todos', async () => {
+  const devices = Array.from({ length: 130 }, () => makeDevice());
+  for (const { id, endpoint, subscription } of devices) {
+    h.db.writeDoc(`${S}/pushDevices/${id}`, 'set', { uid: 'uid_admin_s1', endpoint, ...subscription.keys, createdAtMs: 1 }, false);
+  }
+  const gone = devices[7];
+  stub.handler = ({ url }) => ({ status: url === gone.endpoint ? 410 : 201 });
+  const res = await call('POST', '/push/test', {});
+  assert.deepEqual([res.json?.sent, res.json?.failed], [129, 1]);
+  assert.equal(new Set(stub.calls.map((c) => c.url)).size, 130);
+  assert.equal(records('pushDevices').length, 129);
+});
+
+test('PUSH-06: aviso que chega depois de a conta sair não mostra nada da loja e desliga o aparelho', async () => {
+  const listeners: Record<string, (event: Json) => void> = {};
+  const shown: Array<{ title: string; body: string }> = [];
+  let isSignedOut = false;
+  let unsubscribed = 0;
+  const self = {
+    addEventListener: (type: string, listener: (event: Json) => void) => (listeners[type] = listener),
+    registration: {
+      showNotification: async (title: string, options: { body: string }) => shown.push({ title, body: options.body }),
+      pushManager: { getSubscription: async () => ({ unsubscribe: async () => (unsubscribed += 1) }) },
+    },
+    clients: { matchAll: async () => [] },
+  };
+  const caches = { match: async () => (isSignedOut ? new Response('1') : undefined) };
+  vm.runInNewContext(readFileSync(new URL('../../public/push-sw.js', import.meta.url), 'utf8'), { self, caches, URL });
+  const push = async () => {
+    let work: Promise<unknown> = Promise.resolve();
+    const data = { json: () => ({ title: 'Nova nota contra o seu CNPJ', body: 'Rações & Cia, R$ 20,00', tag: 'inbound', storeId: 's' }) };
+    listeners.push({ data, waitUntil: (promise: Promise<unknown>) => (work = promise) });
+    await work;
+    return shown.at(-1)!;
+  };
+  assert.match((await push()).body, /Rações & Cia/);
+  isSignedOut = true;
+  assert.deepEqual([(await push()).title, unsubscribed], ['CampoPet', 1]);
+  assert.doesNotMatch(shown.at(-1)!.body, /Rações|R\$/);
 });

@@ -27,7 +27,8 @@
    - Prices, quantities, rates, and order totals have explicit finite upper bounds (`numBounded`).
 9. **Secret Boundaries (Mercado Pago, certificado A1 & WhatsApp)**:
    - Private credentials live exclusively in server-side `process.env` or `stores/{storeId}/secrets/*` (never `VITE_*`).
-   - The A1 certificate and its password are stored encrypted (AES-256-GCM) in `private_secrets/fiscal`, readable only by the server, and never returned to the browser.
+   - The A1 certificate and its password are stored encrypted (AES-256-GCM) in `stores/{storeId}/private_secrets/fiscalCertificate`, readable only by the server, and never returned to the browser.
+   - Certificates uploaded before the direct SEFAZ integration live in `private_secrets/fiscal`; the server moves them to `fiscalCertificate` on first use and clears the old fields.
    - `fiscalJobs`, `fiscalAutomationConsents` and `serviceInvoices` are server-only. Consents are append-only: each acceptance or withdrawal is a new record.
    - Store and SaaS Mercado Pago webhooks verify `x-signature` HMAC-SHA256 when a webhook secret is configured.
 

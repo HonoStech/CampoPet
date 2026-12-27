@@ -158,7 +158,7 @@
     },
     "FiscalDocument": {
       "title": "FiscalDocument",
-      "description": "NFC-e (65) ou NF-e (55) emitida direto na SEFAZ com o certificado da loja.",
+      "description": "NFC-e (65) ou NF-e (55). Com provider sefaz, foi emitida direto na SEFAZ com o certificado da loja; notaas e nnotas marcam as notas dos serviços antigos, guardadas para consulta.",
       "type": "object",
       "properties": {
         "organizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -167,6 +167,7 @@
         "serie": { "type": "string", "maxLength": 10 },
         "number": { "type": "number" },
         "accessKey": { "type": "string", "maxLength": 60 },
+        "provider": { "type": "string", "enum": ["sefaz", "notaas", "nnotas"] },
         "status": { "type": "string", "enum": ["pending_contingency", "processing", "authorized", "canceled", "rejected", "inutilized"] },
         "totalBrl": { "type": "number" },
         "issuedAt": { "type": "string", "maxLength": 40 }

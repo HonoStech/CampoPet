@@ -111,14 +111,15 @@ function buildRecipient(input: FiscalEmissionInput): DestinatarioProps | undefin
   };
 }
 
-/** Divide um valor entre os itens na proporção do total de cada um, sem perder centavos. */
+/** Divide um valor entre os itens na proporção do total de cada um, sem perder centavos. Itens sem preço dividem por igual. */
 export function allocateByWeight(amountBrl: number, weights: number[]): number[] {
+  const parts = weights.some((w) => toCents(w) > 0) ? weights.map(toCents) : weights.map(() => 1);
   let remaining = toCents(amountBrl);
-  let weightLeft = weights.reduce((acc, w) => acc + toCents(w), 0);
-  return weights.map((w) => {
-    const cents = weightLeft > 0 ? Math.round((remaining * toCents(w)) / weightLeft) : 0;
+  let weightLeft = parts.reduce((acc, w) => acc + w, 0);
+  return parts.map((w) => {
+    const cents = weightLeft > 0 ? Math.round((remaining * w) / weightLeft) : 0;
     remaining -= cents;
-    weightLeft -= toCents(w);
+    weightLeft -= w;
     return fromCents(cents);
   });
 }
@@ -157,6 +158,10 @@ function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, i
       'FISCAL_ICMS_RATE_REQUIRED',
       `Informe a alíquota de ICMS do ${label}: o CST ${situation} do regime regular exige alíquota.`,
     );
+  }
+
+  if (needsRate && !(Number(icmsPercent) >= 0 && Number(icmsPercent) <= 100)) {
+    throw new FiscalError(422, 'FISCAL_ICMS_RATE_INVALID', `A alíquota de ICMS do ${label} precisa ficar entre 0% e 100%. Corrija o cadastro do produto.`);
   }
 
   const classTrib = String(item.ibsCbsClass || '').trim();
@@ -359,18 +364,19 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
 
   let split: TaxExclusiveItem[] | null = null;
   if (taxesOnTop) {
-    const sample = input.items.find((it) => it.ibsCbs)?.ibsCbs;
-    const ibs = splitIbsRate(sample?.pIBS ?? 0, taxDate);
     split = splitTaxIncludedItems(
-      input.items.map((it, idx) => ({
-        grossCents: toCents(it.itemTotalBrl ?? 0),
-        discountCents: toCents(it.discountBrl || 0),
-        freightCents: toCents(freight[idx]),
-        additionsCents: toCents(additions[idx]),
-        icmsPercent: contexts[idx].icmsPercent,
-        reductionPercent: contexts[idx].reductionPercent,
-      })),
-      { ibsState: ibs.state, ibsCity: ibs.city, cbs: sample?.pCBS ?? 0 },
+      input.items.map((it, idx) => {
+        const ibs = it.ibsCbs ? splitIbsRate(it.ibsCbs.pIBS, taxDate) : { state: 0, city: 0 };
+        return {
+          grossCents: toCents(it.itemTotalBrl ?? 0),
+          discountCents: toCents(it.discountBrl || 0),
+          freightCents: toCents(freight[idx]),
+          additionsCents: toCents(additions[idx]),
+          icmsPercent: contexts[idx].icmsPercent,
+          reductionPercent: contexts[idx].reductionPercent,
+          rates: { ibsState: ibs.state, ibsCity: ibs.city, cbs: it.ibsCbs?.pCBS ?? 0 },
+        };
+      }),
     );
   }
 

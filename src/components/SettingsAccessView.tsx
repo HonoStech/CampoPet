@@ -30,6 +30,7 @@ import { makeSafeId, normalizeEmail } from '../lib/utils.ts';
 import {
   ROLE_LABELS,
   type AuditLog,
+  type SanitizedFiscalConfigDTO,
   type StoreInvite,
   type StoreMainSettings,
   type StoreTenant,
@@ -129,7 +130,11 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   });
 
   const [city, setCity] = useState(EMPTY_CITY);
-  const [isCityLoaded, setIsCityLoaded] = useState(false);
+  /** Cadastro fiscal como estava quando a tela abriu: só o que mudar aqui é enviado. */
+  const [openedFiscal, setOpenedFiscal] = useState<SanitizedFiscalConfigDTO | null>(null);
+  const isCityLoaded = openedFiscal !== null;
+  const [cityError, setCityError] = useState('');
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     if (mainSettings) {
@@ -159,15 +164,16 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         if (isStale) return;
         setCity({ uf: config.uf, code: config.cityCode, name: config.cityName });
         setStoreForm((form) => ({ ...form, taxRegime: config.taxRegime, stateRegistration: config.stateRegistration }));
-        setIsCityLoaded(true);
+        setOpenedFiscal(config);
+        setCityError('');
       })
       .catch((err: unknown) => {
-        if (!isStale) setErrorBanner(classifyError(err).userMessage);
+        if (!isStale) setCityError(classifyError(err).userMessage);
       });
     return () => {
       isStale = true;
     };
-  }, [storeId]);
+  }, [storeId, loadAttempt]);
 
   const handleSaveStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -182,12 +188,12 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
     try {
       // CNPJ, inscrição, regime e município são gravados pelo servidor, que confere e usa os mesmos dados na nota.
       const { config } = await updateStoreFiscalConfig(storeId, {
-        uf: city.uf,
-        cityCode: city.code,
         cnpj: storeForm.cnpj,
-        stateRegistration: storeForm.stateRegistration,
-        taxRegime: storeForm.taxRegime,
+        ...(city.code !== openedFiscal?.cityCode ? { uf: city.uf, cityCode: city.code } : {}),
+        ...(storeForm.stateRegistration !== openedFiscal?.stateRegistration ? { stateRegistration: storeForm.stateRegistration } : {}),
+        ...(storeForm.taxRegime !== openedFiscal?.taxRegime ? { taxRegime: storeForm.taxRegime } : {}),
       });
+      setOpenedFiscal(config);
       const settingsRef = doc(db, 'stores', storeId, 'settings', 'main');
       const existing = await trackedGetDoc(settingsRef, {
         module: 'SettingsAccessView',
@@ -499,6 +505,14 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             <p className="mt-1 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
               O estado define a SEFAZ e o ICMS das notas de produto. O município define o ISS e as regras da nota de serviço.
             </p>
+            {cityError && (
+              <p role="alert" className="mt-1 text-xs font-medium text-[#964427] dark:text-[#F2A990]">
+                Não foi possível carregar o município da loja. {cityError}{' '}
+                <button type="button" onClick={() => setLoadAttempt((n) => n + 1)} className="font-semibold underline cursor-pointer">
+                  Tentar de novo
+                </button>
+              </p>
+            )}
             {isCityLoaded && !city.code && (
               <p role="alert" className="mt-1 text-xs font-medium text-[#964427] dark:text-[#F2A990]">
                 Escolha o município da loja. O cadastro atual{storeForm.cityUf ? ` ("${storeForm.cityUf}")` : ''} não aponta para um município da lista.

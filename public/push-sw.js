@@ -1,5 +1,23 @@
 /* Notificações do CampoPet. Este arquivo é carregado pelo service worker gerado na publicação. */
-self.addEventListener('push', (event) => {
+
+/** A conta saiu deste aparelho, mas o servidor ainda não sabe. Nomes iguais aos de src/lib/pushNotifications.ts. */
+const isSignedOut = () => caches.match('/push-signed-out', { cacheName: 'campopet-push' }).then(Boolean, () => false);
+
+/** O navegador exige mostrar algo a cada aviso recebido; nada da loja aparece. */
+async function leaveQuietly() {
+  await self.registration.showNotification('CampoPet', {
+    body: 'As notificações deste aparelho foram desligadas porque a conta saiu.',
+    tag: 'campopet:signed-out',
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    lang: 'pt-BR',
+  });
+  const subscription = await self.registration.pushManager.getSubscription();
+  if (subscription) await subscription.unsubscribe();
+}
+
+async function notify(event) {
+  if (await isSignedOut()) return leaveQuietly();
   let message = {};
   try {
     message = event.data ? event.data.json() : {};
@@ -20,8 +38,10 @@ self.addEventListener('push', (event) => {
   const refresh = self.clients
     .matchAll({ type: 'window', includeUncontrolled: true })
     .then((windows) => windows.forEach((w) => w.postMessage({ type: 'campopet:inbound', storeId, open: false })));
-  event.waitUntil(Promise.all([show, refresh]));
-});
+  await Promise.all([show, refresh]);
+}
+
+self.addEventListener('push', (event) => event.waitUntil(notify(event)));
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();

@@ -26,7 +26,8 @@ import {
   type GovService,
 } from '../support/fakeGov.ts';
 import { createTestPfx } from '../support/testCertificate.ts';
-import { splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
+import { encryptSecret } from '../../server/secretVault.ts';
+import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
 
 type Json = Record<string, unknown>;
 
@@ -964,4 +965,133 @@ test('FIS-53: nota emitida pelo serviço antigo continua legível e não é reen
   await seedDoc('old53', { ...old, accessKey: '' });
   const confirmed = await emit({ confirmResend: true });
   assert.deepEqual([confirmed.status, docOf(confirmed).status, docOf(confirmed).provider], [201, 'authorized', 'sefaz'], confirmed.text);
+});
+
+test('FIS-54: remover o certificado durante a conversão do antigo não o traz de volta', async () => {
+  const pfx = createTestPfx({ cnpj: SYNTHETIC_STORE_1_CNPJ, validFrom: new Date('2025-01-01'), validUntil: new Date('2040-01-01') });
+  const legacy = { pfxEncrypted: encryptSecret(pfx.toString('base64')), pfxPasswordEncrypted: encryptSecret(SYNTHETIC_PFX_PASSWORD) };
+  const secret = (id: string) => `${S}/private_secrets/${id}`;
+  const status = async () => ((await h.request('GET', `${API}/config`, { token: admin })).json?.config as { certificate: Json }).certificate.status;
+  await h.db.doc(secret('fiscalCertificate')).delete();
+  await h.db.doc(secret('fiscal')).set(legacy);
+  const run = h.db.runTransaction.bind(h.db);
+  h.db.runTransaction = (fn) => {
+    // O proprietário remove o certificado depois de o antigo ter sido lido.
+    h.db.runTransaction = run;
+    h.db.writeDoc(secret('fiscal'), 'delete', {}, false);
+    return run(fn);
+  };
+  assert.equal(await status(), 'missing');
+  assert.equal(h.db.dumpDoc(secret('fiscalCertificate')), undefined);
+
+  await h.db.doc(secret('fiscal')).set(legacy);
+  assert.equal(await status(), 'valid', 'sem corrida, o antigo é convertido');
+  assert.equal(h.db.dumpDoc(secret('fiscal'))?.pfxEncrypted, undefined);
+  assert.equal((await h.request('DELETE', `${API}/certificate`, { token: admin })).status, 200);
+  assert.equal(await status(), 'missing');
+});
+
+test('FIS-55: nota recuperada guarda o que foi enviado, e não o cadastro de agora', async () => {
+  const lose = async (id: string) => {
+    h.gov.handler = (_call, answer) => {
+      answer();
+      throw connectionLost(true);
+    };
+    assert.equal((await nfce({ clientTransactionId: id })).status, 503);
+    goOnline();
+  };
+  await lose('fis55');
+  const recovered = docOf(await nfce({ clientTransactionId: 'fis55', items: [item({ name: 'Outro nome', unitPrice: 151 })] }));
+  assert.deepEqual([recovered.status, recovered.totalBrl, (recovered.items as Json[])[0].name], ['authorized', 150, 'Ração Premium 15kg']);
+  assert.match(String(read(`fiscalDocuments/${String(recovered.id)}`).xmlContent), /<vNF>150\.00<\/vNF>/);
+
+  // O produto perdeu o NCM depois do envio: a nota já existe e é concluída assim mesmo.
+  await lose('fis55b');
+  const incomplete = { clientTransactionId: 'fis55b', items: [item({ ncm: '123' })] };
+  const kept = await nfce(incomplete);
+  assert.deepEqual([docOf(kept)?.status, docOf(kept)?.totalBrl, sentCount()], ['authorized', 150, 2], kept.text);
+
+  // Se a SEFAZ não recebeu a nota, aí o cadastro de agora vale, e o motivo aparece.
+  goOffline(['autorizacao'], true);
+  assert.equal((await nfce({ clientTransactionId: 'fis55c' })).status, 503);
+  goOnline();
+  const refused = await nfce({ clientTransactionId: 'fis55c', items: [item({ ncm: '123' })] });
+  assert.match(String(refused.json?.message), /NCM/, refused.text);
+  assert.equal(sentCount(), 3);
+});
+
+test('FIS-56: consulta atrasada não mostra como autorizada a nota que acabou de ser cancelada', async () => {
+  await h.db.doc(`${S}/orders/ped56`).set({ orderNumber: 'PED-56', status: 'entregue', totalBrl: 150 });
+  const { id } = docOf(await nfce({ orderOrSaleId: 'ped56' }));
+  let isFirst = true;
+  h.gov.handler = async (call, answer) => {
+    const late = answer();
+    if (call.service === 'consulta' && isFirst) {
+      isFirst = false;
+      const canceled = await post(`/documents/${String(id)}/cancel`, { reason: 'Venda desfeita pelo cliente no balcão' });
+      assert.equal(canceled.status, 200, canceled.text);
+    }
+    return late;
+  };
+  const seen = await h.request('GET', `${API}/documents/${String(id)}?refresh=true`, { token: admin });
+  assert.deepEqual([(seen.json?.document as Json).status, read('orders/ped56').fiscalDocStatus], ['canceled', 'canceled'], seen.text);
+});
+
+test('FIS-57: correção sem resposta não cede a sequência para outra', async () => {
+  const id = String(docOf(await nfe({ clientTransactionId: 'fis57' })).id);
+  const correct = (text: string) => post(`/nfe/${id}/cce`, { text });
+  const lastSeq = () => readXmlTag(h.gov.calls.at(-1)?.xml || '', 'nSeqEvento');
+  const [first, second] = ['Corrige o endereço de entrega do cliente', 'Corrige o volume transportado na nota'];
+  goOffline(['evento'], true);
+  assert.equal((await correct(first)).status, 503);
+  goOnline();
+  assert.equal((await correct(second)).status, 200);
+  assert.equal(lastSeq(), '2');
+  assert.equal((await correct(first)).status, 200);
+  assert.equal(lastSeq(), '1', 'a repetição usa a sequência que já era dela');
+  const saved = read(`fiscalDocuments/${id}`);
+  assert.deepEqual([(saved.cceHistory as Json[]).map((c) => c.seq).sort(), saved.pendingCorrections], [[1, 2], []]);
+});
+
+test('FIS-58: valor sem peso é dividido entre os itens, e ICMS acima de 100% é recusado', async () => {
+  assert.deepEqual(allocateByWeight(10, [0, 0, 0]).reduce((sum, v) => sum + Math.round(v * 100), 0), 1000);
+  assert.deepEqual(allocateByWeight(10, [1, 0]), [10, 0]);
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const res = await nfce({ clientTransactionId: 'fis58', items: [item({ ...TAXES, icmsPercent: 1100 })] });
+  assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_ICMS_RATE_INVALID'], res.text);
+  assert.equal(h.gov.calls.length, 0);
+});
+
+test('FIS-59: nota que o serviço antigo não respondeu é encerrada pela chave ou liberada para nova emissão', async () => {
+  const key = (overrides: { cnpj14?: string; model?: '55' | '65'; number?: number } = {}) => makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 88, ...overrides });
+  const accessKey = key();
+  await h.db.doc(`${S}/orders/ped59`).set({ orderNumber: 'PED-59', status: 'entregue', totalBrl: 150, fiscalDocId: 'old59' });
+  await seedDoc('old59', { model: '65', number: 5, provider: 'notaas', orderOrSaleId: 'ped59', status: 'pending_contingency', totalBrl: 150, accessKey: '' });
+  await seedDoc('used59', { model: '65', number: 91, accessKey: key({ number: 91 }) });
+  const settle = (body: Json, token?: string) => post('/documents/old59/legacy', body, token);
+
+  assert.equal((await settle({ notIssued: true }, SYNTHETIC_TOKENS.cashierS1)).status, 403);
+  for (const [typed, code] of [
+    ['123', 'FISCAL_ACCESS_KEY_INVALID'],
+    [key({ cnpj14: VALID_CNPJ }), 'FISCAL_ACCESS_KEY_OTHER_COMPANY'],
+    [key({ model: '55' }), 'FISCAL_ACCESS_KEY_OTHER_MODEL'],
+    [key({ number: 91 }), 'FISCAL_ACCESS_KEY_IN_USE'],
+    [accessKey, 'FISCAL_LEGACY_NOT_FOUND'],
+  ]) {
+    assert.equal((await settle({ accessKey: typed })).json?.error, code);
+  }
+  assert.deepEqual([read('fiscalDocuments/old59').status, read('fiscalDocuments/old59').accessKey], ['processing', '']);
+
+  h.gov.notes.set(accessKey, { accessKey, xml: '', protocol: '135260000000088', receivedAt: '2026-10-10T09:00:00-03:00', isCanceled: true, events: [] });
+  const found = await settle({ accessKey: accessKey.replace(/(.{4})/g, '$1 ') });
+  assert.deepEqual([docOf(found)?.status, docOf(found)?.number, read('orders/ped59').fiscalDocStatus], ['canceled', 88, 'canceled'], found.text);
+  assert.equal((await settle({ notIssued: true })).json?.error, 'FISCAL_LEGACY_SETTLED');
+  assert.equal(sentCount(), 0);
+
+  // O painel antigo não tem a nota: a venda ganha uma nova, sem pedir confirmação de novo.
+  await seedDoc('old59', { model: '65', provider: 'notaas', orderOrSaleId: 'ped59', status: 'processing', totalBrl: 150, accessKey: '' });
+  assert.equal(docOf(await settle({ notIssued: true })).status, 'rejected');
+  assert.equal(read('orders/ped59').fiscalDocStatus, 'rejected');
+  const again = await nfce({ orderOrSaleId: 'ped59' });
+  assert.deepEqual([again.status, docOf(again)?.status, docOf(again)?.provider], [201, 'authorized', 'sefaz'], again.text);
 });

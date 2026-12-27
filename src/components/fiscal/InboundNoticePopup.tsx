@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { confirmInboundNoticesViaServer, fetchInboundNoticesViaServer, manifestInboundDfeViaServer } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
@@ -63,7 +63,10 @@ function writeSnoozed(storeId: string, ids: string[]): void {
   }
 }
 
-/** Notas emitidas contra o CNPJ da loja: ciência manual e confirmação das que o sistema registrou. */
+/**
+ * Notas emitidas contra o CNPJ da loja: ciência manual e confirmação das que o sistema registrou.
+ * Quem usa passa `key={storeId}`: aviso, erro e espera de uma loja nunca aparecem em outra.
+ */
 export const InboundNoticePopup: React.FC<InboundNoticePopupProps> = ({
   storeId,
   isRequested,
@@ -73,30 +76,23 @@ export const InboundNoticePopup: React.FC<InboundNoticePopupProps> = ({
   isCovered,
   onOpenHub,
 }) => {
-  const [loaded, setLoaded] = useState<{ storeId: string; notices: InboundNotices } | null>(null);
+  const [notices, setNotices] = useState<InboundNotices | null>(null);
   const [snoozed, setSnoozed] = useState(() => readSnoozed(storeId));
   const [isOpenInCompact, setOpenInCompact] = useState(false);
   const [refusing, setRefusing] = useState<InboundNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; isProblem: boolean } | null>(null);
-  const currentStore = useRef(storeId);
-  currentStore.current = storeId;
 
   const load = useCallback(
     () =>
       fetchInboundNoticesViaServer(storeId)
-        .then(({ notices }) => {
-          if (currentStore.current === storeId) setLoaded({ storeId, notices });
-        })
+        .then((res) => setNotices(res.notices))
         // Sem internet ou sem o módulo no plano, não há o que mostrar; a próxima consulta tenta de novo.
         .catch(() => undefined),
     [storeId],
   );
 
   useEffect(() => {
-    setSnoozed(readSnoozed(storeId));
-    setRefusing(null);
-    setMessage(null);
     void load();
     const timer = setInterval(() => {
       setSnoozed(readSnoozed(storeId));
@@ -118,7 +114,6 @@ export const InboundNoticePopup: React.FC<InboundNoticePopupProps> = ({
     void load();
   }, [isRequested, onRequestHandled, storeId, load]);
 
-  const notices = loaded?.storeId === storeId ? loaded.notices : null;
   const groups = KINDS.map((kind) => ({ kind, notes: notices?.[kind] ?? [] })).filter(({ notes }) => notes.length > 0);
   const problem = notices?.problem || '';
   const visibleIds = [...groups.flatMap(({ kind, notes }) => notes.map((n) => `${kind}:${n.id}`)), ...(problem ? [`problem:${problem}`] : [])];

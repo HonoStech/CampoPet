@@ -2,7 +2,7 @@
  * Nota de serviço (NFS-e) pelo sistema nacional: banho, tosa, hospedagem e atendimento veterinário.
  * O município define se a loja pode emitir por aqui e a alíquota do ISS; os dois vêm do próprio sistema nacional.
  */
-import { gerarIdDps, NFSeCore, NFSeRejectError, NFSeXmlSigner, type DPSProps } from '@brasil-fiscal/nfse';
+import { GerarDanfseUseCase, gerarIdDps, NFSeCore, NFSeRejectError, NFSeXmlSigner, type DPSProps } from '@brasil-fiscal/nfse';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { isTaxCollected } from '../src/lib/ibsCbsRates.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
@@ -204,8 +204,7 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
   }
 
   const ref = invoices(db, input.storeId).doc(input.requestId);
-  const known = (await ref.get()).data() as StoredServiceInvoice | undefined;
-  if (known) {
+  const assertSameRequest = (known: ServiceInvoice | StoredServiceInvoice) => {
     const isSame =
       known.serviceKey === service.key &&
       known.description === description &&
@@ -215,6 +214,10 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
     if (!isSame) {
       throw new FiscalError(409, 'FISCAL_NFSE_REQUEST_REUSED', 'Este envio já foi usado em outra nota de serviço. Recarregue a página e emita de novo.');
     }
+  };
+  const known = (await ref.get()).data() as StoredServiceInvoice | undefined;
+  if (known) {
+    assertSameRequest(known);
     return known.status === 'processing' ? checkServiceInvoice(db, input.storeId, ref.id) : toInvoice(ref.id, known);
   }
 
@@ -271,17 +274,22 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
     tx.set(ref, { ...stripUndefined(invoice), createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
     return invoice;
   });
-  if (!draft) return getServiceInvoice(db, input.storeId, ref.id);
+  if (!draft) {
+    // Outro pedido com a mesma identificação chegou antes.
+    const first = await getServiceInvoice(db, input.storeId, ref.id);
+    assertSameRequest(first);
+    return first;
+  }
 
-  if (!core) return settle(ref, draft, { status: 'authorized', message: 'Nota de demonstração, sem valor fiscal.' });
+  if (!core) return settle(ref, { status: 'authorized', message: 'Nota de demonstração, sem valor fiscal.' });
   try {
     const sent = await core.emitir(buildDps(ctx, service, { ...input, description, totalBrl, customerName }, draft.number, date));
-    return await settle(ref, draft, { status: 'authorized', accessKey: sent.chaveAcesso, xmlContent: sent.xmlNfse });
+    return await settle(ref, { status: 'authorized', accessKey: sent.chaveAcesso, xmlContent: sent.xmlNfse });
   } catch (err) {
     const failure = toNfseError(err);
     // Sem resposta clara, a nota pode existir: fica pendente até a consulta pela identificação da DPS.
     const isAmbiguous = failure.recoverable && !(err instanceof GovConnectionError && !err.sent);
-    return settle(ref, draft, {
+    return settle(ref, {
       status: isAmbiguous ? 'processing' : 'rejected',
       message: failure.message.slice(0, 400),
       errorCode: failure.sefazCode || failure.code,
@@ -289,21 +297,41 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
   }
 }
 
+/** Situações que podem suceder cada uma. Uma resposta atrasada não desfaz o que já foi confirmado depois dela. */
+const NEXT_STATUS: Record<ServiceInvoice['status'], ServiceInvoice['status'][]> = {
+  processing: ['processing', 'authorized', 'rejected', 'canceled'],
+  rejected: ['authorized'],
+  authorized: ['canceled'],
+  canceled: [],
+};
+
+/** Grava o resultado e devolve a nota como ficou. */
 async function settle(
   ref: FirebaseFirestore.DocumentReference,
-  current: StoredServiceInvoice,
-  changes: Partial<StoredServiceInvoice>,
+  changes: Partial<StoredServiceInvoice> & Pick<StoredServiceInvoice, 'status'>,
 ): Promise<ServiceInvoice> {
-  await ref.set({ ...stripUndefined(changes), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  return toInvoice(ref.id, { ...current, ...changes });
+  const invoice = await ref.firestore.runTransaction(async (tx) => {
+    const current = readStored(await tx.get(ref));
+    if (!NEXT_STATUS[current.status].includes(changes.status)) return current;
+    tx.set(ref, { ...stripUndefined(changes), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { ...current, ...changes };
+  });
+  return toInvoice(ref.id, invoice);
+}
+
+function readStored(snap: FirebaseFirestore.DocumentSnapshot): StoredServiceInvoice {
+  if (!snap.exists) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Nota de serviço não encontrada.');
+  const { createdAt: _createdAt, updatedAt: _updatedAt, ...invoice } = snap.data() as StoredServiceInvoice & Record<string, unknown>;
+  return invoice as StoredServiceInvoice;
 }
 
 async function readInvoice(db: Firestore, storeId: string, id: string) {
   const ref = invoices(db, storeId).doc(id);
-  const snap = await ref.get();
-  if (!snap.exists) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Nota de serviço não encontrada.');
-  const { createdAt: _createdAt, updatedAt: _updatedAt, ...invoice } = snap.data() as StoredServiceInvoice & Record<string, unknown>;
-  return { ref, invoice: invoice as StoredServiceInvoice };
+  return { ref, invoice: readStored(await ref.get()) };
+}
+
+export async function hasServiceInvoice(db: Firestore, storeId: string, id: string): Promise<boolean> {
+  return (await invoices(db, storeId).doc(id).get()).exists;
 }
 
 export async function getServiceInvoice(db: Firestore, storeId: string, id: string): Promise<ServiceInvoice> {
@@ -313,10 +341,7 @@ export async function getServiceInvoice(db: Firestore, storeId: string, id: stri
 
 export async function listServiceInvoices(db: Firestore, storeId: string): Promise<ServiceInvoice[]> {
   const snap = await invoices(db, storeId).orderBy('issuedAt', 'desc').limit(100).get();
-  return snap.docs.map((d) => {
-    const { createdAt: _createdAt, updatedAt: _updatedAt, ...invoice } = d.data() as StoredServiceInvoice & Record<string, unknown>;
-    return toInvoice(d.id, invoice as StoredServiceInvoice);
-  });
+  return snap.docs.map((d) => toInvoice(d.id, readStored(d)));
 }
 
 /** Pergunta ao sistema nacional se o envio sem resposta virou nota. */
@@ -338,10 +363,10 @@ export async function checkServiceInvoice(db: Firestore, storeId: string, id: st
     if (!found.encontrada) {
       const isRecent = Date.now() - Date.parse(invoice.issuedAt) < 2 * 60_000;
       if (isRecent) return toInvoice(id, invoice);
-      return await settle(ref, invoice, { status: 'rejected', message: 'O envio não chegou ao sistema nacional. Emita de novo.', errorCode: 'FISCAL_NFSE_NOT_FOUND' });
+      return await settle(ref, { status: 'rejected', message: 'O envio não chegou ao sistema nacional. Emita de novo.', errorCode: 'FISCAL_NFSE_NOT_FOUND' });
     }
     const note = await core.consultar(found.chaveAcesso);
-    return await settle(ref, invoice, { status: 'authorized', accessKey: found.chaveAcesso, xmlContent: note.xmlNfse, message: '', errorCode: '' });
+    return await settle(ref, { status: 'authorized', accessKey: found.chaveAcesso, xmlContent: note.xmlNfse, message: '', errorCode: '' });
   } catch (err) {
     throw toNfseError(err);
   }
@@ -361,7 +386,7 @@ export async function cancelServiceInvoice(
   }
   const ctx = await loadFiscalContext(db, input.storeId);
   const canceled = { status: 'canceled' as const, canceledAt: new Date().toISOString(), message: `Cancelada: ${reason}`.slice(0, 400) };
-  if (invoice.environment === 'simulator') return settle(ref, invoice, canceled);
+  if (invoice.environment === 'simulator') return settle(ref, canceled);
   if ((ctx.environment === 'producao') !== (invoice.environment === 'production')) {
     throw new FiscalError(409, 'FISCAL_ENVIRONMENT_MISMATCH', 'Esta nota foi emitida em outro ambiente. Volte para ele antes de cancelar.');
   }
@@ -373,7 +398,7 @@ export async function cancelServiceInvoice(
       xMotivo: reason,
       autorCnpj: ctx.issuer.cnpj,
     });
-    return await settle(ref, invoice, { ...canceled, cancellationXml: result.xmlEvento });
+    return await settle(ref, { ...canceled, cancellationXml: result.xmlEvento });
   } catch (err) {
     const failure = toNfseError(err);
     if (failure.sefazCode === 'E0822') {
@@ -383,7 +408,7 @@ export async function cancelServiceInvoice(
     if (failure.code === 'FISCAL_NFSE_REJECTED') {
       const { eventos } = await core.consultarEventos(invoice.accessKey).catch(() => ({ eventos: [] as string[] }));
       const registered = eventos.find((xml) => /<e101101[\s>]/.test(xml));
-      if (registered) return settle(ref, invoice, { ...canceled, cancellationXml: registered });
+      if (registered) return settle(ref, { ...canceled, cancellationXml: registered });
     }
     throw failure;
   }
@@ -401,8 +426,8 @@ export async function downloadServiceInvoice(
   if (kind === 'xml') {
     return { contentType: 'application/xml; charset=utf-8', filename, buffer: Buffer.from(invoice.xmlContent, 'utf8') };
   }
-  const core = openCore(await loadFiscalContext(db, storeId));
-  const buffer = await core.danfseLocal(invoice.xmlContent, invoice.status === 'canceled' ? { cancelada: true } : undefined);
+  // O PDF sai do XML guardado: a nota antiga continua disponível com o certificado vencido ou removido.
+  const buffer = await new GerarDanfseUseCase().execute(invoice.xmlContent, invoice.status === 'canceled' ? { cancelada: true } : undefined);
   return { contentType: 'application/pdf', filename, buffer };
 }
 

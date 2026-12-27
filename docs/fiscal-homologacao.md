@@ -93,7 +93,9 @@ Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
 
 ## Para quem cuida do servidor
 
-- `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil.
+- `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil. Se um endereço aparecer como "SEM RESPOSTA", rode de novo: o do Amazonas, por exemplo, derruba parte das conexões.
 - O servidor reenvia as notas pendentes e busca as notas de compra enquanto está no ar, desde que rode com `NODE_ENV=production`. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos.
 - As notificações não precisam de conta nem de chave externa: o servidor cria as próprias chaves no primeiro uso. Ele precisa alcançar `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com` e `*.notify.windows.com`, e o sistema precisa estar em HTTPS.
-- Antes de desligar um emissor antigo, rode `npm run audit:producao`: ele lista as notas autorizadas cujo XML só existe no painel antigo.
+- Antes de publicar esta versão e antes de desligar um emissor antigo, rode `npm run audit:producao`. Ele lista:
+  - as notas que o serviço antigo recebeu e não respondeu. Esta versão não recebe mais a resposta dele: veja no painel antigo se cada nota foi emitida e resolva em **Notas emitidas > Resolver**, com a chave de acesso ou com "A nota não existe no painel". Faça isso enquanto o painel antigo ainda abre;
+  - as notas autorizadas cujo XML só existe no painel antigo.

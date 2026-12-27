@@ -37,7 +37,7 @@ import {
   recordRegisterMovementViaServer,
   syncPdvSaleViaServer,
 } from '../lib/apiClient.ts';
-import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
+import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { saveBlob } from './fiscal/panel.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
@@ -867,6 +867,14 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     () => customers.find((c) => c.id === selectedCustomerId) || null,
     [customers, selectedCustomerId],
   );
+  // O campo só aparece com nota escolhida: escondido, o que ficou digitado não vale.
+  const typedDocument = fiscalMode === 'none' ? '' : normalizeCpfOrCnpj(noteDocument);
+  const isNoteForOther = Boolean(typedDocument && selectedCustomer?.document) && typedDocument !== normalizeCpfOrCnpj(selectedCustomer?.document);
+
+  // O CPF digitado é da venda em andamento: sem itens, a próxima começa em branco.
+  useEffect(() => {
+    if (cart.length === 0) setNoteDocument('');
+  }, [cart.length]);
 
   useEffect(() => {
     if (!hasFiscalFeature || publicDemo) return;
@@ -950,8 +958,12 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       return;
     }
 
-    if (noteDocument.trim() && !isValidCpfOrCnpj(noteDocument)) {
+    if (typedDocument && !isValidCpfOrCnpj(typedDocument)) {
       setErrorMsg('CPF ou CNPJ da nota inválido. Corrija ou deixe em branco.');
+      return;
+    }
+    if (isNoteForOther && fiscalMode === '55') {
+      setErrorMsg(`A NF-e leva o nome e o endereço do dono do CPF ou CNPJ, e o número digitado não é de ${selectedCustomer?.name}. Selecione o cliente certo ou use a NFC-e.`);
       return;
     }
 
@@ -966,7 +978,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       registerSessionId: activeSession?.id || 'offline_local_session',
       customerId: selectedCustomer?.id || undefined,
       customerName: selectedCustomer?.name || 'Consumidor Final',
-      customerDocument: noteDocument.trim() || selectedCustomer?.document || undefined,
+      customerDocument: typedDocument || selectedCustomer?.document || undefined,
       paymentMethod,
       discountPercent: Math.max(0, Math.min(30, Number(discountPercent || 0))),
       issueFiscalDoc: effectiveOnline ? fiscalMode : 'none',
@@ -1021,7 +1033,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setCart([]);
       setCashReceived('');
       setDiscountPercent(0);
-      setNoteDocument('');
       setFeedback(
         'Sem conexão no momento: venda salva com segurança no cache local (IndexedDB) e será sincronizada ao reconectar.',
       );
@@ -1032,7 +1043,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setCart([]);
       setCashReceived('');
       setDiscountPercent(0);
-      setNoteDocument('');
       setFeedback(
         `Venda demonstrativa finalizada (${formatBRL(totals.totalBrl)}). Crie sua conta para emitir NFC-e e gravar no estoque real.`,
       );
@@ -1054,7 +1064,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setCart([]);
       setCashReceived('');
       setDiscountPercent(0);
-      setNoteDocument('');
       setFeedback(
         `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa FEFO automática.`,
       );
@@ -1082,8 +1091,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     discountPercent,
     effectiveOnline,
     fiscalMode,
+    isNoteForOther,
     loadOutbox,
-    noteDocument,
     onEntitlementError,
     onRefresh,
     paymentMethod,
@@ -1092,6 +1101,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     selectedCustomer,
     storeId,
     totals,
+    typedDocument,
   ]);
 
   const selectedCartLine = useMemo(() => {
@@ -2683,6 +2693,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   aria-label="CPF ou CNPJ na nota"
                   className="mt-1.5 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 />
+              )}
+              {isNoteForOther && isValidCpfOrCnpj(typedDocument) && (
+                <p role="status" className="mt-1 text-[11px] text-[#5B673D] dark:text-[#A7B293]">
+                  Este número não é o de {selectedCustomer?.name}: a nota sai com ele e sem o nome do cliente.
+                </p>
               )}
             </div>
 

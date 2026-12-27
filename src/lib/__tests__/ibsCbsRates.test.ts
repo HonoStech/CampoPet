@@ -18,6 +18,7 @@ const item = (grossCents: number, extra: Partial<TaxIncludedItem> = {}): TaxIncl
   additionsCents: 0,
   icmsPercent: 0,
   reductionPercent: 0,
+  rates: R2027,
   ...extra,
 });
 
@@ -54,15 +55,15 @@ test('a alíquota oficial do ano substitui a do cadastro; 0,9% não vale depois 
 });
 
 test('o preço de prateleira vira produto + IBS/CBS sem passar do valor pago', () => {
-  const [plain] = splitTaxIncludedItems([item(11_050)], R2027);
+  const [plain] = splitTaxIncludedItems([item(11_050)]);
   assert.deepEqual([plain.productCents, plain.totalCents], [10_000, 11_050]);
-  const [reduced] = splitTaxIncludedItems([item(10_000, { reductionPercent: 60, icmsPercent: 18 })], R2027);
+  const [reduced] = splitTaxIncludedItems([item(10_000, { reductionPercent: 60, icmsPercent: 18 })]);
   assert.equal(noteTotal(reduced.baseCents, 18, 60), reduced.totalCents);
 
   for (const icms of [0, 12, 18, 20.5]) {
     for (const reduction of [0, 60]) {
       for (let price = 1; price <= 30_000; price += 37) {
-        const [r] = splitTaxIncludedItems([item(price, { icmsPercent: icms, reductionPercent: reduction })], R2027);
+        const [r] = splitTaxIncludedItems([item(price, { icmsPercent: icms, reductionPercent: reduction })]);
         assert.equal(r.totalCents, noteTotal(r.baseCents, icms, reduction), `${price}/${icms}/${reduction}`);
         assert.ok(r.totalCents <= price && price - r.totalCents <= 2, `${price}: ${r.totalCents}`);
       }
@@ -77,10 +78,17 @@ test('desconto, frete e acréscimo continuam somando o total pago', () => {
     item(4_575),
   ];
   const paid = items.reduce((sum, i) => sum + i.grossCents - i.discountCents + i.freightCents + i.additionsCents, 0);
-  const out = splitTaxIncludedItems(items, R2027);
+  const out = splitTaxIncludedItems(items);
   for (const r of out) assert.equal(r.baseCents, r.productCents - r.discountCents + r.freightCents + r.additionsCents);
   const total = out.reduce((sum, r) => sum + r.totalCents, 0);
   assert.ok(total <= paid && paid - total <= 1, `${paid} x ${total}`);
+});
+
+test('itens com alíquotas diferentes são separados cada um com a sua', () => {
+  const rates = (cbs: number) => ({ ibsState: 0.05, ibsCity: 0.05, cbs });
+  const [low, high] = splitTaxIncludedItems([item(10_000, { rates: rates(5) }), item(10_000, { rates: rates(10) })]);
+  assert.deepEqual([low.baseCents, high.baseCents], [9_514, 9_082]);
+  assert.ok(20_000 - low.totalCents - high.totalCents <= 1 && low.totalCents + high.totalCents <= 20_000);
 });
 
 test('reduções conferidas: 000001 integral e 200038 com 60%', () => {

@@ -7,7 +7,7 @@ import type { FiscalDocument, FiscalJobStatus, FiscalJobTrigger, FiscalJobView }
 import type { EmitDocumentInput } from './fiscalProvider.ts';
 import { stripUndefined } from './stripUndefined.ts';
 
-export type FiscalJobRequest = Omit<EmitDocumentInput, 'correlationId'>;
+export type FiscalJobRequest = Omit<EmitDocumentInput, 'correlationId' | 'expectedScope'>;
 
 export interface FiscalJob {
   storeId: string;
@@ -26,6 +26,8 @@ export interface FiscalJob {
   request?: FiscalJobRequest;
   /** CNPJ, município e ambiente da loja quando a venda foi feita: uma venda de teste não pode virar nota de verdade sozinha. */
   scope?: string;
+  /** Destino mostrado no aviso de que a loja mudou. A confirmação do operador vale só para ele. */
+  askedScope?: string;
   createdAtMs: number;
 }
 
@@ -153,6 +155,7 @@ export async function listFiscalJobs(db: Firestore, storeId: string): Promise<Fi
         nextAttemptAt: job.nextAttemptAtMs ? new Date(job.nextAttemptAtMs).toISOString() : '',
         lastError: job.lastError || '',
         lastErrorCode: job.lastErrorCode || '',
+        askedScope: job.askedScope || '',
         fiscalDocId: job.fiscalDocId || '',
         createdAt: new Date(job.createdAtMs || Date.now()).toISOString(),
       };

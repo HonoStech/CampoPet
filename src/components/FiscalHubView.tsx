@@ -36,6 +36,7 @@ import {
   fetchStoreFiscalConfig,
   inutilizeStoreFiscalRangeViaServer,
   manifestInboundDfeViaServer,
+  fetchStoredFiscalDocumentViaServer,
   refreshFiscalDocumentStatusViaServer,
   searchInboundDfeViaServer,
   searchStoreFiscalDocumentsViaServer,
@@ -54,6 +55,7 @@ import {
   TAX_AREA_KEYS,
   TAX_AREA_LABELS,
   type InboundItemTaxOverrideInput,
+  isUnansweredLegacyNote,
 } from '../lib/fiscalAutomation.ts';
 import { maskCnpj, maskDocument } from '../lib/masking.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
@@ -65,6 +67,7 @@ import { FiscalCompanyPanel } from './fiscal/FiscalCompanyPanel.tsx';
 import { FiscalJobsPanel } from './fiscal/FiscalJobsPanel.tsx';
 import { formatDateTimeBR, saveBlob } from './fiscal/panel.ts';
 import { PushToggle } from './fiscal/PushToggle.tsx';
+import { LegacyNoteModal } from './fiscal/LegacyNoteModal.tsx';
 import { ServiceInvoicePanel } from './fiscal/ServiceInvoicePanel.tsx';
 import { ReturnNoteModal } from './ReturnNoteModal.tsx';
 import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
@@ -196,6 +199,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [cancelTarget, setCancelTarget] = useState<FiscalDocument | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [returnNoteId, setReturnNoteId] = useState<string | null>(null);
+  const [legacyNote, setLegacyNote] = useState<FiscalDocument | null>(null);
   const [cceTarget, setCceTarget] = useState<FiscalDocument | null>(null);
   const [cceText, setCceText] = useState('');
 
@@ -626,6 +630,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               res.waitingXmlCount
                 ? ` ${res.waitingXmlCount} compra(s) ainda sem o XML completo: dê ciência e aguarde a próxima busca.`
                 : ''
+            }${
+              res.beingAnsweredCount
+                ? ` ${res.beingAnsweredCount} nota(s) com resposta a caminho da SEFAZ: tente de novo em alguns minutos.`
+                : ''
             }`,
       );
       if (res.integratedNotesCount > 0) {
@@ -1041,12 +1049,30 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                             Chave: {doc.accessKey} {doc.protocol ? `· Prot: ${doc.protocol}` : ''}
                           </p>
                         )}
+                        {isUnansweredLegacyNote(doc) && (
+                          <p className="text-[11px] text-amber-800 dark:text-amber-200">
+                            O serviço antigo não respondeu esta nota. Use "Resolver" para informar o que consta no painel dele.
+                          </p>
+                        )}
                         {doc.friendlyError && (
                           <p className="text-[11px] text-rose-700 dark:text-rose-300">{doc.friendlyError}</p>
                         )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {isUnansweredLegacyNote(doc) && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setLegacyNote(doc);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                          >
+                            <FileText className="h-3 w-3" /> Resolver
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={busy}
@@ -1699,13 +1725,17 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           onOpenNote={(fiscalDocId) => {
             setFilterQuery('');
             setTab('docs');
-            const note = docsList.find((d) => d.id === fiscalDocId);
-            if (note) setCancelTarget(note);
+            // A lista pode estar filtrada ou não trazer uma nota antiga: a que será cancelada é buscada pela identificação.
+            void runPanelAction(async () => {
+              const { document } = await fetchStoredFiscalDocumentViaServer(storeId, fiscalDocId);
+              if (document.status !== 'authorized') return `A nota nº ${document.number} está como "${STATUS_BADGES[document.status].label}".`;
+              setCancelTarget(document);
+            });
           }}
         />
       )}
       {serverConfig && tab === 'services' && (
-        <ServiceInvoicePanel storeId={storeId} busy={busy} errorMsg={errorMsg} run={runPanelAction} config={serverConfig} />
+        <ServiceInvoicePanel key={storeId} storeId={storeId} busy={busy} errorMsg={errorMsg} run={runPanelAction} config={serverConfig} />
       )}
       {serverConfig && tab === 'automation' && (
         <FiscalAutomationPanel
@@ -1730,6 +1760,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             isOwner={isOwner}
           />
           <FiscalCertificatePanel
+            isOwner={isOwner}
             storeId={storeId}
             busy={busy}
             errorMsg={errorMsg}
@@ -1990,6 +2021,21 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       )}
 
       {/* MODAL CANCELAMENTO */}
+      {legacyNote && (
+        <LegacyNoteModal
+          storeId={storeId}
+          note={legacyNote}
+          busy={busy}
+          errorMsg={errorMsg}
+          run={runPanelAction}
+          onClose={() => setLegacyNote(null)}
+          onSettled={async () => {
+            await Promise.all([loadJobs(), loadDocuments()]);
+            await onRefresh();
+          }}
+        />
+      )}
+
       {cancelTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-md rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-3">

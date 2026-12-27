@@ -20,8 +20,12 @@ const readFileBase64 = async (file: File): Promise<string> => {
   return btoa(binary);
 };
 
+interface FiscalCertificatePanelProps extends FiscalConfigPanelProps {
+  isOwner: boolean;
+}
+
 /** Certificado A1 da loja: assina as notas e identifica a empresa na SEFAZ. */
-export const FiscalCertificatePanel: React.FC<FiscalConfigPanelProps> = ({ storeId, config, busy, run, onConfig }) => {
+export const FiscalCertificatePanel: React.FC<FiscalCertificatePanelProps> = ({ storeId, config, busy, run, onConfig, isOwner }) => {
   const [file, setFile] = useState<File | null>(null);
   const [password, setPassword] = useState('');
   const { certificate } = config;
@@ -97,12 +101,13 @@ export const FiscalCertificatePanel: React.FC<FiscalConfigPanelProps> = ({ store
           <button type="submit" disabled={busy || !file || !password} className={PRIMARY}>
             Enviar certificado
           </button>
-          {certificate.installed && (
+          {certificate.installed && isOwner && (
             <button type="button" disabled={busy} onClick={handleRemove} className={DANGER}>
               Remover certificado
             </button>
           )}
         </div>
+        {certificate.installed && !isOwner && <p className={TEXT}>Só o proprietário da loja remove o certificado.</p>}
       </form>
     </section>
   );

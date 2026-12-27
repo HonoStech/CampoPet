@@ -1761,7 +1761,9 @@ export default function App() {
             )}
             {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole) && activeStoreId && (
               <Suspense fallback={null}>
+                {/* Outra loja, outra janela: resposta de uma ação da loja anterior não aparece aqui. */}
                 <InboundNoticePopup
+                  key={activeStoreId}
                   storeId={activeStoreId}
                   isRequested={inboundRequest === activeStoreId}
                   onRequestHandled={() => setInboundRequest('')}

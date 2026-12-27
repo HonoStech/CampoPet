@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { updateStoreFiscalConfig } from '../../lib/apiClient.ts';
+import { updateStoreFiscalConfig, type FiscalConfigPayload } from '../../lib/apiClient.ts';
 import { TAX_REGIME_LABELS, type FiscalEnvironment, type SanitizedFiscalConfigDTO, type TaxRegime } from '../../types/domain.ts';
 import { lookupCep } from '../../lib/utils.ts';
 import { CityPicker } from '../CityPicker.tsx';
@@ -24,6 +24,29 @@ const toForm = (config: SanitizedFiscalConfigDTO) => ({
   nfeNextNumber: config.nfeNextNumber,
 });
 
+type CompanyForm = ReturnType<typeof toForm>;
+
+/** Só o que a pessoa mudou nesta tela: o resto pode ter sido alterado por outra pessoa enquanto ela estava aberta. */
+function changesOf(form: CompanyForm, opened: CompanyForm): FiscalConfigPayload {
+  const changed = <T extends object, K extends keyof T>(now: T, before: T, fields: K[]) =>
+    Object.fromEntries(fields.filter((field) => now[field] !== before[field]).map((field) => [field, now[field]])) as Partial<Pick<T, K>>;
+  const address = changed(form.address, opened.address, Object.keys(form.address) as Array<keyof CompanyForm['address']>);
+  const hasSimplesRates = form.taxRegime === 'simples_nacional' && Boolean(form.simplesIbs || form.simplesCbs);
+  const isRateChanged = form.simplesIbs !== opened.simplesIbs || form.simplesCbs !== opened.simplesCbs;
+  return {
+    ...changed(form, opened, [
+      'environment', 'razaoSocial', 'nomeFantasia', 'stateRegistration', 'municipalRegistration', 'phone',
+      'taxRegime', 'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber',
+    ]),
+    ...(form.cnpj ? { cnpj: form.cnpj } : {}),
+    ...(Object.keys(address).length > 0 ? { address } : {}),
+    ...(form.city.code !== opened.city.code || form.city.uf !== opened.city.uf ? { uf: form.city.uf, cityCode: form.city.code } : {}),
+    ...(hasSimplesRates && isRateChanged
+      ? { simplesRates: { ibs: Number(form.simplesIbs.replace(',', '.')), cbs: Number(form.simplesCbs.replace(',', '.')) } }
+      : {}),
+  };
+}
+
 interface FiscalCompanyPanelProps extends FiscalConfigPanelProps {
   isOwner: boolean;
 }
@@ -31,6 +54,8 @@ interface FiscalCompanyPanelProps extends FiscalConfigPanelProps {
 /** Dados da empresa que vão na nota, ambiente da SEFAZ e numeração. */
 export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId, config, busy, run, onConfig, isOwner }) => {
   const [form, setForm] = useState(() => toForm(config));
+  /** Como o cadastro estava quando o formulário foi preenchido. */
+  const [opened, setOpened] = useState(form);
   const [isEditingCnpj, setIsEditingCnpj] = useState(!config.hasCnpj);
 
   const text = (
@@ -99,29 +124,10 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
       return;
     }
     void run(async () => {
-      const hasSimplesRates = form.taxRegime === 'simples_nacional' && Boolean(form.simplesIbs || form.simplesCbs);
-      const { config: saved } = await updateStoreFiscalConfig(storeId, {
-        environment: form.environment,
-        cnpj: isEditingCnpj ? form.cnpj : undefined,
-        razaoSocial: form.razaoSocial,
-        nomeFantasia: form.nomeFantasia,
-        stateRegistration: form.stateRegistration,
-        municipalRegistration: form.municipalRegistration,
-        phone: form.phone,
-        address: form.address,
-        uf: form.city.uf,
-        cityCode: form.city.code,
-        taxRegime: form.taxRegime,
-        simplesRates: hasSimplesRates
-          ? { ibs: Number(form.simplesIbs.replace(',', '.')), cbs: Number(form.simplesCbs.replace(',', '.')) }
-          : undefined,
-        nfceSerie: form.nfceSerie,
-        nfceNextNumber: form.nfceNextNumber,
-        nfeSerie: form.nfeSerie,
-        nfeNextNumber: form.nfeNextNumber,
-      });
+      const { config: saved } = await updateStoreFiscalConfig(storeId, changesOf(form, opened));
       // O servidor pode ter avançado a numeração enquanto o formulário estava aberto.
       setForm(toForm(saved));
+      setOpened(toForm(saved));
       setIsEditingCnpj(!saved.hasCnpj);
       onConfig(saved);
       const paused = config.automation.issue.enabled && !saved.automation.issue.enabled ? ' A emissão automática foi suspensa: leia o termo de novo na aba Manual ou automática.' : '';

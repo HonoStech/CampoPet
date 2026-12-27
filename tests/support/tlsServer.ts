@@ -97,7 +97,7 @@ export async function startAlertServer(alertCode: number) {
 }
 
 /** Proxy de saída como o de uma hospedagem: só repassa o túnel, sem ver o conteúdo. */
-export async function startProxy(options: { isBlocked?: boolean } = {}) {
+export async function startProxy(options: { isBlocked?: boolean; isSilent?: boolean } = {}) {
   const tunnels: string[] = [];
   const sockets = new Set<net.Socket>();
   const proxy = http.createServer();
@@ -105,6 +105,11 @@ export async function startProxy(options: { isBlocked?: boolean } = {}) {
     tunnels.push(req.url || '');
     if (options.isBlocked) {
       client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+    if (options.isSilent) {
+      sockets.add(client);
+      client.on('error', () => client.destroy());
       return;
     }
     const [host, port] = String(req.url).split(':');

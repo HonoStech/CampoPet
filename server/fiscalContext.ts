@@ -84,6 +84,8 @@ export interface StoredFiscalSettings extends Partial<InboundQueue> {
   inboundParked?: Record<string, Partial<InboundQueue>>;
   /** Busca em andamento: duas ao mesmo tempo contam como excesso para a SEFAZ. */
   inboundSearchingUntilMs?: number;
+  /** Fila que fez a reserva da busca em andamento. */
+  inboundSearchingScope?: string;
   taxAreaRules?: TaxAreaRule[];
   inutilizedRanges?: StoredInutilizedRange[];
   updatedAtIso?: string;
@@ -113,6 +115,18 @@ export function normalizeFiscalEnvironment(env?: string | null): FiscalEnvironme
 const CERTIFICATE_DOC = 'fiscalCertificate';
 
 /** O arquivo .pfx e a senha não são guardados: só a chave e os certificados, cifrados. */
+function sealCertificate(cert: A1Certificate, actorUid: string) {
+  const { validFrom, validUntil, privateKeyPem, certPem, chainPem, ...holder } = cert;
+  return {
+    bundleEncrypted: encryptSecret(JSON.stringify({ privateKeyPem, certPem, chainPem })),
+    ...holder,
+    validFrom: validFrom.toISOString(),
+    validUntil: validUntil.toISOString(),
+    updatedByUid: actorUid,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
 export async function saveCertificate(db: Firestore, storeId: string, cert: A1Certificate, actorUid: string): Promise<void> {
   if (!hasPersistentEncryptionKey()) {
     throw new FiscalError(
@@ -121,24 +135,31 @@ export async function saveCertificate(db: Firestore, storeId: string, cert: A1Ce
       'O servidor está sem a chave APP_ENCRYPTION_KEY. Configure-a antes de guardar o certificado A1.',
     );
   }
-  const { validFrom, validUntil, privateKeyPem, certPem, chainPem, ...holder } = cert;
-  await db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`).set({
-    bundleEncrypted: encryptSecret(JSON.stringify({ privateKeyPem, certPem, chainPem })),
-    ...holder,
-    validFrom: validFrom.toISOString(),
-    validUntil: validUntil.toISOString(),
-    updatedByUid: actorUid,
-    updatedAt: FieldValue.serverTimestamp(),
-  });
+  await db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`).set(sealCertificate(cert, actorUid));
 }
 
+const NO_LEGACY_PFX = { pfxEncrypted: FieldValue.delete(), pfxPasswordEncrypted: FieldValue.delete() };
+
 export async function removeCertificate(db: Firestore, storeId: string): Promise<void> {
-  await Promise.all([
-    db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`).delete(),
-    db
-      .doc(`stores/${storeId}/private_secrets/fiscal`)
-      .set({ pfxEncrypted: FieldValue.delete(), pfxPasswordEncrypted: FieldValue.delete() }, { merge: true }),
-  ]);
+  await db
+    .batch()
+    .delete(db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`))
+    .set(db.doc(`stores/${storeId}/private_secrets/fiscal`), NO_LEGACY_PFX, { merge: true })
+    .commit();
+}
+
+/** Converte o .pfx antigo só se ele ainda for o certificado da loja: a remoção ou a troca feita no meio prevalece. */
+function migrateCertificate(db: Firestore, storeId: string, cert: A1Certificate, pfxEncrypted: unknown): Promise<boolean> {
+  const bundleRef = db.doc(`stores/${storeId}/private_secrets/${CERTIFICATE_DOC}`);
+  const legacyRef = db.doc(`stores/${storeId}/private_secrets/fiscal`);
+  return db.runTransaction(async (tx) => {
+    const [bundle, legacy, oldest] = await tx.getAll(bundleRef, legacyRef, db.doc(`stores/${storeId}/secrets/fiscal`));
+    const source = legacy.exists ? legacy : oldest;
+    if (bundle.exists || source.data()?.pfxEncrypted !== pfxEncrypted) return false;
+    tx.set(bundleRef, sealCertificate(cert, 'system'));
+    tx.set(legacyRef, NO_LEGACY_PFX, { merge: true });
+    return true;
+  });
 }
 
 /** Lê o certificado; o .pfx guardado pela versão anterior é aberto uma vez e convertido. */
@@ -169,11 +190,8 @@ async function loadCertificate(
       Buffer.from(decryptSecret(String(legacy.pfxEncrypted)), 'base64'),
       decryptSecret(String(legacy.pfxPasswordEncrypted || '')),
     );
-    if (hasPersistentEncryptionKey()) {
-      await saveCertificate(db, storeId, certificate, 'system');
-      await db
-        .doc(`stores/${storeId}/private_secrets/fiscal`)
-        .set({ pfxEncrypted: FieldValue.delete(), pfxPasswordEncrypted: FieldValue.delete() }, { merge: true });
+    if (hasPersistentEncryptionKey() && !(await migrateCertificate(db, storeId, certificate, legacy.pfxEncrypted))) {
+      return loadCertificate(db, storeId);
     }
     return { certificate, unreadable: false };
   } catch {
