@@ -8,13 +8,17 @@ import {
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import {
+  collection,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  query,
   serverTimestamp,
   Timestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 
 const PROJECT_ID = 'campopet-rules-test';
@@ -354,6 +358,85 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await assertFails(getDoc(doc(superAdmin, 'stores', 'store_b', 'settings', 'main')));
     await assertFails(getDoc(doc(superAdmin, 'stores', 'store_a', 'orders', 'ord_prep')));
     await assertFails(getDoc(doc(cashierA, 'stores', 'store_a', 'settings', 'integrations')));
+  });
+
+  describe('EMPRESA: quem decide o acesso é a loja da pessoa, e não o que ela escreve no próprio cadastro', () => {
+    const now = new Date();
+    const as = (uid: string) =>
+      testEnv.authenticatedContext(uid, { email: `${uid}@x.com`, email_verified: true }).firestore();
+    const profile = (uid: string, role: string, storeId: string, extra: Record<string, unknown> = {}) => ({
+      uid, email: `${uid}@x.com`, displayName: uid, role, storeId, inviteId: '', active: true, createdAt: now, updatedAt: now, ...extra,
+    });
+    const stamps = () => ({ createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+
+    before(async () => {
+      await testEnv.withSecurityRulesDisabled(async (context) => {
+        const db = context.firestore();
+        const base = (await getDoc(doc(db, 'stores', 'store_b'))).data();
+        for (const [id, organizationId] of [['org_matriz', 'org_1'], ['org_filial', 'org_1'], ['org_outra', 'org_2']]) {
+          await setDoc(doc(db, 'stores', id), { ...base, name: id, organizationId });
+          await setDoc(doc(db, 'stores', id, 'orders', 'ord_1'), makeBaseOrder());
+        }
+        for (const id of ['org_1', 'org_2']) {
+          await setDoc(doc(db, 'organizations', id), { name: id });
+          await setDoc(doc(db, 'organizations', id, 'invoices', 'inv_1'), { amountBrl: 10 });
+        }
+        await setDoc(doc(db, 'users', 'dona'), profile('dona', 'admin', 'org_matriz'));
+        await setDoc(doc(db, 'users', 'caixa'), profile('caixa', 'cashier', 'org_matriz'));
+        await setDoc(doc(db, 'users', 'gerencia'), profile('gerencia', 'manager', 'org_matriz'));
+        // Cadastro adulterado antes da correção: continua no banco e não pode abrir a outra empresa.
+        await setDoc(doc(db, 'users', 'intruso'), profile('intruso', 'admin', 'org_outra', { organizationId: 'org_1' }));
+        await setDoc(doc(db, 'storeInvites', 'inv_gerente'), {
+          email: 'gerente@x.com', storeId: 'org_outra', storeName: 'Outra', role: 'manager', active: true, createdByUid: 'intruso', createdAt: now, updatedAt: now,
+        });
+      });
+    });
+
+    const readsNothingOf = async (uid: string, storeId: string, orgId: string) => {
+      const db = as(uid);
+      await assertFails(getDoc(doc(db, 'stores', storeId, 'orders', 'ord_1')));
+      await assertFails(getDoc(doc(db, 'organizations', orgId)));
+      await assertFails(getDoc(doc(db, 'organizations', orgId, 'invoices', 'inv_1')));
+      await assertFails(getDocs(query(collection(db, 'stores'), where('organizationId', '==', orgId))));
+    };
+
+    it('conta nova não se declara de uma empresa', async () => {
+      const curioso = as('curioso');
+      const fresh = { ...profile('curioso', 'customer', ''), ...stamps() };
+      await assertFails(setDoc(doc(curioso, 'users', 'curioso'), { ...fresh, organizationId: 'org_1' }));
+      await assertSucceeds(setDoc(doc(curioso, 'users', 'curioso'), fresh));
+      await readsNothingOf('curioso', 'org_matriz', 'org_1');
+    });
+
+    it('administrador não troca a própria empresa, e cadastro já adulterado não abre a loja alheia', async () => {
+      await assertFails(updateDoc(doc(as('dona'), 'users', 'dona'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(as('dona'), 'users', 'caixa'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
+      await readsNothingOf('intruso', 'org_matriz', 'org_1');
+      await assertSucceeds(updateDoc(doc(as('intruso'), 'users', 'intruso'), { organizationId: '', updatedAt: serverTimestamp() }));
+      await assertFails(setDoc(doc(as('intruso'), 'storeInvites', 'inv_cumplice'), {
+        email: 'cumplice@x.com', storeId: 'org_matriz', storeName: 'Matriz', role: 'admin', active: true, createdByUid: 'intruso', ...stamps(),
+      }));
+    });
+
+    it('convite legítimo é aceito, mas sem declarar outra empresa', async () => {
+      const gerente = as('gerente');
+      const accepted = { ...profile('gerente', 'manager', 'org_outra', { inviteId: 'inv_gerente' }), ...stamps() };
+      await assertFails(setDoc(doc(gerente, 'users', 'gerente'), { ...accepted, organizationId: 'org_1' }));
+      await assertSucceeds(setDoc(doc(gerente, 'users', 'gerente'), accepted));
+      await assertSucceeds(getDoc(doc(gerente, 'stores', 'org_outra', 'orders', 'ord_1')));
+      await readsNothingOf('gerente', 'org_matriz', 'org_1');
+    });
+
+    it('quem administra a matriz entra na filial da mesma empresa; gerente e caixa ficam só na loja deles', async () => {
+      const dona = as('dona');
+      await assertSucceeds(getDoc(doc(dona, 'stores', 'org_filial', 'orders', 'ord_1')));
+      await assertSucceeds(getDoc(doc(dona, 'organizations', 'org_1', 'invoices', 'inv_1')));
+      await assertSucceeds(getDocs(query(collection(dona, 'stores'), where('organizationId', '==', 'org_1'))));
+      await assertSucceeds(getDoc(doc(as('gerencia'), 'stores', 'org_matriz', 'orders', 'ord_1')));
+      await assertFails(getDoc(doc(as('gerencia'), 'stores', 'org_filial', 'orders', 'ord_1')));
+      await assertFails(getDoc(doc(as('caixa'), 'stores', 'org_filial', 'orders', 'ord_1')));
+      await readsNothingOf('caixa', 'org_filial', 'org_1');
+    });
   });
 
   it('APPEND-ONLY & SERVER-ONLY: bloqueia edição/exclusão de stockMovements e acesso a idempotencyKeys', async () => {

@@ -73,12 +73,20 @@ service cloud.firestore {
         : '';
     }
 
+    // A empresa de quem administra é a da loja em que a pessoa trabalha. O `organizationId` do cadastro dela não decide
+    // acesso: o cadastro é gravado pelo navegador, enquanto a loja só entra nele por convite ou pelo servidor.
+    function userOrgId() {
+      return userDoc().storeId != '' && userDoc().role in ['admin', 'manager']
+        ? storeOrgId(userDoc().storeId)
+        : '';
+    }
+
     function isSameOrganization(orgId) {
       return isVerifiedUser()
         && hasUserDoc()
         && userDoc().active == true
-        && userDoc().get('organizationId', '') == orgId
-        && orgId != '';
+        && orgId != ''
+        && userOrgId() == orgId;
     }
 
     function hasStoreAccess(storeId) {
@@ -88,7 +96,7 @@ service cloud.firestore {
         && storeExistsAndActive(storeId)
         && (
           userDoc().storeId == storeId ||
-          (userDoc().role in ['admin', 'manager'] && userDoc().get('organizationId', '') != '' && userDoc().get('organizationId', '') == storeOrgId(storeId))
+          (userDoc().role == 'admin' && userOrgId() != '' && userOrgId() == storeOrgId(storeId))
         );
     }
 
@@ -738,6 +746,7 @@ service cloud.firestore {
         (isVerifiedUser() && resource.data.storeId != '' && resource.data.role != 'super_admin' && isStoreManagerOrAdmin(resource.data.storeId));
       allow create: if isValidId(userId)
         && isValidUserProfile(incoming())
+        && incoming().get('organizationId', '') == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
@@ -747,6 +756,7 @@ service cloud.firestore {
         );
       allow update: if isValidId(userId)
         && isValidUserProfile(incoming())
+        && incoming().get('organizationId', '') in ['', existing().get('organizationId', '')]
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -767,7 +777,7 @@ service cloud.firestore {
         (isVerifiedUser() && storeId == 'demo_campopet' && resource.data.get('isDemo', false) == true) ||
         hasStoreAccess(storeId)
       );
-      allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().get('organizationId', '') != '' && resource.data.get('organizationId', '') == userDoc().get('organizationId', ''));
+      allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userOrgId() != '' && resource.data.get('organizationId', '') == userOrgId());
       allow create: if isValidId(storeId)
         && isSuperAdmin()
         && isValidStoreTenant(incoming())

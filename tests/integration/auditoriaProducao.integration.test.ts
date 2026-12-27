@@ -36,6 +36,7 @@ test('AUD-01: a conferência encontra cada caso antigo, ignora os corretos e nã
   await put(`${S}/batches/b2`, { ...lote, expiresAt: '2028-01-31' });
   await put(`${S}/batches/b3`, { ...lote, nfeKey: '', expiresAt: '2027-03-10' });
   await put(`organizations/${SYNTHETIC_ORG_2}/invoices/i1`, { status: 'paid' });
+  await put('users/uid_cashier_s1', { storeId: SYNTHETIC_STORE_1, role: 'cashier', organizationId: SYNTHETIC_ORG_2 });
 
   const snapshot = () => JSON.stringify(['stores', 'organizations', `${S}/orders`, `${S}/batches`, `${S}/products`, `${S}/fiscalDocuments`, `${S}/settings`].map((c) => h.db.listEntries(c, false)));
   const original = snapshot();
@@ -44,6 +45,7 @@ test('AUD-01: a conferência encontra cada caso antigo, ignora os corretos e nã
   assert.deepEqual(
     achados.map((a) => `${a.conferencia} | ${a.loja} | ${a.referencia}`).sort(),
     [
+      `Cadastro com o código de outra empresa | ${SYNTHETIC_STORE_1} | conta uid_cashier_s1`,
       `Item com NCM de ração sem confirmação no cadastro | ${SYNTHETIC_STORE_1} | modelo 65 série 1 nº 6`,
       `Lote importado com validade provavelmente inventada (1 ano) | ${SYNTHETIC_STORE_1} | Vermífugo — lote L1`,
       `Mais de uma nota autorizada para a mesma venda | ${SYNTHETIC_STORE_1} | v1`,

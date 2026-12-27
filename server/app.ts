@@ -267,7 +267,7 @@ async function resolveCallerAccess(
     };
   }
 
-  const role = staffRole(userProfile, store);
+  const role = await staffRole(userProfile, store);
   if (role) {
     return {
       effectiveRole: role,
@@ -802,31 +802,34 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      await resolveCallerAccess(
+      const { store, effectiveRole } = await resolveCallerAccess(
         decoded.uid,
         decoded.email,
         decoded.email_verified,
         storeId,
       );
+      // Cliente da loja virtual não vê nada da empresa. Da equipe, só quem administra vê cobranças e chaves.
+      if (effectiveRole === 'customer' && !store.isDemo) {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'Só a equipe da loja vê o plano.', correlationId });
+        return;
+      }
+      const canSeeInvoices = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
+      const canSeeKeys = store.isDemo || effectiveRole === 'admin';
 
       const state = await ensureOrganizationStateForStore(storeId);
       const quotas = computeEffectiveQuotas(state.subscription);
+      const orgRef = adminDb.doc(`organizations/${state.organization.id}`);
 
-      const [invoicesSnap, storesSnap, apiKeysSnap] = await Promise.all([
-        adminDb
-          .collection(`organizations/${state.organization.id}/invoices`)
-          .orderBy('issuedAt', 'desc')
-          .limit(20)
-          .get(),
+      const [invoices, storesSnap, apiKeys] = await Promise.all([
+        canSeeInvoices
+          ? orgRef.collection('invoices').orderBy('issuedAt', 'desc').limit(20).get().then((s) => s.docs)
+          : [],
         adminDb
           .collection('stores')
           .where('organizationId', '==', state.organization.id)
           .limit(30)
           .get(),
-        adminDb
-          .collection(`organizations/${state.organization.id}/apiKeys`)
-          .limit(20)
-          .get(),
+        canSeeKeys ? orgRef.collection('apiKeys').limit(20).get().then((s) => s.docs) : [],
       ]);
 
       res.status(200).json({
@@ -837,7 +840,7 @@ export function createApiApp(): express.Express {
           ...quotas,
           features: Array.from(quotas.features),
         },
-        invoices: invoicesSnap.docs.map((d) => ({
+        invoices: invoices.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<BillingInvoice, 'id'>),
         })),
@@ -847,7 +850,7 @@ export function createApiApp(): express.Express {
             ...(d.data() as Omit<StoreTenant, 'id'>),
           }))
           .filter((s) => s.status !== 'suspended'),
-        apiKeys: apiKeysSnap.docs.map((d) => ({
+        apiKeys: apiKeys.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<OrganizationApiKey, 'id'>),
         })),

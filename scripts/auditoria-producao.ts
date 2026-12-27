@@ -154,8 +154,29 @@ async function auditarAssinaturas(db: Firestore): Promise<Achado[]> {
   return achados;
 }
 
+/**
+ * O sistema nunca grava a empresa no cadastro da pessoa. Quando está lá e não é a da loja em que ela trabalha,
+ * alguém pode ter escrito à mão para entrar na loja de outra empresa, o que as regras antigas permitiam.
+ */
+async function auditarCadastros(db: Firestore): Promise<Achado[]> {
+  const orgOfStore = new Map<string, string>();
+  for await (const store of pages(db.collection('stores'))) orgOfStore.set(store.id, text((store.data() as Json).organizationId));
+  const achados: Achado[] = [];
+  for await (const user of pages(db.collection('users'))) {
+    const { organizationId, storeId } = user.data() as Json;
+    if (!organizationId || orgOfStore.get(text(storeId)) === text(organizationId)) continue;
+    achados.push({
+      conferencia: 'Cadastro com o código de outra empresa',
+      loja: text(storeId) || 'sem loja',
+      referencia: `conta ${user.id}`,
+      detalhe: `aponta para a empresa ${text(organizationId)}; veja com a pessoa e procure acessos estranhos nas lojas dessa empresa`,
+    });
+  }
+  return achados;
+}
+
 export async function auditarProducao(db: Firestore): Promise<Achado[]> {
-  const achados = await auditarAssinaturas(db);
+  const achados = [...(await auditarAssinaturas(db)), ...(await auditarCadastros(db))];
   for await (const store of pages(db.collection('stores'))) {
     if ((store.data() as Json).isDemo === true) continue;
     achados.push(...(await auditarLoja(db, store.id)));

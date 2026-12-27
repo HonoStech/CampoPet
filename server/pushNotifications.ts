@@ -105,19 +105,29 @@ function deleteDeviceOf(ref: FirebaseFirestore.DocumentReference, uid: string): 
 /** Ao sair da conta. Cobre todas as lojas da pessoa, mesmo que o plano ou o cargo tenham mudado depois da inscrição. */
 export async function forgetPushDevice(uid: string, endpoint: string): Promise<void> {
   const profile = (await adminDb.doc(`users/${uid}`).get()).data() as Partial<UserProfile> | undefined;
-  const siblings = profile?.organizationId
-    ? (await adminDb.collection('stores').where('organizationId', '==', profile.organizationId).get()).docs.map((d) => d.id)
+  const organizationId = await organizationOf(profile);
+  const siblings = organizationId
+    ? (await adminDb.collection('stores').where('organizationId', '==', organizationId).get()).docs.map((d) => d.id)
     : [];
   const storeIds = new Set([...(profile?.storeId ? [profile.storeId] : []), ...siblings]);
   await Promise.all([...storeIds].map((storeId) => removePushDevice(storeId, uid, endpoint)));
 }
 
-/** Papel de uma pessoa da equipe na loja, ou nulo para quem saiu, foi desativado ou é de outra empresa. */
-export function staffRole(profile: Partial<UserProfile> | null, store: StoreTenant): UserRole | null {
+/** Empresa da loja em que a pessoa trabalha. A do cadastro dela não serve: o navegador é quem grava o cadastro. */
+async function organizationOf(profile: Partial<UserProfile> | null | undefined): Promise<string | undefined> {
+  if (!profile?.storeId) return undefined;
+  return ((await adminDb.doc(`stores/${profile.storeId}`).get()).data() as Partial<StoreTenant> | undefined)?.organizationId;
+}
+
+/**
+ * Papel de uma pessoa da equipe na loja, ou nulo para quem saiu, foi desativado ou é de outra empresa.
+ * O convite vale para uma loja; só o administrador entra também nas outras lojas da mesma empresa.
+ */
+export async function staffRole(profile: Partial<UserProfile> | null, store: StoreTenant): Promise<UserRole | null> {
   if (!profile || profile.active !== true) return null;
-  const isInOrganization =
-    (profile.role === 'admin' || profile.role === 'manager') && Boolean(profile.organizationId) && profile.organizationId === store.organizationId;
-  return profile.storeId === store.id || isInOrganization ? (profile.role as UserRole) || 'customer' : null;
+  if (profile.storeId === store.id) return (profile.role as UserRole) || 'customer';
+  if (profile.role !== 'admin' || !store.organizationId) return null;
+  return (await organizationOf(profile)) === store.organizationId ? 'admin' : null;
 }
 
 /** Envia aos aparelhos de quem ainda tem acesso à loja. Com `onlyUid`, só aos dessa pessoa. */
@@ -136,7 +146,8 @@ export async function sendStorePush(
     const known = access.get(uid);
     if (known) return known;
     const checking = adminDb.doc(`users/${uid}`).get()
-      .then((profile) => (INBOUND_ROLES as readonly string[]).includes(staffRole((profile.data() as UserProfile | undefined) || null, store) || ''));
+      .then((profile) => staffRole((profile.data() as UserProfile | undefined) || null, store))
+      .then((role) => (INBOUND_ROLES as readonly string[]).includes(role || ''));
     access.set(uid, checking);
     return checking;
   };

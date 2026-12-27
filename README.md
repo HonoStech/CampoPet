@@ -63,7 +63,7 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 5. **Dependências (`package.json` / `bun.lock`)**:
    - Este repositório usa `bun.lock`. Para migrar para `npm` puro ou atualizar `esbuild`/`vite`/Vitest, valide em uma branch separada para não quebrar o ambiente de build.
 6. **Conferência dos dados antigos**:
-   - `GOOGLE_APPLICATION_CREDENTIALS=/caminho/service-account.json npm run audit:producao` procura notas duplicadas, notas do regime regular emitidas como Simples, itens com NCM de ração sem confirmação, planos ativos sem fatura paga, pedidos com itens cortados e lotes com validade inventada. Só lê os dados e gera `auditoria-producao.csv`.
+   - `GOOGLE_APPLICATION_CREDENTIALS=/caminho/service-account.json npm run audit:producao` procura cadastros que apontam para outra empresa, notas duplicadas, notas do regime regular emitidas como Simples, itens com NCM de ração sem confirmação, planos ativos sem fatura paga, pedidos com itens cortados e lotes com validade inventada. Só lê os dados e gera `auditoria-producao.csv`.
 7. **Pix dinâmico da Efí**:
    - Na Efí, crie a aplicação com os escopos `cob.write`, `cob.read`, `webhook.write` e `webhook.read`, gere o certificado de produção e converta: `openssl pkcs12 -in certificado.p12 -out certificado.pem -nodes -password pass:`.
    - Em Configurações > Pagamentos, cole o mesmo `.pem` nos campos de certificado e de chave privada, salve em produção, teste a conexão e ative o aviso automático.
