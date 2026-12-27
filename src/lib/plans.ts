@@ -35,7 +35,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'Crediário / Caderneta de fiado no PDV com controle de baixas',
       'Controle de lotes e validade FEFO com alertas',
       'Catálogo digital com link compartilhável e pedidos on-line',
-      'Emissão fiscal opcional via Add-on Fiscal (+R$ 39,90/mês)',
+      'Emissão fiscal opcional via Add-on Fiscal (+R$ 89,90/mês)',
     ],
   },
   essential: {
@@ -129,7 +129,7 @@ export const ADDON_CATALOG: Record<AddonId, AddonDefinition> = {
     id: 'addon_fiscal',
     name: 'Add-on Fiscal NFC-e / NF-e',
     description: 'Habilita emissão de NFC-e (65) e NF-e (55) no plano Starter com franquia de 150 notas/mês.',
-    monthlyPriceBrl: 39.9,
+    monthlyPriceBrl: 89.9,
     eligiblePlans: ['starter'],
     unlocksFeatures: ['fiscal_nfce_nfe', 'supplier_xml_auto_import'],
     addsQuota: { fiscalDocuments: 150 },
