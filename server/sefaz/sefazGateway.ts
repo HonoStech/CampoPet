@@ -46,6 +46,12 @@ export function contingencyTypeForUf(uf: string): 6 | 7 {
   return UF_SVC[uf] === 'SVC-RS' ? 7 : 6;
 }
 
+/** Servidores que autorizam as notas do estado, para a loja saber com quem o sistema fala. */
+export function authorizationHosts(uf: string, environment: FiscalEnvironment): { nfe: string; nfce: string } {
+  const host = (service: 'NFeAutorizacao' | 'NFCeAutorizacao') => new URL(getSefazUrl(uf, environment, service)).host;
+  return { nfe: host('NFeAutorizacao'), nfce: host('NFCeAutorizacao') };
+}
+
 /** AC, BA e SP desligaram a inutilização em novembro de 2026 (NT 2023.002 v1.02). */
 export function hasInutilization(uf: string): boolean {
   return !UFS_SEM_INUTILIZACAO.has(uf);

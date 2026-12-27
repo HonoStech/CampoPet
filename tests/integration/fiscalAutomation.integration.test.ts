@@ -471,15 +471,143 @@ test('FIL-11: "Enviar as pendentes" envia todas, inclusive as que pararam pela c
 
 test('FIL-12: o aviso do sistema conta as notas paradas e diz quando o automático foi suspenso', async () => {
   const alerts = async (role: Role = 'cashierS1') => (await call('GET', `${API}/alerts`, undefined, role)).json?.alerts;
-  assert.deepEqual(await alerts(), { needsAction: 0, waiting: 0, automationSuspended: '' });
+  assert.deepEqual(await alerts(), { needsAction: 0, waiting: 0, automationSuspended: '', emissionPaused: false });
   await turnOn('issue');
   await h.db.doc(`${S}/products/prod_a`).update({ ncm: '' });
   await sell();
-  assert.deepEqual(await alerts(), { needsAction: 1, waiting: 0, automationSuspended: '' });
+  assert.deepEqual(await alerts(), { needsAction: 1, waiting: 0, automationSuspended: '', emissionPaused: false });
   const saved = await call('PUT', `${API}/config`, { cityCode: '3170206' });
   assert.equal(saved.status, 200, saved.text);
   assert.match(String((await alerts() as Json).automationSuspended), /município .* mudou/);
   assert.equal((await call('GET', `${API}/alerts`, undefined, 'adminS2')).status, 403);
+});
+
+for (const mode of ['automática', 'manual']) {
+  test(`AMB-01: venda feita em teste não vira nota de produção sozinha (loja ${mode})`, async (t) => {
+    if (mode === 'automática') await turnOn('issue');
+    // Uma venda sem resposta da SEFAZ e outra que nem saiu.
+    goOffline(['autorizacao', 'consulta'], true);
+    const [first] = [await sell({ issueFiscalDoc: '65' }), await setFiscal({ emissionPaused: true }), await sell({ issueFiscalDoc: '65' })];
+    await setFiscal({ emissionPaused: false });
+    goOnline();
+    const saved = await call('PUT', `${API}/config`, { environment: 'producao' });
+    assert.equal(saved.status, 200, saved.text);
+    skipTime(t, 5);
+    const production = () => h.gov.calls.filter((c) => c.service === 'autorizacao' && readXmlTag(c.xml, 'tpAmb') === '1').length;
+    await runQueue();
+    await call('GET', `${API}/alerts`);
+    const run = await call('POST', `${API}/jobs/run`, {}, 'cashierS1');
+    assert.deepEqual([production(), run.json?.processed], [0, 0], 'nem o relógio nem o botão de todas emitem');
+    const jobs = await listJobs();
+    assert.deepEqual(jobs.map((j) => [j.status, j.lastErrorCode]), [['needs_action', 'FISCAL_JOB_SCOPE_CHANGED'], ['needs_action', 'FISCAL_JOB_SCOPE_CHANGED']]);
+    assert.match(jobs[0].lastError, /tire da lista.*valor fiscal/);
+
+    // Escolhida uma a uma, a nota sai: pode ter sido uma venda de verdade.
+    const job = jobs.find((j) => j.orderId === orderId(first));
+    await call('POST', `${API}/jobs/run`, { jobId: job?.id });
+    assert.deepEqual([production(), read(`orders/${orderId(first)}`).fiscalDocStatus], [1, 'authorized']);
+  });
+}
+
+test('AMB-02: nota pendente não troca de estado junto com a loja', async (t) => {
+  goOffline(['autorizacao', 'consulta'], true);
+  await sell({ issueFiscalDoc: '65' });
+  goOnline();
+  const sent = h.gov.count('autorizacao');
+  await call('PUT', `${API}/config`, { cityCode: '3170206' });
+  skipTime(t, 5);
+  // Mesmo pedida na tela, a primeira tentativa só explica o que mudou.
+  await call('POST', `${API}/jobs/run`, { jobId: (await listJobs())[0].id });
+  assert.deepEqual([h.gov.count('autorizacao'), (await listJobs())[0].lastErrorCode], [sent, 'FISCAL_JOB_SCOPE_CHANGED']);
+  // Quem leu o aviso de homologação não aceitou emitir em produção.
+  await call('PUT', `${API}/config`, { environment: 'producao' });
+  await call('POST', `${API}/jobs/run`, { jobId: (await listJobs())[0].id });
+  assert.equal(h.gov.count('autorizacao'), sent);
+  assert.match((await listJobs())[0].lastError, /em produção, com valor fiscal/);
+  await call('PUT', `${API}/config`, { environment: 'homologacao' });
+  // De volta ao município da venda, a pendência volta a andar.
+  await call('PUT', `${API}/config`, { cityCode: '3543402' });
+  assert.equal((await call('POST', `${API}/jobs/run`, {})).json?.authorized, 1);
+});
+
+test('DUP-04: envio perdido seguido de recusa segura a troca de modelo só enquanto há risco de nota dupla', async (t) => {
+  const order = await createOrder({ fulfillmentType: 'entrega', deliveryAddress: 'Rua A, 1', customerDocument: VALID_CPF, deliveryFiscalAddress: SYNTHETIC_ADDRESS });
+  await h.db.doc(`${S}/orders/${order}`).update({ status: 'em_preparo' });
+  const issue = (model: string) => call('POST', '/api/fiscal/issue', { storeId: SYNTHETIC_STORE_1, orderOrSaleId: order, model, paymentMethod: 'cartao' });
+  goOffline(['autorizacao', 'consulta'], true);
+  await issue('65');
+  h.gov.onAuthorization((request) => authorizationReply('778', 'Rejeicao: Informado NCM inexistente', request.accessKey));
+  await issue('65');
+  assert.equal(read(`orders/${order}`).fiscalDocStatus, 'rejected');
+  goOnline();
+  const early = await issue('55');
+  assert.deepEqual([early.status, early.json?.error], [409, 'FISCAL_EMISSION_IN_PROGRESS'], early.text);
+  assert.match(String(early.json?.message), /NFC-e desta venda foi enviada há pouco.*em dobro/);
+  skipTime(t, 6);
+  const later = await issue('55');
+  assert.deepEqual([(later.json?.document as Json)?.model, (later.json?.document as Json)?.status], ['55', 'authorized'], later.text);
+  assert.equal(h.gov.notes.size, 1);
+});
+
+test('DUP-05: se o envio perdido virou nota, a troca de modelo devolve essa nota', async (t) => {
+  const order = await createOrder({ fulfillmentType: 'entrega', deliveryAddress: 'Rua A, 1', customerDocument: VALID_CPF, deliveryFiscalAddress: SYNTHETIC_ADDRESS });
+  await h.db.doc(`${S}/orders/${order}`).update({ status: 'em_preparo' });
+  const issue = (model: string) => call('POST', '/api/fiscal/issue', { storeId: SYNTHETIC_STORE_1, orderOrSaleId: order, model, paymentMethod: 'cartao' });
+  // A primeira foi autorizada sem resposta; na segunda tentativa a consulta ainda não a mostra e outra é recusada.
+  h.gov.handler = (request, answer) => {
+    if (request.service === 'autorizacao') answer();
+    throw connectionLost(true);
+  };
+  await issue('65');
+  const hidden = new Map(h.gov.notes);
+  h.gov.notes.clear();
+  h.gov.onAuthorization((request) => authorizationReply('778', 'Rejeicao: Informado NCM inexistente', request.accessKey));
+  await issue('65');
+  for (const [key, note] of hidden) h.gov.notes.set(key, note);
+  goOnline();
+  skipTime(t, 6);
+  const res = await issue('55');
+  assert.deepEqual([(res.json?.document as Json)?.model, (res.json?.document as Json)?.status], ['65', 'authorized'], res.text);
+  assert.equal(h.gov.notes.size, 1);
+});
+
+test('PED-05: pedido com nota de teste recebe a nota de verdade quando a loja já está em produção', async () => {
+  await turnOn('issue');
+  const order = await createOrder({ fulfillmentType: 'entrega', deliveryAddress: 'Rua A, 1', customerDocument: VALID_CPF, deliveryFiscalAddress: SYNTHETIC_ADDRESS });
+  await h.db.doc(`${S}/orders/${order}`).update({ status: 'em_preparo' });
+  await call('POST', '/api/fiscal/issue', { storeId: SYNTHETIC_STORE_1, orderOrSaleId: order, paymentMethod: 'cartao' });
+  assert.equal(read(`orders/${order}`).fiscalDocStatus, 'authorized');
+  await call('PUT', `${API}/config`, { environment: 'producao' });
+  await turnOn('issue');
+  await setStatus(order, 'saiu_entrega');
+  const docs = () => records('fiscalDocuments').map((d) => `${String(d.environment)}:${String(d.status)}`).sort();
+  await waitFor(() => docs().length === 2);
+  assert.deepEqual(docs(), ['homologation:authorized', 'production:authorized']);
+});
+
+test('PED-06: nota gravada e não ligada ao pedido, por queda do servidor, é ligada na retomada', async () => {
+  const sale = await sell({ issueFiscalDoc: '65' });
+  const order = orderId(sale);
+  const noteId = read(`orders/${order}`).fiscalDocId;
+  await h.db.doc(`${S}/orders/${order}`).update({ fiscalDocId: '', fiscalDocStatus: '' });
+  const res = await call('POST', '/api/fiscal/issue', { storeId: SYNTHETIC_STORE_1, orderOrSaleId: order, paymentMethod: 'dinheiro' });
+  assert.equal(res.json?.ok, true, res.text);
+  const saved = read(`orders/${order}`);
+  assert.deepEqual([saved.fiscalDocId, saved.fiscalDocStatus, saved.fiscalDocModel, h.gov.notes.size], [noteId, 'authorized', '65', 1]);
+});
+
+test('CAN-03: pedido cancelado durante um envio recusado não deixa pendência', async () => {
+  await turnOn('issue');
+  const order = await createOrder();
+  await h.db.doc(`${S}/orders/${order}`).update({ status: 'pronto_retirada' });
+  h.gov.onAuthorization(async (request) => {
+    await h.db.doc(`${S}/orders/${order}`).update({ status: 'cancelado' });
+    return authorizationReply('778', 'Rejeicao: Informado NCM inexistente', request.accessKey);
+  });
+  await setStatus(order, 'entregue');
+  await waitFor(() => read(`orders/${order}`).fiscalDocStatus === 'rejected');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal((await listJobs()).length, 0);
 });
 
 test('DUP-01: NF-e sem resposta e NFC-e pedida depois: a venda continua com uma nota só', async () => {
@@ -735,14 +863,22 @@ test('MUN-06: cadastro antigo com duas cidades diferentes espera o lojista escol
   await h.db.doc(`${S}/settings/main`).set({ cityUf: 'Belo Horizonte / MG' }, { merge: true });
   const city = async () => ((await call('GET', `${API}/config`)).json?.config as Json).cityCode;
   assert.equal(await city(), '');
-  await h.db.doc(`${S}/settings/main`).set({ cityUf: 'Uberlândia / MG' }, { merge: true });
-  assert.equal(await city(), '3170206');
+  for (const sameCity of ['Uberlândia / MG', 'Uberlândia', 'uberlandia-mg']) {
+    await h.db.doc(`${S}/settings/main`).set({ cityUf: sameCity }, { merge: true });
+    assert.equal(await city(), '3170206', sameCity);
+  }
 });
 
 test('MUN-07: trocar só o estado é recusado; trocar o município leva junto a cidade do Pix', async () => {
   const partial = await call('PUT', `${API}/config`, { uf: 'MG', cityCode: '' });
   assert.deepEqual([partial.status, partial.json?.error], [422, 'INVALID_CITY'], partial.text);
   await h.db.doc(`${S}/settings/payments`).set({ pixCity: 'Ribeirão Preto' }, { merge: true });
+  await call('PUT', `${API}/config`, { cityCode: '3170206' });
+  assert.equal(read('settings/payments').pixCity, 'Uberlândia');
+  // Nome cortado em 15 letras termina em espaço.
+  await call('PUT', `${API}/config`, { cityCode: '2708600' });
+  assert.equal(read('settings/payments').pixCity, 'São Miguel dos');
+  await h.db.doc(`${S}/settings/payments`).set({ pixCity: 'São Miguel dos ' }, { merge: true });
   await call('PUT', `${API}/config`, { cityCode: '3170206' });
   assert.equal(read('settings/payments').pixCity, 'Uberlândia');
   await h.db.doc(`${S}/settings/payments`).set({ pixCity: 'Escrita à mão' }, { merge: true });

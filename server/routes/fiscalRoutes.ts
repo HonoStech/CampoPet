@@ -258,6 +258,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         needsAction,
         waiting: jobs.length - needsAction,
         automationSuspended: config.automation.issue.suspendedReason,
+        emissionPaused: config.emissionPaused,
       };
       res.status(200).json({ ok: true, alerts, correlationId });
     } catch (err) {
@@ -295,6 +296,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         throw new FiscalError(409, 'FISCAL_JOB_IN_PROGRESS', 'Esta nota já saiu para a SEFAZ e precisa ser concluída.');
       }
       await adminDb.doc(`fiscalJobs/${job.id}`).delete();
+      const orderRef = adminDb.doc(`stores/${storeId}/orders/${job.orderId.replace(/\//g, '_')}`);
+      if (job.kind === 'issue' && (await orderRef.get()).exists) await orderRef.update({ fiscalNoteDismissed: true });
       await fiscalService.writeAudit(storeId, decoded.uid, {
         action: 'fiscal.job.dismiss',
         entityType: 'fiscalJob',

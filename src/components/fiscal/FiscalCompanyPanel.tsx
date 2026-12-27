@@ -184,6 +184,11 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
       </div>
 
       <CityPicker value={form.city} onChange={(city) => setForm({ ...form, city })} required />
+        {config.sefazHosts && form.city.code === config.cityCode && (
+          <p className={TEXT}>
+            Notas de {config.cityUf}: NF-e autorizada em {config.sefazHosts.nfe} e NFC-e em {config.sefazHosts.nfce}.
+          </p>
+        )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {addressText('cep', 'CEP', { inputMode: 'numeric', onBlur: () => void fillFromCep() })}

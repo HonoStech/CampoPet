@@ -55,6 +55,12 @@ const NOTE_STATUS_LABELS: Record<FiscalDocumentStatus, string> = {
   inutilized: 'sem nota',
 };
 
+function noteLabel(order: StoreOrder): string {
+  if (order.fiscalDocId) return ` · ${order.fiscalDocStatus ? NOTE_STATUS_LABELS[order.fiscalDocStatus] : 'com nota'}`;
+  const isWaiting = order.fiscalQueuedAt && !order.fiscalNoteDismissed && order.status !== 'cancelado';
+  return isWaiting ? ' · nota pendente, veja no Hub Fiscal' : '';
+}
+
 const FILTER_TABS: { id: 'ALL' | OrderStatus; label: string }[] = [
   { id: 'ALL', label: 'Todos' },
   { id: 'aguardando_pagamento', label: 'Novos / Aguardando' },
@@ -385,7 +391,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     <p className="text-[11px] uppercase text-[#4E5C2E] dark:text-[#B4BEA3]">
                       Pagamento: {ord.paymentMethod}
                       {ord.paymentStatus === 'paid' ? ' · pago' : ''}
-                      {ord.fiscalDocId ? ` · ${ord.fiscalDocStatus ? NOTE_STATUS_LABELS[ord.fiscalDocStatus] : 'com nota'}` : ''}
+                      {noteLabel(ord)}
                     </p>
                   </div>
                 </div>

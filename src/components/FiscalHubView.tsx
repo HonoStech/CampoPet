@@ -1072,7 +1072,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 A busca traz as notas dos fornecedores e lança os produtos no estoque, com as alíquotas por área e por item. Compras de antes da primeira busca só entram pelo botão "Lançar no estoque".
               </p>
               <p className="mt-2 flex flex-wrap items-center gap-2 text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-                Entrada automática: {isInboundAutomatic ? 'ligada' : 'desligada'}
+                Entrada automática: {isInboundAutomatic ? 'ligada, com busca sempre que alguém abre esta tela' : 'desligada'}
                 {isInboundAutomatic ? (
                   <button type="button" disabled={busy} onClick={turnOffInbound} className="font-semibold underline cursor-pointer">
                     Desligar

@@ -23,7 +23,7 @@ import { decryptSecret, encryptSecret, hasPersistentEncryptionKey, readPrivateSe
 import { readA1Certificate, type A1Certificate } from './sefaz/certificate.ts';
 import { DemoGateway } from './sefaz/demoGateway.ts';
 import { missingIssuerFields, type FiscalIssuer } from './sefaz/nfeMapper.ts';
-import { hasInutilization, SefazGateway } from './sefaz/sefazGateway.ts';
+import { authorizationHosts, hasInutilization, SefazGateway } from './sefaz/sefazGateway.ts';
 
 export interface StoredInutilizedRange {
   model: '55' | '65';
@@ -173,7 +173,8 @@ async function resolveCity(db: Firestore, storeId: string, settings: StoredFisca
   const inferred = inferMunicipio(String(storeData.cityUf || ''));
   // Recibo e vitrine leem o cadastro da tela de Configurações: se ele diz outra cidade, quem decide é o lojista.
   const shown = String((await db.doc(`stores/${storeId}/settings/main`).get()).data()?.cityUf || '');
-  if (shown && inferMunicipio(shown)?.code !== inferred?.code) return null;
+  const shownCity = inferMunicipio(shown) || (inferred && inferMunicipio(`${shown} / ${inferred.uf}`));
+  if (shown && shownCity?.code !== inferred?.code) return null;
   // Estado já configurado diferente do texto: quem decide é o lojista.
   return inferred && (!settings.uf || settings.uf.toUpperCase() === inferred.uf) ? inferred : null;
 }
@@ -295,6 +296,7 @@ export function toFiscalConfigDTO(ctx: FiscalContext): SanitizedFiscalConfigDTO 
       status: certificateStatus(ctx),
     },
     missingFields: ctx.isDemo ? [] : missingIssuerFields(issuer),
+    sefazHosts: ctx.city ? authorizationHosts(ctx.uf, ctx.environment) : null,
     supportsInutilization: hasInutilization(ctx.uf),
     emissionPaused: settings.emissionPaused === true,
     automation: {

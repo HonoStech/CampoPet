@@ -474,7 +474,7 @@ export class PaymentOrchestrator {
         publicKey: String(nextPublicKey).trim().slice(0, 300),
         pixKey: normalizePixKey(String(nextPixKey)).slice(0, 77),
         pixBeneficiaryName: (input.pixBeneficiaryName ?? stored.pixBeneficiaryName ?? runtime.storeName).trim().slice(0, 25),
-        pixCity: (input.pixCity ?? stored.pixCity ?? runtime.pixCity).trim().slice(0, 15),
+        pixCity: (input.pixCity ?? stored.pixCity ?? runtime.pixCity).trim().slice(0, 15).trim(),
         accountMetadata: nextAccountMeta,
         // Trocar de agência invalida o último teste de conexão.
         ...(sameProvider ? {} : { lastTestedAt: '', lastTestMessage: '' }),

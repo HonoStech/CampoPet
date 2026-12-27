@@ -554,6 +554,7 @@ export interface FiscalAlerts {
   waiting: number;
   /** Por que a emissão automática parou; vazio quando não parou. */
   automationSuspended: string;
+  emissionPaused: boolean;
 }
 
 export interface FiscalJobView {
@@ -606,6 +607,8 @@ export interface SanitizedFiscalConfigDTO {
   };
   /** O que falta no cadastro para emitir. */
   missingFields: string[];
+  /** Servidores que autorizam as notas do município gravado. */
+  sefazHosts: { nfe: string; nfce: string } | null;
   supportsInutilization: boolean;
   emissionPaused: boolean;
   automation: {
@@ -1075,8 +1078,11 @@ export interface StoreOrder {
   fiscalDocId?: string;
   /** Situação da nota ligada ao pedido, gravada pelo servidor. */
   fiscalDocStatus?: FiscalDocumentStatus;
+  fiscalDocModel?: '55' | '65';
   /** Quando a nota do pedido entrou na fila pela última vez. */
   fiscalQueuedAt?: string;
+  /** A loja tirou a nota da lista de pendências sem emitir. */
+  fiscalNoteDismissed?: boolean;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;

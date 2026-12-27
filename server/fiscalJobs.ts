@@ -24,6 +24,8 @@ export interface FiscalJob {
   /** Cadastro do cliente, de onde saem endereço e inscrição estadual na hora de emitir. */
   customerId?: string;
   request?: FiscalJobRequest;
+  /** CNPJ, município e ambiente da loja quando a venda foi feita: uma venda de teste não pode virar nota de verdade sozinha. */
+  scope?: string;
   createdAtMs: number;
 }
 
@@ -48,7 +50,7 @@ export function cancelJobRef(db: Firestore, storeId: string, orderId: string) {
 export function queueIssue(
   db: Firestore,
   tx: Transaction,
-  job: { trigger: FiscalJobTrigger; orderNumber: string; customerId?: string; request: FiscalJobRequest },
+  job: { trigger: FiscalJobTrigger; orderNumber: string; customerId?: string; scope: string; request: FiscalJobRequest },
 ): void {
   const { request } = job;
   const record: FiscalJob = {
@@ -61,6 +63,7 @@ export function queueIssue(
     attempts: 0,
     nextAttemptAtMs: Date.now(),
     customerId: job.customerId,
+    scope: job.scope,
     request,
     createdAtMs: Date.now(),
   };
@@ -75,6 +78,7 @@ export function queueIssue(
 export async function syncJobWithDocument(
   db: Firestore,
   request: FiscalJobRequest,
+  scope: string,
   doc: FiscalDocument,
   problem?: { code: string; message: string },
 ): Promise<void> {
@@ -98,6 +102,7 @@ export async function syncJobWithDocument(
         kind: 'issue',
         trigger: existing?.trigger || 'manual',
         request,
+        scope,
         createdAtMs: existing?.createdAtMs || Date.now(),
       }),
       attempts,

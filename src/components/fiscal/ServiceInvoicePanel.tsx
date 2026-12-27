@@ -84,9 +84,11 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
 
   /** Com resposta, a identificação do envio não serve mais: o próximo serviço é outra nota. */
   const settleRequest = (invoice: ServiceInvoice) => {
-    if (openRequestRef.current?.id !== invoice.id || invoice.status === 'processing') return;
+    const open = openRequestRef.current;
+    if (open?.id !== invoice.id || invoice.status === 'processing') return;
     openRequestRef.current = null;
-    if (invoice.status === 'authorized') setForm(EMPTY_FORM);
+    // O operador pode já estar digitando o próximo cliente.
+    if (invoice.status === 'authorized') setForm((current) => (JSON.stringify(current) === open.content ? EMPTY_FORM : current));
   };
 
   const handleIssue = (e: React.FormEvent) => {

@@ -62,7 +62,7 @@ import { startFiscalClock } from './fiscalQueue.ts';
 import {
   hasNoteToCancel,
   issueQueuedSale,
-  loadIssueTriggers,
+  loadIssueSettings,
   modelForOrder,
   needsNote,
   queueSaleIssue,
@@ -1852,8 +1852,8 @@ export function createApiApp(): express.Express {
       }
 
       // No modo automático quem decide é a loja, não a tela do caixa; no manual vale a escolha do operador.
-      const triggers = await loadIssueTriggers(storeId);
-      const isAutomaticIssue = Boolean(triggers?.counter);
+      const issueSettings = await loadIssueSettings(storeId);
+      const isAutomaticIssue = Boolean(issueSettings.triggers?.counter);
       const requestedModel = body.issueFiscalDoc === '55' || body.issueFiscalDoc === '65' ? body.issueFiscalDoc : null;
       const issueModel = requestedModel || (isAutomaticIssue ? '65' : null);
 
@@ -2147,6 +2147,7 @@ export function createApiApp(): express.Express {
               customerId: VALID_ID_RE.test(customerId) ? customerId : undefined,
               customerDocument: String(body.customerDocument || ''),
               paymentMethod,
+              scope: issueSettings.scope,
               actor: { uid: decoded.uid, email: decoded.email || '', role: access.effectiveRole },
             })
           : null;
@@ -2506,7 +2507,7 @@ export function createApiApp(): express.Express {
       const actorRole: UserRole =
         isSuperAdminDemo && body.asStoreStaff === true ? 'admin' : effectiveRole;
 
-      const triggers = ['saiu_entrega', 'entregue'].includes(nextStatus) ? await loadIssueTriggers(storeId) : null;
+      const issueSettings = ['saiu_entrega', 'entregue'].includes(nextStatus) ? await loadIssueSettings(storeId) : null;
 
       const updated = await adminDb.runTransaction(async (tx) => {
         const orderRef = adminDb.doc(`stores/${storeId}/orders/${orderId}`);
@@ -2566,15 +2567,16 @@ export function createApiApp(): express.Express {
 
         const trigger = triggerForStatus(order, nextStatus);
         const queued =
-          trigger && trigger !== 'manual' && triggers?.[trigger] && needsNote(order, note)
+          trigger && trigger !== 'manual' && issueSettings?.triggers?.[trigger] && needsNote(order, note, issueSettings.isProduction)
             ? queueSaleIssue(tx, {
                 storeId,
                 organizationId: store.organizationId || `org_${storeId}`,
                 orderId,
                 order,
                 trigger,
-                model: modelForOrder(order, triggers.uf),
+                model: modelForOrder(order, issueSettings.uf),
                 customerId: order.customerUid,
+                scope: issueSettings.scope,
                 actor: { uid: decoded.uid, email: decoded.email || '', role: actorRole },
               })
             : null;

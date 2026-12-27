@@ -29,6 +29,7 @@ npm run build        # Build de produção em dist/
 
 Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` para segredos):
 
+- `NODE_ENV=production`: obrigatória na hospedagem. Sem ela o servidor sobe em modo de desenvolvimento e não reenvia sozinho as notas pendentes.
 - `APP_URL`: Origem pública da aplicação.
 - `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).

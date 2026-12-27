@@ -33,11 +33,13 @@ export const FiscalAlertsBar: React.FC<FiscalAlertsBarProps> = ({ storeId, secti
 
   const alerts = loaded?.storeId === storeId ? loaded.alerts : null;
   if (!alerts || section === 'fiscal') return null;
-  const { needsAction, waiting, automationSuspended } = alerts;
+  const { needsAction, waiting, automationSuspended, emissionPaused } = alerts;
+  const next = emissionPaused ? 'espera a emissão ser retomada' : 'aguarda a SEFAZ e será reenviada sozinha';
+  const nextMany = emissionPaused ? 'esperam a emissão ser retomada' : 'aguardam a SEFAZ e serão reenviadas sozinhas';
   const messages = [
     automationSuspended && `As vendas estão saindo sem nota automática. ${automationSuspended}`,
     needsAction > 0 && (needsAction === 1 ? '1 nota precisa da sua atenção.' : `${needsAction} notas precisam da sua atenção.`),
-    waiting > 0 && (waiting === 1 ? '1 nota aguarda a SEFAZ e será reenviada sozinha.' : `${waiting} notas aguardam a SEFAZ e serão reenviadas sozinhas.`),
+    waiting > 0 && (waiting === 1 ? `1 nota ${next}.` : `${waiting} notas ${nextMany}.`),
   ].filter(Boolean);
   if (messages.length === 0) return null;
 

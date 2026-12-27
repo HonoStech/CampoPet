@@ -53,7 +53,8 @@ Só depois de tudo certo e do aval do contador:
 
 1. Em **Empresa e certificado**, troque o ambiente para **Produção (com valor fiscal)** e confira os próximos números.
 2. A emissão automática volta para manual. Leia o termo de novo para religar.
-3. Faça a primeira venda, confira o QR Code no site da SEFAZ e guarde o XML.
+3. Em **Pendências**, tire da lista as vendas que foram só teste. Elas não viram nota sozinhas.
+4. Faça a primeira venda, confira o QR Code no site da SEFAZ e guarde o XML.
 
 ## O que já foi conferido com os órgãos
 
@@ -66,5 +67,5 @@ Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
 ## Para quem cuida do servidor
 
 - `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil.
-- O servidor reenvia as notas pendentes a cada minuto enquanto está no ar. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos.
+- O servidor reenvia as notas pendentes a cada minuto enquanto está no ar, desde que rode com `NODE_ENV=production`. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos.
 - Antes de desligar um emissor antigo, rode `npm run audit:producao`: ele lista as notas autorizadas cujo XML só existe no painel antigo.

@@ -14,7 +14,7 @@ interface OrderNoteModalProps {
 
 /** Completa o que a nota de uma entrega exige: modelo, CPF ou CNPJ e endereço em campos. */
 export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, onClose, onSubmit }) => {
-  const [model, setModel] = useState<'65' | '55'>('65');
+  const [model, setModel] = useState<'65' | '55'>(order.fiscalDocModel || '65');
   const [customerName, setCustomerName] = useState(order.customerName);
   const [customerDocument, setCustomerDocument] = useState(order.customerDocument || '');
   const [customerAddress, setCustomerAddress] = useState(order.deliveryFiscalAddress || EMPTY_ADDRESS);

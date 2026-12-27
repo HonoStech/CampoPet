@@ -5,7 +5,7 @@ import { parseOrderLineItems } from '../src/lib/orderDomain.ts';
 import { formatBRL } from '../src/lib/utils.ts';
 import type { FiscalDocument, FiscalIssueTriggers, FiscalJobTrigger, OrderStatus, StoreOrder } from '../src/types/domain.ts';
 import { readTriggers } from './fiscalConsent.ts';
-import { isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
+import { automationScope, isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
 import { cancelJobRef, fiscalJobRef, queueIssue, queueNoteToCancel, type FiscalJob } from './fiscalJobs.ts';
 import { runFiscalJob, type FiscalJobResult } from './fiscalQueue.ts';
 import { adminDb } from './firebaseAdmin.ts';
@@ -14,10 +14,22 @@ import { makeServerId } from './serverIds.ts';
 /** O caixa não fica preso esperando a SEFAZ: passado esse tempo, a nota segue na fila. */
 const CHECKOUT_WAIT_MS = 12_000;
 
-/** Momentos em que a nota sai sozinha, ou nulo quando a loja emite manualmente. */
-export async function loadIssueTriggers(storeId: string): Promise<(FiscalIssueTriggers & { uf: string }) | null> {
+export interface IssueSettings {
+  /** Momentos em que a nota sai sozinha, ou nulo quando a loja emite manualmente. */
+  triggers: FiscalIssueTriggers | null;
+  uf: string;
+  isProduction: boolean;
+  scope: string;
+}
+
+export async function loadIssueSettings(storeId: string): Promise<IssueSettings> {
   const ctx = await loadFiscalContext(adminDb, storeId);
-  return isIssueAutomatic(ctx) ? { ...readTriggers(ctx.settings.automation?.issue?.triggers), uf: ctx.uf } : null;
+  return {
+    triggers: isIssueAutomatic(ctx) ? readTriggers(ctx.settings.automation?.issue?.triggers) : null,
+    uf: ctx.uf,
+    isProduction: ctx.environment === 'producao',
+    scope: automationScope(ctx),
+  };
 }
 
 /** NFC-e só vale para entrega no próprio estado; para outro estado, a nota é NF-e. */
@@ -52,8 +64,15 @@ export function triggerForStatus(
 }
 
 /** Sem nota, ou com uma que não vale: a venda ainda precisa de uma. Nota ligada e não encontrada fica para a loja conferir. */
-export const needsNote = (order: Pick<StoreOrder, 'fiscalDocId'>, note: Pick<FiscalDocument, 'status'> | null) =>
-  note ? ['rejected', 'canceled', 'inutilized'].includes(note.status) : !order.fiscalDocId;
+export function needsNote(
+  order: Pick<StoreOrder, 'fiscalDocId'>,
+  note: Pick<FiscalDocument, 'status' | 'environment'> | null,
+  isProduction: boolean,
+): boolean {
+  if (!note) return !order.fiscalDocId;
+  // Nota de teste não vale para a loja que já está em produção.
+  return ['rejected', 'canceled', 'inutilized'].includes(note.status) || (isProduction && note.environment === 'homologation');
+}
 
 export interface SaleIssueInput {
   storeId: string;
@@ -66,13 +85,14 @@ export interface SaleIssueInput {
   customerDocument?: string;
   /** Forma de pagamento do caixa, mais detalhada que a do pedido. */
   paymentMethod?: string;
+  scope: string;
   actor: { uid: string; email: string; role: string };
 }
 
 /** Põe a nota na fila, na mesma transação da venda. Devolve o aviso sobre itens que ficam fora da nota. */
 export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueued: boolean; notice: string } {
   const { storeId, orderId, order, actor } = input;
-  tx.set(adminDb.doc(`stores/${storeId}/orders/${orderId}`), { fiscalQueuedAt: new Date().toISOString() }, { merge: true });
+  tx.set(adminDb.doc(`stores/${storeId}/orders/${orderId}`), { fiscalQueuedAt: new Date().toISOString(), fiscalNoteDismissed: false }, { merge: true });
   const split = filterFiscalEligibleItems(parseOrderLineItems(order.itemsPayload));
   const excluded = split.excludedManualItems;
   if (excluded.length > 0) {
@@ -98,6 +118,7 @@ export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueu
     trigger: input.trigger,
     orderNumber: order.orderNumber,
     customerId: input.customerId,
+    scope: input.scope,
     // Sem itens: na hora de emitir, eles são lidos do próprio pedido e do cadastro atual dos produtos.
     request: {
       storeId,

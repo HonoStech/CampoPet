@@ -3,7 +3,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import type { FiscalDocument } from '../src/types/domain.ts';
 import { EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
-import { isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
+import { automationScope, isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import { MAX_ATTEMPTS, nextAttemptDelay, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
 import { fiscalService } from './fiscalProvider.ts';
@@ -12,6 +12,7 @@ import { loadRecipientFiscalData } from './recipientAddress.ts';
 
 /** Passado esse tempo, a nota parada no meio volta para a fila: o processo que a tinha caiu. */
 const LEASE_MS = 3 * 60_000;
+const SCOPE_CHANGED = 'FISCAL_JOB_SCOPE_CHANGED';
 
 export interface FiscalJobResult {
   jobId: string;
@@ -76,9 +77,15 @@ export async function runFiscalJob(
   if (!job?.request) return null;
   const { request } = job;
   try {
-    // Nota já enviada precisa ser concluída mesmo com a rotina desligada ou o pedido cancelado.
-    const isAutomatic = job.trigger !== 'manual' && !options.isForced;
-    if (!job.fiscalDocId && isAutomatic && !isIssueAutomatic(await loadFiscalContext(adminDb, request.storeId))) {
+    const ctx = await loadFiscalContext(adminDb, request.storeId);
+    if (job.scope !== automationScope(ctx)) {
+      const destination = ctx.environment === 'producao' ? 'em produção, com valor fiscal' : 'em homologação, sem valor fiscal';
+      const warning = `O ambiente, o município ou o CNPJ da loja mudou depois desta venda. Se ela foi só um teste, tire da lista. "Enviar agora" emite a nota ${destination}.`;
+      // O primeiro pedido explica, o segundo emite. Se a loja mudou de novo, o aviso lido já não vale.
+      if (!options.isForced || job.lastError !== warning) throw new FiscalError(409, SCOPE_CHANGED, warning);
+    }
+    // Nota já enviada precisa ser concluída mesmo com a rotina desligada.
+    if (!options.isForced && !job.fiscalDocId && job.trigger !== 'manual' && !isIssueAutomatic(ctx)) {
       throw new FiscalError(409, 'FISCAL_AUTOMATION_OFF', 'A emissão automática está desligada. Emita esta nota manualmente.');
     }
     const needsRecipient = (request.model === '55' || request.isDelivery) && !request.customerAddress && job.customerId;
@@ -90,7 +97,8 @@ export async function runFiscalJob(
       actorUid: options.actorUid || request.actorUid,
       correlationId,
     });
-    await syncJobWithDocument(adminDb, request, document);
+    await syncJobWithDocument(adminDb, request, automationScope(ctx), document);
+    if (document.status === 'rejected' && (await isOrderCanceled(request.storeId, job.orderId))) await jobRef(jobId).delete();
     const isDone = document.status === 'authorized';
     return {
       jobId,
@@ -139,12 +147,16 @@ export async function runDueFiscalJobs(
 }
 
 /** Pararam por um motivo que não está na nota: basta tentar de novo depois de resolvido. */
-const RETRY_WITH_THE_REST = new Set(['PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED']);
-const RETRY_ALL_MS = 20_000;
+const RETRY_WITH_THE_REST = new Set(['PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED', SCOPE_CHANGED]);
+/** Com o último lote, ainda cabe na espera do navegador. */
+const RETRY_ALL_MS = 12_000;
 
-/** A nota recusada pela SEFAZ ou com cadastro incompleto só sai depois de corrigida, uma a uma. */
-function canRetryNow(job: FiscalJob): boolean {
-  if (job.kind !== 'issue') return false;
+/**
+ * A nota recusada pela SEFAZ ou com cadastro incompleto só sai depois de corrigida, uma a uma. A venda feita em outro
+ * ambiente, município ou CNPJ também: quem decide é a loja, olhando para ela.
+ */
+function canRetryNow(job: FiscalJob, scope: string): boolean {
+  if (job.kind !== 'issue' || job.scope !== scope) return false;
   const code = job.lastErrorCode || '';
   return job.status !== 'needs_action' || RETRY_WITH_THE_REST.has(code) || (job.attempts >= MAX_ATTEMPTS && !/^\d+$/.test(code));
 }
@@ -155,10 +167,13 @@ export async function retryStoreJobs(
   correlationId: string,
   actorUid: string,
 ): Promise<{ processed: number; authorized: number; remaining: number }> {
-  const snap = await adminDb.collection('fiscalJobs').where('storeId', '==', storeId).limit(200).get();
+  const [snap, ctx] = await Promise.all([
+    adminDb.collection('fiscalJobs').where('storeId', '==', storeId).limit(200).get(),
+    loadFiscalContext(adminDb, storeId),
+  ]);
   const queue = snap.docs
     .map((d) => ({ id: d.id, ...(d.data() as FiscalJob) }))
-    .filter(canRetryNow)
+    .filter((job) => canRetryNow(job, automationScope(ctx)))
     .sort((a, b) => a.createdAtMs - b.createdAtMs)
     .map((job) => job.id);
   const deadline = Date.now() + RETRY_ALL_MS;
@@ -173,6 +188,7 @@ export async function retryStoreJobs(
 }
 
 const CLOCK_MS = 60_000;
+const CLOCK_BATCH = 10;
 
 /** Enquanto o servidor estiver no ar, as notas pendentes são reenviadas sozinhas, com ou sem tela aberta. */
 export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout {
@@ -182,7 +198,11 @@ export function startFiscalClock(everyMs = CLOCK_MS): NodeJS.Timeout {
     isRunning = true;
     const correlationId = newCorrelationId();
     try {
-      await runDueFiscalJobs(correlationId, { limit: 10 });
+      // Depois de uma queda longa da SEFAZ, uma leva por minuto não daria conta de todas as lojas.
+      const deadline = Date.now() + CLOCK_MS;
+      let processed: number;
+      do ({ processed } = await runDueFiscalJobs(correlationId, { limit: CLOCK_BATCH }));
+      while (processed === CLOCK_BATCH && Date.now() < deadline);
     } catch (err) {
       logStructured('warn', 'fiscal.clock.failed', correlationId, { message: err instanceof Error ? err.message : 'erro' });
     } finally {
