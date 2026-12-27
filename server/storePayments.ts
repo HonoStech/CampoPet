@@ -282,7 +282,7 @@ export class PaymentOrchestrator {
       publicKey: String(stored.publicKey || rawSecrets.publicKey || ''),
       pixKey,
       pixBeneficiaryName: String(stored.pixBeneficiaryName || storeData.name || 'CAMPOPET LOJA'),
-      pixCity: String(stored.pixCity || String(storeData.cityUf || 'SAO PAULO').split('/')[0] || 'SAO PAULO'),
+      pixCity: String(stored.pixCity || String(storeData.cityUf || '').split('/')[0]).trim(),
       accountMetadata,
       secrets: decryptedSecrets,
       pixExpirationMinutes: clampInt(stored.pixExpirationMinutes, 30, 5, 1440),

@@ -11,19 +11,19 @@ import {
   FileText,
   FolderDown,
   Inbox,
-  KeyRound,
   Lock,
   Plus,
   Printer,
   RefreshCw,
   Save,
+  Scissors,
   Search,
   Send,
   ShieldCheck,
   SlidersHorizontal,
   Undo2,
-  Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ApiEntitlementError,
@@ -31,6 +31,8 @@ import {
   cancelStoreFiscalDocViaServer,
   downloadFiscalArtifactBlob,
   downloadMonthlyFiscalXmlZipBlob,
+  fetchFiscalAutomationTerm,
+  fetchFiscalJobsViaServer,
   fetchStoreFiscalConfig,
   inutilizeStoreFiscalRangeViaServer,
   manifestInboundDfeViaServer,
@@ -38,12 +40,9 @@ import {
   searchInboundDfeViaServer,
   searchStoreFiscalDocumentsViaServer,
   sendStoreFiscalCceViaServer,
-  syncFiscalCompanyViaServer,
+  setFiscalAutomationViaServer,
   testFiscalConnectionViaServer,
-  updateStoreFiscalConfig,
   updateStoreTaxAreaRulesViaServer,
-  uploadFiscalCertificateViaServer,
-  type FiscalRecipientAddressInput,
 } from '../lib/apiClient.ts';
 import { AppOperationalError, classifyError } from '../lib/errorHandling.ts';
 import {
@@ -58,29 +57,38 @@ import {
 } from '../lib/fiscalAutomation.ts';
 import { maskCnpj, maskDocument } from '../lib/masking.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
+import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
+import { AutomationTermModal } from './fiscal/AutomationTermModal.tsx';
+import { FiscalAutomationPanel } from './fiscal/FiscalAutomationPanel.tsx';
+import { FiscalCertificatePanel } from './fiscal/FiscalCertificatePanel.tsx';
+import { FiscalCompanyPanel } from './fiscal/FiscalCompanyPanel.tsx';
+import { FiscalJobsPanel } from './fiscal/FiscalJobsPanel.tsx';
+import { saveBlob } from './fiscal/panel.ts';
+import { ServiceInvoicePanel } from './fiscal/ServiceInvoicePanel.tsx';
 import { ReturnNoteModal } from './ReturnNoteModal.tsx';
 import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
 import { parseNfeSupplierXml, type ParsedNfeDocument } from '../lib/nfeXmlParser.ts';
-import { formatBRL, formatDateBR, lookupCep, mergeCepIntoAddress } from '../lib/utils.ts';
+import { formatBRL, formatDateBR } from '../lib/utils.ts';
 import type {
+  FiscalAutomationTerm,
   FiscalDocument,
   FiscalDocumentStatus,
-  FiscalEnvironment,
-  FiscalProviderKey,
+  FiscalJobView,
   InboundDfeDocument,
   SanitizedFiscalConfigDTO,
-  StoreMainSettings,
   StoreTenant,
   TaxAreaKey,
   TaxAreaRule,
-  TaxRegime,
   UsageMeters,
 } from '../types/domain.ts';
+
+type FiscalTab = 'docs' | 'jobs' | 'services' | 'inbound' | 'automation' | 'company' | 'inutilizar';
 
 interface FiscalHubViewProps {
   storeId: string;
   currentStore: StoreTenant | null;
-  mainSettings: StoreMainSettings | null;
+  /** Proprietário: só ele liga a automática e passa a loja para produção. */
+  isOwner: boolean;
   fiscalDocuments: FiscalDocument[];
   usageMeters?: UsageMeters | null;
   fiscalQuota: number;
@@ -99,16 +107,6 @@ const STATUS_BADGES: Record<FiscalDocumentStatus, { label: string; cls: string }
   inutilized: { label: 'Inutilizada', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
 };
 
-const EMPTY_ADDRESS: FiscalRecipientAddressInput = {
-  logradouro: '',
-  numero: '',
-  bairro: '',
-  codigoMunicipio: '',
-  cidade: '',
-  uf: '',
-  cep: '',
-};
-
 const MANIFEST_LABELS: Record<InboundDfeDocument['manifestStatus'], string> = {
   pendente: 'Pendente',
   ciencia: 'Ciência da Operação',
@@ -120,7 +118,7 @@ const MANIFEST_LABELS: Record<InboundDfeDocument['manifestStatus'], string> = {
 export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   storeId,
   currentStore,
-  mainSettings,
+  isOwner,
   fiscalDocuments,
   usageMeters,
   fiscalQuota,
@@ -129,56 +127,20 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   onEntitlementError,
   onRefresh,
 }) => {
-  const [tab, setTab] = useState<'docs' | 'inbound' | 'onboard' | 'inutilizar'>('docs');
+  const [tab, setTab] = useState<FiscalTab>('docs');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Config sanitizada do servidor
   const [serverConfig, setServerConfig] = useState<SanitizedFiscalConfigDTO | null>(null);
-  const [provider, setProvider] = useState<FiscalProviderKey>('notaas');
-  const [environment, setEnvironment] = useState<FiscalEnvironment>('homologacao');
-  const [cnpjInput, setCnpjInput] = useState('');
-  const [replaceCnpj, setReplaceCnpj] = useState(false);
-  const [razaoSocial, setRazaoSocial] = useState(mainSettings?.storeName || currentStore?.name || '');
-  const [stateRegistration, setStateRegistration] = useState(
-    mainSettings?.stateRegistration || currentStore?.stateRegistration || '',
-  );
-  const [uf, setUf] = useState('');
-  const [taxRegime, setTaxRegime] = useState<TaxRegime>(mainSettings?.taxRegime || 'simples_nacional');
-  const [nfceSerie, setNfceSerie] = useState('001');
-  const [nfceNextNumber, setNfceNextNumber] = useState(1);
-  const [nfeSerie, setNfeSerie] = useState('001');
-  const [nfeNextNumber, setNfeNextNumber] = useState(1);
-  const [cscId, setCscId] = useState('');
-  const [cscToken, setCscToken] = useState('');
-  const [replaceCsc, setReplaceCsc] = useState(false);
-  const [apiKey, setApiKey] = useState('');
-  const [replaceApiKey, setReplaceApiKey] = useState(false);
-  const [apiSecret, setApiSecret] = useState('');
-  const [replaceApiSecret, setReplaceApiSecret] = useState(false);
-
-  // Certificado A1
-  const [pfxBase64, setPfxBase64] = useState('');
-  const [pfxFilename, setPfxFilename] = useState('');
-  const [pfxPassword, setPfxPassword] = useState('');
-  const [a1Subject, setA1Subject] = useState('');
-  const [a1ExpiresAt, setA1ExpiresAt] = useState('');
+  const [jobs, setJobs] = useState<FiscalJobView[]>([]);
 
   // Status SEFAZ
-  const [sefazCheck, setSefazCheck] = useState<{
-    ok: boolean;
-    sefazStatus: string;
-    cStat: string;
-    message: string;
-    latencyMs: number;
-    uf: string;
-    provider: FiscalProviderKey;
-  } | null>(null);
+  const [sefazCheck, setSefazCheck] = useState<Awaited<ReturnType<typeof testFiscalConnectionViaServer>> | null>(null);
 
   // Busca & Consulta de Notas
   const [docsList, setDocsList] = useState<FiscalDocument[]>(fiscalDocuments);
-  const [filterProvider, setFilterProvider] = useState<'' | FiscalProviderKey>('');
   const [filterModel, setFilterModel] = useState<'' | '55' | '65'>('');
   const [filterStatus, setFilterStatus] = useState<'' | FiscalDocumentStatus>('');
   const [filterQuery, setFilterQuery] = useState('');
@@ -191,7 +153,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [emitCustomerName, setEmitCustomerName] = useState('CONSUMIDOR FINAL');
   const [emitCustomerDoc, setEmitCustomerDoc] = useState('');
   const [emitCustomerIe, setEmitCustomerIe] = useState('');
-  const [emitAddress, setEmitAddress] = useState<FiscalRecipientAddressInput>(EMPTY_ADDRESS);
+  const [emitAddress, setEmitAddress] = useState(EMPTY_ADDRESS);
   const [emitItemName, setEmitItemName] = useState('');
   const [emitItemNcm, setEmitItemNcm] = useState('');
   const [emitItemQty, setEmitItemQty] = useState(1);
@@ -218,12 +180,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
   // Notas de Entrada (DistDF-e) + Integração Automática CNPJ & Alíquotas por Área/Item
   const [inboundNotes, setInboundNotes] = useState<InboundDfeDocument[]>([]);
-  const [inboundLastNsu, setInboundLastNsu] = useState('');
   const [parsedImportPreview, setParsedImportPreview] = useState<{
     note: InboundDfeDocument;
     parsed: ParsedNfeDocument;
   } | null>(null);
-  const [autoIntegrateInboundNfe, setAutoIntegrateInboundNfe] = useState(true);
+  const [inboundTerm, setInboundTerm] = useState<FiscalAutomationTerm | null>(null);
   const [taxAreaRules, setTaxAreaRules] = useState<TaxAreaRule[]>(() =>
     mergeTaxAreaRules(DEFAULT_TAX_AREA_RULES),
   );
@@ -253,36 +214,33 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       const res = await fetchStoreFiscalConfig(storeId);
       const cfg = res.config;
       setServerConfig(cfg);
-      setProvider(cfg.provider);
-      setEnvironment(cfg.environment);
-      setRazaoSocial(cfg.razaoSocial || currentStore?.name || '');
-      setStateRegistration(cfg.stateRegistration || '');
-      setUf(cfg.uf || '');
-      setTaxRegime(cfg.taxRegime);
-      setNfceSerie(cfg.nfceSerie || '001');
-      setNfceNextNumber(cfg.nfceNextNumber || 1);
-      setNfeSerie(cfg.nfeSerie || '001');
-      setNfeNextNumber(cfg.nfeNextNumber || 1);
-      setCscId(cfg.cscId || '');
-      setA1Subject(cfg.certificate.subject || '');
-      if (cfg.certificate.validUntil) setA1ExpiresAt(cfg.certificate.validUntil);
-      setAutoIntegrateInboundNfe(cfg.autoIntegrateInboundNfe !== false);
       if (cfg.taxAreaRules) {
         setTaxAreaRules(mergeTaxAreaRules(cfg.taxAreaRules));
       }
-    } catch {
-      // Silencioso no primeiro carregamento caso offline/sem permissão
+    } catch (err) {
+      setErrorMsg(classifyError(err).userMessage);
     }
-  }, [hasFiscalFeature, storeId, currentStore?.name]);
+  }, [hasFiscalFeature, storeId]);
+
+  const loadJobs = useCallback(async () => {
+    if (!hasFiscalFeature || !storeId) return;
+    try {
+      setJobs((await fetchFiscalJobsViaServer(storeId)).jobs);
+    } catch (err) {
+      setErrorMsg(classifyError(err).userMessage);
+    }
+  }, [hasFiscalFeature, storeId]);
 
   useEffect(() => {
     void loadConfig();
-  }, [loadConfig]);
+    void loadJobs();
+  }, [loadConfig, loadJobs]);
 
-  // Integração automática das NF-e destinadas ao CNPJ do lojista ao carregar o Hub Fiscal
+  const isInboundAutomatic = serverConfig?.automation.inbound.enabled === true;
+
+  // Com a ciência do proprietário, as notas de compra entram ao abrir o Hub. O servidor respeita o intervalo da SEFAZ.
   useEffect(() => {
-    if (!hasFiscalFeature || !storeId || !serverConfig) return;
-    if (serverConfig.autoIntegrateInboundNfe === false) return;
+    if (!hasFiscalFeature || !storeId || !isInboundAutomatic) return;
     if (autoIntegratedStoreRef.current === storeId) return;
     autoIntegratedStoreRef.current = storeId;
 
@@ -294,7 +252,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         setInboundNotes(res.notes);
         if (res.integratedNotesCount > 0) {
           setFeedback(
-            `Integração automática CNPJ: ${res.integratedNotesCount} NF-e (${res.totalItemsIntegrated} item(ns)) integrada(s) ao estoque com ajuste de alíquotas por item e área.`,
+            `Entrada automática: ${res.integratedNotesCount} nota(s) de compra (${res.totalItemsIntegrated} item(ns)) lançada(s) no estoque.`,
           );
           await onRefresh();
         }
@@ -309,7 +267,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [hasFiscalFeature, storeId, serverConfig, onRefresh]);
+  }, [hasFiscalFeature, storeId, isInboundAutomatic, onRefresh]);
 
   const handleApiError = (err: unknown, fallback: string) => {
     if (err instanceof ApiEntitlementError) {
@@ -320,6 +278,22 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(info.userMessage || (err instanceof Error ? err.message : fallback));
   };
 
+  /** Ação de um painel: o texto devolvido vai para a faixa do topo. */
+  const runPanelAction = async (action: () => Promise<string | { problem: string } | void>) => {
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const result = await action();
+      if (typeof result === 'string') setFeedback(result);
+      else if (result) setErrorMsg(result.problem);
+    } catch (err) {
+      handleApiError(err, 'Não foi possível concluir a ação.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSearchDocuments = async (refreshRemote = false) => {
     setBusy(true);
     setErrorMsg(null);
@@ -328,7 +302,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       const res = await loadDocuments(refreshRemote);
       setFeedback(
         refreshRemote
-          ? `Sincronização SEFAZ concluída (${res.total} documento(s) encontrado(s)).`
+          ? `Situação conferida na SEFAZ (${res.total} nota(s) encontrada(s)).`
           : `${res.total} documento(s) encontrado(s).`,
       );
     } catch (err) {
@@ -340,7 +314,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
   const loadDocuments = async (refreshRemote = false) => {
     const res = await searchStoreFiscalDocumentsViaServer(storeId, {
-      provider: filterProvider || undefined,
       model: filterModel || undefined,
       status: filterStatus || undefined,
       query: filterQuery || undefined,
@@ -352,110 +325,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     return res;
   };
 
-  const handleSaveConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const res = await updateStoreFiscalConfig(storeId, {
-        provider,
-        environment,
-        cnpj: replaceCnpj || !serverConfig?.hasCnpj ? cnpjInput : undefined,
-        razaoSocial,
-        nomeFantasia: razaoSocial,
-        stateRegistration,
-        uf,
-        taxRegime,
-        crt: taxRegime === 'regime_regular' ? '3' : '1',
-        nfceSerie,
-        nfceNextNumber,
-        nfeSerie,
-        nfeNextNumber,
-        cscId,
-        cscToken: replaceCsc || !serverConfig?.hasCscToken ? cscToken : undefined,
-        apiKey: replaceApiKey || !serverConfig?.hasApiKey ? apiKey : undefined,
-        apiSecret: replaceApiSecret || !serverConfig?.hasApiSecret ? apiSecret : undefined,
-      });
-      setServerConfig(res.config);
-      // O servidor pode ter avançado a numeração enquanto o formulário estava aberto.
-      setNfceNextNumber(res.config.nfceNextNumber || 1);
-      setNfeNextNumber(res.config.nfeNextNumber || 1);
-      setCnpjInput('');
-      setReplaceCnpj(false);
-      setCscToken('');
-      setReplaceCsc(false);
-      setApiKey('');
-      setReplaceApiKey(false);
-      setApiSecret('');
-      setReplaceApiSecret(false);
-      setFeedback(
-        `Configuração fiscal salva com segurança para ${res.config.provider.toUpperCase()} (${res.config.environment}). Credenciais criptografadas no servidor.`,
-      );
-      await onRefresh();
-    } catch (err) {
-      handleApiError(err, 'Falha ao salvar configuração fiscal.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSyncCompany = async () => {
-    setBusy(true);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const res = await syncFiscalCompanyViaServer(storeId);
-      setFeedback(res.message);
-      await loadConfig();
-    } catch (err) {
-      handleApiError(err, 'Falha ao sincronizar empresa no provedor fiscal.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePfxFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setPfxFilename(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      setPfxBase64(result.includes(',') ? result.split(',')[1] : result);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleUploadCertificate = async () => {
-    if (!pfxBase64 || !pfxPassword) {
-      setErrorMsg('Selecione o arquivo .pfx e informe a senha do Certificado Digital A1.');
-      return;
-    }
-    setBusy(true);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const res = await uploadFiscalCertificateViaServer(storeId, {
-        pfxBase64,
-        password: pfxPassword,
-        subject: a1Subject || undefined,
-        validUntil: a1ExpiresAt || undefined,
-      });
-      setPfxBase64('');
-      setPfxFilename('');
-      setPfxPassword('');
-      setFeedback(
-        `Certificado A1 instalado com sucesso! Impressão SHA-1: ${res.certificate.thumbprint.slice(0, 12)}... · Validade: ${res.certificate.validUntil || 'não informada'}`,
-      );
-      await loadConfig();
-    } catch (err) {
-      handleApiError(err, 'Erro ao enviar Certificado A1.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleTestConnection = async () => {
     setBusy(true);
     setErrorMsg(null);
@@ -463,29 +332,14 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     try {
       const status = await testFiscalConnectionViaServer(storeId);
       setSefazCheck(status);
-      if (status.ok) {
-        setFeedback(`${status.provider.toUpperCase()} / SEFAZ-${status.uf}: ${status.message} (${status.latencyMs}ms)`);
-      } else {
-        setErrorMsg(`${status.provider.toUpperCase()} / SEFAZ-${status.uf}: ${status.message}`);
-      }
     } catch (err) {
-      handleApiError(err, 'Erro ao testar conexão com provedor fiscal.');
+      handleApiError(err, 'Não foi possível falar com a SEFAZ.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleEmitCepLookup = async () => {
-    if (emitAddress.cep.replace(/\D/g, '').length !== 8) return;
-    try {
-      const found = await lookupCep(emitAddress.cep);
-      setEmitAddress((prev) => (prev.cep === emitAddress.cep ? mergeCepIntoAddress(prev, found) : prev));
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível consultar o CEP.');
-    }
-  };
-
-  const isRegularRegime = (serverConfig?.taxRegime || mainSettings?.taxRegime) === 'regime_regular';
+  const isRegularRegime = serverConfig?.taxRegime === 'regime_regular';
   const buildManualPayload = () => ({
     customerName: emitCustomerName || 'CONSUMIDOR FINAL',
     customerDocument: emitCustomerDoc,
@@ -548,15 +402,8 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(null);
     try {
       const { blob, filename } = await downloadFiscalArtifactBlob(storeId, doc.id, kind);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5_000);
-      setFeedback(`${kind === 'xml' ? 'XML' : 'DANFE PDF'} baixado via servidor autenticado.`);
+      saveBlob(blob, filename);
+      setFeedback(`${kind === 'xml' ? 'XML' : 'DANFE'} baixado.`);
     } catch (err) {
       handleApiError(err, `Erro ao baixar ${kind.toUpperCase()}.`);
     } finally {
@@ -588,6 +435,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       setCancelReason('');
       setFeedback(res.message);
       await loadDocuments();
+      await loadJobs();
       await onRefresh();
     } catch (err) {
       handleApiError(err, 'Erro ao cancelar nota fiscal.');
@@ -641,10 +489,12 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const res = await searchInboundDfeViaServer(storeId, inboundLastNsu || undefined);
+      const res = await searchInboundDfeViaServer(storeId);
       setInboundNotes(res.documents);
-      setInboundLastNsu('');
-      setFeedback(`${res.documents.length} nota(s) destinada(s) encontrada(s) via ${res.provider.toUpperCase()}.`);
+      const nextSearch = res.nextSearchAt
+        ? ` A Receita libera a próxima consulta às ${new Date(res.nextSearchAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`
+        : '';
+      setFeedback(`${res.documents.length} nota(s) emitida(s) contra o CNPJ da loja.${nextSearch}`);
     } catch (err) {
       handleApiError(err, 'Erro ao consultar notas de entrada (DistDF-e).');
     } finally {
@@ -696,14 +546,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         storeId,
         selectedXmlMonth,
       );
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      saveBlob(blob, filename);
       setFeedback(
         `Pacote ${filename} baixado com sucesso (${count} XML(s) emitido(s) em ${selectedXmlMonth}).`,
       );
@@ -719,9 +562,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const res = await autoIntegrateInboundDfeViaServer(storeId, {
-        lastNsu: inboundLastNsu || undefined,
-      });
+      const res = await autoIntegrateInboundDfeViaServer(storeId);
       setInboundNotes(res.notes);
       setFeedback(
         res.integratedNotesCount > 0
@@ -763,22 +604,41 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     }
   };
 
-  const handleSaveTaxAreaRules = async (nextAutoFlag?: boolean) => {
+  const openInboundTerm = () =>
+    void runPanelAction(async () => {
+      setInboundTerm((await fetchFiscalAutomationTerm(storeId, 'inbound')).term);
+    });
+
+  const acceptInboundTerm = (term: FiscalAutomationTerm, confirmations: boolean[], declaredName: string) =>
+    void runPanelAction(async () => {
+      const res = await setFiscalAutomationViaServer(storeId, 'inbound', {
+        enabled: true,
+        termHash: term.hash,
+        confirmations,
+        declaredName,
+      });
+      setServerConfig(res.config);
+      setInboundTerm(null);
+      return 'Entrada automática ligada. O registro da sua ciência foi guardado.';
+    });
+
+  const turnOffInbound = () =>
+    void runPanelAction(async () => {
+      setServerConfig((await setFiscalAutomationViaServer(storeId, 'inbound', { enabled: false })).config);
+      return 'Entrada automática desligada. Use "Buscar e lançar no estoque" quando quiser.';
+    });
+
+  const handleSaveTaxAreaRules = async () => {
     setBusy(true);
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const flag = typeof nextAutoFlag === 'boolean' ? nextAutoFlag : autoIntegrateInboundNfe;
-      const res = await updateStoreTaxAreaRulesViaServer(storeId, {
-        taxAreaRules,
-        autoIntegrateInboundNfe: flag,
-      });
+      const res = await updateStoreTaxAreaRulesViaServer(storeId, { taxAreaRules });
       setServerConfig(res.config);
-      setAutoIntegrateInboundNfe(res.config.autoIntegrateInboundNfe !== false);
       if (res.config.taxAreaRules) {
         setTaxAreaRules(mergeTaxAreaRules(res.config.taxAreaRules));
       }
-      setFeedback('Regras de alíquota por área e integração automática salvas com sucesso.');
+      setFeedback('Alíquotas por área salvas.');
     } catch (err) {
       handleApiError(err, 'Erro ao salvar regras de alíquota por área.');
     } finally {
@@ -844,10 +704,10 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           <Lock className="h-6 w-6" />
         </div>
         <h1 className="mt-4 text-xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Hub Fiscal Multi-Provedor (Notaas & NNotas)
+          Hub Fiscal
         </h1>
         <p className="mt-2 text-sm text-[#5B673D] dark:text-[#A7B293]">
-          Emita NFC-e (Mod. 65), NF-e (Mod. 55), consulte notas de entrada (DistDF-e) e gerencie Certificado A1 no plano Essential, Pro ou Add-on Fiscal.
+          Emita notas de produto e de serviço direto na SEFAZ e no sistema nacional da NFS-e. Disponível nos planos Essential e Pro ou no adicional fiscal.
         </p>
         <button
           type="button"
@@ -864,17 +724,16 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Cabeçalho + Seletor Rápido de Provedor e Status SEFAZ */}
       <div className="rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
               <FileSpreadsheet className="h-5 w-5 text-[#3D4C20] dark:text-[#A9C27B]" />
               <h1 className="text-xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Hub Fiscal — Notaas & NNotas
+                Hub Fiscal
               </h1>
               <span className="rounded-md bg-[#E6EED4] dark:bg-[#232D19] px-2 py-0.5 text-[11px] font-semibold uppercase text-[#2C3618] dark:text-[#CBE09A]">
-                {(serverConfig?.provider || provider).toUpperCase()} · {environment === 'producao' ? 'Produção' : 'Homologação'}
+                {serverConfig?.isDemo ? 'Demonstração' : serverConfig?.environment === 'producao' ? 'Produção' : 'Homologação'}
               </span>
             </div>
             <p className="mt-1 text-xs text-[#5B673D] dark:text-[#A7B293]">
@@ -882,11 +741,22 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               {' · '}Certificado A1:{' '}
               <span className="font-semibold">
                 {serverConfig?.certificate.installed
-                  ? `Instalado (val. ${serverConfig.certificate.validUntil || 'ativo'})`
-                  : 'Não enviado'}
+                  ? `vale até ${formatDateBR(serverConfig.certificate.validUntil)}`
+                  : 'não enviado'}
               </span>
-              {' · '}Cota mensal: <span className="font-mono font-semibold">{emittedCount}/{fiscalQuota < 0 ? '∞' : fiscalQuota}</span>
+              {' · '}Emissão:{' '}
+              <span className="font-semibold">
+                {serverConfig?.emissionPaused ? 'pausada' : serverConfig?.automation.issue.enabled ? 'automática' : 'manual'}
+              </span>
+              {' · '}Notas no mês: <span className="font-mono font-semibold">{emittedCount}/{fiscalQuota < 0 ? '∞' : fiscalQuota}</span>
             </p>
+            {fiscalQuota > 0 && emittedCount >= fiscalQuota * 0.8 && (
+              <p className="mt-1 text-xs font-semibold text-[#9A5B13] dark:text-[#E0B36A]">
+                {emittedCount >= fiscalQuota
+                  ? 'As notas do seu plano acabaram neste mês. As próximas vendas ficam na lista de pendências até você ampliar o plano.'
+                  : `Restam ${fiscalQuota - emittedCount} nota(s) do seu plano neste mês. Depois disso, a emissão para até a virada do mês ou a ampliação do plano.`}
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {/* Download mensal de XMLs emitidos: ícone exibido SOMENTE a partir do 1º dia do mês subsequente */}
@@ -932,7 +802,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F3ECE0] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
             >
               <Activity className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
-              Testar Conexão & SEFAZ
+              Testar conexão com a SEFAZ
             </button>
             <button
               type="button"
@@ -958,7 +828,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               {sefazCheck.cStat ? ` [${sefazCheck.cStat}]` : ''}: {sefazCheck.message}
             </span>
             <span className="font-mono text-[11px] text-[#5B673D] dark:text-[#A7B293]">
-              {sefazCheck.provider.toUpperCase()} · {sefazCheck.latencyMs}ms
+              {(sefazCheck.latencyMs / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} s
             </span>
           </div>
         )}
@@ -966,10 +836,13 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         {/* Abas principais */}
         <div className="mt-4 flex flex-wrap gap-1.5 border-t border-[#DFD6BE] dark:border-[#323A27] pt-3">
           {[
-            { id: 'docs', label: 'Busca & Consulta de Notas', icon: Search },
-            { id: 'inbound', label: 'Notas de Entrada (DistDF-e)', icon: Inbox },
-            { id: 'onboard', label: 'Provedor, Empresa & Certificado A1', icon: ShieldCheck },
-            { id: 'inutilizar', label: 'Inutilização de Faixa', icon: Ban },
+            { id: 'docs', label: 'Notas emitidas', icon: Search },
+            { id: 'jobs', label: jobs.length > 0 ? `Pendências (${jobs.length})` : 'Pendências', icon: AlertTriangle },
+            { id: 'services', label: 'Notas de serviço', icon: Scissors },
+            { id: 'inbound', label: 'Notas de compra', icon: Inbox },
+            { id: 'automation', label: 'Manual ou automática', icon: Zap },
+            { id: 'company', label: 'Empresa e certificado', icon: ShieldCheck },
+            ...(serverConfig?.supportsInutilization ? [{ id: 'inutilizar', label: 'Inutilizar numeração', icon: Ban }] : []),
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -977,7 +850,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id as typeof tab)}
+                onClick={() => setTab(item.id as FiscalTab)}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
                   active
                     ? 'bg-[#3D4C20] text-white'
@@ -1008,7 +881,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       {/* ABA 1: BUSCA & CONSULTA DE NOTAS */}
       {tab === 'docs' && (
         <div className="rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-4">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-6">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
             <input
               type="text"
               value={filterQuery}
@@ -1016,15 +889,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               placeholder="Número, chave 44 dígitos, cliente..."
               className="lg:col-span-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
             />
-            <select
-              value={filterProvider}
-              onChange={(e) => setFilterProvider(e.target.value as '' | FiscalProviderKey)}
-              className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-            >
-              <option value="">Todos provedores</option>
-              <option value="notaas">Notaas</option>
-              <option value="nnotas">NNotas</option>
-            </select>
             <select
               value={filterModel}
               onChange={(e) => setFilterModel(e.target.value as '' | '55' | '65')}
@@ -1058,7 +922,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                title="Sincronizar status no provedor fiscal"
+                title="Conferir a situação na SEFAZ"
                 onClick={() => handleSearchDocuments(true)}
                 className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F3ECE0] dark:hover:bg-[#252B1E] cursor-pointer"
               >
@@ -1106,9 +970,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                           <span className={`rounded px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
                             {badge.label}
                           </span>
-                          <span className="rounded bg-[#EFE9D8] dark:bg-[#242B1E] px-1.5 py-0.5 text-[10px] font-mono uppercase text-[#4E5C2E] dark:text-[#B4BEA3]">
-                            {(doc.provider || 'notaas').toUpperCase()}
-                          </span>
+                          {doc.environment !== 'production' && (
+                            <span className="rounded bg-[#EFE9D8] dark:bg-[#242B1E] px-1.5 py-0.5 text-[10px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                              Sem valor fiscal
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                           {doc.customerName} {doc.customerDocument ? `· ${maskDocument(doc.customerDocument)}` : ''} ·{' '}
@@ -1118,11 +984,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         {doc.accessKey && (
                           <p className="font-mono text-[11px] text-[#5B673D] dark:text-[#98A485] break-all">
                             Chave: {doc.accessKey} {doc.protocol ? `· Prot: ${doc.protocol}` : ''}
-                          </p>
-                        )}
-                        {doc.status === 'authorized' && doc.cancellationRequestedAt && (
-                          <p className="text-[11px] text-amber-800 dark:text-amber-200">
-                            Cancelamento enviado; aguardando a SEFAZ.
                           </p>
                         )}
                         {doc.friendlyError && (
@@ -1201,30 +1062,31 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Notas Destinadas ao CNPJ da Loja (Integração Automática + Ajuste de Alíquotas)
+                Notas de compra emitidas contra o CNPJ da loja
               </h2>
               <p className="text-xs text-[#5B673D] dark:text-[#A7B293]">
-                As NF-e emitidas contra o CNPJ da unidade entram sozinhas no estoque e no cadastro fiscal, com ajuste de alíquotas (ICMS, PIS, COFINS, IBS, CBS, CFOP e CSOSN) por área e por item. Compras de antes da primeira captura só entram pelo botão "Lançar no estoque".
+                A busca traz as notas dos fornecedores e lança os produtos no estoque, com as alíquotas por área e por item. Compras de antes da primeira busca só entram pelo botão "Lançar no estoque".
               </p>
-              <label className="mt-2 inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-                <input
-                  type="checkbox"
-                  checked={autoIntegrateInboundNfe}
-                  disabled={busy}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setAutoIntegrateInboundNfe(checked);
-                    void handleSaveTaxAreaRules(checked);
-                  }}
-                  className="h-4 w-4 rounded border-[#3D4C20] accent-[#3D4C20]"
-                />
-                Integrar automaticamente todas as notas destinadas ao CNPJ do lojista
-                {autoSyncRunning && (
-                  <span className="text-[11px] text-[#5B673D] dark:text-[#A9C27B]">
-                    (Sincronizando...)
-                  </span>
+              <p className="mt-2 flex flex-wrap items-center gap-2 text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
+                Entrada automática: {isInboundAutomatic ? 'ligada' : 'desligada'}
+                {isInboundAutomatic ? (
+                  <button type="button" disabled={busy} onClick={turnOffInbound} className="font-semibold underline cursor-pointer">
+                    Desligar
+                  </button>
+                ) : (
+                  isOwner && (
+                    <button type="button" disabled={busy} onClick={openInboundTerm} className="font-semibold underline cursor-pointer">
+                      Ler o termo e ligar
+                    </button>
+                  )
                 )}
-              </label>
+                {autoSyncRunning && <span className="text-[11px] font-normal">Buscando…</span>}
+              </p>
+              {serverConfig?.automation.inbound.suspendedReason && (
+                <p role="alert" className="mt-1 text-xs text-amber-800 dark:text-amber-200">
+                  {serverConfig.automation.inbound.suspendedReason}
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1235,14 +1097,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 <SlidersHorizontal className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
                 Alíquotas por Área
               </button>
-              <input
-                type="text"
-                value={inboundLastNsu}
-                onChange={(e) => setInboundLastNsu(e.target.value)}
-                placeholder="NSU (opcional)"
-                title="Em branco, a busca continua de onde parou."
-                className="w-32 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs font-mono text-[#2C3618] dark:text-[#F4F1E6]"
-              />
               <button
                 type="button"
                 disabled={busy}
@@ -1250,7 +1104,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${busy || autoSyncRunning ? 'animate-spin' : ''}`} />
-                Integrar CNPJ Agora
+                Buscar e lançar no estoque
               </button>
               <button
                 type="button"
@@ -1259,7 +1113,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-3.5 w-3.5" />
-                Apenas Consultar
+                Só buscar
               </button>
             </div>
           </div>
@@ -1270,7 +1124,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold uppercase tracking-wide text-[#2C3618] dark:text-[#F4F1E6]">
-                    Tabela de Alíquotas por Área (Aplicada na Integração Automática)
+                    Alíquotas por área
                   </h3>
                   <p className="text-[11px] text-[#5B673D] dark:text-[#A7B293]">
                     Defina alíquotas padrão por segmento. Operações interestaduais ajustam CFOP e ICMS automaticamente. No regime regular, IBS e CBS seguem a alíquota oficial do ano em 2026 e 2027, mesmo que a tabela tenha outro valor.
@@ -1413,8 +1267,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
           {inboundNotes.length === 0 ? (
             <p className="py-8 text-center text-xs text-[#5B673D] dark:text-[#A7B293]">
-              Clique em &ldquo;Integrar CNPJ Agora&rdquo; para sincronizar e integrar automaticamente todas as NF-e destinadas ao CNPJ desta unidade.
-              Se o provedor não oferecer essa busca, importe o XML do fornecedor em Estoque.
+              Nenhuma nota na tela. Use &ldquo;Buscar e lançar no estoque&rdquo; para trazer as notas dos fornecedores, ou importe o XML em Estoque.
             </p>
           ) : (
             <div className="space-y-3">
@@ -1760,376 +1613,68 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         </div>
       )}
 
-      {/* ABA 3: PROVEDOR (NOTAAS / NNOTAS), CREDENCIAMENTO & CERTIFICADO A1 */}
-      {tab === 'onboard' && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <form
-            onSubmit={handleSaveConfig}
-            className="rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-4"
-          >
-            <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-              Provedor Fiscal & Credenciais
-            </h2>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Provedor Ativo</label>
-                <select
-                  value={provider}
-                  onChange={(e) => setProvider(e.target.value as FiscalProviderKey)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]"
-                >
-                  <option value="notaas">Notaas (NFC-e / NF-e / DistDF-e)</option>
-                  <option value="nnotas">NNotas (não homologado)</option>
-                </select>
-                {provider === 'nnotas' && (
-                  <p role="alert" className="mt-1 text-[11px] text-amber-800 dark:text-amber-200">
-                    O contrato da NNotas não foi confirmado em documentação oficial. Não use em produção antes de emitir e
-                    cancelar uma nota em homologação.
-                  </p>
-                )}
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Ambiente SEFAZ</label>
-                <select
-                  value={environment}
-                  onChange={(e) => setEnvironment(e.target.value as FiscalEnvironment)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]"
-                >
-                  <option value="homologacao">Homologação (Sem valor fiscal)</option>
-                  <option value="producao">Produção (SEFAZ Oficial)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">CNPJ Emitente</label>
-                  {serverConfig?.hasCnpj && !replaceCnpj && (
-                    <button
-                      type="button"
-                      onClick={() => setReplaceCnpj(true)}
-                      className="text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] underline cursor-pointer"
-                    >
-                      Substituir CNPJ
-                    </button>
-                  )}
-                </div>
-                {serverConfig?.hasCnpj && !replaceCnpj ? (
-                  <div className="mt-1 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F5F0E3] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]">
-                    {serverConfig.cnpjMasked}
-                  </div>
-                ) : (
-                  <input
-                    type="text"
-                    value={cnpjInput}
-                    onChange={(e) => setCnpjInput(e.target.value)}
-                    placeholder="00.000.000/0001-00"
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  />
-                )}
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Inscrição Estadual (IE)</label>
-                <input
-                  type="text"
-                  value={stateRegistration}
-                  onChange={(e) => setStateRegistration(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Razão Social</label>
-                <input
-                  type="text"
-                  value={razaoSocial}
-                  onChange={(e) => setRazaoSocial(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">UF</label>
-                <input
-                  type="text"
-                  maxLength={2}
-                  value={uf}
-                  onChange={(e) => setUf(e.target.value.toUpperCase())}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 font-mono text-xs uppercase text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div>
-                <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Série NFC-e</label>
-                <input
-                  type="text"
-                  value={nfceSerie}
-                  onChange={(e) => setNfceSerie(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Próx. NFC-e</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={nfceNextNumber}
-                  onChange={(e) => setNfceNextNumber(Number(e.target.value))}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Série NF-e</label>
-                <input
-                  type="text"
-                  value={nfeSerie}
-                  onChange={(e) => setNfeSerie(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Próx. NF-e</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={nfeNextNumber}
-                  onChange={(e) => setNfeNextNumber(Number(e.target.value))}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-1.5 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Regime (CRT)</label>
-                <select
-                  value={taxRegime}
-                  onChange={(e) => setTaxRegime(e.target.value as TaxRegime)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                >
-                  <option value="simples_nacional">CRT 1 — Simples Nacional</option>
-                  <option value="regime_regular">CRT 3 — Regime Normal (Lucro Real/Presumido)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">CSC ID Token (NFC-e)</label>
-                <input
-                  type="text"
-                  value={cscId}
-                  onChange={(e) => setCscId(e.target.value)}
-                  placeholder="000001"
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-            </div>
-
-            {/* Credenciais sigilosas mascaradas */}
-            <div className="space-y-3 border-t border-[#DFD6BE] dark:border-[#323A27] pt-3">
-              <p className="flex items-center gap-1.5 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                <KeyRound className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
-                Credenciais Protegidas (Cofre AES-256-GCM)
-              </p>
-
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    API Key ({provider.toUpperCase()})
-                  </label>
-                  {serverConfig?.hasApiKey && !replaceApiKey && (
-                    <button
-                      type="button"
-                      onClick={() => setReplaceApiKey(true)}
-                      className="text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] underline cursor-pointer"
-                    >
-                      Substituir credencial
-                    </button>
-                  )}
-                </div>
-                {serverConfig?.hasApiKey && !replaceApiKey ? (
-                  <div className="mt-1 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F5F0E3] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]">
-                    Configurado ({serverConfig.apiKeyMasked})
-                  </div>
-                ) : (
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    placeholder={`Informe a API Key da ${provider.toUpperCase()} (vazio usa env do servidor)`}
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  />
-                )}
-              </div>
-
-              {provider === 'nnotas' && (
-                <div>
-                  <div className="flex items-center justify-between">
-                    <label className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">API Secret (NNotas — opcional)</label>
-                    {serverConfig?.hasApiSecret && !replaceApiSecret && (
-                      <button
-                        type="button"
-                        onClick={() => setReplaceApiSecret(true)}
-                        className="text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] underline cursor-pointer"
-                      >
-                        Substituir credencial
-                      </button>
-                    )}
-                  </div>
-                  {serverConfig?.hasApiSecret && !replaceApiSecret ? (
-                    <div className="mt-1 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F5F0E3] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]">
-                      Configurado ({serverConfig.apiSecretMasked})
-                    </div>
-                  ) : (
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      value={apiSecret}
-                      onChange={(e) => setApiSecret(e.target.value)}
-                      placeholder="API Secret NNotas"
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                    />
-                  )}
-                </div>
-              )}
-
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Código CSC (Token NFC-e)</label>
-                  {serverConfig?.hasCscToken && !replaceCsc && (
-                    <button
-                      type="button"
-                      onClick={() => setReplaceCsc(true)}
-                      className="text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] underline cursor-pointer"
-                    >
-                      Substituir credencial
-                    </button>
-                  )}
-                </div>
-                {serverConfig?.hasCscToken && !replaceCsc ? (
-                  <div className="mt-1 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F5F0E3] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]">
-                    Configurado ({serverConfig.cscTokenMasked})
-                  </div>
-                ) : (
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={cscToken}
-                    onChange={(e) => setCscToken(e.target.value)}
-                    placeholder="Código alfanumérico CSC da SEFAZ"
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  />
-                )}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-2 pt-2">
-              <button
-                type="submit"
-                disabled={busy}
-                className="rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] cursor-pointer"
-              >
-                Salvar Configuração Fiscal
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleSyncCompany}
-                className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3.5 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
-              >
-                Sincronizar Empresa na {provider.toUpperCase()}
-              </button>
-            </div>
-          </form>
-
-          {/* Certificado Digital A1 (.pfx) */}
-          <div className="rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 space-y-4">
-            <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-              Certificado Digital A1 (.pfx)
-            </h2>
-            <p className="text-xs text-[#5B673D] dark:text-[#A7B293]">
-              O arquivo .pfx e a senha são transmitidos via TLS, enviados ao provedor ativo ({provider.toUpperCase()}) e criptografados no cofre privado do servidor. Apenas metadados públicos ficam visíveis.
-            </p>
-
-            {serverConfig?.certificate.installed && (
-              <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 text-xs space-y-1">
-                <p className="font-semibold text-emerald-900 dark:text-emerald-200">
-                  Certificado A1 ativo ({serverConfig.certificate.status})
-                </p>
-                <p className="text-emerald-800 dark:text-emerald-300">
-                  Titular: {serverConfig.certificate.subject || 'Empresa Emitente'}
-                </p>
-                <p className="font-mono text-[11px] text-emerald-800 dark:text-emerald-300">
-                  Validade: {serverConfig.certificate.validUntil || '—'} · SHA-1: {serverConfig.certificate.thumbprint ? `${serverConfig.certificate.thumbprint.slice(0, 14)}...` : '—'}
-                </p>
-              </div>
-            )}
-
-            <div className="space-y-3">
-              <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#DFD6BE] dark:border-[#323A27] p-5 text-center hover:bg-[#F7F3E7] dark:hover:bg-[#161A12]">
-                <Upload className="h-5 w-5 text-[#3D4C20] dark:text-[#A9C27B]" />
-                <span className="mt-1.5 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                  {pfxFilename || 'Selecionar arquivo Certificado A1 (.pfx ou .p12)'}
-                </span>
-                <input type="file" accept=".pfx,.p12" onChange={handlePfxFileChange} className="hidden" />
-              </label>
-
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Senha do Certificado A1</label>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={pfxPassword}
-                  onChange={(e) => setPfxPassword(e.target.value)}
-                  placeholder="Digite a senha do arquivo .pfx"
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Titular (opcional)</label>
-                  <input
-                    type="text"
-                    value={a1Subject}
-                    onChange={(e) => setA1Subject(e.target.value)}
-                    placeholder="CN=MINHA LOJA LTDA"
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">Validade</label>
-                  <input
-                    type="date"
-                    value={a1ExpiresAt}
-                    onChange={(e) => setA1ExpiresAt(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                disabled={busy || !pfxBase64 || !pfxPassword}
-                onClick={handleUploadCertificate}
-                className="w-full rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-50 cursor-pointer"
-              >
-                Enviar & Criptografar Certificado A1
-              </button>
-            </div>
-
-            {serverConfig?.webhookUrl && (
-              <div className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F7F3E7] dark:bg-[#161A12] p-3 text-[11px]">
-                <p className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">URL de Webhook Fiscal ({provider.toUpperCase()})</p>
-                <p className="mt-1 font-mono break-all text-[#5B673D] dark:text-[#A7B293]">{serverConfig.webhookUrl}</p>
-              </div>
-            )}
-          </div>
+      {serverConfig && tab === 'jobs' && (
+        <FiscalJobsPanel
+          storeId={storeId}
+          busy={busy}
+          errorMsg={errorMsg}
+          run={runPanelAction}
+          jobs={jobs}
+          onChanged={async () => {
+            await Promise.all([loadJobs(), loadDocuments()]);
+            await onRefresh();
+          }}
+          onOpenNote={(fiscalDocId) => {
+            setFilterQuery('');
+            setTab('docs');
+            const note = docsList.find((d) => d.id === fiscalDocId);
+            if (note) setCancelTarget(note);
+          }}
+        />
+      )}
+      {serverConfig && tab === 'services' && (
+        <ServiceInvoicePanel storeId={storeId} busy={busy} errorMsg={errorMsg} run={runPanelAction} config={serverConfig} />
+      )}
+      {serverConfig && tab === 'automation' && (
+        <FiscalAutomationPanel
+          storeId={storeId}
+          busy={busy}
+          errorMsg={errorMsg}
+          run={runPanelAction}
+          config={serverConfig}
+          onConfig={setServerConfig}
+          isOwner={isOwner}
+        />
+      )}
+      {serverConfig && tab === 'company' && (
+        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[3fr_2fr]">
+          <FiscalCompanyPanel
+            storeId={storeId}
+            busy={busy}
+            errorMsg={errorMsg}
+            run={runPanelAction}
+            config={serverConfig}
+            onConfig={setServerConfig}
+            isOwner={isOwner}
+          />
+          <FiscalCertificatePanel
+            storeId={storeId}
+            busy={busy}
+            errorMsg={errorMsg}
+            run={runPanelAction}
+            config={serverConfig}
+            onConfig={setServerConfig}
+          />
         </div>
+      )}
+      {inboundTerm && (
+        <AutomationTermModal
+          term={inboundTerm}
+          busy={busy}
+          errorMsg={errorMsg}
+          onAccept={acceptInboundTerm}
+          onClose={() => setInboundTerm(null)}
+        />
       )}
 
       {/* ABA 4: INUTILIZAÇÃO */}
@@ -2203,7 +1748,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Emissão Avulsa ({provider.toUpperCase()})
+                Emissão avulsa
               </h3>
               <button type="button" onClick={() => setShowEmitModal(false)} className="cursor-pointer"><X className="h-4 w-4" /></button>
             </div>
@@ -2243,51 +1788,17 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 font-mono text-xs text-[#2C3618] dark:text-[#F4F1E6]"
             />
             {emitModel === '55' && (
-              <div className="grid grid-cols-6 gap-2">
+              <>
                 <input
                   type="text"
                   value={emitCustomerIe}
                   onChange={(e) => setEmitCustomerIe(e.target.value)}
                   placeholder="Inscrição estadual (se contribuinte)"
                   aria-label="Inscrição estadual do destinatário"
-                  className="col-span-4 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
+                  className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
                 />
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={emitAddress.cep}
-                  onChange={(e) => setEmitAddress({ ...emitAddress, cep: e.target.value })}
-                  onBlur={handleEmitCepLookup}
-                  placeholder="CEP"
-                  aria-label="CEP do destinatário"
-                  className="col-span-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                />
-                {(
-                  [
-                    ['logradouro', 'Logradouro', 'col-span-4'],
-                    ['numero', 'Número', 'col-span-2'],
-                    ['bairro', 'Bairro', 'col-span-3'],
-                    ['cidade', 'Cidade', 'col-span-3'],
-                    ['uf', 'UF', 'col-span-2'],
-                    ['codigoMunicipio', 'Código IBGE do município', 'col-span-4'],
-                  ] as const
-                ).map(([field, label, span]) => (
-                  <input
-                    key={field}
-                    type="text"
-                    value={emitAddress[field]}
-                    onChange={(e) =>
-                      setEmitAddress({
-                        ...emitAddress,
-                        [field]: field === 'uf' ? e.target.value.toUpperCase().slice(0, 2) : e.target.value,
-                      })
-                    }
-                    placeholder={label}
-                    aria-label={`${label} do destinatário`}
-                    className={`${span} rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]`}
-                  />
-                ))}
-              </div>
+                <AddressFields value={emitAddress} onChange={setEmitAddress} required />
+              </>
             )}
             <input
               type="text"

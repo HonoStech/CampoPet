@@ -142,7 +142,7 @@ import {
 } from './lib/apiClient.ts';
 import { classifyError } from './lib/errorHandling.ts';
 import { describeFiscalOutcome } from './lib/fiscalAutomation.ts';
-import { issueOrResumeOrderNote } from './lib/fiscalEmission.ts';
+import { issueOrResumeOrderNote, type OrderNoteRecipient } from './lib/fiscalEmission.ts';
 import {
   auth,
   db,
@@ -1429,14 +1429,14 @@ export default function App() {
     { id: 'settings', label: 'Configurações', icon: Settings },
   ];
 
-  const handleIssueFiscalForOrder = async (ord: StoreOrder): Promise<string | null> => {
+  const handleIssueFiscalForOrder = async (ord: StoreOrder, recipient?: OrderNoteRecipient): Promise<string | null> => {
     if (!activeStoreId || isDemoReadonly) return null;
     if (!hasFiscalFeature) {
       handleEntitlementError(
         new ApiEntitlementError({
           code: 'FEATURE_NOT_INCLUDED',
           message:
-            'Emissão de NFC-e para pedidos online requer plano Essential (ou Add-on Fiscal no Starter).',
+            'A emissão de notas para pedidos on-line faz parte do plano Essential ou do adicional fiscal.',
           correlationId: 'orders_fiscal',
           upgradePlanId: 'essential',
           addonId: 'addon_fiscal',
@@ -1445,7 +1445,7 @@ export default function App() {
       return null;
     }
     try {
-      const note = await issueOrResumeOrderNote(activeStoreId, ord);
+      const note = await issueOrResumeOrderNote(activeStoreId, ord, recipient);
       await loadSectionOnDemand(
         'fiscal',
         activeStoreId,
@@ -1905,7 +1905,7 @@ export default function App() {
                   <FiscalHubView
                     storeId={activeStoreId}
                     currentStore={currentStore}
-                    mainSettings={mainSettings}
+                    isOwner={effectiveRole === 'admin'}
                     fiscalDocuments={fiscalDocuments}
                     usageMeters={orgBilling?.usage}
                     fiscalQuota={orgBilling?.quotas.fiscalMonthlyQuota ?? 0}

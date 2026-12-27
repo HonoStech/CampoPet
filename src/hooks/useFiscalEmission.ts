@@ -76,7 +76,7 @@ export function useFiscalEmission(storeId: string, prefix: string) {
     [prefix, send],
   );
 
-  /** Repete o envio anterior com os dados dele: o servidor consulta o provedor e devolve a nota, se ela saiu. */
+  /** Repete o envio anterior com os dados dele: o servidor consulta a SEFAZ e devolve a nota, se ela saiu. */
   const resumePrevious = useCallback(async (): Promise<FiscalDocument | null> => {
     return attemptRef.current ? send(attemptRef.current) : null;
   }, [send]);

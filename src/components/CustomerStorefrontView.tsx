@@ -51,6 +51,7 @@ import {
   loadGuestCartSnapshots,
   saveGuestCartSnapshots,
 } from '../lib/storeLink.ts';
+import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
@@ -67,6 +68,7 @@ import {
   ORDER_STATUS_LABELS,
   type CatalogCategory,
   type CustomerAnimal,
+  type DeliveryFiscalAddress,
   type OrderLineItem,
   type PaymentMethodKey,
   type Product,
@@ -82,6 +84,16 @@ interface CartItem {
   product: Product;
   qty: number;
 }
+
+const DEMO_ADDRESS: DeliveryFiscalAddress = {
+  logradouro: 'Av. Professor João Fiúsa',
+  numero: '840',
+  bairro: 'Alto da Boa Vista',
+  codigoMunicipio: '3543402',
+  cidade: 'Ribeirão Preto',
+  uf: 'SP',
+  cep: '14025-310',
+};
 
 interface CustomerStorefrontViewProps {
   storeId: string;
@@ -157,11 +169,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [fulfillmentType, setFulfillmentType] = useState<'entrega' | 'retirada'>('entrega');
-  const [deliveryAddress, setDeliveryAddress] = useState(() =>
-    livePublicStore
-      ? ''
-      : 'Av. Professor João Fiúsa, 840 · Alto da Boa Vista · Ribeirão Preto/SP',
-  );
+  const [address, setAddress] = useState(() => (livePublicStore ? EMPTY_ADDRESS : DEMO_ADDRESS));
+  const [addressComplement, setAddressComplement] = useState('');
   const [customerPhone, setCustomerPhone] = useState(() =>
     livePublicStore ? '' : '(16) 99182-4410',
   );
@@ -395,8 +404,18 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   // Documento digitado para outro meio de pagamento e ainda incompleto não vai junto com a cobrança.
   const validPayerDocument = isValidCpfOrCnpj(payerDocument) ? payerDocument : undefined;
 
+  const deliveryAddress = address.logradouro ? formatAddress(address, addressComplement) : '';
+  /** Nota automática na entrega: a SEFAZ exige o CPF ou CNPJ de quem recebe. */
+  const needsDeliveryDocument = !publicDemo && fulfillmentType === 'entrega' && Boolean(checkoutOptions?.requiresDeliveryDocument);
+
   const needsPayerDocument = (method: PaymentMethodKey) =>
     !publicDemo && Boolean(checkoutOptions?.methodsRequiringDocument?.includes(method));
+
+  const documentLabel = needsPayerDocument(dynamicMethod)
+    ? 'CPF ou CNPJ de quem paga'
+    : needsDeliveryDocument
+      ? 'CPF ou CNPJ para a nota fiscal'
+      : 'CPF ou CNPJ para a nota fiscal (opcional)';
 
   const handleTriggerCheckoutAuth = async () => {
     if (!onRequestAuthForCheckout) return;
@@ -435,6 +454,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       setErrorBanner('Informe um CPF ou CNPJ válido para gerar a cobrança.');
       return;
     }
+    if (needsDeliveryDocument && !isValidCpfOrCnpj(payerDocument)) {
+      setErrorBanner('Informe um CPF ou CNPJ válido: ele vai na nota fiscal da entrega.');
+      return;
+    }
 
     setSaving(true);
     setFeedback(null);
@@ -458,7 +481,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
         customerName: actorName,
         customerPhone: customerPhone.trim() || '(16) 99182-4410',
         fulfillmentType,
-        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress,
         paymentMethod,
         paymentStatus: 'pending',
         status: 'aguardando_pagamento',
@@ -495,7 +518,9 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           qty: item.qty,
         })),
         fulfillmentType,
-        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress,
+        deliveryFiscalAddress: fulfillmentType === 'retirada' ? undefined : address,
+        customerDocument: validPayerDocument,
         customerPhone: customerPhone.trim(),
         paymentMethod,
         isRecurring: makeRecurring,
@@ -2125,14 +2150,24 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     </div>
 
                     {fulfillmentType === 'entrega' && (
-                      <input
-                        type="text"
-                        required
-                        value={deliveryAddress}
-                        onChange={(e) => setDeliveryAddress(e.target.value)}
-                        placeholder="Endereço completo para entrega"
-                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
-                      />
+                      <>
+                        <AddressFields
+                          value={address}
+                          onChange={setAddress}
+                          required
+                          fieldClassName="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                          labelClassName="block text-[11px] text-[#4E5C2E]"
+                        />
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={addressComplement}
+                          onChange={(e) => setAddressComplement(e.target.value)}
+                          placeholder="Complemento ou ponto de referência"
+                          aria-label="Complemento ou ponto de referência"
+                          className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                        />
+                      </>
                     )}
                     <input
                       type="text"
@@ -2190,15 +2225,15 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         Esta loja ainda não configurou uma forma de pagamento.
                       </p>
                     )}
-                    {needsPayerDocument(dynamicMethod) && (
+                    {(needsPayerDocument(dynamicMethod) || fulfillmentType === 'entrega') && (
                       <input
                         type="text"
                         inputMode="numeric"
-                        required
+                        required={needsPayerDocument(dynamicMethod) || needsDeliveryDocument}
                         value={payerDocument}
                         onChange={(e) => setPayerDocument(e.target.value)}
-                        placeholder="CPF ou CNPJ de quem paga"
-                        aria-label="CPF ou CNPJ de quem paga"
+                        placeholder={documentLabel}
+                        aria-label={documentLabel}
                         className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
                       />
                     )}

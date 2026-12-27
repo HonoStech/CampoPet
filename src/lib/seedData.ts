@@ -25,7 +25,6 @@ import {
   type ControlledDispensing,
   type Customer,
   type CustomerAnimal,
-  type IntegrationSettings,
   type Product,
   type ProductBatch,
   type ProductVariant,
@@ -267,49 +266,6 @@ export async function seedStoreDatabase(
       ...mainSettings,
     });
 
-    const integRef = doc(db, 'stores', storeId, 'settings', 'integrations');
-    const existingIntegSnap = await trackedGetDoc(integRef, {
-      module: 'seedData',
-      logicalPath: 'stores/{storeId}/settings/integrations',
-    });
-    const existingIntegData = existingIntegSnap.exists()
-      ? (existingIntegSnap.data() as Record<string, unknown>)
-      : null;
-
-    const integPayload: Omit<IntegrationSettings, 'createdAt' | 'updatedAt'> = {
-      fiscalProvider: 'notaas',
-      fiscalEnvironment: 'simulator',
-      fiscalTokenHint: 'Multi-CNPJ gerenciada pelo Notaas',
-      nfceSerie: '001',
-      nfceNextNumber: isDemo ? 12 : 1,
-      nfeSerie: '001',
-      nfeNextNumber: isDemo ? 4 : 1,
-      cscId: '000001',
-      whatsappEnvironment: 'simulator',
-      whatsappPhoneId: '',
-      whatsappWabaId: '',
-      whatsappMonthlyLimitBrl: 350,
-      updatedByUid: actorUid,
-      ...(typeof existingIntegData?.mpConnected === 'boolean'
-        ? { mpConnected: existingIntegData.mpConnected }
-        : {}),
-      ...(existingIntegData?.mpEnvironment === 'sandbox' ||
-      existingIntegData?.mpEnvironment === 'production'
-        ? { mpEnvironment: existingIntegData.mpEnvironment }
-        : {}),
-      ...(typeof existingIntegData?.mpPublicKey === 'string'
-        ? { mpPublicKey: existingIntegData.mpPublicKey.slice(0, 140) }
-        : {}),
-      ...(typeof existingIntegData?.mpMaskedAccessToken === 'string'
-        ? { mpMaskedAccessToken: existingIntegData.mpMaskedAccessToken.slice(0, 80) }
-        : {}),
-    };
-
-    await setDoc(integRef, {
-      ...integPayload,
-      createdAt: existingIntegData?.createdAt ?? serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
 
     const [
       existingCatIds,

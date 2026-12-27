@@ -67,6 +67,9 @@ async function auditarLoja(db: Firestore, loja: string): Promise<Achado[]> {
       notesBySale.set(sale, [...(notesBySale.get(sale) || []), `${ref} (R$ ${Number(nota.totalBrl || 0).toFixed(2)})`]);
     }
     const xml = text(nota.xmlContent);
+    if (!xml && nota.environment !== 'simulator') {
+      add('Nota autorizada sem o XML guardado', ref, `emitida em ${text(nota.issuedAt || nota.createdAt).slice(0, 10)} por ${text(nota.provider) || 'origem não informada'}; baixe o XML no painel do emissor antigo`);
+    }
     if (regular && (xml.includes('<CSOSN>') || ['1', '2', '4'].includes(tag(xml, 'CRT')))) {
       add('Nota do regime regular emitida como Simples', ref, `CRT ${tag(xml, 'CRT') || 'ausente'}; ${xml.includes('<CSOSN>') ? 'com' : 'sem'} CSOSN`);
     }

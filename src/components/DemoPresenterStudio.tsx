@@ -96,7 +96,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
           },
           {
             id: 'trial_fiscal',
-            label: '3. Central Fiscal Notaas',
+            label: '3. Hub Fiscal',
             detail: 'Inspecione XML, CC-e e emissão avulsa',
             action: () => onNavigate('fiscal'),
           },
@@ -156,7 +156,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               },
               {
                 id: 'es_fiscal',
-                label: '3. Central Fiscal Notaas (500/mês)',
+                label: '3. Hub Fiscal (500/mês)',
                 detail: 'NFC-e, NF-e, CC-e, cancelamento e inutilização',
                 action: () => onNavigate('fiscal'),
               },

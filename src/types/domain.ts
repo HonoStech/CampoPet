@@ -25,7 +25,13 @@ export type AddonId =
   | 'addon_extra_register'
   | 'addon_extra_store';
 
-export type TaxRegime = 'simples_nacional' | 'regime_regular';
+export type TaxRegime = 'simples_nacional' | 'mei' | 'regime_regular';
+
+export const TAX_REGIME_LABELS: Record<TaxRegime, string> = {
+  simples_nacional: 'Simples Nacional',
+  mei: 'MEI',
+  regime_regular: 'Regime regular (Lucro Presumido ou Real)',
+};
 
 export type RestrictionType =
   | 'livre'
@@ -216,7 +222,6 @@ export interface StoreTenant {
   hasA1Certificate?: boolean;
   a1CertSubject?: string;
   a1CertExpiresAt?: string;
-  notaasCompanyId?: string;
   nfceSerie?: string;
   nfceNextNumber?: number;
   nfeSerie?: string;
@@ -293,30 +298,9 @@ export interface StoreMainSettings {
   updatedAt?: unknown;
 }
 
-export type FiscalProviderKey = 'notaas' | 'nnotas';
+/** `sefaz` é a emissão direta. Os outros só aparecem em notas antigas, que continuam legíveis. */
+export type FiscalProviderKey = 'sefaz' | 'notaas' | 'nnotas';
 export type FiscalEnvironment = 'homologacao' | 'producao';
-
-export interface IntegrationSettings {
-  fiscalProvider: 'none' | 'notaas' | 'nnotas';
-  fiscalEnvironment: 'simulator' | 'homologation' | 'production';
-  fiscalTokenHint: string;
-  nfceSerie: string;
-  nfceNextNumber: number;
-  nfeSerie?: string;
-  nfeNextNumber?: number;
-  cscId?: string;
-  whatsappEnvironment: 'simulator' | 'production';
-  whatsappPhoneId: string;
-  whatsappWabaId: string;
-  whatsappMonthlyLimitBrl: number;
-  mpConnected?: boolean;
-  mpEnvironment?: 'sandbox' | 'production';
-  mpPublicKey?: string;
-  mpMaskedAccessToken?: string;
-  updatedByUid: string;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
 
 export interface RegisterCashMovement {
   id: string;
@@ -416,11 +400,13 @@ export interface FiscalDocument {
   sefazCode?: string;
   sefazMessage?: string;
   friendlyError?: string;
-  cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string }>;
+  cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string; xml?: string }>;
+  /** Carta enviada à SEFAZ e ainda sem resposta. */
+  pendingCorrection?: { seq: number; text: string };
   cancellationReason?: string;
   cancellationProtocol?: string;
-  /** Cancelamento enviado ao provedor, ainda sem resposta da SEFAZ. */
-  cancellationRequestedAt?: string;
+  /** Evento de cancelamento com o protocolo da SEFAZ. */
+  cancellationXml?: string;
   lastCancellationError?: string;
   lastCancellationCode?: string;
   discountBrl?: number;
@@ -438,6 +424,9 @@ export interface FiscalDocument {
     sefazMessage?: string;
     at: string;
   }>;
+  /** Emissão fora do caminho normal: 9 = NFC-e sem conexão; 6 e 7 = SEFAZ virtual de contingência. */
+  contingency?: 6 | 7 | 9;
+  emissionLockId?: string;
   issuedAt: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -487,41 +476,142 @@ export interface InboundItemTaxAdjustment {
   adjustmentNote: string;
 }
 
+/** Aceite do lojista que mantém uma rotina fiscal ligada. */
+export interface FiscalAutomationConsentRef {
+  enabled: boolean;
+  consentId: string;
+  /** Empresa, município e ambiente em que o aceite foi dado. */
+  scope: string;
+  acceptedByName: string;
+  acceptedAt: string;
+}
+
+/** Quando a nota sai sozinha: venda no caixa, saída para entrega e retirada na loja. */
+export interface FiscalIssueTriggers {
+  counter: boolean;
+  delivery: boolean;
+  pickup: boolean;
+}
+
+export interface FiscalAutomationSettings {
+  issue?: FiscalAutomationConsentRef & { triggers: FiscalIssueTriggers };
+  inbound?: FiscalAutomationConsentRef;
+}
+
+export type ServiceInvoiceStatus = 'processing' | 'authorized' | 'rejected' | 'canceled';
+
+/** Nota de serviço (NFS-e) emitida pelo sistema nacional. */
+export interface ServiceInvoice {
+  id: string;
+  status: ServiceInvoiceStatus;
+  environment: FiscalDocument['environment'];
+  serie: string;
+  number: number;
+  /** Identificação da declaração (DPS): é por ela que se descobre se um envio sem resposta virou nota. */
+  dpsId: string;
+  accessKey: string;
+  serviceKey: string;
+  serviceName: string;
+  serviceCode: string;
+  description: string;
+  customerName: string;
+  customerDocument: string;
+  cityCode: string;
+  cityUf: string;
+  totalBrl: number;
+  message: string;
+  errorCode: string;
+  issuedAt: string;
+  canceledAt?: string;
+}
+
+/** O que o município da loja informou ao sistema nacional. */
+export interface CityServiceRules {
+  cityUf: string;
+  /** Vazio quando a loja pode emitir pelo sistema nacional. */
+  blockedReason: string;
+  services: { key: string; issRate: number | null }[];
+}
+
+/** Texto da ciência, com os dados da loja, que o proprietário lê antes de ligar uma rotina automática. */
+export interface FiscalAutomationTerm {
+  kind: 'issue' | 'inbound';
+  version: string;
+  paragraphs: string[];
+  confirmations: string[];
+  hash: string;
+  text: string;
+}
+
+/** Momento que fez a nota ser pedida; `manual` é a escolha do operador. */
+export type FiscalJobTrigger = 'counter' | 'delivery' | 'pickup' | 'manual';
+export type FiscalJobStatus = 'waiting' | 'running' | 'needs_action';
+
+/** Nota que devia ter saído e ainda não saiu. */
+export interface FiscalJobView {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  kind: 'issue' | 'cancel_note';
+  trigger: FiscalJobTrigger;
+  model: '55' | '65';
+  status: FiscalJobStatus;
+  attempts: number;
+  nextAttemptAt: string;
+  lastError: string;
+  lastErrorCode: string;
+  fiscalDocId: string;
+  createdAt: string;
+}
+
 export interface SanitizedFiscalConfigDTO {
   storeId: string;
-  provider: FiscalProviderKey;
   environment: FiscalEnvironment;
-  companyId: string;
   cnpjMasked: string;
   hasCnpj: boolean;
   razaoSocial: string;
   nomeFantasia: string;
   stateRegistration: string;
+  municipalRegistration: string;
+  phone: string;
+  address: { logradouro: string; numero: string; complemento: string; bairro: string; cep: string };
   uf: string;
+  /** Código IBGE do município. */
+  cityCode: string;
+  cityName: string;
+  cityUf: string;
   taxRegime: TaxRegime;
-  crt: '1' | '3';
+  crt: '1' | '3' | '4';
+  /** Alíquotas efetivas de IBS e CBS dentro do Simples; obrigatórias nas notas a partir de março de 2027. */
+  simplesRates?: { ibs: number; cbs: number };
   nfceSerie: string;
   nfceNextNumber: number;
   nfeSerie: string;
   nfeNextNumber: number;
-  cscId: string;
-  hasCscToken: boolean;
-  cscTokenMasked: string;
-  hasApiKey: boolean;
-  apiKeyMasked: string;
-  hasApiSecret: boolean;
-  apiSecretMasked: string;
   certificate: {
     installed: boolean;
     subject: string;
+    cnpjMasked: string;
     validUntil: string;
     thumbprint: string;
-    status: 'missing' | 'valid' | 'expiring_soon' | 'expired';
+    status: 'missing' | 'unreadable' | 'valid' | 'expiring_soon' | 'expired';
   };
-  autoIntegrateInboundNfe?: boolean;
+  /** O que falta no cadastro para emitir. */
+  missingFields: string[];
+  supportsInutilization: boolean;
+  emissionPaused: boolean;
+  automation: {
+    issue: {
+      enabled: boolean;
+      suspendedReason: string;
+      triggers: FiscalIssueTriggers;
+      acceptedByName: string;
+      acceptedAt: string;
+    };
+    inbound: { enabled: boolean; suspendedReason: string; acceptedByName: string; acceptedAt: string };
+  };
   taxAreaRules?: TaxAreaRule[];
   isDemo: boolean;
-  webhookUrl: string;
   updatedAt?: string;
 }
 
@@ -543,6 +633,8 @@ export interface InboundDfeDocument {
   integratedItemsCount?: number;
   autoIntegratedAt?: string;
   taxAdjustments?: InboundItemTaxAdjustment[];
+  /** O fornecedor cancelou a nota depois de emitir. */
+  canceledBySupplier?: boolean;
   provider: FiscalProviderKey;
 }
 
@@ -612,6 +704,8 @@ export interface StoreCheckoutOptionsDTO {
   enabledMethods: PaymentMethodKey[];
   /** Métodos em que a agência exige CPF/CNPJ de quem paga. */
   methodsRequiringDocument?: PaymentMethodKey[];
+  /** A loja emite a nota sozinha na entrega: o CPF ou CNPJ de quem recebe é obrigatório. */
+  requiresDeliveryDocument?: boolean;
   maxInstallments: number;
   pixDiscountPercent: number;
   recurringDiscountPercent: number;
@@ -926,6 +1020,16 @@ export type PaymentStatus =
   | 'canceled'
   | 'refunded';
 
+export interface DeliveryFiscalAddress {
+  logradouro: string;
+  numero: string;
+  bairro: string;
+  codigoMunicipio: string;
+  cidade: string;
+  uf: string;
+  cep: string;
+}
+
 export interface StoreOrder {
   id: string;
   orderNumber: string;
@@ -934,6 +1038,9 @@ export interface StoreOrder {
   customerPhone: string;
   fulfillmentType: 'entrega' | 'retirada';
   deliveryAddress: string;
+  /** CPF ou CNPJ e endereço em campos: a nota de uma venda com entrega exige os dois. */
+  customerDocument?: string;
+  deliveryFiscalAddress?: DeliveryFiscalAddress;
   paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto' | 'a_prazo';
   paymentStatus?: PaymentStatus;
   mpPaymentId?: string;
@@ -958,6 +1065,8 @@ export interface StoreOrder {
   frequencyDays: number;
   isDemoShowcase: boolean;
   fiscalDocId?: string;
+  /** Situação da nota ligada ao pedido, gravada pelo servidor. */
+  fiscalDocStatus?: FiscalDocumentStatus;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;

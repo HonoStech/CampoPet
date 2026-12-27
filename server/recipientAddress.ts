@@ -1,12 +1,14 @@
 /**
  * Dados do destinatário da NF-e a partir do cadastro do cliente.
- * O cadastro não guarda o código IBGE do município; ele vem do CEP (ViaCEP), a mesma base usada nas telas.
+ * O cadastro guarda o nome da cidade: o código IBGE vem da tabela do sistema e, só se o nome não bater, do CEP (ViaCEP).
  */
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Customer } from '../src/types/domain.ts';
-import type { FiscalRecipientAddress } from './fiscalProvider.ts';
+import type { FiscalRecipientAddress } from './fiscalTypes.ts';
+import { findMunicipio, findMunicipioByName } from './municipios.ts';
 
 interface RecipientFiscalData {
+  customerDocument?: string;
   customerStateRegistration?: string;
   customerUf?: string;
   customerAddress?: FiscalRecipientAddress;
@@ -35,7 +37,9 @@ export async function loadRecipientFiscalData(
   const stateRegistration = String(customer.stateRegistration || '').replace(/\D/g, '');
   const uf = String(customer.state || '').trim().toUpperCase();
   const cep = String(customer.cep || '').replace(/\D/g, '');
+  const city = findMunicipioByName(uf, customer.city || '');
   return {
+    customerDocument: String(customer.document || '') || undefined,
     customerStateRegistration: stateRegistration || undefined,
     // Venda presencial a não contribuinte é operação interna, mesmo que ele more em outro estado.
     customerUf: stateRegistration && uf ? uf : undefined,
@@ -43,10 +47,24 @@ export async function loadRecipientFiscalData(
       logradouro: customer.street || '',
       numero: customer.number || '',
       bairro: customer.neighborhood || '',
-      codigoMunicipio: cep.length === 8 ? await lookupCityCode(cep) : '',
+      codigoMunicipio: city?.code || (cep.length === 8 ? await lookupCityCode(cep) : ''),
       cidade: customer.city || '',
       uf,
       cep,
     },
   };
+}
+
+/** Endereço digitado pelo cliente na loja virtual. O nome da cidade é sempre o da tabela do IBGE; incompleto, não é gravado. */
+export function readDeliveryAddress(raw: unknown): FiscalRecipientAddress | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Partial<Record<keyof FiscalRecipientAddress, unknown>>;
+  const text = (field: keyof FiscalRecipientAddress, max: number) => String(value[field] ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  const city = findMunicipio(text('codigoMunicipio', 7));
+  const cep = text('cep', 10).replace(/\D/g, '');
+  const logradouro = text('logradouro', 60);
+  const numero = text('numero', 60);
+  const bairro = text('bairro', 60);
+  if (!city || cep.length !== 8 || !logradouro || !numero || !bairro) return null;
+  return { logradouro, numero, bairro, cep, codigoMunicipio: city.code, cidade: city.name, uf: city.uf };
 }

@@ -416,6 +416,40 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     );
   });
 
+  it('FISCAL: nem o administrador da loja escreve ciência, fila, travas, certificado, notas ou configuração fiscal', async () => {
+    const adminA = testEnv.authenticatedContext('admin_a', { email: 'admin@alpha.com', email_verified: true }).firestore();
+    const target = (...path: string[]) => doc(adminA, 'stores', 'store_a', ...path);
+    for (const [collection, id] of [
+      ['fiscalAutomationConsents', 'consent_1'],
+      ['fiscalJobs', 'ord_prep'],
+      ['fiscalEmissionLocks', 'lock_1'],
+      ['serviceInvoices', 'nfse_1'],
+      ['private_secrets', 'fiscalCertificate'],
+    ]) {
+      await assertFails(getDoc(target(collection, id)));
+      await assertFails(setDoc(target(collection, id), { status: 'active' }));
+    }
+    await assertFails(setDoc(target('settings', 'fiscal'), { saleEmissionMode: 'automatic' }));
+    await assertFails(setDoc(target('settings', 'integrations'), { fiscalProvider: 'none' }));
+    await assertFails(setDoc(target('fiscalDocuments', 'doc_1'), { status: 'authorized' }));
+    await assertSucceeds(getDoc(target('settings', 'fiscal')));
+    await assertSucceeds(getDoc(target('fiscalDocuments', 'doc_1')));
+  });
+
+  it('FISCAL: a loja pode se cadastrar como MEI, e regime inventado é recusado', async () => {
+    const adminB = testEnv.authenticatedContext('admin_b', { email: 'admin@beta.com', email_verified: true }).firestore();
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'users', 'admin_b'), {
+        uid: 'admin_b', email: 'admin@beta.com', displayName: 'Admin Beta', role: 'admin', storeId: 'store_b', inviteId: 'inv_b',
+        active: true, createdAt: Timestamp.now(), updatedAt: Timestamp.now(),
+      });
+    });
+    const settings = doc(adminB, 'stores', 'store_b', 'settings', 'main');
+    const save = (taxRegime: string) => updateDoc(settings, { taxRegime, updatedByUid: 'admin_b', updatedAt: serverTimestamp() });
+    await assertSucceeds(save('mei'));
+    await assertFails(save('lucro_inventado'));
+  });
+
   it('LOTE: lote criado pela nota do fornecedor (com nfeKey) aceita validade e baixa', async () => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       await setDoc(doc(ctx.firestore(), 'stores', 'store_a', 'batches', 'lot_dfe_1'), {

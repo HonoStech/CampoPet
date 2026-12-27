@@ -30,11 +30,13 @@ import {
   ApiEntitlementError,
   closeRegisterSessionViaServer,
   createPdvDynamicPixViaServer,
+  fetchStoreFiscalConfig,
   pollCheckoutIntentStatusViaServer,
   openRegisterSessionViaServer,
   recordRegisterMovementViaServer,
   syncPdvSaleViaServer,
 } from '../lib/apiClient.ts';
+import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
 import { maskDocument } from '../lib/masking.ts';
@@ -97,6 +99,12 @@ interface ReceiptPreviewData {
   fiscalDoc?: FiscalDocument | null;
   fiscalWarning?: string;
 }
+
+const NOTE_OPTIONS = [
+  { id: 'none', label: 'Recibo Balcão' },
+  { id: '65', label: 'NFC-e (Mod. 65)' },
+  { id: '55', label: 'NF-e (Mod. 55)' },
+] as const;
 
 interface PdvPosViewProps {
   storeId: string;
@@ -170,6 +178,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [cashReceived, setCashReceived] = useState<string>('');
   const [fiscalMode, setFiscalMode] = useState<'none' | '65' | '55'>('none');
+  /** CPF na nota pedido no caixa; vazio usa o do cliente cadastrado. */
+  const [noteDocument, setNoteDocument] = useState('');
+  /** A loja deu ciência e a nota sai em toda venda do caixa. */
+  const [isNoteAutomatic, setIsNoteAutomatic] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -854,7 +866,29 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     [customers, selectedCustomerId],
   );
 
+  useEffect(() => {
+    if (!hasFiscalFeature || publicDemo) return;
+    let isStale = false;
+    // Sem resposta, vale a escolha feita na tela: quem decide a automática é o servidor.
+    fetchStoreFiscalConfig(storeId)
+      .then(({ config }) => {
+        if (isStale) return;
+        const { issue } = config.automation;
+        const isAutomatic = issue.enabled && issue.triggers.counter;
+        setIsNoteAutomatic(isAutomatic);
+        if (isAutomatic) setFiscalMode((prev) => (prev === 'none' ? '65' : prev));
+      })
+      .catch(() => undefined);
+    return () => {
+      isStale = true;
+    };
+  }, [hasFiscalFeature, publicDemo, storeId]);
+
   const handleCycleFiscalMode = useCallback(() => {
+    if (isNoteAutomatic) {
+      setFiscalMode((prev) => (prev === '65' ? '55' : '65'));
+      return;
+    }
     setFiscalMode((prev) => {
       if (prev === 'none') {
         if (!hasFiscalFeature) {
@@ -862,7 +896,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
             new ApiEntitlementError({
               code: 'FEATURE_NOT_INCLUDED',
               message:
-                'Emissão de NFC-e (65) / NF-e (55) no PDV requer o plano Essential ou o Add-on Fiscal.',
+                'A emissão de notas no caixa faz parte do plano Essential ou do adicional fiscal.',
               correlationId: 'pdv_cli',
               upgradePlanId: 'essential',
               addonId: 'addon_fiscal',
@@ -875,7 +909,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       if (prev === '65') return '55';
       return 'none';
     });
-  }, [hasFiscalFeature, onEntitlementError]);
+  }, [hasFiscalFeature, isNoteAutomatic, onEntitlementError]);
 
   const handleFinalizeSale = useCallback(async () => {
     if (readOnly) {
@@ -901,6 +935,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       return;
     }
 
+    if (noteDocument.trim() && !isValidCpfOrCnpj(noteDocument)) {
+      setErrorMsg('CPF ou CNPJ da nota inválido. Corrija ou deixe em branco.');
+      return;
+    }
+
     setSubmitting(true);
     setErrorMsg(null);
     setFeedback(null);
@@ -912,7 +951,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       registerSessionId: activeSession?.id || 'offline_local_session',
       customerId: selectedCustomer?.id || undefined,
       customerName: selectedCustomer?.name || 'Consumidor Final',
-      customerDocument: selectedCustomer?.document || undefined,
+      customerDocument: noteDocument.trim() || selectedCustomer?.document || undefined,
       paymentMethod,
       discountPercent: Math.max(0, Math.min(30, Number(discountPercent || 0))),
       issueFiscalDoc: effectiveOnline ? fiscalMode : 'none',
@@ -967,6 +1006,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setCart([]);
       setCashReceived('');
       setDiscountPercent(0);
+      setNoteDocument('');
       setFeedback(
         'Sem conexão no momento: venda salva com segurança no cache local (IndexedDB) e será sincronizada ao reconectar.',
       );
@@ -977,6 +1017,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setCart([]);
       setCashReceived('');
       setDiscountPercent(0);
+      setNoteDocument('');
       setFeedback(
         `Venda demonstrativa finalizada (${formatBRL(totals.totalBrl)}). Crie sua conta para emitir NFC-e e gravar no estoque real.`,
       );
@@ -998,6 +1039,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setCart([]);
       setCashReceived('');
       setDiscountPercent(0);
+      setNoteDocument('');
       setFeedback(
         `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa FEFO automática.`,
       );
@@ -1026,6 +1068,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     effectiveOnline,
     fiscalMode,
     loadOutbox,
+    noteDocument,
     onEntitlementError,
     onRefresh,
     paymentMethod,
@@ -1233,12 +1276,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   };
 
   const nextSaleSeq = String((activeSession?.salesCount ?? 0) + 1).padStart(4, '0');
-  const activeFiscalLabel =
-    fiscalMode === '65'
-      ? 'NFC-e (Mod. 65)'
-      : fiscalMode === '55'
-        ? 'NF-e (Mod. 55)'
-        : 'Recibo Balcão';
+  const activeFiscalLabel = NOTE_OPTIONS.find((opt) => opt.id === fiscalMode)?.label;
 
   return (
     <div className="space-y-3">
@@ -1514,13 +1552,12 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   </button>
                 </div>
 
-                {/* Atalho rápido de Documento Fiscal (mantém 100% das funções de notas intactas) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={handleCycleFiscalMode}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
-                    title="Alternar emissão fiscal no fechamento (Recibo / NFC-e 65 / NF-e 55)"
+                    title={isNoteAutomatic ? 'Emissão automática: trocar entre NFC-e e NF-e' : 'Trocar entre recibo, NFC-e e NF-e'}
                   >
                     {!hasFiscalFeature && (
                       <Lock className="h-3 w-3 text-[#964427] dark:text-[#F0997B]" />
@@ -2567,11 +2604,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               </div>
             )}
 
-            {/* Documento Fiscal no Fechamento (100% intacto) */}
             <div>
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Emissão Fiscal no fechamento
+                  {isNoteAutomatic ? 'Nota fiscal (sai sozinha ao finalizar)' : 'Nota fiscal'}
                 </span>
                 {!hasFiscalFeature && (
                   <button
@@ -2588,13 +2624,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 )}
               </div>
               <div className="mt-1.5 grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    { id: 'none', label: 'Recibo Balcão' },
-                    { id: '65', label: 'NFC-e (Mod. 65)' },
-                    { id: '55', label: 'NF-e (Mod. 55)' },
-                  ] as const
-                ).map((opt) => {
+                {NOTE_OPTIONS.filter((opt) => !isNoteAutomatic || opt.id !== 'none').map((opt) => {
                   const needsUpgrade = opt.id !== 'none' && !hasFiscalFeature;
                   return (
                     <button
@@ -2606,7 +2636,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                             new ApiEntitlementError({
                               code: 'FEATURE_NOT_INCLUDED',
                               message:
-                                'Emissão fiscal NFC-e/NF-e no PDV está disponível no plano Essential ou com o Add-on Fiscal no Starter.',
+                                'A emissão de notas no caixa faz parte do plano Essential ou do adicional fiscal.',
                               correlationId: 'pdv_fiscal_btn',
                               upgradePlanId: 'essential',
                               addonId: 'addon_fiscal',
@@ -2628,6 +2658,17 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   );
                 })}
               </div>
+              {fiscalMode !== 'none' && (
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={noteDocument}
+                  onChange={(e) => setNoteDocument(e.target.value)}
+                  placeholder={selectedCustomer?.document ? 'CPF na nota: o do cadastro do cliente' : 'CPF ou CNPJ na nota (opcional)'}
+                  aria-label="CPF ou CNPJ na nota"
+                  className="mt-1.5 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                />
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-[#DFD6BE] pt-3 dark:border-[#323A27]">

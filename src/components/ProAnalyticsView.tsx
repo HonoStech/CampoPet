@@ -17,6 +17,7 @@ import {
   fetchProTaxAuditViaServer,
   type OrgBillingOverviewResponse,
 } from '../lib/apiClient.ts';
+import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { calculateAbcCurve, daysUntil, formatBRL, todayIsoDate } from '../lib/utils.ts';
 import type {
@@ -59,7 +60,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
   onRefresh,
 }) => {
   const [branchName, setBranchName] = useState('');
-  const [branchCity, setBranchCity] = useState('');
+  const [branchCity, setBranchCity] = useState(EMPTY_CITY);
   const [branchCnpj, setBranchCnpj] = useState('');
 
   const [transferTargetId, setTransferTargetId] = useState('');
@@ -132,11 +133,11 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
       const res = await createProBranchStoreViaServer({
         sourceStoreId: storeId,
         name: branchName.trim(),
-        cityUf: branchCity.trim(),
+        cityCode: branchCity.code,
         cnpj: branchCnpj.trim(),
       });
       setBranchName('');
-      setBranchCity('');
+      setBranchCity(EMPTY_CITY);
       setBranchCnpj('');
       setFeedback(`Filial "${res.store.name}" criada e vinculada à organização.`);
       await onRefresh();
@@ -273,7 +274,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
               <p className="text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
                 Cadastrar nova filial / CNPJ
               </p>
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2 sm:grid-cols-2">
                 <input
                   type="text"
                   required
@@ -284,20 +285,13 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
                 />
                 <input
                   type="text"
-                  required
-                  value={branchCity}
-                  onChange={(e) => setBranchCity(e.target.value)}
-                  placeholder="Cidade / UF"
-                  className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                />
-                <input
-                  type="text"
                   value={branchCnpj}
                   onChange={(e) => setBranchCnpj(e.target.value)}
                   placeholder="CNPJ"
                   className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 />
               </div>
+              <CityPicker value={branchCity} onChange={setBranchCity} required />
               <button
                 type="submit"
                 disabled={busy}

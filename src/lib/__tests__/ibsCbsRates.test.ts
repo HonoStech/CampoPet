@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ibsCbsReductionPercent,
+  isTaxCollected,
   officialIbsCbsRates,
-  resolveTaxYear,
+  resolveTaxDate,
   splitTaxIncludedItems,
   type TaxIncludedItem,
 } from '../ibsCbsRates.ts';
@@ -20,7 +21,7 @@ const item = (grossCents: number, extra: Partial<TaxIncludedItem> = {}): TaxIncl
   ...extra,
 });
 
-/** Conta independente, na ordem descrita pela Notaas e pela NT: ICMS sai da base e cada tributo é arredondado. */
+/** Conta independente, na ordem descrita pela NT: ICMS sai da base e cada tributo é arredondado. */
 function noteTotal(base: number, icms: number, reduction: number): number {
   const r2 = (n: number) => Math.round((n + 1e-9) * 100) / 100;
   const value = base / 100;
@@ -30,21 +31,23 @@ function noteTotal(base: number, icms: number, reduction: number): number {
 }
 
 test('alíquotas oficiais de IBS/CBS por ano', () => {
-  assert.deepEqual(officialIbsCbsRates(2026), { ibsState: 0.1, ibsCity: 0, cbs: 0.9 });
-  assert.deepEqual(officialIbsCbsRates(2027), R2027);
-  assert.equal(officialIbsCbsRates(2028)?.cbs, undefined);
-  assert.equal(officialIbsCbsRates(2030), undefined);
+  assert.deepEqual(officialIbsCbsRates('2026-12-31'), { ibsState: 0.1, ibsCity: 0, cbs: 0.9 });
+  assert.deepEqual(officialIbsCbsRates('2027-01-01'), R2027);
+  assert.equal(officialIbsCbsRates('2028-01-01')?.cbs, undefined);
+  assert.equal(officialIbsCbsRates('2030-01-01'), undefined);
+  // Em janeiro e fevereiro de 2027 o destaque é teste: as alíquotas mudam, a cobrança não.
+  assert.deepEqual(['2027-01-01', '2027-02-28', '2027-03-01'].map(isTaxCollected), [false, false, true]);
 });
 
-test('devolução segue o ano da nota devolvida', () => {
+test('devolução segue o mês da nota devolvida', () => {
   const key = `35${'2612'}${'0'.repeat(38)}`;
-  assert.equal(resolveTaxYear('2027-02-10', key), 2026);
-  assert.equal(resolveTaxYear('2027-02-10'), 2027);
+  assert.equal(resolveTaxDate('2027-03-10', key), '2026-12-01');
+  assert.equal(resolveTaxDate('2027-03-10'), '2027-03-10');
 });
 
 test('a alíquota oficial do ano substitui a do cadastro; 0,9% não vale depois do ano-teste', () => {
-  const of = (taxYear: number, cbs = 0.9) =>
-    computeRegularRegimeIbsCbs({ taxRegime: 'regime_regular', itemNetCents: 10_000, storeIbsPercent: 0.1, storeCbsPercent: cbs, taxYear });
+  const of = (year: number, cbs = 0.9) =>
+    computeRegularRegimeIbsCbs({ taxRegime: 'regime_regular', itemNetCents: 10_000, storeIbsPercent: 0.1, storeCbsPercent: cbs, taxDate: `${year}-01-01` });
   assert.deepEqual([of(2026)?.pCBS, of(2027)?.pIBS, of(2027)?.pCBS], [0.9, 0.1, 10.4]);
   assert.throws(() => of(2028), /IBS e CBS/);
   assert.equal(of(2028, 10.7)?.pCBS, 10.7);

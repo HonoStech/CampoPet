@@ -74,6 +74,16 @@ export function computeMarginPercent(costPrice: number, salePrice: number): numb
   return Number((((salePrice - costPrice) / salePrice) * 100).toFixed(2));
 }
 
+/** Texto para busca: sem acento, maiúscula ou pontuação. */
+export function normalizeSearchText(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
 export function sanitizeSlug(input: string): string {
   return input
     .normalize('NFD')

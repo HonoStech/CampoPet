@@ -1,4 +1,4 @@
-import { FIRST_FULL_CBS_YEAR, officialIbsCbsRates } from './ibsCbsRates.ts';
+import { officialIbsCbsRates } from './ibsCbsRates.ts';
 import type {
   FiscalDocument,
   InboundItemTaxAdjustment,
@@ -604,7 +604,7 @@ export interface FiscalAccountingResult {
 
 /**
  * Valida a consistência contábil entre itens, descontos, frete/acréscimos e total informado
- * usando aritmética inteira em centavos. Rejeita divergências antes do envio ao provedor.
+ * usando aritmética inteira em centavos. Rejeita divergências antes do envio à SEFAZ.
  */
 export function validateAndNormalizeFiscalTotals(params: {
   items: FiscalAccountingItemInput[];
@@ -859,8 +859,8 @@ export function computeRegularRegimeIbsCbs(params: {
   storeIbsPercent?: number;
   storeCbsPercent?: number;
   ibsCbsClass?: string;
-  /** Ano da tributação. A alíquota oficial do ano, quando existe, vale mais que a do cadastro. */
-  taxYear?: number;
+  /** Data da tributação (AAAA-MM-DD). A alíquota oficial da vigência, quando existe, vale mais que a do cadastro. */
+  taxDate?: string;
 }): RegularRegimeIbsCbsItem | undefined {
   if (params.taxRegime !== 'regime_regular') {
     return undefined;
@@ -881,9 +881,9 @@ export function computeRegularRegimeIbsCbs(params: {
         : undefined;
 
   const isConfigured = configuredIbs !== undefined && configuredCbs !== undefined;
-  const official = isConfigured && params.taxYear ? officialIbsCbsRates(params.taxYear) : undefined;
+  const official = isConfigured && params.taxDate ? officialIbsCbsRates(params.taxDate) : undefined;
   // Depois do ano-teste, 0,9% no cadastro é sobra de 2026, não a alíquota do ano.
-  const isStaleTestRate = (params.taxYear ?? 0) >= FIRST_FULL_CBS_YEAR && Number(configuredCbs) <= 0.9;
+  const isStaleTestRate = (params.taxDate ?? '') >= '2027-01-01' && Number(configuredCbs) <= 0.9;
   const pIBS = official ? official.ibsState + official.ibsCity : configuredIbs;
   const pCBS = official?.cbs ?? (isStaleTestRate ? undefined : configuredCbs);
 
@@ -982,7 +982,7 @@ interface FiscalIdentitySource {
 }
 
 function parseTaxRegime(value: unknown): TaxRegime | undefined {
-  return value === 'regime_regular' || value === 'simples_nacional' ? value : undefined;
+  return value === 'regime_regular' || value === 'simples_nacional' || value === 'mei' ? value : undefined;
 }
 
 /** O Hub Fiscal manda; sem definição lá, vale o cadastro da loja. */
@@ -998,7 +998,9 @@ export function resolveStoreUf(fiscal: FiscalIdentitySource, store: FiscalIdenti
   return match ? match[1].toUpperCase() : '';
 }
 
-export function crtForRegime(regime: TaxRegime): '1' | '3' {
+/** Código de Regime Tributário da nota. Tem de ser o mesmo do cadastro na Receita (rejeição 180). */
+export function crtForRegime(regime: TaxRegime): '1' | '3' | '4' {
+  if (regime === 'mei') return '4';
   return regime === 'regime_regular' ? '3' : '1';
 }
 
@@ -1089,7 +1091,7 @@ export function describeFiscalOutcome(
     case 'processing':
       return `${label} enviada; aguardando a resposta da SEFAZ.`;
     case 'pending_contingency':
-      return `${label} ainda não foi transmitida. Reenvie quando o provedor responder.`;
+      return `${label} ainda não foi transmitida. O envio é tentado de novo sozinho; acompanhe em Pendências.`;
     case 'canceled':
       return `${label} está cancelada.`;
     case 'inutilized':

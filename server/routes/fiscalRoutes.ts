@@ -1,7 +1,5 @@
-/**
- * Rotas fiscais CampoPet (18 endpoints completos + aliases legados).
- * Suporta Notaas e NNotas com autenticação, isolamento por storeId e validação de plano.
- */
+/** Rotas fiscais do CampoPet: autenticação, papel do usuário e isolamento por loja. A regra fica em `fiscalProvider.ts`. */
+import crypto from 'node:crypto';
 import type { Express, Response } from 'express';
 import {
   apportionFiscalAdjustments,
@@ -10,20 +8,76 @@ import {
 } from '../../src/lib/fiscalAutomation.ts';
 import type {
   FiscalDocumentStatus,
-  FiscalEnvironment,
-  FiscalProviderKey,
+  ServiceInvoice,
   TaxAreaRule,
   TaxRegime,
 } from '../../src/types/domain.ts';
-import { verifyBearerToken } from '../firebaseAdmin.ts';
+import { adminDb, verifyBearerToken } from '../firebaseAdmin.ts';
+import { buildAutomationTerm, readTriggers, setAutomation, type AutomationKind } from '../fiscalConsent.ts';
+import { loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
 import { FiscalError } from '../fiscalErrors.ts';
-import { fiscalService, type FiscalEmissionItem, type FiscalRecipientAddress } from '../fiscalProvider.ts';
+import { listFiscalJobs } from '../fiscalJobs.ts';
+import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
+import { runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
+import type { FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
 import { newCorrelationId } from '../logger.ts';
+import { listMunicipios } from '../municipios.ts';
+import { readDeliveryAddress } from '../recipientAddress.ts';
+import {
+  cancelServiceInvoice,
+  checkServiceInvoice,
+  downloadServiceInvoice,
+  getCityServiceRules,
+  issueServiceInvoice,
+  listServiceInvoices,
+  serviceInvoiceSummary,
+} from '../nfse.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
-function parseProviderParam(raw: unknown): FiscalProviderKey {
-  const s = String(raw || '').trim().toLowerCase();
-  return s === 'nnotas' ? 'nnotas' : 'notaas';
+const TEXT_FIELDS = [
+  'environment', 'cnpj', 'razaoSocial', 'nomeFantasia', 'stateRegistration', 'municipalRegistration', 'phone', 'uf', 'cityCode',
+  'nfceSerie', 'nfeSerie',
+] as const;
+const ADDRESS_FIELDS = ['logradouro', 'numero', 'complemento', 'bairro', 'cep'] as const;
+
+function pickText<K extends string>(source: Record<string, unknown>, fields: readonly K[]): Partial<Record<K, string>> {
+  const entries = fields.filter((f) => typeof source[f] === 'string').map((f) => [f, String(source[f]).slice(0, 160)]);
+  return Object.fromEntries(entries) as Partial<Record<K, string>>;
+}
+
+function readPercent(value: unknown, label: string): number {
+  const percent = Number(value);
+  if (value === null || value === '' || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+    throw new FiscalError(422, 'FISCAL_RATE_INVALID', `Alíquota de ${label} inválida.`);
+  }
+  return percent;
+}
+
+/** Só os campos que a tela edita: nada além disso chega ao cadastro fiscal. */
+function readConfigBody(body: Record<string, unknown>) {
+  const taxRegime = body.taxRegime as TaxRegime | undefined;
+  if (taxRegime !== undefined && !['simples_nacional', 'mei', 'regime_regular'].includes(taxRegime)) {
+    throw new FiscalError(422, 'FISCAL_REGIME_INVALID', 'Regime tributário inválido.');
+  }
+  const address = body.address && typeof body.address === 'object' ? (body.address as Record<string, unknown>) : null;
+  const rates = body.simplesRates && typeof body.simplesRates === 'object' ? (body.simplesRates as Record<string, unknown>) : null;
+  return {
+    ...pickText(body, TEXT_FIELDS),
+    ...(address ? { address: pickText(address, ADDRESS_FIELDS) as StoreFiscalAddress } : {}),
+    ...(rates ? { simplesRates: { ibs: readPercent(rates.ibs, 'IBS'), cbs: readPercent(rates.cbs, 'CBS') } } : {}),
+    taxRegime,
+    nfceNextNumber: body.nfceNextNumber ? Number(body.nfceNextNumber) : undefined,
+    nfeNextNumber: body.nfeNextNumber ? Number(body.nfeNextNumber) : undefined,
+    emissionPaused: typeof body.emissionPaused === 'boolean' ? body.emissionPaused : undefined,
+  };
+}
+
+function isTickAuthorized(header: string | undefined): boolean {
+  const secret = String(process.env.FISCAL_TICK_SECRET || '').trim();
+  const given = String(header || '').replace(/^Bearer\s+/i, '').trim();
+  if (secret.length < 16 || !given) return false;
+  const hash = (value: string) => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(hash(secret), hash(given));
 }
 
 /**
@@ -88,43 +142,36 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
-      const config = await fiscalService.getSanitizedConfig(storeId, ctx.extractRequestOrigin(req));
+      const config = await fiscalService.getSanitizedConfig(storeId);
       res.status(200).json({ ok: true, config, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_CONFIG_READ_ERROR', 'Erro ao consultar configuração fiscal.', correlationId);
     }
   });
 
-  // 2. PUT /api/stores/:storeId/fiscal/config — salva provedor, ambiente, séries e credenciais (preserva segredos mascarados)
+  // 1b. GET /api/fiscal/municipios?uf=MG — municípios do estado, com o código IBGE
+  app.get('/api/fiscal/municipios', (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const cities = listMunicipios(String(req.query.uf || '')).map(({ code, name }) => ({ code, name }));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.status(200).json({ ok: true, cities, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_CITIES_ERROR', 'Erro ao listar os municípios.', correlationId);
+    }
+  });
+
+  // 2. PUT /api/stores/:storeId/fiscal/config — cadastro fiscal, município, ambiente, séries e pausa
   app.put('/api/stores/:storeId/fiscal/config', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const body = (req.body || {}) as {
-        provider?: FiscalProviderKey;
-        environment?: FiscalEnvironment | 'homologation' | 'production' | 'simulator';
-        cnpj?: string;
-        razaoSocial?: string;
-        nomeFantasia?: string;
-        stateRegistration?: string;
-        uf?: string;
-        taxRegime?: TaxRegime;
-        crt?: '1' | '3';
-        nfceSerie?: string;
-        nfceNextNumber?: number;
-        nfeSerie?: string;
-        nfeNextNumber?: number;
-        cscId?: string;
-        cscToken?: string;
-        apiKey?: string;
-        apiSecret?: string;
-      };
+      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
       const config = await fiscalService.updateConfig({
         storeId,
-        ...body,
+        ...readConfigBody((req.body || {}) as Record<string, unknown>),
         actorUid: decoded.uid,
-        origin: ctx.extractRequestOrigin(req),
+        isOwner: access.effectiveRole === 'admin',
         correlationId,
       });
       res.status(200).json({ ok: true, config, correlationId });
@@ -133,16 +180,118 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 3. POST /api/stores/:storeId/fiscal/companies/sync — cadastra/atualiza empresa emitente
-  app.post('/api/stores/:storeId/fiscal/companies/sync', async (req: RequestWithCorrelation, res: Response) => {
+  // 3. Emissão automática e entrada automática: texto da ciência e liga/desliga
+  const automationKind = (raw: unknown): AutomationKind => (raw === 'inbound' ? 'inbound' : 'issue');
+
+  app.post('/api/stores/:storeId/fiscal/automation/:kind/term', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin']);
+      const fiscal = await loadFiscalContext(adminDb, storeId);
+      const triggers = readTriggers((req.body as { triggers?: unknown } | undefined)?.triggers);
+      res.status(200).json({ ok: true, term: buildAutomationTerm(fiscal, automationKind(req.params.kind), triggers), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_TERM_ERROR', 'Erro ao abrir o texto da ciência.', correlationId);
+    }
+  });
+
+  app.put('/api/stores/:storeId/fiscal/automation/:kind', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const profile = (await adminDb.doc(`users/${decoded.uid}`).get()).data() as { role?: string } | undefined;
+      const body = (req.body || {}) as Record<string, unknown>;
+      await setAutomation(adminDb, {
+        storeId,
+        kind: automationKind(req.params.kind),
+        enabled: body.enabled === true,
+        triggers: body.triggers,
+        termHash: typeof body.termHash === 'string' ? body.termHash : '',
+        confirmations: body.confirmations,
+        declaredName: typeof body.declaredName === 'string' ? body.declaredName : '',
+        actor: {
+          uid: decoded.uid,
+          email: decoded.email || '',
+          // O administrador da plataforma opera a loja de demonstração como dono, mas não aceita em nome dela.
+          role: profile?.role === 'super_admin' ? 'super_admin' : access.effectiveRole,
+          ip: req.ip || '',
+          userAgent: req.header('user-agent') || '',
+          correlationId,
+        },
+      });
+      res.status(200).json({ ok: true, config: await fiscalService.getSanitizedConfig(storeId), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_AUTOMATION_ERROR', 'Erro ao mudar a emissão automática.', correlationId);
+    }
+  });
+
+  // 3b. Pendências: notas que deviam ter saído e ainda não saíram
+  app.get('/api/stores/:storeId/fiscal/jobs', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      res.status(200).json({ ok: true, jobs: await listFiscalJobs(adminDb, storeId), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_JOBS_ERROR', 'Erro ao listar as pendências de nota.', correlationId);
+    }
+  });
+
+  app.post('/api/stores/:storeId/fiscal/jobs/run', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const jobId = String((req.body as { jobId?: unknown } | undefined)?.jobId || '');
+      if (!jobId) {
+        res.status(200).json({ ok: true, ...(await runDueFiscalJobs(correlationId, { storeId })), correlationId });
+        return;
+      }
+      const jobs = await listFiscalJobs(adminDb, storeId);
+      if (!jobs.some((j) => j.id === jobId)) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
+      const result = await runFiscalJob(jobId, correlationId, { isForced: true, actorUid: decoded.uid });
+      res.status(200).json({ ok: true, result, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_JOBS_RUN_ERROR', 'Erro ao tentar emitir a nota pendente.', correlationId);
+    }
+  });
+
+  app.delete('/api/stores/:storeId/fiscal/jobs/:jobId', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const result = await fiscalService.syncCompany(storeId, decoded.uid, correlationId);
-      res.status(200).json({ ok: true, ...result, correlationId });
+      const job = (await listFiscalJobs(adminDb, storeId)).find((j) => j.id === req.params.jobId);
+      if (!job) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
+      if (job.kind === 'issue' && job.fiscalDocId && job.status !== 'needs_action') {
+        throw new FiscalError(409, 'FISCAL_JOB_IN_PROGRESS', 'Esta nota já saiu para a SEFAZ e precisa ser concluída.');
+      }
+      await adminDb.doc(`fiscalJobs/${job.id}`).delete();
+      await fiscalService.writeAudit(storeId, decoded.uid, {
+        action: 'fiscal.job.dismiss',
+        entityType: 'fiscalJob',
+        entityId: job.orderId,
+        summary: `Pendência de nota dispensada: venda ${job.orderNumber || job.orderId}. Motivo que estava na lista: ${job.lastError || 'nenhum'}`,
+      });
+      res.status(200).json({ ok: true, correlationId });
     } catch (err) {
-      ctx.sendErrorResponse(res, err, 'FISCAL_COMPANY_SYNC_ERROR', 'Erro ao sincronizar empresa no provedor fiscal.', correlationId);
+      ctx.sendErrorResponse(res, err, 'FISCAL_JOB_DISMISS_ERROR', 'Erro ao dispensar a pendência.', correlationId);
+    }
+  });
+
+  // Para um agendador externo: transmite as notas pendentes mesmo com todas as telas fechadas.
+  app.post('/api/internal/fiscal/tick', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    if (!isTickAuthorized(req.headers.authorization)) {
+      res.status(401).json({ error: 'UNAUTHORIZED', correlationId });
+      return;
+    }
+    try {
+      res.status(200).json({ ok: true, ...(await runDueFiscalJobs(correlationId, { limit: 10 })), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_TICK_ERROR', 'Erro ao processar a fila de notas.', correlationId);
     }
   });
 
@@ -152,18 +301,11 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const body = (req.body || {}) as {
-        pfxBase64?: string;
-        password?: string;
-        subject?: string;
-        validUntil?: string;
-      };
+      const body = (req.body || {}) as { pfxBase64?: string; password?: string };
       const certificate = await fiscalService.uploadCertificate({
         storeId,
         pfxBase64: String(body.pfxBase64 || ''),
         password: String(body.password || ''),
-        subject: body.subject ? String(body.subject) : undefined,
-        validUntil: body.validUntil ? String(body.validUntil) : undefined,
         actorUid: decoded.uid,
         correlationId,
       });
@@ -173,7 +315,20 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 5. POST /api/stores/:storeId/fiscal/test-connection — testa autenticação + status SEFAZ
+  // 4b. DELETE — remove o certificado do sistema
+  app.delete('/api/stores/:storeId/fiscal/certificate', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded } = await requireStoreRole(req, storeId, ['admin']);
+      await fiscalService.removeCertificate(storeId, decoded.uid);
+      res.status(200).json({ ok: true, config: await fiscalService.getSanitizedConfig(storeId), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_CERTIFICATE_ERROR', 'Erro ao remover o certificado digital A1.', correlationId);
+    }
+  });
+
+  // 5. POST /api/stores/:storeId/fiscal/test-connection — pergunta à SEFAZ se o serviço está no ar
   app.post('/api/stores/:storeId/fiscal/test-connection', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
@@ -182,7 +337,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const status = await fiscalService.testConnection(storeId, correlationId);
       res.status(200).json({ ...status, correlationId });
     } catch (err) {
-      ctx.sendErrorResponse(res, err, 'FISCAL_TEST_ERROR', 'Erro ao testar conexão com o provedor fiscal.', correlationId);
+      ctx.sendErrorResponse(res, err, 'FISCAL_TEST_ERROR', 'Erro ao testar a conexão com a SEFAZ.', correlationId);
     }
   });
 
@@ -203,6 +358,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         freightBrl?: number;
         additionsBrl?: number;
         totalBrl?: number;
+        customerAddress?: FiscalRecipientAddress;
+        isDelivery?: boolean;
         confirmResend?: boolean;
         items?: FiscalEmissionItem[];
       };
@@ -217,6 +374,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerName: String(body.customerName || 'CONSUMIDOR FINAL'),
         customerDocument: body.customerDocument ? String(body.customerDocument) : '',
         customerUf: body.customerUf ? String(body.customerUf) : undefined,
+        customerAddress: body.customerAddress && typeof body.customerAddress === 'object' ? body.customerAddress : undefined,
+        isDelivery: body.isDelivery === true,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
         discountBrl: amounts.discountBrl,
         freightBrl: amounts.freightBrl,
@@ -323,7 +482,6 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const result = await fiscalService.listDocuments(
         storeId,
         {
-          provider: q.provider === 'notaas' || q.provider === 'nnotas' ? q.provider : undefined,
           model: q.model === '55' || q.model === '65' ? q.model : undefined,
           status: typeof q.status === 'string' && q.status ? (q.status as FiscalDocumentStatus) : undefined,
           startDate: typeof q.startDate === 'string' && q.startDate ? q.startDate : undefined,
@@ -393,8 +551,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
-      const lastNsu = typeof req.query.lastNsu === 'string' ? req.query.lastNsu : undefined;
-      const result = await fiscalService.searchInboundDfe(storeId, lastNsu, correlationId);
+      const result = await fiscalService.searchInboundDfe(storeId, correlationId);
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_INBOUND_ERROR', 'Erro ao consultar notas de entrada (DistDF-e).', correlationId);
@@ -437,14 +594,12 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
       const body = (req.body || {}) as {
-        lastNsu?: string;
         targetAccessKey?: string;
         reapplyTaxOnly?: boolean;
         itemOverrides?: InboundItemTaxOverrideInput[];
       };
       const result = await fiscalService.autoIntegrateInboundNfe({
         storeId,
-        lastNsu: typeof body.lastNsu === 'string' ? body.lastNsu : undefined,
         targetAccessKey: typeof body.targetAccessKey === 'string' ? body.targetAccessKey : undefined,
         reapplyTaxOnly: Boolean(body.reapplyTaxOnly),
         itemOverrides: Array.isArray(body.itemOverrides) ? body.itemOverrides : undefined,
@@ -464,25 +619,17 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 11c. PUT /api/stores/:storeId/fiscal/tax-areas — salva tabela de alíquotas por área e flag de integração automática CNPJ
+  // 11c. PUT /api/stores/:storeId/fiscal/tax-areas — salva a tabela de alíquotas por área
   app.put('/api/stores/:storeId/fiscal/tax-areas', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const body = (req.body || {}) as {
-        taxAreaRules?: Partial<TaxAreaRule>[];
-        autoIntegrateInboundNfe?: boolean;
-      };
+      const body = (req.body || {}) as { taxAreaRules?: Partial<TaxAreaRule>[] };
       const config = await fiscalService.updateTaxAreaRules({
         storeId,
         taxAreaRules: Array.isArray(body.taxAreaRules) ? body.taxAreaRules : undefined,
-        autoIntegrateInboundNfe:
-          typeof body.autoIntegrateInboundNfe === 'boolean'
-            ? body.autoIntegrateInboundNfe
-            : undefined,
         actorUid: decoded.uid,
-        origin: ctx.extractRequestOrigin(req),
         correlationId,
       });
       res.status(200).json({ ok: true, config, correlationId });
@@ -504,7 +651,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
       await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
-      const file = await fiscalService.downloadXml(storeId, idOrKey, correlationId);
+      const file = await fiscalService.downloadXml(storeId, idOrKey);
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
       res.status(200).send(file.buffer);
@@ -520,7 +667,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
       await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
-      const file = await fiscalService.downloadPdf(storeId, idOrKey, correlationId);
+      const file = await fiscalService.downloadPdf(storeId, idOrKey);
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `inline; filename="${file.filename}"`);
       res.status(200).send(file.buffer);
@@ -544,7 +691,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         actorUid: decoded.uid,
         correlationId,
       });
-      res.status('pending' in result && result.pending ? 202 : 200).json({ ok: true, ...result, correlationId });
+      res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_CANCEL_ERROR', 'Erro ao cancelar documento fiscal.', correlationId);
     }
@@ -614,85 +761,122 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 18. POST /api/webhooks/fiscal/:provider — webhook assíncrono Notaas/NNotas (HMAC-SHA256 + idempotência atômica)
-  app.post('/api/webhooks/fiscal/:provider', async (req: RequestWithCorrelation, res: Response) => {
+  // 18. Notas de serviço (NFS-e): regras do município, emissão, consulta, cancelamento e arquivos
+  const SERVICES = '/api/stores/:storeId/fiscal/services';
+
+  app.get(`${SERVICES}/city`, async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const provider = parseProviderParam(req.params.provider);
-      const signatureHeader =
-        req.header('x-notaas-signature') ||
-        req.header('x-nnotas-signature') ||
-        req.header('x-webhook-signature') ||
-        req.header('x-signature') ||
-        undefined;
-      const deliveryIdHeader =
-        req.header('x-notaas-delivery') ||
-        req.header('x-notaas-delivery-id') ||
-        req.header('x-nnotas-delivery-id') ||
-        req.header('x-webhook-delivery-id') ||
-        req.header('x-event-id') ||
-        undefined;
-      const secretHeader =
-        req.header('x-fiscal-webhook-secret') ||
-        req.header('x-webhook-secret') ||
-        undefined;
-      const result = await fiscalService.handleWebhook({
-        provider,
-        secretHeader,
-        signatureHeader,
-        deliveryIdHeader,
-        rawBody: req.rawBody,
-        payload: (req.body || {}) as Record<string, unknown>,
-        correlationId,
-      });
-      res.status(result.unmatched ? 202 : 200).json({ ...result, correlationId });
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      res.status(200).json({ ok: true, rules: await getCityServiceRules(adminDb, storeId), correlationId });
     } catch (err) {
-      ctx.sendErrorResponse(res, err, 'FISCAL_WEBHOOK_ERROR', 'Erro ao processar webhook fiscal.', correlationId);
+      ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_CITY_ERROR', 'Erro ao consultar as regras do município.', correlationId);
     }
   });
 
-  // === Aliases legados mantidos por compatibilidade retroativa ===
-  app.post('/api/fiscal/onboard', async (req: RequestWithCorrelation, res: Response) => {
+  app.get(SERVICES, async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      res.status(200).json({ ok: true, invoices: await listServiceInvoices(adminDb, storeId), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_LIST_ERROR', 'Erro ao listar as notas de serviço.', correlationId);
+    }
+  });
+
+  app.post(SERVICES, async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await assertStoreEntitlement(storeId, 'fiscal', { checkQuota: true });
       const body = (req.body || {}) as Record<string, unknown>;
-      const storeId = String(body.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const config = await fiscalService.updateConfig({
+      const text = (field: string) => (typeof body[field] === 'string' ? String(body[field]).trim() : '');
+      const requestId = text('requestId');
+      if (!ctx.validIdempotencyRe.test(requestId)) throw new FiscalError(400, 'INVALID_IDEMPOTENCY_KEY', 'Identificação do envio inválida.');
+      const invoice = await issueServiceInvoice(adminDb, {
         storeId,
-        provider: body.provider === 'nnotas' ? 'nnotas' : 'notaas',
-        environment: body.environment === 'production' || body.environment === 'producao' ? 'producao' : 'homologacao',
-        cnpj: typeof body.cnpj === 'string' ? body.cnpj : undefined,
-        stateRegistration: typeof body.ie === 'string' ? body.ie : undefined,
-        taxRegime: body.taxRegime === 'regime_regular' || body.taxRegime === 'simples_nacional' ? body.taxRegime : undefined,
-        cscId: typeof body.cscId === 'string' ? body.cscId : undefined,
-        cscToken: typeof body.cscToken === 'string' ? body.cscToken : undefined,
-        nfceSerie: typeof body.nfceSerie === 'string' ? body.nfceSerie : undefined,
-        nfceNextNumber: body.nfceNextNumber ? Number(body.nfceNextNumber) : undefined,
-        nfeSerie: typeof body.nfeSerie === 'string' ? body.nfeSerie : undefined,
-        nfeNextNumber: body.nfeNextNumber ? Number(body.nfeNextNumber) : undefined,
-        actorUid: decoded.uid,
-        origin: ctx.extractRequestOrigin(req),
-        correlationId,
+        requestId,
+        serviceKey: text('serviceKey'),
+        description: text('description'),
+        totalBrl: Number(body.totalBrl),
+        customerName: text('customerName'),
+        customerDocument: text('customerDocument'),
+        customerEmail: text('customerEmail').slice(0, 80),
       });
-      if (body.pfxBase64 && body.pfxPassword) {
-        await fiscalService.uploadCertificate({
-          storeId,
-          pfxBase64: String(body.pfxBase64),
-          password: String(body.pfxPassword),
-          subject: typeof body.a1CertSubject === 'string' ? body.a1CertSubject : undefined,
-          validUntil: typeof body.a1CertExpiresAt === 'string' ? body.a1CertExpiresAt : undefined,
-          actorUid: decoded.uid,
-          correlationId,
-        });
-      }
-      const synced = await fiscalService.syncCompany(storeId, decoded.uid, correlationId);
-      res.status(200).json({ ok: true, companyId: synced.companyId, config, correlationId });
+      await recordServiceInvoice(storeId, decoded.uid, access.store.organizationId, invoice, 'fiscal.nfse.emit');
+      res.status(200).json({ ok: true, invoice, correlationId });
     } catch (err) {
-      ctx.sendErrorResponse(res, err, 'FISCAL_ONBOARD_ERROR', 'Erro ao credenciar loja fiscal.', correlationId);
+      ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_ISSUE_ERROR', 'Erro ao emitir a nota de serviço.', correlationId);
     }
   });
 
+  app.post(`${SERVICES}/:id/check`, async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const invoice = await checkServiceInvoice(adminDb, storeId, readId(req.params.id));
+      await recordServiceInvoice(storeId, decoded.uid, access.store.organizationId, invoice, 'fiscal.nfse.check');
+      res.status(200).json({ ok: true, invoice, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_CHECK_ERROR', 'Erro ao consultar a nota de serviço.', correlationId);
+    }
+  });
+
+  app.post(`${SERVICES}/:id/cancel`, async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const body = (req.body || {}) as { reasonCode?: unknown; reason?: unknown };
+      const invoice = await cancelServiceInvoice(adminDb, {
+        storeId,
+        id: readId(req.params.id),
+        reasonCode: Number(body.reasonCode),
+        reason: String(body.reason || ''),
+      });
+      await recordServiceInvoice(storeId, decoded.uid, access.store.organizationId, invoice, 'fiscal.nfse.cancel');
+      res.status(200).json({ ok: true, invoice, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_CANCEL_ERROR', 'Erro ao cancelar a nota de serviço.', correlationId);
+    }
+  });
+
+  app.get(`${SERVICES}/:id/:kind(xml|pdf)`, async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const file = await downloadServiceInvoice(adminDb, storeId, readId(req.params.id), req.params.kind === 'pdf' ? 'pdf' : 'xml');
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Disposition', `inline; filename="${file.filename}"`);
+      res.status(200).send(file.buffer);
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_FILE_ERROR', 'Erro ao baixar a nota de serviço.', correlationId);
+    }
+  });
+
+  function readId(raw: string): string {
+    if (!ctx.validIdRe.test(raw)) throw new FiscalError(400, 'INVALID_ID', 'Identificação da nota inválida.');
+    return raw;
+  }
+
+  async function recordServiceInvoice(storeId: string, uid: string, organizationId: string | undefined, invoice: ServiceInvoice, action: string) {
+    await fiscalService.writeAudit(storeId, uid, {
+      action,
+      entityType: 'serviceInvoice',
+      entityId: invoice.id,
+      summary: serviceInvoiceSummary(invoice),
+    });
+    if (invoice.status === 'authorized' && invoice.environment !== 'simulator') {
+      await fiscalService.recordFiscalQuotaOnce(organizationId || `org_${storeId}`, `nfse_${invoice.id}`, invoice.issuedAt);
+    }
+  }
+
+  // Nota de um pedido, pela tela de Pedidos.
   app.post('/api/fiscal/issue', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
@@ -709,6 +893,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerName: String(body.customerName || 'CONSUMIDOR FINAL'),
         customerDocument: typeof body.customerDocument === 'string' ? body.customerDocument : '',
         customerUf: typeof body.customerUf === 'string' ? body.customerUf : undefined,
+        customerAddress: readDeliveryAddress(body.customerAddress) || undefined,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
         discountBrl: amounts.discountBrl,
         freightBrl: amounts.freightBrl,
@@ -725,6 +910,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
+  // === Endereços antigos, ainda usados por telas abertas em versões anteriores ===
   app.post('/api/fiscal/cancel', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {

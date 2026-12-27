@@ -210,6 +210,7 @@ export function normalizeAndValidateOrderItems(
       qty,
       unitPrice: serverUnitPrice,
       isBulk: Boolean(variant.isBulk),
+      ...(variant.excludeFromFiscal ? { excludeFromFiscal: true } : {}),
     });
   }
 
@@ -299,4 +300,13 @@ export function canTransitionOrderStatus(params: {
   }
 
   return { allowed: false, reason: 'Perfil sem permissão para alterar status do pedido.' };
+}
+
+export function parseOrderLineItems(itemsPayload: string | undefined): OrderLineItem[] {
+  try {
+    const parsed: unknown = JSON.parse(itemsPayload || '[]');
+    return Array.isArray(parsed) ? (parsed as OrderLineItem[]) : [];
+  } catch {
+    return [];
+  }
 }

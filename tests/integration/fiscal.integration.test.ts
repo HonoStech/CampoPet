@@ -1,6 +1,6 @@
 /**
  * Suíte completa de testes de integração fiscal CampoPet (F01–F26 + Segurança/RBAC).
- * Executa contra o Express real (`createApiApp`) + Mock HTTP local Notaas + Firestore em memória estrito.
+ * Executa contra o Express real (`createApiApp`) + órgãos fiscais simulados + Firestore em memória estrito.
  */
 import assert from 'node:assert/strict';
 import test, { after, before, beforeEach } from 'node:test';
@@ -10,16 +10,25 @@ import {
   makeValidAlphanumericCnpj,
   parseZipEntries,
   startFiscalIntegrationHarness,
-  SYNTHETIC_API_KEY,
-  SYNTHETIC_CSC_TOKEN,
+  SYNTHETIC_ADDRESS,
   SYNTHETIC_ORG_1,
+  SYNTHETIC_PFX_PASSWORD,
   SYNTHETIC_STORE_1,
   SYNTHETIC_STORE_1_CNPJ,
   SYNTHETIC_STORE_2,
   SYNTHETIC_TOKENS,
-  SYNTHETIC_WEBHOOK_SECRET,
   type FiscalIntegrationHarness,
 } from './harness.ts';
+import {
+  authorizationReply,
+  connectionLost,
+  readXmlBlock,
+  readXmlItems,
+  readXmlTag,
+  soapReply,
+  type FakeNote,
+} from '../support/fakeGov.ts';
+import { createTestPfx } from '../support/testCertificate.ts';
 
 let h: FiscalIntegrationHarness;
 
@@ -49,6 +58,11 @@ function sampleItem(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/** Nota que a SEFAZ já conhece, sem ter passado pelo teste. */
+function knownNote(accessKey: string, overrides: Partial<FakeNote> = {}): FakeNote {
+  return { accessKey, xml: '', protocol: '135260000099999', receivedAt: '2026-10-10T09:00:00-03:00', isCanceled: false, events: [], ...overrides };
+}
+
 // =============================================================================
 // F01, F01b, F01c — Emissão básica, sem undefined, idempotência e refresh
 // =============================================================================
@@ -71,10 +85,10 @@ test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência 
   assert.equal(doc1.number, 1);
   assert.ok(typeof doc1.accessKey === 'string' && doc1.accessKey.length === 44);
   assert.ok(typeof doc1.protocol === 'string' && doc1.protocol.length > 0);
-  const postCountAfterFirst = h.mockNotaas.requests.filter((r) => r.method === 'POST' && r.pathname === '/v1/nfce').length;
-  assert.equal(postCountAfterFirst, 1);
+  assert.equal(h.gov.count('autorizacao'), 1);
+  assert.match(String(doc1.xmlContent), /^<\?xml[^>]*><nfeProc .*<protNFe /s, 'guarda a nota assinada com o protocolo');
 
-  // F01b: repetição com mesmo clientTransactionId não chama provedor novamente
+  // F01b: repetição com mesmo clientTransactionId não chama a SEFAZ novamente
   const res2 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: {
@@ -90,12 +104,10 @@ test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência 
   const doc2 = res2.json?.document as Record<string, unknown>;
   assert.equal(doc2.id, doc1.id);
   assert.equal(doc2.number, doc1.number);
-  const postCountAfterSecond = h.mockNotaas.requests.filter((r) => r.method === 'POST' && r.pathname === '/v1/nfce').length;
-  assert.equal(postCountAfterSecond, 1);
+  assert.equal(h.gov.count('autorizacao'), 1);
 
   // F01c: documento em processing atualizado via refresh=true (limpa friendlyError com FieldValue.delete() sem undefined)
   const procDocId = 'fisc_f01c_proc';
-  const extId = 'notaas_proc_ext_1';
   const key44 = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 99 });
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${procDocId}`).set({
     id: procDocId,
@@ -108,22 +120,14 @@ test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência 
     status: 'processing',
     customerName: 'CONSUMIDOR FINAL',
     totalBrl: 50,
-    provider: 'notaas',
-    externalId: extId,
+    accessKey: key44,
+    provider: 'sefaz',
     externalRef: 'ref_proc_99',
     friendlyError: 'Aguardando retorno SEFAZ',
-    environment: 'homologacao',
+    environment: 'homologation',
     issuedAt: '2026-10-10T12:00:00.000Z',
   });
-  h.mockNotaas.documentsByRef.set(extId, {
-    id: extId,
-    status: 'authorized',
-    cStat: '100',
-    xMotivo: 'Autorizado o uso da NF-e',
-    accessKey: key44,
-    protocol: '135260000099999',
-    xml: `<nfeProc><NFe><infNFe Id="NFe${key44}"></infNFe></NFe></nfeProc>`,
-  });
+  h.gov.notes.set(key44, knownNote(key44));
 
   const detailRes = await h.request(
     'GET',
@@ -139,9 +143,9 @@ test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência 
 });
 
 // =============================================================================
-// F02 — Contrato canônico de payload enviado à Notaas
+// F02 — Conteúdo da NFC-e enviada à SEFAZ
 // =============================================================================
-test('F02: payload enviado à Notaas contém naturezaOperacao, pagamentos e itens canônicos', async () => {
+test('F02: XML enviado à SEFAZ leva natureza, pagamento, emitente e itens da venda', async () => {
   const res = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: {
@@ -153,21 +157,26 @@ test('F02: payload enviado à Notaas contém naturezaOperacao, pagamentos e iten
     },
   });
   assert.equal(res.status, 201);
-  const postReq = h.mockNotaas.requests.find((r) => r.method === 'POST' && r.pathname === '/v1/nfce');
-  assert.ok(postReq?.body, 'requisição POST /v1/nfce esperada');
-  assert.equal(postReq.body.naturezaOperacao, 'VENDA DE MERCADORIA');
-  assert.ok(Array.isArray(postReq.body.pagamentos), 'pagamentos deve ser array');
-  const pags = postReq.body.pagamentos as Array<Record<string, unknown>>;
-  assert.equal(pags[0].forma, '17'); // Pix SEFAZ
-  assert.equal(pags[0].valor, 150);
-  const itens = postReq.body.itens as Array<Record<string, unknown>>;
-  assert.equal(itens.length, 1);
-  assert.equal(itens[0].descricao, 'Ração Premium Cães Adultos 15kg');
-  assert.equal(itens[0].ncm, '23091000');
-  assert.equal(itens[0].cfop, '5102');
-  assert.equal(itens[0].quantidade, 1);
-  assert.equal(itens[0].valorUnitario, 150);
-  assert.equal(itens[0].valorTotal, 150);
+  const xml = h.gov.lastNote;
+  assert.equal(readXmlTag(xml, 'natOp'), 'VENDA DE MERCADORIA');
+  assert.equal(readXmlTag(xml, 'mod'), '65');
+  assert.equal(readXmlTag(xml, 'tpAmb'), '2');
+  assert.equal(readXmlTag(readXmlBlock(xml, 'pag'), 'tPag'), '17'); // Pix SEFAZ
+  assert.equal(readXmlTag(readXmlBlock(xml, 'pag'), 'vPag'), '150.00');
+  const emit = readXmlBlock(xml, 'emit');
+  assert.equal(readXmlTag(emit, 'CNPJ'), SYNTHETIC_STORE_1_CNPJ);
+  assert.equal(readXmlTag(emit, 'CRT'), '1');
+  assert.equal(readXmlTag(emit, 'cMun'), '3543402', 'usa o município escolhido pela loja');
+  const [first, ...others] = readXmlItems(xml);
+  assert.equal(others.length, 0);
+  // Em homologação a própria SEFAZ exige esta descrição no primeiro item.
+  assert.equal(readXmlTag(first, 'xProd'), 'NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL');
+  assert.equal(readXmlTag(first, 'NCM'), '23091000');
+  assert.equal(readXmlTag(first, 'CFOP'), '5102');
+  assert.equal(readXmlTag(first, 'qCom'), '1.0000');
+  assert.equal(Number(readXmlTag(first, 'vUnCom')), 150);
+  assert.equal(readXmlTag(first, 'vProd'), '150.00');
+  assert.match(readXmlBlock(xml, 'infNFeSupl'), /<qrCode>https:[^<]*\?p=\d{44}\|3\|2</, 'QR Code versão 3, sem CSC');
 });
 
 // =============================================================================
@@ -186,7 +195,7 @@ test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com g
   });
   assert.equal(badRes.status, 400);
   assert.equal(badRes.json?.error, 'FISCAL_TOTAL_MISMATCH');
-  assert.equal(h.mockNotaas.requests.filter((r) => r.pathname === '/v1/nfce').length, 0);
+  assert.equal(h.gov.count('autorizacao'), 0);
 
   // Granel 0.333 kg * R$ 19,99 = R$ 6,66 + R$ 10,00 - desconto R$ 1,00 = R$ 15,66
   const okRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
@@ -203,10 +212,10 @@ test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com g
     },
   });
   assert.equal(okRes.status, 201, `esperava 201, recebeu ${okRes.status}: ${okRes.text}`);
-  const postReq = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfce');
-  assert.equal(postReq?.body?.valorSubtotal, 16.66);
-  assert.equal(postReq?.body?.valorDesconto, 1);
-  assert.equal(postReq?.body?.valorTotal, 15.66);
+  const total = readXmlBlock(h.gov.lastNote, 'ICMSTot');
+  assert.equal(readXmlTag(total, 'vProd'), '16.66');
+  assert.equal(readXmlTag(total, 'vDesc'), '1.00');
+  assert.equal(readXmlTag(total, 'vNF'), '15.66');
 });
 
 // =============================================================================
@@ -234,9 +243,7 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
     },
   });
   assert.equal(internalRes.status, 201);
-  const nfceReq = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfce');
-  const nfceItens = nfceReq?.body?.itens as Array<Record<string, unknown>>;
-  assert.equal(nfceItens[0].cfop, '5405');
+  assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '5405');
 
   // Venda interestadual SP -> MG (NF-e 55)
   const interRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfe/emit`, {
@@ -246,6 +253,7 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
       customerName: 'Agro Minas Ltda',
       customerDocument: '45997418000153',
       customerUf: 'MG',
+      customerAddress: { ...SYNTHETIC_ADDRESS, codigoMunicipio: '3106200', cidade: 'Belo Horizonte', uf: 'MG', cep: '30110000' },
       paymentMethod: 'boleto',
       items: [
         {
@@ -261,11 +269,10 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
       ],
     },
   });
-  assert.equal(interRes.status, 201);
-  const nfeReq = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfe');
-  const nfeItens = nfeReq?.body?.itens as Array<Record<string, unknown>>;
+  assert.equal(interRes.status, 201, interRes.text);
   // Produto com CSOSN 500 (ST) em venda interestadual deve sair como 6404 (jamais 2102)
-  assert.equal(nfeItens[0].cfop, '6404');
+  assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '6404');
+  assert.equal(readXmlTag(h.gov.lastNote, 'idDest'), '2');
 });
 
 // =============================================================================
@@ -292,13 +299,12 @@ test('F05: enriquece NCM/CFOP do cadastro na emissão de pedido e bloqueia produ
     },
   });
   assert.equal(resOk.status, 201, `esperava 201, recebeu ${resOk.status}: ${resOk.text}`);
-  const req = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfce');
-  const itens = req?.body?.itens as Array<Record<string, unknown>>;
-  assert.equal(itens[0].ncm, '23091000');
-  assert.equal(itens[0].cfop, '5102');
-  assert.ok(String(itens[0].descricao).includes('Ração Premium Cães Adultos 15kg'));
+  assert.equal(readXmlTag(h.gov.lastNote, 'NCM'), '23091000');
+  assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '5102');
+  const [stored] = (resOk.json?.document as { items: Array<{ name: string }> }).items;
+  assert.ok(stored.name.includes('Ração Premium Cães Adultos 15kg'));
 
-  // Produto sem NCM válido -> bloqueado com 400 antes do provedor
+  // Produto sem NCM válido -> bloqueado com 400 antes da SEFAZ
   const resBad = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.adminS1,
     body: {
@@ -316,18 +322,16 @@ test('F05: enriquece NCM/CFOP do cadastro na emissão de pedido e bloqueia produ
   });
   assert.equal(resBad.status, 400);
   assert.equal(resBad.json?.error, 'FISCAL_INVALID_ITEM_NCM');
-  assert.equal(h.mockNotaas.requests.filter((r) => r.pathname === '/v1/nfce').length, 1);
+  assert.equal(h.gov.count('autorizacao'), 1);
 });
 
 // =============================================================================
 // F06 — Concorrência dupla com mesmo clientTransactionId
 // =============================================================================
-test('F06: duas emissões simultâneas com mesmo clientTransactionId geram exatamente 1 POST ao provedor', async () => {
-  h.mockNotaas.setHandler(async (req, _res, defaultHandle) => {
-    if (req.method === 'POST' && req.pathname === '/v1/nfce') {
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    defaultHandle();
+test('F06: duas emissões simultâneas com mesmo clientTransactionId geram exatamente 1 envio à SEFAZ', async () => {
+  h.gov.onAuthorization(async (_call, answer) => {
+    await new Promise((r) => setTimeout(r, 80));
+    return answer();
   });
 
   const payload = {
@@ -355,8 +359,7 @@ test('F06: duas emissões simultâneas com mesmo clientTransactionId geram exata
   const d2 = r2.json?.document as Record<string, unknown>;
   assert.equal(d1.id, d2.id);
   assert.equal(d1.number, d2.number);
-  const posts = h.mockNotaas.requests.filter((r) => r.method === 'POST' && r.pathname === '/v1/nfce');
-  assert.equal(posts.length, 1, 'deveria enviar exatamente 1 POST para Notaas');
+  assert.equal(h.gov.count('autorizacao'), 1);
 });
 
 // =============================================================================
@@ -364,14 +367,10 @@ test('F06: duas emissões simultâneas com mesmo clientTransactionId geram exata
 // =============================================================================
 test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histórico na reemissão corrigida', async () => {
   let rejectNext = true;
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'POST' && req.pathname === '/v1/nfce' && rejectNext) {
-      rejectNext = false;
-      res.writeHead(422, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ cStat: '778', xMotivo: 'Informado NCM inexistente' }));
-      return;
-    }
-    defaultHandle();
+  h.gov.onAuthorization((call, answer) => {
+    if (!rejectNext) return answer();
+    rejectNext = false;
+    return authorizationReply('778', 'Rejeicao: Informado NCM inexistente', call.accessKey);
   });
 
   // 1ª tentativa -> rejeitada pela SEFAZ
@@ -384,12 +383,12 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
       items: [sampleItem({ ncm: '99999999' })],
     },
   });
-  assert.equal(rejRes.status, 422);
-  assert.equal(rejRes.json?.sefazCode, '778');
   const rejDoc = rejRes.json?.document as Record<string, unknown>;
-  assert.equal(rejDoc.status, 'rejected');
+  assert.equal(rejDoc.status, 'rejected', rejRes.text);
+  assert.equal(rejDoc.sefazCode, '778');
+  assert.ok(rejDoc.friendlyError, 'a rejeição vem explicada para o operador');
 
-  // 2ª tentativa com MESMO payload -> bloqueada com 409 sem chamar provedor
+  // 2ª tentativa com MESMO payload -> bloqueada com 409 sem chamar a SEFAZ
   const sameRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: {
@@ -401,7 +400,7 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
   });
   assert.equal(sameRes.status, 409);
   assert.equal(sameRes.json?.error, 'FISCAL_CORRECTION_REQUIRED');
-  assert.equal(h.mockNotaas.requests.filter((r) => r.pathname === '/v1/nfce').length, 1);
+  assert.equal(h.gov.count('autorizacao'), 1);
 
   // 3ª tentativa com NCM corrigido -> autorizada sem duplicar documento
   const fixedRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
@@ -417,112 +416,62 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
   const fixedDoc = fixedRes.json?.document as Record<string, unknown>;
   assert.equal(fixedDoc.status, 'authorized');
   assert.equal(fixedDoc.id, rejDoc.id);
+  assert.equal(fixedDoc.number, rejDoc.number, 'rejeição não gasta o número');
   const attempts = fixedDoc.attemptsHistory as Array<Record<string, unknown>>;
   assert.ok(Array.isArray(attempts) && attempts.length >= 2, 'attemptsHistory deve registrar tentativa rejeitada e autorizada');
 });
 
 // =============================================================================
-// F08 — Falha 5xx / timeout / 502 não-JSON -> pending_contingency e recuperação
+// F08 — Falha de comunicação -> pending_contingency e recuperação pela chave
 // =============================================================================
-test('F08: erro 503/502 HTML gera pending_contingency e recuperação consulta GET antes de reemitir com mesmo número', async () => {
-  // Cenário 8a: Notaas retorna 502 HTML não-JSON, documento NÃO existe no provedor -> retry reemite com MESMO número
-  let failOnce = true;
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'POST' && req.pathname === '/v1/nfce' && failOnce) {
-      failOnce = false;
-      res.writeHead(502, { 'Content-Type': 'text/html' });
-      res.end('<html><body>502 Bad Gateway</body></html>');
-      return;
-    }
-    defaultHandle();
-  });
+test('F08: envio sem resposta fica pendente e a recuperação consulta a chave antes de reemitir com o mesmo número', async () => {
+  const emit = (clientTransactionId: string) =>
+    h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
+      token: SYNTHETIC_TOKENS.cashierS1,
+      body: { clientTransactionId, paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
+    });
 
-  const firstTry = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
-    body: {
-      clientTransactionId: 'tx_f08_reemit',
-      paymentMethod: 'pix',
-      totalBrl: 150,
-      items: [sampleItem()],
-    },
+  // Cenário 8a: a resposta é uma página de erro e a nota NÃO chegou -> a repetição reemite com o MESMO número
+  let failOnce = true;
+  h.gov.onAuthorization((_call, answer) => {
+    if (!failOnce) return answer();
+    failOnce = false;
+    return { statusCode: 502, body: Buffer.from('<html><body>502 Bad Gateway</body></html>') };
   });
+  const firstTry = await emit('tx_f08_reemit');
   assert.equal(firstTry.status, 503);
   assert.equal(firstTry.json?.recoverable, true);
   const pendingDoc = firstTry.json?.document as Record<string, unknown>;
   assert.equal(pendingDoc.status, 'pending_contingency');
-  const reservedNumber = pendingDoc.number as number;
+  assert.equal(String(pendingDoc.accessKey).length, 44, 'a chave enviada fica guardada para a consulta');
 
-  const retryRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
-    body: {
-      clientTransactionId: 'tx_f08_reemit',
-      paymentMethod: 'pix',
-      totalBrl: 150,
-      items: [sampleItem()],
-    },
-  });
-  assert.equal(retryRes.status, 201);
+  const retryRes = await emit('tx_f08_reemit');
+  assert.equal(retryRes.status, 201, retryRes.text);
   const recoveredDoc = retryRes.json?.document as Record<string, unknown>;
   assert.equal(recoveredDoc.status, 'authorized');
-  assert.equal(recoveredDoc.number, reservedNumber, 'deve preservar o mesmo número na reemissão');
-  assert.ok(
-    h.mockNotaas.requests.some((r) => r.method === 'GET' && r.pathname.startsWith('/v1/documents/')),
-    'deve consultar GET /v1/documents/:ref antes de reemitir',
-  );
+  assert.equal(recoveredDoc.number, pendingDoc.number, 'deve preservar o mesmo número na reemissão');
+  const services = h.gov.calls.map((c) => c.service);
+  assert.deepEqual(services, ['autorizacao', 'consulta', 'autorizacao'], 'consulta antes de reemitir');
+  assert.equal(h.gov.calls[1].accessKey, pendingDoc.accessKey);
 
-  // Cenário 8b: timeout ambíguo onde Notaas JÁ autorizou -> retry reconcilia via GET sem 2º POST!
-  h.mockNotaas.requests.length = 0;
-  let simulateAmbiguousTimeout = true;
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'POST' && req.pathname === '/v1/nfce' && simulateAmbiguousTimeout) {
-      simulateAmbiguousTimeout = false;
-      const ref = String(req.body?.externalRef || '');
-      const num = Number(req.body?.numero || 2);
-      const key = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: num });
-      // Provedor efetivamente autorizou internamente, mas resposta ao cliente falhou com 503
-      h.mockNotaas.documentsByRef.set(ref, {
-        id: 'notaas_ambig_1',
-        externalRef: ref,
-        status: 'authorized',
-        cStat: '100',
-        xMotivo: 'Autorizado o uso da NF-e',
-        numero: num,
-        serie: '001',
-        accessKey: key,
-        protocol: '135260000088888',
-        xml: `<nfeProc><NFe><infNFe Id="NFe${key}"></infNFe></NFe></nfeProc>`,
-      });
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'UPSTREAM_TIMEOUT' }));
-      return;
-    }
-    defaultHandle();
+  // Cenário 8b: a SEFAZ autorizou e só a resposta se perdeu -> a repetição encontra a nota, sem 2º envio
+  h.gov.calls = [];
+  let loseReply = true;
+  h.gov.onAuthorization((_call, answer) => {
+    const reply = answer();
+    if (!loseReply) return reply;
+    loseReply = false;
+    throw connectionLost(true);
   });
-
-  const ambig1 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
-    body: {
-      clientTransactionId: 'tx_f08_ambiguous',
-      paymentMethod: 'pix',
-      totalBrl: 150,
-      items: [sampleItem()],
-    },
-  });
+  const ambig1 = await emit('tx_f08_ambiguous');
   assert.equal(ambig1.status, 503);
-
-  const ambig2 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
-    body: {
-      clientTransactionId: 'tx_f08_ambiguous',
-      paymentMethod: 'pix',
-      totalBrl: 150,
-      items: [sampleItem()],
-    },
-  });
+  const ambig2 = await emit('tx_f08_ambiguous');
   assert.equal(ambig2.status, 201);
-  assert.equal((ambig2.json?.document as Record<string, unknown>).status, 'authorized');
-  const postCallsAmbig = h.mockNotaas.requests.filter((r) => r.method === 'POST' && r.pathname === '/v1/nfce');
-  assert.equal(postCallsAmbig.length, 1, 'não deve enviar segundo POST quando GET já encontrou autorizado');
+  const found = ambig2.json?.document as Record<string, unknown>;
+  assert.equal(found.status, 'authorized');
+  assert.equal(found.accessKey, h.gov.calls[0].accessKey);
+  assert.match(String(found.xmlContent), /<protNFe /);
+  assert.equal(h.gov.count('autorizacao'), 1, 'não deve enviar de novo quando a consulta já encontrou a nota');
 });
 
 // =============================================================================
@@ -533,23 +482,16 @@ test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rej
   assert.equal(getQuota(), 0);
 
   // 1) Emissão rejeitada -> cota permanece 0
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'POST' && req.pathname === '/v1/nfce') {
-      res.writeHead(422, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ cStat: '539', xMotivo: 'Duplicidade' }));
-      return;
-    }
-    defaultHandle();
-  });
+  h.gov.onAuthorization((call) => authorizationReply('778', 'Rejeicao: Informado NCM inexistente', call.accessKey));
   const rej = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: { clientTransactionId: 'tx_f09_rej', paymentMethod: 'dinheiro', totalBrl: 150, items: [sampleItem()] },
   });
-  assert.equal(rej.status, 422);
+  assert.equal((rej.json?.document as Record<string, unknown>).status, 'rejected', rej.text);
   assert.equal(getQuota(), 0);
 
   // 2) Emissão autorizada + replay idempotente -> cota = 1
-  h.mockNotaas.setHandler(null);
+  h.gov.handler = null;
   const ok1 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: { clientTransactionId: 'tx_f09_ok1', paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
@@ -563,9 +505,9 @@ test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rej
   });
   assert.equal(getQuota(), 1);
 
-  // 3) Emissão assíncrona (processing) -> cota ainda 1; webhook authorized -> cota = 2; webhook duplicado -> ainda 2
+  // 3) Nota em processamento -> cota ainda 1; consulta que encontra a autorização -> 2; nova consulta -> ainda 2
   const asyncDocId = 'fisc_f09_async';
-  const asyncExtId = 'notaas_async_f09';
+  const asyncKey = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 55 });
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${asyncDocId}`).set({
     id: asyncDocId,
     organizationId: SYNTHETIC_ORG_1,
@@ -577,35 +519,17 @@ test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rej
     status: 'processing',
     customerName: 'Consumidor',
     totalBrl: 50,
-    provider: 'notaas',
-    externalId: asyncExtId,
-    environment: 'homologacao',
+    accessKey: asyncKey,
+    provider: 'sefaz',
+    environment: 'homologation',
     issuedAt: new Date().toISOString(),
   });
-  const whPayload = JSON.stringify({
-    event: 'document.authorized',
-    storeId: SYNTHETIC_STORE_1,
-    data: { id: asyncExtId, status: 'authorized', cStat: '100', protocol: '135260000055555' },
-  });
-  const whRes1 = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: whPayload,
-    headers: {
-      'x-notaas-signature': h.signWebhookBody(whPayload),
-      'x-notaas-delivery-id': 'dlv_f09_1',
-    },
-  });
-  assert.equal(whRes1.status, 200);
+  h.gov.notes.set(asyncKey, knownNote(asyncKey));
+  const refresh = () =>
+    h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/documents/${asyncDocId}?refresh=true`, { token: SYNTHETIC_TOKENS.adminS1 });
+  assert.equal((await refresh()).status, 200);
   assert.equal(getQuota(), 2);
-
-  // Segundo webhook diferente mantendo authorized não pode contabilizar de novo
-  const whRes2 = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: whPayload,
-    headers: {
-      'x-notaas-signature': h.signWebhookBody(whPayload),
-      'x-notaas-delivery-id': 'dlv_f09_2',
-    },
-  });
-  assert.equal(whRes2.status, 200);
+  assert.equal((await refresh()).status, 200);
   assert.equal(getQuota(), 2);
 });
 
@@ -626,7 +550,7 @@ test('F10: NF-e 55 exige CPF/CNPJ válido; NFC-e 65 aceita anônimo mas bloqueia
   });
   assert.equal(nfeNoDoc.status, 400);
   assert.equal(nfeNoDoc.json?.error, 'INVALID_RECIPIENT_DOCUMENT');
-  assert.equal(h.mockNotaas.requests.filter((r) => r.pathname === '/v1/nfe').length, 0);
+  assert.equal(h.gov.calls.length, 0);
 
   // NFC-e 65 com CPF inválido -> 400
   const nfceBadCpf = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
@@ -670,8 +594,7 @@ test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando c
     },
   });
   assert.equal(snRes.status, 201);
-  const snReq = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfce');
-  assert.equal((snReq?.body?.totais as Record<string, unknown>)?.ibsCbs, undefined);
+  assert.doesNotMatch(h.gov.lastNote, /<IBSCBS|<gIBSCBS|<IBSCBSTot/);
 
   // 2) Muda loja para regime_regular SEM configurar alíquotas -> bloqueia com 400
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`).update({ taxRegime: 'regime_regular', crt: '3' });
@@ -688,53 +611,41 @@ test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando c
   assert.equal(regUnconf.status, 400);
   assert.equal(regUnconf.json?.error, 'FISCAL_IBS_CBS_NOT_CONFIGURED');
 
-  // 3) Configura alíquotas IBS/CBS no item -> envia itens[].impostos.ibsCbs e totais.ibsCbs
-  h.mockNotaas.requests.length = 0;
+  // 3) Configura alíquotas IBS/CBS no item -> envia IBSCBS no item e IBSCBSTot no total
   const regConf = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: {
       clientTransactionId: 'tx_f11_reg_conf',
       paymentMethod: 'pix',
-      items: [sampleItem({ ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' })],
+      items: [sampleItem({ icmsPercent: 18, ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' })],
     },
   });
   assert.equal(regConf.status, 201, `esperava 201, recebeu ${regConf.status}: ${regConf.text}`);
-  const regReq = h.mockNotaas.requests.find((r) => r.pathname === '/v1/nfce');
-  const regTotais = regReq?.body?.totais as Record<string, unknown>;
-  assert.ok(regTotais?.ibsCbs, 'totais.ibsCbs deve existir no regime_regular');
-  const ibsCbsTot = regTotais.ibsCbs as Record<string, unknown>;
-  assert.equal(ibsCbsTot.vIBS, 0.15); // 0.1% de 150
-  assert.equal(ibsCbsTot.vCBS, 1.35); // 0.9% de 150
-  const regItens = regReq?.body?.itens as Array<Record<string, unknown>>;
-  assert.ok((regItens[0].impostos as Record<string, unknown>)?.ibsCbs);
+  const totals = readXmlBlock(h.gov.lastNote, 'IBSCBSTot');
+  assert.ok(totals, 'IBSCBSTot deve existir no regime regular');
+  assert.equal(readXmlTag(totals, 'vIBS'), '0.12'); // base sem ICMS, PIS e COFINS: 150 − 27 − 4,49 = 118,51
+  assert.equal(readXmlTag(totals, 'vCBS'), '1.07');
+  const [regItem] = readXmlItems(h.gov.lastNote);
+  assert.equal(readXmlTag(readXmlBlock(regItem, 'IBSCBS'), 'cClassTrib'), '000001');
 });
 
 // =============================================================================
-// F12 — Cancelamento rejeitado em HTTP 200 não marca canceled
+// F12 — Cancelamento recusado não marca canceled
 // =============================================================================
-test('F12: cancelamento rejeitado em HTTP 200 preserva status authorized e grava erro; cStat 135 cancela', async () => {
+test('F12: cancelamento recusado pela SEFAZ preserva a autorização e grava o erro; cStat 135 cancela', async () => {
   const emitRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
     body: { clientTransactionId: 'tx_f12_doc', paymentMethod: 'pix', items: [sampleItem()] },
   });
   const docId = (emitRes.json?.document as Record<string, unknown>).id as string;
 
-  // Provedor devolve HTTP 200 mas com rejeição SEFAZ 501
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'POST' && req.pathname.endsWith('/cancel')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          ok: false,
-          status: 'rejected',
-          cStat: '501',
-          xMotivo: 'Prazo de cancelamento superior ao previsto na legislação',
-        }),
-      );
-      return;
-    }
-    defaultHandle();
-  });
+  h.gov.handler = (call, answer) =>
+    call.service === 'evento'
+      ? soapReply(
+          'NFeRecepcaoEvento4',
+          '<retEnvEvento versao="1.00"><cStat>128</cStat><xMotivo>Lote de Evento Processado</xMotivo><retEvento versao="1.00"><infEvento><cStat>501</cStat><xMotivo>Rejeicao: Prazo de cancelamento superior ao previsto na legislacao</xMotivo></infEvento></retEvento></retEnvEvento>',
+        )
+      : answer();
 
   const cancelRej = await h.request(
     'POST',
@@ -749,8 +660,8 @@ test('F12: cancelamento rejeitado em HTTP 200 preserva status authorized e grava
   assert.equal(storedAfterRej?.status, 'authorized', 'não deve marcar canceled quando SEFAZ rejeitou');
   assert.ok(String(storedAfterRej?.lastCancellationError || '').includes('Prazo de cancelamento'));
 
-  // Agora provedor confirma cStat 135 -> marca canceled
-  h.mockNotaas.setHandler(null);
+  // Agora a SEFAZ confirma com cStat 135 -> marca canceled
+  h.gov.handler = null;
   const cancelOk = await h.request(
     'POST',
     `/api/stores/${SYNTHETIC_STORE_1}/fiscal/documents/${docId}/cancel`,
@@ -762,15 +673,16 @@ test('F12: cancelamento rejeitado em HTTP 200 preserva status authorized e grava
   assert.equal(cancelOk.status, 200);
   const storedAfterOk = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`);
   assert.equal(storedAfterOk?.status, 'canceled');
+  assert.match(h.gov.calls.at(-1)?.xml || '', /<tpEvento>110111<.*<xJust>Cancelamento autorizado dentro do prazo legal</s);
+  assert.ok(storedAfterOk?.protocol, 'o protocolo da autorização continua na nota');
 });
 
 // =============================================================================
 // F13 — Inutilização avança numeração, impede sobreposição e evita reuso
 // =============================================================================
 test('F13: inutilização de faixa 10..15 avança contador, impede sobreposição (409) e emissão pula faixa', async () => {
-  // Ajusta próximo número para 10
-  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`).update({ nfceNextNumber: 10 });
-  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/main`).update({ nfceNextNumber: 10 });
+  // São Paulo, Bahia e Acre desligaram a inutilização: a loja do teste fica em Belo Horizonte.
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`).update({ nfceNextNumber: 10, uf: 'MG', cityCode: '3106200' });
 
   const inutRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/inutilize`, {
     token: SYNTHETIC_TOKENS.adminS1,
@@ -783,6 +695,10 @@ test('F13: inutilização de faixa 10..15 avança contador, impede sobreposiçã
     },
   });
   assert.equal(inutRes.status, 200, `inutilização falhou: ${inutRes.text}`);
+  const sentRange = h.gov.calls.at(-1)?.xml || '';
+  assert.equal(readXmlTag(sentRange, 'cUF'), '31');
+  assert.equal(readXmlTag(sentRange, 'nNFIni'), '10');
+  assert.equal(readXmlTag(sentRange, 'nNFFin'), '15');
 
   // Sobreposição bloqueada com 409
   const overlapRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/inutilize`, {
@@ -802,118 +718,63 @@ test('F13: inutilização de faixa 10..15 avança contador, impede sobreposiçã
     token: SYNTHETIC_TOKENS.cashierS1,
     body: { clientTransactionId: 'tx_f13_after_inut', paymentMethod: 'dinheiro', items: [sampleItem()] },
   });
-  assert.equal(emitRes.status, 201);
+  assert.equal(emitRes.status, 201, emitRes.text);
   assert.equal((emitRes.json?.document as Record<string, unknown>).number, 16);
 });
 
 // =============================================================================
-// F14, F15, F16, F17, F18 — Webhooks: segredo obrigatório, HMAC rawBody,
-// deduplicação por evento, monotonicidade e atomicidade/rollback transacional
+// F14–F18 — Os avisos (webhooks) do serviço antigo saíram: quem informa a situação é a consulta à SEFAZ
 // =============================================================================
-test('F14 + F15 + F16 + F17 + F18: hardening completo de webhooks fiscais', async () => {
+test('F14: o endereço de avisos do serviço antigo não existe mais e não altera nenhuma nota', async () => {
   const docId = 'fisc_wh_doc_1';
-  const extId = 'notaas_wh_ext_1';
-  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`).set({
-    id: docId,
-    organizationId: SYNTHETIC_ORG_1,
-    storeId: SYNTHETIC_STORE_1,
-    orderOrSaleId: 'sale_wh_1',
-    model: '65',
-    serie: '001',
-    number: 77,
-    status: 'processing',
-    customerName: 'Cliente WH',
-    totalBrl: 100,
-    provider: 'notaas',
-    externalId: extId,
-    environment: 'homologacao',
-    issuedAt: '2026-10-12T10:00:00.000Z',
-  });
+  const path = `stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`;
+  await h.db.doc(path).set({ id: docId, storeId: SYNTHETIC_STORE_1, status: 'processing', provider: 'notaas', externalId: 'ext_1', model: '65' });
+  for (const provider of ['notaas', 'nnotas']) {
+    const res = await h.request('POST', `/api/webhooks/fiscal/${provider}`, {
+      rawBody: JSON.stringify({ event: 'document.authorized', storeId: SYNTHETIC_STORE_1, data: { id: 'ext_1', status: 'authorized' } }),
+    });
+    assert.equal(res.status, 404);
+  }
+  assert.equal(h.db.dumpDoc(path)?.status, 'processing');
+});
 
-  // F14: sem segredo configurado -> 401
-  const prevNotaasSec = process.env.NOTAAS_WEBHOOK_SECRET;
-  const prevFiscalSec = process.env.FISCAL_WEBHOOK_SECRET;
-  delete process.env.NOTAAS_WEBHOOK_SECRET;
-  delete process.env.FISCAL_WEBHOOK_SECRET;
-  const bodyAuth = JSON.stringify({
-    event: 'document.authorized',
-    storeId: SYNTHETIC_STORE_1,
-    data: { id: extId, status: 'authorized', cStat: '100', protocol: '135260000077777' },
+test('F17: a consulta nunca faz a nota autorizada voltar atrás e traz o cancelamento feito fora do sistema', async () => {
+  const emitted = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
+    token: SYNTHETIC_TOKENS.cashierS1,
+    body: { clientTransactionId: 'tx_f17_refresh', paymentMethod: 'pix', items: [sampleItem()] },
   });
-  const noSecRes = await h.request('POST', '/api/webhooks/fiscal/notaas', { rawBody: bodyAuth });
-  assert.equal(noSecRes.status, 401);
-  assert.equal(noSecRes.json?.error, 'WEBHOOK_SECRET_NOT_CONFIGURED');
-  process.env.NOTAAS_WEBHOOK_SECRET = prevNotaasSec;
-  process.env.FISCAL_WEBHOOK_SECRET = prevFiscalSec;
+  const doc = emitted.json?.document as { id: string; accessKey: string; protocol: string };
+  const refresh = () =>
+    h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/documents/${doc.id}?refresh=true`, { token: SYNTHETIC_TOKENS.adminS1 });
+  const stored = () => h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${doc.id}`);
 
-  // F15: HMAC inválido ou corpo adulterado -> 401
-  const validSig = h.signWebhookBody(bodyAuth);
-  const badSigRes = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: `${bodyAuth} `, // 1 espaço adulterado quebra HMAC do rawBody
-    headers: { 'x-notaas-signature': validSig, 'x-notaas-delivery-id': 'dlv_tampered' },
-  });
-  assert.equal(badSigRes.status, 401);
+  // A base da SEFAZ pode demorar a mostrar a nota: "não consta" não desfaz uma autorização.
+  const note = h.gov.notes.get(doc.accessKey)!;
+  h.gov.notes.delete(doc.accessKey);
+  await refresh();
+  assert.equal(stored()?.status, 'authorized');
 
-  // F18: falha transacional durante processamento do webhook -> rollback completo, retry posterior funciona
-  h.db.failNextCommitPathSubstring = `fiscalDocuments/${docId}`;
-  const failRes = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: bodyAuth,
-    headers: { 'x-notaas-signature': validSig, 'x-notaas-delivery-id': 'dlv_f18_atomic' },
-  });
-  assert.equal(failRes.status, 500);
-  assert.equal(h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`)?.status, 'processing');
+  h.gov.notes.set(doc.accessKey, { ...note, isCanceled: true });
+  assert.equal((await refresh()).status, 200);
+  assert.equal(stored()?.status, 'canceled');
+  assert.equal(stored()?.protocol, doc.protocol, 'o cancelamento não apaga o protocolo de autorização');
+});
 
-  // Reenvio com o MESMO deliveryId após rollback deve ser processado (não preso como duplicado!)
-  const retryAtomic = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: bodyAuth,
-    headers: { 'x-notaas-signature': validSig, 'x-notaas-delivery-id': 'dlv_f18_atomic' },
+test('F18: se o banco falhar depois da consulta, a nota não muda e a consulta seguinte conclui', async () => {
+  const accessKey = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', number: 77 });
+  const path = `stores/${SYNTHETIC_STORE_1}/fiscalDocuments/fisc_f18`;
+  await h.db.doc(path).set({
+    id: 'fisc_f18', organizationId: SYNTHETIC_ORG_1, storeId: SYNTHETIC_STORE_1, orderOrSaleId: 'sale_f18', model: '65', serie: '001', number: 77,
+    status: 'processing', customerName: 'Cliente', totalBrl: 100, provider: 'sefaz', accessKey, environment: 'homologation', issuedAt: '2026-10-12T10:00:00.000Z',
   });
-  assert.equal(retryAtomic.status, 200);
-  assert.equal(retryAtomic.json?.duplicate, undefined);
-  assert.equal(retryAtomic.json?.updatedDocId, docId);
-  assert.equal(h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`)?.status, 'authorized');
-
-  // F16a: reenvio do MESMO deliveryId -> duplicate: true
-  const dupRes = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: bodyAuth,
-    headers: { 'x-notaas-signature': validSig, 'x-notaas-delivery-id': 'dlv_f18_atomic' },
-  });
-  assert.equal(dupRes.status, 200);
-  assert.equal(dupRes.json?.duplicate, true);
-
-  // F17: evento atrasado (processing após authorized) -> ignorado sem regredir estado
-  const bodyLateProc = JSON.stringify({
-    event: 'document.processing',
-    storeId: SYNTHETIC_STORE_1,
-    data: { id: extId, status: 'processing' },
-  });
-  const lateRes = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: bodyLateProc,
-    headers: {
-      'x-notaas-signature': h.signWebhookBody(bodyLateProc),
-      'x-notaas-delivery-id': 'dlv_f17_late',
-    },
-  });
-  assert.equal(lateRes.status, 200);
-  assert.equal(lateRes.json?.ignoredRegression, true);
-  assert.equal(h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`)?.status, 'authorized');
-
-  // F16b: segundo evento distinto para o MESMO documento (canceled) -> processado normalmente!
-  const bodyCancel = JSON.stringify({
-    event: 'document.canceled',
-    storeId: SYNTHETIC_STORE_1,
-    data: { id: extId, status: 'canceled', cStat: '135', protocol: '135269999977777' },
-  });
-  const cancelWhRes = await h.request('POST', '/api/webhooks/fiscal/notaas', {
-    rawBody: bodyCancel,
-    headers: {
-      'x-notaas-signature': h.signWebhookBody(bodyCancel),
-      'x-notaas-delivery-id': 'dlv_f16_cancel',
-    },
-  });
-  assert.equal(cancelWhRes.status, 200);
-  assert.equal(cancelWhRes.json?.updatedDocId, docId);
-  assert.equal(h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/${docId}`)?.status, 'canceled');
+  h.gov.notes.set(accessKey, knownNote(accessKey));
+  const refresh = () =>
+    h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/documents/fisc_f18?refresh=true`, { token: SYNTHETIC_TOKENS.adminS1 });
+  h.db.failNextCommitPathSubstring = 'fiscalDocuments/fisc_f18';
+  await refresh();
+  assert.equal(h.db.dumpDoc(path)?.status, 'processing');
+  assert.equal((await refresh()).status, 200);
+  assert.equal(h.db.dumpDoc(path)?.status, 'authorized');
 });
 
 // =============================================================================
@@ -945,55 +806,26 @@ test('F19 + F20 + F21: DistDF-e resumo sem XML, integração idempotente por cha
     ],
   });
 
-  let callIdx = 0;
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'GET' && req.pathname === '/v1/dfe/inbound') {
-      callIdx += 1;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          lastNsu: '000000000000042',
-          documents: [
-            // F19: documento resumo (resNFe) SEM campo xml
-            {
-              id: `res_id_${callIdx}`,
-              accessKey: keySummary,
-              nsu: '000000000000041',
-              issuerName: 'Fornecedor Resumo Ltda',
-              issuerCnpj: '45997418000153',
-              destinationCnpj: SYNTHETIC_STORE_1_CNPJ,
-              totalBrl: 500,
-              issuedAt: '2026-10-15T10:00:00.000Z',
-              manifestStatus: 'pendente',
-            },
-            // F20 + F21: nota completa com 2 <rastro> e note.id mudando entre buscas
-            {
-              id: `full_id_${callIdx}`,
-              accessKey: keyFull,
-              nsu: '000000000000042',
-              issuerName: 'Distribuidora CampoVerde Ltda',
-              issuerCnpj: '45997418000153',
-              destinationCnpj: SYNTHETIC_STORE_1_CNPJ,
-              totalBrl: 350,
-              issuedAt: '2026-10-15T14:20:00.000Z',
-              manifestStatus: 'ciencia',
-              xml: fullXml,
-            },
-          ],
-        }),
-      );
-      return;
-    }
-    defaultHandle();
-  });
+  h.gov.inbound = [
+    // F19: resumo da nota, sem o XML completo
+    {
+      schema: 'resNFe_v1.01',
+      xml: `<resNFe versao="1.01" xmlns="http://www.portalfiscal.inf.br/nfe"><chNFe>${keySummary}</chNFe><CNPJ>45997418000153</CNPJ><xNome>Fornecedor Resumo Ltda</xNome><IE>123456789012</IE><dhEmi>2026-12-15T10:00:00-03:00</dhEmi><tpNF>1</tpNF><vNF>500.00</vNF><digVal>AAAA</digVal><dhRecbto>2026-12-15T10:01:00-03:00</dhRecbto><nProt>135260000007001</nProt><cSitNFe>1</cSitNFe></resNFe>`,
+    },
+    // F20 + F21: nota completa com 2 <rastro>
+    { schema: 'procNFe_v4.00', xml: fullXml },
+  ];
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`).update({ inboundStartDate: '2026-01-01' });
 
-  // F19: busca DistDF-e não falha por xmlContent: undefined
+  // F19: a busca grava o resumo, que não tem XML
   const searchRes = await h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/inbound/search`, {
     token: SYNTHETIC_TOKENS.stockistS1,
   });
   assert.equal(searchRes.status, 200, `inbound search falhou: ${searchRes.text}`);
+  const listed = searchRes.json?.documents as Array<{ accessKey: string; xmlAvailable: boolean }>;
+  assert.deepEqual(listed.map((d) => [d.accessKey, d.xmlAvailable]).sort(), [[keySummary, false], [keyFull, true]].sort());
 
-  // F20: duas chamadas concorrentes de auto-integrate com mesmo accessKey (mesmo com note.id diferente) somam estoque APENAS 1x
+  // F20: duas chamadas concorrentes de auto-integrate com mesmo accessKey somam estoque APENAS 1x
   const [int1, int2] = await Promise.all([
     h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/inbound/auto-integrate`, {
       token: SYNTHETIC_TOKENS.adminS1,
@@ -1077,13 +909,13 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     customerName: 'Boundary SP',
     totalBrl: 50,
     accessKey: keyBoundary,
-    provider: 'notaas',
-    environment: 'homologacao',
+    provider: 'sefaz',
+    environment: 'homologation',
     xmlContent: `<nfeProc><NFe><infNFe Id="NFe${keyBoundary}"><ide><nNF>101</nNF></ide></infNFe></NFe></nfeProc>`,
     issuedAt: '2026-11-01T01:30:00.000Z',
   });
 
-  // F24: autorizado sem xmlContent e sem XML no provedor (404) -> NÃO fabricar cStat 100!
+  // F24: autorizada sem xmlContent -> vai para a lista de ausentes; o sistema não fabrica o arquivo
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/doc_no_xml`).set({
     id: 'doc_no_xml',
     organizationId: SYNTHETIC_ORG_1,
@@ -1096,9 +928,8 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     customerName: 'Sem XML',
     totalBrl: 60,
     accessKey: keyMissingXml,
-    externalId: 'notaas_missing_xml_102',
-    provider: 'notaas',
-    environment: 'homologacao',
+    provider: 'sefaz',
+    environment: 'homologation',
     issuedAt: '2026-10-20T15:00:00.000Z',
   });
 
@@ -1115,8 +946,8 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     customerName: 'Rejeitada',
     totalBrl: 70,
     accessKey: keyRejected,
-    provider: 'notaas',
-    environment: 'homologacao',
+    provider: 'sefaz',
+    environment: 'homologation',
     xmlContent: '<xml>nao deve entrar</xml>',
     issuedAt: '2026-10-20T16:00:00.000Z',
   });
@@ -1132,8 +963,8 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     customerName: 'Pendente',
     totalBrl: 80,
     accessKey: keyPending,
-    provider: 'notaas',
-    environment: 'homologacao',
+    provider: 'sefaz',
+    environment: 'homologation',
     issuedAt: '2026-10-20T17:00:00.000Z',
   });
 
@@ -1177,8 +1008,8 @@ test('F23: ZIP mensal pagina além de 500 documentos com startAfter e exporta to
       customerName: 'Consumidor',
       totalBrl: 10,
       accessKey: key,
-      provider: 'notaas',
-      environment: 'homologacao',
+      provider: 'sefaz',
+      environment: 'homologation',
       xmlContent: `<nfeProc><NFe><infNFe Id="NFe${key}"></infNFe></NFe></nfeProc>`,
       issuedAt: '2026-09-15T14:00:00.000Z',
     });
@@ -1197,9 +1028,9 @@ test('F23: ZIP mensal pagina além de 500 documentos com startAfter e exporta to
 
 // =============================================================================
 // F25 + F26 — CNPJ Alfanumérico (IN RFB nº 2.229/2024) em XML de entrada,
-// configuração fiscal e syncCompany
+// configuração fiscal e nota emitida
 // =============================================================================
-test('F25 + F26: CNPJ alfanumérico válido preservado em config, syncCompany e importação XML; DV inválido rejeitado', async () => {
+test('F25 + F26: CNPJ alfanumérico válido preservado em config, certificado, nota emitida e importação XML; DV inválido rejeitado', async () => {
   const validAlphaStoreCnpj = makeValidAlphanumericCnpj('12ABC34501DE');
   const validAlphaSupplierCnpj = makeValidAlphanumericCnpj('98XYZ7650001');
   const invalidAlphaCnpj = `${validAlphaStoreCnpj.slice(0, 12)}99`;
@@ -1211,7 +1042,7 @@ test('F25 + F26: CNPJ alfanumérico válido preservado em config, syncCompany e 
   });
   assert.equal(badCfg.status, 400);
 
-  // F26b: CNPJ alfanumérico válido -> aceito, formatado preservando letras e enviado intacto no syncCompany
+  // F26b: CNPJ alfanumérico válido -> aceito, formatado preservando letras
   const okCfg = await h.request('PUT', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/config`, {
     token: SYNTHETIC_TOKENS.adminS1,
     body: { cnpj: validAlphaStoreCnpj },
@@ -1226,13 +1057,25 @@ test('F25 + F26: CNPJ alfanumérico válido preservado em config, syncCompany e 
   const storedMain = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/settings/main`);
   assert.ok(String(storedMain?.cnpj || '').includes('ABC'), `esperava letras preservadas em ${storedMain?.cnpj}`);
 
-  const syncRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/companies/sync`, {
+  // O certificado da loja anterior não serve para o CNPJ novo: nada é emitido até trocar.
+  const emit = () =>
+    h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
+      token: SYNTHETIC_TOKENS.cashierS1,
+      body: { clientTransactionId: 'tx_f26_alpha', paymentMethod: 'pix', items: [sampleItem()] },
+    });
+  const mismatched = await emit();
+  assert.equal(mismatched.json?.error, 'FISCAL_CERTIFICATE_CNPJ_MISMATCH', mismatched.text);
+  assert.equal(h.gov.calls.length, 0);
+
+  const upload = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/certificate`, {
     token: SYNTHETIC_TOKENS.adminS1,
-    body: {},
+    body: { pfxBase64: createTestPfx({ cnpj: validAlphaStoreCnpj }).toString('base64'), password: SYNTHETIC_PFX_PASSWORD },
   });
-  assert.equal(syncRes.status, 200);
-  const syncReq = h.mockNotaas.requests.find((r) => r.method === 'POST' && r.pathname === '/v1/companies');
-  assert.equal(syncReq?.body?.cnpj, validAlphaStoreCnpj, 'syncCompany deve enviar CNPJ alfanumérico sem corromper letras');
+  assert.equal(upload.status, 200, upload.text);
+  const emitted = await emit();
+  assert.equal(emitted.status, 201, emitted.text);
+  assert.equal(readXmlTag(readXmlBlock(h.gov.lastNote, 'emit'), 'CNPJ'), validAlphaStoreCnpj, 'a nota leva o CNPJ com as letras');
+  assert.ok(String((emitted.json?.document as { accessKey: string }).accessKey).includes(validAlphaStoreCnpj));
 
   // F25: XML de entrada com CNPJ alfanumérico do fornecedor e destinatário + chave de 44 chars alfanuméricos
   const alphaAccessKey = makeValidAccessKey({
@@ -1259,32 +1102,10 @@ test('F25 + F26: CNPJ alfanumérico válido preservado em config, syncCompany e 
     ],
   });
 
-  h.mockNotaas.setHandler((req, res, defaultHandle) => {
-    if (req.method === 'GET' && req.pathname === '/v1/dfe/inbound') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          lastNsu: '000000000000099',
-          documents: [
-            {
-              id: 'alpha_inbound_1',
-              accessKey: alphaAccessKey,
-              nsu: '000000000000099',
-              issuerName: 'Fornecedor Alpha 2026 Ltda',
-              issuerCnpj: validAlphaSupplierCnpj,
-              destinationCnpj: validAlphaStoreCnpj,
-              totalBrl: 200,
-              issuedAt: '2026-10-18T12:00:00.000Z',
-              manifestStatus: 'ciencia',
-              xml: alphaXml,
-            },
-          ],
-        }),
-      );
-      return;
-    }
-    defaultHandle();
-  });
+  h.gov.inbound = [{ schema: 'procNFe_v4.00', xml: alphaXml }];
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`).update({ inboundStartDate: '2026-01-01' });
+  const searched = await h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/inbound/search`, { token: SYNTHETIC_TOKENS.adminS1 });
+  assert.equal(searched.status, 200, searched.text);
 
   const intAlpha = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/inbound/auto-integrate`, {
     token: SYNTHETIC_TOKENS.adminS1,
@@ -1317,11 +1138,13 @@ test('Segurança e RBAC: 401 sem token, 403 cross-store, 403 cashier, segredos o
     token: SYNTHETIC_TOKENS.adminS1,
   });
   assert.equal(cfgRes.status, 200);
-  assert.equal(cfgRes.text.includes(SYNTHETIC_API_KEY), false, 'API Key jamais deve aparecer na resposta');
-  assert.equal(cfgRes.text.includes(SYNTHETIC_CSC_TOKEN), false, 'CSC Token jamais deve aparecer na resposta');
-  assert.equal(cfgRes.text.includes(SYNTHETIC_WEBHOOK_SECRET), false, 'Webhook secret jamais deve vazar');
-  const rawSecrets = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/private_secrets/fiscal`);
-  assert.ok(rawSecrets?.apiKeyEncrypted && rawSecrets.apiKeyEncrypted !== SYNTHETIC_API_KEY, 'API Key deve estar criptografada');
+  const vault = JSON.stringify(h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/private_secrets/fiscalCertificate`));
+  assert.match(vault, /bundleEncrypted/);
+  for (const text of [cfgRes.text, vault]) {
+    assert.doesNotMatch(text, /PRIVATE KEY|BEGIN CERTIFICATE/, 'a chave do certificado nunca aparece aberta');
+    assert.equal(text.includes(SYNTHETIC_PFX_PASSWORD), false, 'a senha do certificado não é guardada');
+  }
+  assert.doesNotMatch(cfgRes.text, /bundleEncrypted/);
 
   // 4) Cashier recebe 403 em PUT /fiscal/config, cancelamento e inutilização
   const cashierCfg = await h.request('PUT', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/config`, {

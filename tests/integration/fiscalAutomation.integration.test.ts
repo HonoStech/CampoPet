@@ -1,0 +1,678 @@
+/**
+ * Emissão automática com ciência do proprietário, fila de notas, município da loja e nota de serviço (NFS-e).
+ */
+import assert from 'node:assert/strict';
+import test, { after, before, beforeEach, type TestContext } from 'node:test';
+import type { FiscalAutomationTerm, FiscalJobView, ServiceInvoice } from '../../src/types/domain.ts';
+import {
+  buildSupplierNfeXml,
+  makeValidAccessKey,
+  startFiscalIntegrationHarness,
+  SYNTHETIC_ADDRESS,
+  SYNTHETIC_ORG_1,
+  SYNTHETIC_STORE_1,
+  SYNTHETIC_STORE_1_CNPJ,
+  SYNTHETIC_TOKENS,
+  type FiscalIntegrationHarness,
+} from './harness.ts';
+import { authorizationReply, connectionLost, readXmlBlock, readXmlTag, type GovService } from '../support/fakeGov.ts';
+
+type Json = Record<string, unknown>;
+type Role = keyof typeof SYNTHETIC_TOKENS;
+
+let h: FiscalIntegrationHarness;
+const S = `stores/${SYNTHETIC_STORE_1}`;
+const API = `/api/${S}/fiscal`;
+const REGISTER = 'reg_auto_01';
+const VALID_CPF = '52998224725';
+const BELO_HORIZONTE = { ...SYNTHETIC_ADDRESS, codigoMunicipio: '3106200', cidade: 'Belo Horizonte', uf: 'MG', cep: '30110000' };
+let seq = 0;
+
+before(async () => {
+  h = await startFiscalIntegrationHarness();
+});
+after(() => h.close());
+
+beforeEach(async () => {
+  await h.resetAndSeed();
+  await h.db.doc(`${S}/registerSessions/${REGISTER}`).set({
+    id: REGISTER, organizationId: SYNTHETIC_ORG_1, storeId: SYNTHETIC_STORE_1, registerName: 'Caixa', operatorUid: 'uid_cashier_s1',
+    operatorName: 'Caixa Alpha', status: 'open', openingFloatBrl: 50, expectedCashBrl: 50, totalSalesBrl: 0, salesCount: 0, movements: [],
+    openedAt: new Date().toISOString(),
+  });
+  await h.db.doc(`${S}/products/prod_a`).set({ name: 'Ração Teste', ncm: '23091000', cfop: '5102', csosn: '102', active: true, restrictionType: 'livre' });
+  await h.db.doc(`${S}/productVariants/item_a`).set({
+    productId: 'prod_a', productName: 'Ração Teste', label: '15kg', salePrice: 100, stockQty: 50, reservedQty: 0, isBulk: false, active: true,
+  });
+});
+
+const call = (method: string, path: string, body?: Json, role: Role = 'adminS1') => h.request(method, path, { token: SYNTHETIC_TOKENS[role], body });
+const read = (path: string) => h.db.dumpDoc(`${S}/${path}`) as Json;
+const setFiscal = (data: Json) => h.db.doc(`${S}/settings/fiscal`).set(data, { merge: true });
+const listJobs = async () => (await call('GET', `${API}/jobs`)).json?.jobs as FiscalJobView[];
+const records = (collection: string) => h.db.listEntries(`${S}/${collection}`, false).map((e) => e.data as Json);
+const goOnline = () => {
+  h.gov.handler = null;
+};
+function goOffline(services: GovService[], sent = false) {
+  h.gov.handler = (request, answer) => {
+    if (services.includes(request.service)) throw connectionLost(sent);
+    return answer();
+  };
+}
+/** Avança o relógio do servidor; a fila espera entre uma tentativa e outra. */
+function skipTime(t: TestContext, minutes: number) {
+  const now = Date.now() + minutes * 60_000;
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ['Date'], now });
+}
+
+const ALL_TRIGGERS = { counter: true, delivery: true, pickup: true };
+async function readTerm(kind: 'issue' | 'inbound', triggers: Json = ALL_TRIGGERS) {
+  const res = await call('POST', `${API}/automation/${kind}/term`, { triggers });
+  assert.equal(res.status, 200, res.text);
+  return res.json?.term as FiscalAutomationTerm;
+}
+const accept = (term: FiscalAutomationTerm, body: Json = {}, role: Role = 'adminS1') =>
+  call('PUT', `${API}/automation/${term.kind}`, {
+    enabled: true, triggers: ALL_TRIGGERS, termHash: term.hash, confirmations: term.confirmations.map(() => true), declaredName: 'Maria da Silva', ...body,
+  }, role);
+async function turnOn(kind: 'issue' | 'inbound', triggers: Json = ALL_TRIGGERS) {
+  const res = await accept(await readTerm(kind, triggers), { triggers });
+  assert.equal(res.status, 200, res.text);
+}
+
+const sell = (body: Json = {}) =>
+  call('POST', '/api/pdv/sync-sale', {
+    storeId: SYNTHETIC_STORE_1, registerSessionId: REGISTER, clientTransactionId: `chave-auto-${String(++seq).padStart(6, '0')}`,
+    paymentMethod: 'dinheiro', items: [{ variantId: 'item_a', qty: 1 }], ...body,
+  }, 'cashierS1');
+const orderId = (res: { json: Json | null }) => String((res.json?.order as Json).id);
+async function createOrder(body: Json = {}) {
+  const res = await call('POST', '/api/orders', {
+    storeId: SYNTHETIC_STORE_1, items: [{ variantId: 'item_a', qty: 1 }], fulfillmentType: 'retirada', paymentMethod: 'cartao',
+    idempotencyKey: `chave-auto-${String(++seq).padStart(6, '0')}`, ...body,
+  }, 'customerS1');
+  assert.equal(res.status, 201, res.text);
+  return orderId(res);
+}
+const setStatus = async (id: string, nextStatus: string) => {
+  const res = await call('POST', `/api/orders/${id}/status`, { storeId: SYNTHETIC_STORE_1, nextStatus });
+  assert.equal(res.status, 200, res.text);
+  return res.json as Json;
+};
+
+// ----------------------------------------------------------------------------
+// Ciência do proprietário
+// ----------------------------------------------------------------------------
+
+test('AUT-01: toda loja começa no manual, e a venda sem pedido de nota não emite nada', async () => {
+  const config = (await call('GET', `${API}/config`)).json?.config as { automation: { issue: Json; inbound: Json } };
+  assert.deepEqual([config.automation.issue.enabled, config.automation.inbound.enabled], [false, false]);
+  const sale = await sell();
+  assert.equal(sale.status, 201, sale.text);
+  assert.equal(sale.json?.fiscalDoc, null);
+  assert.deepEqual([h.gov.calls.length, (await listJobs()).length], [0, 0]);
+});
+
+test('AUT-02: ligar exige o proprietário, o texto lido, todas as confirmações e o nome completo', async () => {
+  const term = await readTerm('issue');
+  assert.match(term.text, /11\.222\.333\/0001-81/);
+  assert.match(term.text, /Ribeirão Preto/);
+  assert.match(term.text, /HOMOLOGAÇÃO/);
+
+  const refused: Array<[string, number, Json, Role?]> = [
+    ['FISCAL_CONSENT_OWNER_ONLY', 403, {}, 'managerS1'],
+    ['FISCAL_CONSENT_TERM_CHANGED', 409, { termHash: 'outro' }],
+    ['FISCAL_CONSENT_TERM_CHANGED', 409, { triggers: { ...ALL_TRIGGERS, delivery: false } }],
+    ['FISCAL_CONSENT_NO_TRIGGER', 422, { triggers: { counter: false, delivery: false, pickup: false } }],
+    ['FISCAL_CONSENT_REQUIRED', 422, { confirmations: [true, false] }],
+    ['FISCAL_CONSENT_REQUIRED', 422, { confirmations: undefined }],
+    ['FISCAL_CONSENT_NAME_REQUIRED', 422, { declaredName: 'Maria' }],
+  ];
+  for (const [code, status, body, role] of refused) {
+    const res = await accept(term, body, role);
+    assert.deepEqual([res.status, res.json?.error], [status, code], res.text);
+  }
+  assert.equal((await accept(term, {}, 'cashierS1')).status, 403);
+  assert.equal((await accept(term, {}, 'adminS2')).status, 403, 'proprietário de outra loja');
+  assert.equal(records('fiscalAutomationConsents').length, 0);
+  assert.equal((read('settings/fiscal').automation as Json | undefined)?.issue, undefined);
+
+  // Sem certificado a rotina não liga: toda nota falharia.
+  await h.db.doc(`${S}/private_secrets/fiscalCertificate`).delete();
+  assert.equal((await accept(term)).json?.error, 'FISCAL_CERTIFICATE_MISSING');
+});
+
+test('AUT-03: o aceite guarda quem, quando, de onde e o texto exato; desligar cria outro registro', async () => {
+  const term = await readTerm('issue');
+  assert.equal((await accept(term)).status, 200);
+  const [granted] = records('fiscalAutomationConsents');
+  assert.deepEqual(
+    [granted.action, granted.uid, granted.role, granted.declaredName, granted.termText, granted.termHash, granted.cnpj, granted.cityCode, granted.environment],
+    ['granted', 'uid_admin_s1', 'admin', 'Maria da Silva', term.text, term.hash, SYNTHETIC_STORE_1_CNPJ, '3543402', 'homologacao'],
+  );
+  assert.ok(granted.ip && granted.acceptedAt && granted.email);
+
+  const off = await call('PUT', `${API}/automation/issue`, { enabled: false }, 'managerS1');
+  assert.equal(off.status, 200, off.text);
+  const actions = records('fiscalAutomationConsents').map((r) => r.action);
+  assert.deepEqual(actions.sort(), ['granted', 'revoked']);
+  assert.ok(records('auditLogs').some((a) => a.action === 'fiscal.automation.issue.off'));
+  await sell();
+  assert.equal(h.gov.calls.length, 0);
+});
+
+test('AUT-04: trocar CNPJ, município ou ambiente suspende o automático até um novo aceite', async () => {
+  const before = h.db.dumpDoc(`${S}/settings/fiscal`) as Json;
+  const changes: Array<[string, () => unknown]> = [
+    ['município', () => setFiscal({ cityCode: '3550308' })],
+    ['ambiente', () => setFiscal({ environment: 'producao' })],
+    ['CNPJ', () => h.db.doc(S).update({ cnpj: '45997418000153' })],
+  ];
+  for (const [label, change] of changes) {
+    await h.db.doc(`${S}/settings/fiscal`).set(before);
+    await turnOn('issue');
+    await change();
+    const config = (await call('GET', `${API}/config`)).json?.config as { automation: { issue: Json } };
+    assert.equal(config.automation.issue.enabled, false, label);
+    assert.match(String(config.automation.issue.suspendedReason), /aceite de novo/);
+    await sell();
+    assert.equal(h.gov.calls.length, 0, label);
+  }
+});
+
+// ----------------------------------------------------------------------------
+// Emissão automática
+// ----------------------------------------------------------------------------
+
+test('AUT-05: venda no caixa emite sozinha, com o CPF digitado, e liga a nota ao pedido', async () => {
+  await turnOn('issue');
+  const sale = await sell({ customerDocument: VALID_CPF });
+  assert.equal(sale.status, 201, sale.text);
+  const doc = sale.json?.fiscalDoc as Json;
+  assert.deepEqual([doc.status, doc.model], ['authorized', '65'], sale.text);
+  assert.equal(readXmlTag(readXmlBlock(h.gov.lastNote, 'dest'), 'CPF'), VALID_CPF);
+  const order = read(`orders/${orderId(sale)}`);
+  assert.deepEqual([order.fiscalDocId, order.fiscalDocStatus], [doc.id, 'authorized']);
+  assert.equal((await listJobs()).length, 0);
+});
+
+test('AUT-06: pedido para entrega emite ao sair, e não no pagamento; retirada emite ao ser entregue', async () => {
+  await turnOn('issue');
+  const delivery = await createOrder({
+    fulfillmentType: 'entrega', deliveryAddress: 'Rua das Acácias, 45', customerDocument: VALID_CPF, deliveryFiscalAddress: SYNTHETIC_ADDRESS,
+  });
+  await h.db.doc(`${S}/orders/${delivery}`).update({ status: 'em_preparo', paymentStatus: 'paid' });
+  assert.equal(h.gov.count('autorizacao'), 0);
+  const left = await setStatus(delivery, 'saiu_entrega');
+  assert.match(String(left.fiscalMessage), /NFC-e nº 1 autorizada/);
+  assert.deepEqual([readXmlTag(h.gov.lastNote, 'indPres'), readXmlTag(h.gov.lastNote, 'modFrete')], ['4', '3'], 'NFC-e com entrega em domicílio');
+  assert.equal(readXmlTag(readXmlBlock(h.gov.lastNote, 'dest'), 'xLgr'), 'Rua das Acacias', 'a NFC-e vai sem acentos');
+  await setStatus(delivery, 'entregue');
+  assert.equal(h.gov.count('autorizacao'), 1, 'a entrega não repete a nota');
+
+  const pickup = await createOrder();
+  await h.db.doc(`${S}/orders/${pickup}`).update({ status: 'pronto_retirada' });
+  await setStatus(pickup, 'entregue');
+  assert.equal(h.gov.count('autorizacao'), 2);
+  assert.equal(read(`orders/${pickup}`).fiscalDocStatus, 'authorized');
+});
+
+test('AUT-07: entrega em outro estado sai em NF-e, com alíquota interestadual e CFOP 6', async () => {
+  await turnOn('issue');
+  const id = await createOrder({
+    fulfillmentType: 'entrega', deliveryAddress: 'Rua Minas, 10', customerDocument: VALID_CPF,
+    deliveryFiscalAddress: BELO_HORIZONTE,
+  });
+  await h.db.doc(`${S}/orders/${id}`).update({ status: 'em_preparo' });
+  await setStatus(id, 'saiu_entrega');
+  const cfop = readXmlTag(h.gov.lastNote, 'CFOP');
+  assert.deepEqual([readXmlTag(h.gov.lastNote, 'mod'), readXmlTag(h.gov.lastNote, 'idDest'), cfop[0]], ['55', '2', '6']);
+
+  // No regime regular a mesma venda deve o DIFAL, que o sistema não calcula: a nota não sai errada, vira pendência.
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_a`).update({ icmsPercent: 18, ibsPercent: 0.1, cbsPercent: 0.9, ibsCbsClass: '000001' });
+  const other = await createOrder({
+    fulfillmentType: 'entrega', deliveryAddress: 'Rua Minas, 10', customerDocument: VALID_CPF, deliveryFiscalAddress: BELO_HORIZONTE,
+  });
+  await h.db.doc(`${S}/orders/${other}`).update({ status: 'em_preparo' });
+  assert.match(String((await setStatus(other, 'saiu_entrega')).fiscalMessage), /DIFAL/);
+  assert.equal((await listJobs())[0].lastErrorCode, 'FISCAL_DIFAL_NOT_SUPPORTED');
+});
+
+test('AUT-09: quem decide é a configuração da loja, não o que o navegador mandou', async () => {
+  await turnOn('issue');
+  const sale = await sell({ issueFiscalDoc: 'none' });
+  assert.equal((sale.json?.fiscalDoc as Json | null)?.status, 'authorized', sale.text);
+});
+
+test('AUT-10: SEFAZ lenta não prende o caixa: a venda responde e a nota chega depois', async (t) => {
+  await turnOn('issue');
+  let arrived = () => {};
+  const sent = new Promise<void>((resolve) => (arrived = resolve));
+  let release = () => {};
+  const slow = new Promise<void>((resolve) => (release = resolve));
+  h.gov.onAuthorization(async (_request, answer) => {
+    arrived();
+    await slow;
+    return answer();
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const selling = sell();
+  await sent;
+  t.mock.timers.tick(12_000);
+  const sale = await selling;
+  t.mock.timers.reset();
+  assert.deepEqual([sale.status, sale.json?.fiscalPending], [201, true], sale.text);
+
+  release();
+  for (let i = 0; i < 50 && read(`orders/${orderId(sale)}`).fiscalDocStatus !== 'authorized'; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(read(`orders/${orderId(sale)}`).fiscalDocStatus, 'authorized');
+  assert.deepEqual([h.gov.count('autorizacao'), (await listJobs()).length], [1, 0]);
+});
+
+test('AUT-11: a equipe da plataforma não pode aceitar o termo no lugar do proprietário', async () => {
+  await h.db.doc('users/uid_admin_s2').set({ role: 'super_admin' }, { merge: true });
+  const term = await readTerm('issue');
+  assert.equal((await accept(term, {}, 'adminS2')).status, 403);
+  assert.equal(records('fiscalAutomationConsents').length, 0);
+});
+
+test('PED-01: pedido antigo sem CPF e endereço é emitido com o que o operador completou', async () => {
+  const id = await createOrder();
+  await h.db.doc(`${S}/orders/${id}`).update({ fulfillmentType: 'entrega', deliveryAddress: 'Rua das Acácias, 45' });
+  const issue = (recipient: Json = {}) =>
+    call('POST', '/api/fiscal/issue', { storeId: SYNTHETIC_STORE_1, model: '65', orderOrSaleId: id, customerName: 'Ana', paymentMethod: 'cartao', ...recipient });
+  assert.equal((await issue()).status, 422);
+  assert.equal(h.gov.calls.length, 0);
+  const res = await issue({ customerDocument: VALID_CPF, customerAddress: SYNTHETIC_ADDRESS });
+  assert.equal((res.json?.document as Json).status, 'authorized', res.text);
+  const recipient = readXmlBlock(h.gov.lastNote, 'dest');
+  assert.deepEqual([readXmlTag(recipient, 'CPF'), readXmlTag(recipient, 'cMun'), readXmlTag(h.gov.lastNote, 'indPres')], [VALID_CPF, '3543402', '4']);
+});
+
+test('AUT-08: só os momentos escolhidos pelo proprietário emitem', async () => {
+  const triggers = { counter: false, delivery: false, pickup: true };
+  await turnOn('issue', triggers);
+  const sale = await sell();
+  assert.equal(sale.json?.fiscalDoc, null, sale.text);
+  assert.equal(h.gov.calls.length, 0);
+  const pickup = await createOrder();
+  await h.db.doc(`${S}/orders/${pickup}`).update({ status: 'pronto_retirada' });
+  await setStatus(pickup, 'entregue');
+  assert.equal(h.gov.count('autorizacao'), 1);
+});
+
+// ----------------------------------------------------------------------------
+// Fila de pendências
+// ----------------------------------------------------------------------------
+
+test('FIL-01: SEFAZ sem responder não perde a venda; a nota sai na nova tentativa, uma só', async (t) => {
+  await turnOn('issue');
+  goOffline(['autorizacao', 'consulta'], true);
+  const sale = await sell();
+  assert.equal(sale.status, 201, sale.text);
+  assert.equal(sale.json?.fiscalPending, true, sale.text);
+  const [job] = await listJobs();
+  assert.deepEqual([job.orderId, job.status, job.trigger], [orderId(sale), 'waiting', 'counter']);
+
+  goOnline();
+  await call('POST', `${API}/jobs/run`, {}, 'cashierS1');
+  assert.equal(h.gov.count('autorizacao'), 1, 'antes da hora, a fila não insiste');
+  skipTime(t, 2);
+  const run = await call('POST', `${API}/jobs/run`, {}, 'cashierS1');
+  assert.deepEqual([run.json?.processed, run.json?.authorized], [1, 1], run.text);
+  assert.equal((await listJobs()).length, 0);
+  assert.equal(read(`orders/${orderId(sale)}`).fiscalDocStatus, 'authorized');
+  assert.equal(h.gov.notes.size, 1);
+});
+
+test('FIL-02: nota rejeitada espera correção; corrigido o cadastro, a loja reenvia da lista', async (t) => {
+  await turnOn('issue');
+  h.gov.onAuthorization((request) => authorizationReply('778', 'Rejeicao: Informado NCM inexistente', request.accessKey));
+  const sale = await sell();
+  assert.equal((sale.json?.fiscalDoc as Json).status, 'rejected', sale.text);
+  const [job] = await listJobs();
+  assert.deepEqual([job.status, job.nextAttemptAt, job.lastErrorCode], ['needs_action', '', '778']);
+  skipTime(t, 600);
+  await call('POST', `${API}/jobs/run`, {});
+  assert.equal(h.gov.count('autorizacao'), 1, 'rejeição não é repetida sozinha');
+
+  goOnline();
+  await h.db.doc(`${S}/products/prod_a`).update({ ncm: '23099090' });
+  const resent = await call('POST', `${API}/jobs/run`, { jobId: job.id });
+  const result = resent.json?.result as { document: Json };
+  assert.deepEqual([result.document.status, result.document.number], ['authorized', 1], resent.text);
+  assert.match(h.gov.lastNote, /<NCM>23099090</, 'usa o cadastro corrigido');
+  assert.equal((await listJobs()).length, 0);
+});
+
+test('FIL-03: produto sem NCM vira pendência com o motivo, e a venda continua valendo', async () => {
+  await turnOn('issue');
+  await h.db.doc(`${S}/products/prod_a`).update({ ncm: '' });
+  const sale = await sell();
+  assert.equal(sale.status, 201, sale.text);
+  const [job] = await listJobs();
+  assert.equal(job.status, 'needs_action');
+  assert.match(job.lastError, /NCM/);
+  assert.equal(h.gov.calls.length, 0);
+});
+
+test('FIL-04: servidor que cai entre a venda e a nota: outro processo termina, sem duplicar', async (t) => {
+  await turnOn('issue');
+  h.gov.onAuthorization((_request, answer) => {
+    answer();
+    throw new Error('processo encerrado');
+  });
+  const sale = await sell();
+  assert.equal(sale.status, 201, sale.text);
+  const path = `fiscalJobs/${(await listJobs())[0].id}`;
+  // Como ficaria no banco: a tarefa marcada em andamento por quem não existe mais.
+  await h.db.doc(path).set({ status: 'running', nextAttemptAtMs: Date.now() + 3 * 60_000 }, { merge: true });
+  goOnline();
+  await call('POST', `${API}/jobs/run`, {});
+  assert.equal((await listJobs()).length, 1, 'enquanto o prazo do outro não vence, ninguém mexe');
+  skipTime(t, 10);
+  const run = await call('POST', `${API}/jobs/run`, {});
+  assert.equal(run.json?.authorized, 1, run.text);
+  assert.deepEqual([h.gov.count('autorizacao'), h.gov.notes.size], [1, 1]);
+});
+
+test('FIL-05: duas telas processando a fila juntas emitem uma nota só', async (t) => {
+  await turnOn('issue');
+  goOffline(['autorizacao', 'consulta', 'status']);
+  await setFiscal({ emissionPaused: true });
+  await sell();
+  await setFiscal({ emissionPaused: false });
+  goOnline();
+  skipTime(t, 5);
+  await Promise.all(Array.from({ length: 5 }, () => call('POST', `${API}/jobs/run`, {})));
+  assert.deepEqual([h.gov.count('autorizacao'), h.gov.notes.size, (await listJobs()).length], [1, 1, 0]);
+});
+
+test('FIL-06: cancelar o pedido dispensa a nota que não saiu e avisa quando a nota já vale', async () => {
+  await turnOn('issue');
+  await h.db.doc(`${S}/products/prod_a`).update({ ncm: '' });
+  const pending = await createOrder();
+  await h.db.doc(`${S}/orders/${pending}`).update({ status: 'pronto_retirada' });
+  await setStatus(pending, 'entregue');
+  assert.equal((await listJobs()).length, 1);
+  await h.db.doc(`${S}/orders/${pending}`).update({ status: 'em_preparo' });
+  await setStatus(pending, 'cancelado');
+  assert.equal((await listJobs()).length, 0);
+
+  await h.db.doc(`${S}/products/prod_a`).update({ ncm: '23091000' });
+  const sold = await createOrder({ fulfillmentType: 'entrega', deliveryAddress: 'Rua A, 1', customerDocument: VALID_CPF, deliveryFiscalAddress: SYNTHETIC_ADDRESS });
+  await h.db.doc(`${S}/orders/${sold}`).update({ status: 'em_preparo' });
+  await setStatus(sold, 'saiu_entrega');
+  await h.db.doc(`${S}/orders/${sold}`).update({ status: 'em_preparo' });
+  const canceled = await setStatus(sold, 'cancelado');
+  assert.match(String(canceled.fiscalMessage), /continua valendo/);
+  const [warning] = await listJobs();
+  assert.deepEqual([warning.kind, warning.status], ['cancel_note', 'needs_action']);
+
+  // Cancelada a nota na SEFAZ, o aviso some.
+  const res = await call('POST', `${API}/documents/${warning.fiscalDocId}/cancel`, { reason: 'Pedido cancelado pelo cliente' });
+  assert.equal(res.status, 200, res.text);
+  assert.equal((await listJobs()).length, 0);
+  assert.equal(read(`orders/${sold}`).fiscalDocStatus, 'canceled');
+});
+
+test('FIL-07: desligar o automático para a fila; a nota pendente só sai se a loja pedir', async (t) => {
+  await turnOn('issue');
+  await setFiscal({ emissionPaused: true });
+  await sell();
+  await setFiscal({ emissionPaused: false });
+  await call('PUT', `${API}/automation/issue`, { enabled: false });
+  skipTime(t, 5);
+  await call('POST', `${API}/jobs/run`, {});
+  assert.equal(h.gov.calls.length, 0);
+  const [job] = await listJobs();
+  assert.deepEqual([job.status, job.lastErrorCode], ['needs_action', 'FISCAL_AUTOMATION_OFF']);
+  await call('POST', `${API}/jobs/run`, { jobId: job.id });
+  assert.equal(h.gov.count('autorizacao'), 1);
+});
+
+test('FIL-08: o agendador externo exige a senha própria e atende todas as lojas', async (t) => {
+  await turnOn('issue');
+  goOffline(['autorizacao', 'consulta'], true);
+  await sell();
+  goOnline();
+  skipTime(t, 5);
+  const tick = (authorization?: string) => fetch(`${h.baseUrl}/api/internal/fiscal/tick`, { method: 'POST', headers: authorization ? { authorization } : {} });
+  t.after(() => delete process.env.FISCAL_TICK_SECRET);
+  delete process.env.FISCAL_TICK_SECRET;
+  assert.equal((await tick('Bearer ')).status, 401, 'sem senha configurada, ninguém entra');
+  process.env.FISCAL_TICK_SECRET = 'curta';
+  assert.equal((await tick('Bearer curta')).status, 401);
+  process.env.FISCAL_TICK_SECRET = 'senha-longa-do-agendador';
+  assert.equal((await tick('Bearer errada')).status, 401);
+  const ok = await tick('Bearer senha-longa-do-agendador');
+  assert.deepEqual([ok.status, ((await ok.json()) as Json).authorized], [200, 1]);
+});
+
+test('FIL-09: quem não é da loja não vê nem mexe na fila; dispensar fica registrado', async () => {
+  await turnOn('issue');
+  await h.db.doc(`${S}/products/prod_a`).update({ ncm: '' });
+  await sell();
+  const [job] = await listJobs();
+  for (const [method, path] of [['GET', `${API}/jobs`], ['POST', `${API}/jobs/run`], ['DELETE', `${API}/jobs/${job.id}`]]) {
+    assert.equal((await call(method, path, method === 'POST' ? {} : undefined, 'adminS2')).status, 403);
+  }
+  assert.equal((await call('DELETE', `${API}/jobs/${job.id}`, undefined, 'cashierS1')).status, 403);
+  assert.equal((await call('DELETE', `${API}/jobs/${job.id}`)).status, 200);
+  assert.equal((await listJobs()).length, 0);
+  assert.ok(records('auditLogs').some((a) => a.action === 'fiscal.job.dismiss' && /NCM/.test(String(a.summary))));
+});
+
+// ----------------------------------------------------------------------------
+// Notas de entrada
+// ----------------------------------------------------------------------------
+
+test('ENT-01: ciência automática e estoque só depois do aceite, e o desligamento vale na hora', async () => {
+  const accessKey = makeValidAccessKey({ cnpj14: '45997418000153', model: '55', number: 31 });
+  const xml = buildSupplierNfeXml({
+    accessKey, supplierCnpj: '45997418000153', destCnpj: SYNTHETIC_STORE_1_CNPJ, number: 31,
+    items: [{ code: 'C1', name: 'Coleira', ncm: '42010090', cfop: '5102', qty: 2, unitPrice: 10 }],
+  });
+  const summary = `<resNFe versao="1.01" xmlns="http://www.portalfiscal.inf.br/nfe"><chNFe>${accessKey}</chNFe><CNPJ>45997418000153</CNPJ><xNome>Fornecedor</xNome><dhEmi>${new Date().toISOString().slice(0, 19)}-03:00</dhEmi><tpNF>1</tpNF><vNF>20.00</vNF><cSitNFe>1</cSitNFe></resNFe>`;
+  h.gov.inbound = [{ schema: 'resNFe_v1.01', xml: summary }];
+  const search = async () => {
+    await setFiscal({ inboundNextAllowedAtMs: 0 });
+    const res = await call('GET', `${API}/inbound/search`);
+    assert.equal(res.status, 200, res.text);
+  };
+  await search();
+  assert.equal(h.gov.count('evento'), 0, 'sem aceite, ninguém manifesta pela loja');
+
+  await turnOn('inbound');
+  await setFiscal({ inboundStartDate: '2020-01-01' });
+  await setFiscal({ inboundNextAllowedAtMs: 0 });
+  await call('POST', `${API}/inbound/auto-integrate`, {});
+  assert.equal(h.gov.count('evento'), 1);
+  assert.match(h.gov.calls.filter((c) => c.service === 'evento')[0].xml, /<tpEvento>210210</);
+  h.gov.inbound.push({ schema: 'procNFe_v4.00', xml });
+  await setFiscal({ inboundNextAllowedAtMs: 0 });
+  const second = await call('POST', `${API}/inbound/auto-integrate`, {});
+  assert.equal(second.json?.integratedNotesCount, 1, second.text);
+  assert.equal(h.gov.count('evento'), 1, 'a ciência não é repetida');
+  assert.ok(records('fiscalAutomationConsents').some((r) => r.scope === 'inbound' && r.action === 'granted'));
+});
+
+// ----------------------------------------------------------------------------
+// Município
+// ----------------------------------------------------------------------------
+
+test('MUN-01: a loja escolhe o município na lista do estado, e o cadastro segue a escolha', async () => {
+  const cities = async (uf: string) => (await call('GET', `/api/fiscal/municipios?uf=${uf}`)).json?.cities as { code: string; name: string }[];
+  assert.equal((await cities('SP')).length, 645);
+  assert.equal((await cities('MG')).length, 853);
+  assert.deepEqual(await cities('DF'), [{ code: '5300108', name: 'Brasília' }]);
+  assert.equal(await cities('XX'), undefined);
+
+  const save = (body: Json, role: Role = 'adminS1') => call('PUT', `${API}/config`, body, role);
+  const res = await save({ cityCode: '3170206' });
+  assert.equal(res.status, 200, res.text);
+  const config = res.json?.config as Json;
+  assert.deepEqual([config.cityCode, config.uf], ['3170206', 'MG']);
+  assert.match(String(read('settings/main')?.cityUf || (h.db.dumpDoc(S) as Json).cityUf), /Uberlândia/);
+  assert.equal((await save({ cityCode: '9999999' })).status, 422);
+  assert.equal((await save({ cityCode: '3550308' }, 'cashierS1')).status, 403);
+});
+
+test('MUN-02: cada estado usa o próprio servidor da SEFAZ e a própria alíquota', async () => {
+  const emit = async (cityCode: string) => {
+    await h.resetAndSeed();
+    await setFiscal({ cityCode });
+    const res = await call('POST', `${API}/nfce/emit`, {
+      clientTransactionId: `mun-${cityCode}`, paymentMethod: 'pix',
+      items: [{ name: 'Ração', ncm: '23091000', cfop: '5102', csosn: '102', unit: 'UN', qty: 1, unitPrice: 10 }],
+    });
+    assert.equal(res.status, 201, res.text);
+    return [h.gov.calls[0].host, readXmlTag(h.gov.lastNote, 'cUF'), readXmlTag(h.gov.lastNote, 'cMunFG')];
+  };
+  assert.deepEqual((await emit('3543402')).slice(1), ['35', '3543402']);
+  const hosts = new Map<string, string>();
+  for (const [uf, code] of Object.entries({ SP: '3550308', MG: '3106200', PR: '4106902', RS: '4314902', GO: '5208707', RJ: '3304557' })) {
+    const [host, cUF, cMun] = await emit(code);
+    assert.deepEqual([cUF, cMun], [code.slice(0, 2), code], uf);
+    hosts.set(uf, host);
+  }
+  assert.match(hosts.get('SP') || '', /\.sp\.gov\.br$/);
+  assert.match(hosts.get('MG') || '', /\.mg\.gov\.br$/);
+  assert.match(hosts.get('PR') || '', /\.pr\.gov\.br$/);
+  assert.match(hosts.get('GO') || '', /\.go\.gov\.br$/);
+  assert.match(hosts.get('RJ') || '', /svrs\.rs\.gov\.br$/, 'o Rio usa a SEFAZ virtual do Rio Grande do Sul');
+});
+
+test('MUN-03: sem município a nota é recusada com a orientação, sem gastar número', async () => {
+  await setFiscal({ cityCode: '', uf: '' });
+  await h.db.doc(S).update({ cityUf: '' });
+  await h.db.doc(`${S}/settings/main`).set({ cityUf: '' }, { merge: true });
+  const res = await call('POST', `${API}/nfce/emit`, { clientTransactionId: 'mun3', paymentMethod: 'pix', items: [{ name: 'Ração', ncm: '23091000', cfop: '5102', csosn: '102', unit: 'UN', qty: 1, unitPrice: 10 }] });
+  assert.ok(res.status === 400 || res.status === 422, res.text);
+  assert.match(String(res.json?.message), /município/i);
+  assert.deepEqual([read('settings/fiscal').nfceNextNumber, h.gov.calls.length], [1, 0]);
+});
+
+test('MUN-05: filial nova nasce com município válido', async () => {
+  const create = (cityCode?: string) => call('POST', '/api/pro/stores', { sourceStoreId: SYNTHETIC_STORE_1, name: 'Filial Norte', cityCode });
+  const missing = await create();
+  assert.deepEqual([missing.status, missing.json?.error], [422, 'INVALID_CITY'], missing.text);
+  const created = await create('3170206');
+  assert.equal(created.status, 201, created.text);
+  const store = created.json?.store as Json;
+  assert.equal(store.cityUf, 'Uberlândia / MG');
+  assert.deepEqual(h.db.dumpDoc(`stores/${String(store.id)}/settings/fiscal`), { uf: 'MG', cityCode: '3170206' });
+});
+
+test('MUN-04: só o proprietário leva a loja para produção', async () => {
+  const save = (role: Role) => call('PUT', `${API}/config`, { environment: 'producao' }, role);
+  assert.equal((await save('managerS1')).status, 403);
+  assert.equal(read('settings/fiscal').environment, 'homologacao');
+  assert.equal((await save('adminS1')).status, 200);
+  assert.equal(read('settings/fiscal').environment, 'producao');
+});
+
+// ----------------------------------------------------------------------------
+// Nota de serviço
+// ----------------------------------------------------------------------------
+
+const issueService = (requestId: string, body: Json = {}) =>
+  call('POST', `${API}/services`, {
+    requestId, serviceKey: 'banho_tosa', description: 'Banho & tosa do cão "Rex" <porte médio>', totalBrl: 80, customerName: 'Ana & Filhos', customerDocument: VALID_CPF, ...body,
+  });
+const invoiceOf = (res: { json: Json | null }) => res.json?.invoice as ServiceInvoice;
+/** A nota de serviço do Simples muda de formato em 01/03/2027: estes testes valem para antes disso. */
+const beforeMarch2027 = (t: TestContext) => t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-01-20T15:00:00Z') });
+
+test('SER-01: emite, repete sem duplicar, baixa XML e PDF e cancela', async (t) => {
+  beforeMarch2027(t);
+  const res = await issueService('servico-teste-1');
+  assert.equal(res.status, 200, res.text);
+  const invoice = invoiceOf(res);
+  assert.deepEqual([invoice.status, invoice.number, invoice.serviceCode, invoice.cityCode], ['authorized', 1, '050801', '3543402'], res.text);
+  const dps = h.gov.calls.find((c) => c.service === 'nfse-emitir')?.xml || '';
+  assert.match(dps, /Banho &amp; tosa/);
+  assert.deepEqual([readXmlTag(dps, 'cLocPrestacao'), readXmlTag(dps, 'cTribNac'), readXmlTag(dps, 'vServ'), readXmlTag(dps, 'opSimpNac')], ['3543402', '050801', '80.00', '3']);
+
+  assert.equal(invoiceOf(await issueService('servico-teste-1')).accessKey, invoice.accessKey);
+  assert.equal(h.gov.count('nfse-emitir'), 1);
+  const path = `${API}/services/${invoice.id}`;
+  assert.match((await call('GET', `${path}/xml`)).text, /<NFSe/);
+  assert.equal((await call('GET', `${path}/pdf`)).buffer.subarray(0, 5).toString(), '%PDF-');
+
+  assert.equal((await call('POST', `${path}/cancel`, { reasonCode: 1, reason: 'curto' })).status, 422);
+  // A resposta do primeiro cancelamento se perde; o segundo reconhece que ele já valeu.
+  let isFirst = true;
+  h.gov.handler = (request, answer) => {
+    const reply = answer();
+    if (request.service !== 'nfse-evento' || !isFirst) return reply;
+    isFirst = false;
+    throw connectionLost(true);
+  };
+  const cancel = () => call('POST', `${path}/cancel`, { reasonCode: 1, reason: 'Serviço lançado com valor errado' });
+  assert.ok((await cancel()).status >= 500);
+  const canceled = await cancel();
+  assert.equal(canceled.status, 200, canceled.text);
+  assert.equal(invoiceOf(canceled).status, 'canceled');
+});
+
+test('SER-02: envio sem resposta é conferido pela identificação, sem emitir de novo', async (t) => {
+  beforeMarch2027(t);
+  let isFirst = true;
+  h.gov.handler = (request, answer) => {
+    const reply = answer();
+    if (request.service !== 'nfse-emitir' || !isFirst) return reply;
+    isFirst = false;
+    throw connectionLost(true);
+  };
+  const lost = invoiceOf(await issueService('servico-teste-2'));
+  assert.equal(lost.status, 'processing');
+  const checked = await call('POST', `${API}/services/${lost.id}/check`, {});
+  assert.deepEqual([invoiceOf(checked).status, h.gov.count('nfse-emitir')], ['authorized', 1], checked.text);
+});
+
+test('SER-03: envio que não chegou libera nova emissão; número não se repete', async (t) => {
+  beforeMarch2027(t);
+  goOffline(['nfse-emitir'], true);
+  const lost = invoiceOf(await issueService('servico-teste-3'));
+  assert.equal(lost.status, 'processing');
+  goOnline();
+  assert.equal(invoiceOf(await call('POST', `${API}/services/${lost.id}/check`, {})).status, 'processing', 'pode ainda estar a caminho');
+  skipTime(t, 5);
+  assert.equal(invoiceOf(await call('POST', `${API}/services/${lost.id}/check`, {})).status, 'rejected');
+  const again = invoiceOf(await issueService('servico-teste-3b'));
+  assert.deepEqual([again.status, again.number], ['authorized', 2]);
+});
+
+test('SER-04: município que não usa o emissor nacional barra só o regime regular', async (t) => {
+  beforeMarch2027(t);
+  h.gov.cityAcceptsNational = false;
+  await setFiscal({ cityCode: '3509502' });
+  assert.equal((await issueService('servico-teste-4')).status, 200, 'o Simples emite sempre pelo nacional');
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const blocked = await issueService('servico-teste-4b');
+  assert.deepEqual([blocked.status, blocked.json?.error], [409, 'FISCAL_NFSE_CITY_LOCAL'], blocked.text);
+  assert.match(String(blocked.json?.message), /Campinas.*prefeitura/s);
+  assert.equal(h.gov.count('nfse-emitir'), 1);
+});
+
+test('SER-05: regra do município traz o ISS de cada serviço e respeita a permissão da tela', async () => {
+  h.gov.issRate = 3;
+  await setFiscal({ cityCode: '3518800' });
+  const res = await call('GET', `${API}/services/city`, undefined, 'cashierS1');
+  const rules = res.json?.rules as { cityUf: string; blockedReason: string; services: { issRate: number }[] };
+  assert.match(rules.cityUf, /Guarulhos/);
+  assert.deepEqual([rules.blockedReason, rules.services.every((s) => s.issRate === 3)], ['', true], res.text);
+  assert.equal((await call('GET', `${API}/services`, undefined, 'adminS2')).status, 403);
+  assert.equal((await call('GET', `${API}/services`, undefined, 'stockistS1')).status, 403);
+});
+
+test('SER-06: a partir de 01/03/2027 a nota do Simples é recusada com a explicação, sem enviar nada', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-03-01T12:00:00Z') });
+  const res = await issueService('servico-teste-6');
+  assert.deepEqual([res.status, res.json?.error], [409, 'FISCAL_NFSE_LAYOUT_PENDING'], res.text);
+  assert.equal(h.gov.count('nfse-emitir'), 0);
+});

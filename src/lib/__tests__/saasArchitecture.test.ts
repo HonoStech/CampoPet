@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import {
-  decryptSensitiveFiscalSecret,
-  encryptSensitiveFiscalSecret,
-} from '../../../server/fiscalProvider.ts';
+import { decryptSecret, encryptSecret } from '../../../server/secretVault.ts';
 import type {
   OrganizationSubscription,
   ProductBatch,
@@ -293,11 +290,13 @@ describe('FEFO, Fracionamento a Granel e Balança EAN-13', () => {
   });
 });
 
-describe('Criptografia AES-256-GCM de credenciais fiscais A1 / CSC', () => {
-  it('cifra e decifra senha do Certificado A1 com autenticidade', () => {
-    const encrypted = encryptSensitiveFiscalSecret('SenhaSuperSecretaA1!@#');
-    assert.notEqual(encrypted.cipherHex.length, 0);
-    const decrypted = decryptSensitiveFiscalSecret(encrypted);
-    assert.equal(decrypted, 'SenhaSuperSecretaA1!@#');
+describe('Criptografia AES-256-GCM do certificado A1', () => {
+  it('cifra e decifra a senha do certificado, e recusa conteúdo adulterado', () => {
+    const encrypted = encryptSecret('SenhaSuperSecretaA1!@#');
+    assert.ok(!Buffer.from(encrypted, 'base64').toString('latin1').includes('SenhaSuper'));
+    assert.equal(decryptSecret(encrypted), 'SenhaSuperSecretaA1!@#');
+    const tampered = Buffer.from(encrypted, 'base64');
+    tampered[tampered.length - 1] ^= 1;
+    assert.throws(() => decryptSecret(tampered.toString('base64')));
   });
 });

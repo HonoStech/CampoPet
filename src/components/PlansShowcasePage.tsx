@@ -75,7 +75,7 @@ const COMPARISON_ROWS: Array<{
     pro: 'Incluso',
   },
   {
-    label: 'Emissão Fiscal NFC-e / NF-e (Notaas)',
+    label: 'Emissão de NFC-e, NF-e e NFS-e, manual ou automática',
     starter: 'Opcional (Add-on)',
     essential: '500 notas/mês',
     pro: '1.500+ notas/mês',

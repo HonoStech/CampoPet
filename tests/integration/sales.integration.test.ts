@@ -12,6 +12,7 @@ import {
   SYNTHETIC_TOKENS,
   type FiscalIntegrationHarness,
 } from './harness.ts';
+import { readXmlBlock, readXmlTag } from '../support/fakeGov.ts';
 
 let h: FiscalIntegrationHarness;
 const STORE = `stores/${SYNTHETIC_STORE_1}`;
@@ -212,7 +213,7 @@ test('PDV-05: reenvio da mesma venda devolve a nota emitida e não emite outra',
   const again = await sell({ clientTransactionId, issueFiscalDoc: '65' });
   assert.equal(again.status, 200, again.text);
   assert.equal((again.json?.fiscalDoc as { id: string })?.id, doc.id);
-  assert.equal(h.mockNotaas.requests.filter((r) => r.method === 'POST' && /nfce/.test(r.pathname)).length, 1);
+  assert.equal(h.gov.count('autorizacao'), 1);
   assert.equal(await stockOf('item_a'), 19);
 });
 
@@ -222,7 +223,7 @@ test('PDV-06: produto sem NCM não recebe NCM inventado e o operador vê o motiv
   assert.equal(res.status, 201, res.text);
   assert.equal(res.json?.fiscalDoc, null);
   assert.match(String(res.json?.fiscalWarning), /NCM/);
-  assert.equal(h.mockNotaas.requests.filter((r) => r.method === 'POST').length, 0);
+  assert.equal(h.gov.calls.length, 0);
 });
 
 test('CX-01: sangria maior que o dinheiro em caixa e valores inválidos são recusados', async () => {
@@ -272,7 +273,7 @@ test('PDV-07: venda com NFC-e do caixa não ganha segunda nota pela tela de Pedi
     body: { storeId: SYNTHETIC_STORE_1, model: '65', orderOrSaleId: orderId, clientTransactionId: orderId, paymentMethod: 'pix' },
   });
   assert.equal((again.json?.document as { id: string })?.id, doc.id, again.text);
-  assert.equal(h.mockNotaas.requests.filter((r) => r.method === 'POST' && /nfce/.test(r.pathname)).length, 1);
+  assert.equal(h.gov.count('autorizacao'), 1);
 });
 
 test('PDV-08: nota emitida pela tela de Pedidos fica vinculada ao pedido', async () => {
@@ -302,11 +303,11 @@ test('PDV-09: NF-e do caixa leva a inscrição estadual e o endereço do cadastr
     issueFiscalDoc: '55', customerId: 'cli_nfe', customerName: 'Fazenda Modelo', customerDocument: '11.222.333/0001-81',
   });
   assert.ok((res.json?.fiscalDoc as { id: string })?.id, res.text);
-  const sent = h.mockNotaas.requests.find((r) => r.method === 'POST' && /nfe/.test(r.pathname))?.body as {
-    destinatario?: Record<string, unknown>;
-  };
-  assert.equal(sent.destinatario?.ie, '110042490114', JSON.stringify(sent));
-  assert.equal((sent.destinatario?.endereco as Record<string, unknown>)?.codigoMunicipio, '3550308');
+  const recipient = readXmlBlock(h.gov.lastNote, 'dest');
+  assert.deepEqual(
+    ['CNPJ', 'indIEDest', 'IE', 'xLgr', 'cMun', 'xMun'].map((name) => readXmlTag(recipient, name)),
+    ['11222333000181', '1', '110042490114', 'Praça da Sé', '3550308', 'São Paulo'],
+  );
 });
 
 const customer = async () => (await h.db.doc(`${STORE}/customers/cli_01`).get()).data() as Record<string, unknown>;
