@@ -177,8 +177,13 @@ export async function sendStorePush(
         redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       });
-      // Inscrição desfeita no aparelho.
-      if (res.status === 404 || res.status === 410) await doc.ref.delete();
+      // Inscrição desfeita no aparelho. Se ele se inscreveu de novo enquanto o serviço respondia, a nova fica.
+      if (res.status === 404 || res.status === 410) {
+        await adminDb.runTransaction(async (tx) => {
+          const current = (await tx.get(doc.ref)).data() as StoredDevice | undefined;
+          if (current && current.p256dh === device.p256dh && current.auth === device.auth && current.createdAtMs === device.createdAtMs) tx.delete(doc.ref);
+        });
+      }
       if (!res.ok) logStructured('warn', 'push.refused', correlationId, { storeId, status: res.status });
       return res.ok;
     } catch (err) {

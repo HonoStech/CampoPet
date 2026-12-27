@@ -92,7 +92,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
   }, [batches]);
 
   const stores = overview?.stores || [];
-  const otherStores = stores.filter((s) => s.id !== storeId);
+  const otherStores = overview?.transferTargets || [];
 
   if (!hasProMultiStore && !hasTaxAudit && !hasAdvancedReports) {
     return (

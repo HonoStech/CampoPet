@@ -13,6 +13,14 @@ A contratação nasce fechada. Enquanto está fechada, a página de planos mostr
 
 Peça a um advogado que leia os termos antes de abrir. O texto está em `server/contractTermText.ts`. Ao mudar uma palavra, mude também `TERMS_VERSION`: quem já aceitou continua com a cópia que aceitou, e a próxima compra pede um aceite novo.
 
+## Mudar um preço
+
+Os preços dos planos e dos adicionais ficam em `src/lib/plans.ts`. O valor novo vale para quem contratar depois da publicação. Quem já contratou:
+
+- paga o valor combinado até o fim do período, mesmo que mude os adicionais no meio dele;
+- no pagamento único, vê o valor novo ao renovar e aceita os termos de novo antes de pagar;
+- no cartão com cobrança automática, continua no valor autorizado até trocar um adicional ou aceitar um contrato novo.
+
 ## O que fica gravado
 
 - **Aceite** (`contractAcceptances`): o texto completo dos termos e do anexo de dados, o código dele, cada confirmação, nome, cargo, conta, data, endereço de internet e navegador. A pessoa baixa a cópia em PDF.

@@ -123,7 +123,10 @@ export interface OrgBillingOverviewResponse {
   /** Contratos aceitos pela empresa. Só o administrador da loja recebe. */
   contracts: ServiceContract[];
   isStoreSuspended: boolean;
+  /** Lojas em que a pessoa pode entrar: todas as da empresa para o administrador, só a própria para o resto da equipe. */
   stores: StoreTenant[];
+  /** Outras lojas da empresa, para onde o administrador e o gerente transferem estoque. */
+  transferTargets: Array<Pick<StoreTenant, 'id' | 'name'>>;
   correlationId: string;
 }
 

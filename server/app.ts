@@ -50,7 +50,7 @@ import {
   EntitlementError,
   invalidateOrganizationEntitlementCache,
 } from './entitlementGuard.ts';
-import { recordAccess } from './accessLog.ts';
+import { flushAccessLogs, recordAccess } from './accessLog.ts';
 import { listContracts } from './contracting.ts';
 import {
   adminDb,
@@ -736,14 +736,14 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'FORBIDDEN', message: 'Só a equipe da loja vê o plano.', correlationId });
         return;
       }
-      const canSeeInvoices = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
-      if (req.query.check === '1' && canSeeInvoices && store.organizationId) await refreshOpenInvoices(store.organizationId, correlationId);
+      const isManaging = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
+      if (req.query.check === '1' && isManaging && store.organizationId) await refreshOpenInvoices(store.organizationId, correlationId);
 
       const state = await ensureOrganizationStateForStore(storeId);
       const quotas = computeEffectiveQuotas(state.subscription);
 
-      const [invoices, contracts, storesSnap] = await Promise.all([
-        canSeeInvoices
+      const [invoices, contracts, storeDocs] = await Promise.all([
+        isManaging
           ? adminDb
               .collection(`organizations/${state.organization.id}/invoices`)
               .orderBy('issuedAt', 'desc')
@@ -752,12 +752,18 @@ export function createApiApp(): express.Express {
               .then((s) => s.docs)
           : [],
         effectiveRole === 'admin' && !store.isDemo ? listContracts(state.organization.id) : [],
-        adminDb
-          .collection('stores')
-          .where('organizationId', '==', state.organization.id)
-          .limit(30)
-          .get(),
+        isManaging
+          ? adminDb
+              .collection('stores')
+              .where('organizationId', '==', state.organization.id)
+              .limit(30)
+              .get()
+              .then((s) => s.docs)
+          : [],
       ]);
+      const activeStores = storeDocs
+        .map((d) => ({ ...(d.data() as Omit<StoreTenant, 'id'>), id: d.id }))
+        .filter((s) => s.status !== 'suspended');
 
       res.status(200).json({
         organization: state.organization,
@@ -773,12 +779,9 @@ export function createApiApp(): express.Express {
         }),
         contracts,
         isStoreSuspended: store.status === 'suspended',
-        stores: storesSnap.docs
-          .map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<StoreTenant, 'id'>),
-          }))
-          .filter((s) => s.status !== 'suspended'),
+        // Só o administrador entra nas filiais. O gerente transfere estoque para elas: basta saber o nome.
+        stores: store.isDemo || effectiveRole === 'admin' ? activeStores : [store],
+        transferTargets: activeStores.filter((s) => s.id !== storeId).map(({ id, name }) => ({ id, name })),
         correlationId,
       });
     } catch (err) {
@@ -3539,8 +3542,10 @@ export async function startServer(): Promise<void> {
     const forceTimer = setTimeout(() => process.exit(0), 10_000);
     forceTimer.unref();
     httpServer.close(() => {
-      clearTimeout(forceTimer);
-      process.exit(0);
+      void flushAccessLogs(3_000).finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
     });
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));

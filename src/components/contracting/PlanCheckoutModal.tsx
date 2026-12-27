@@ -4,9 +4,10 @@ import { createSaasCheckoutViaServer, fetchStoreTerms, type AcceptancePayload } 
 import { encodeSelection, type PlanPaymentMethod, type PlanSelection } from '../../lib/contracting.ts';
 import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
 import type { BillingInvoice, ContractTerms } from '../../types/domain.ts';
+import { Dialog } from '../Dialog.tsx';
 import { AcceptanceForm } from './AcceptanceForm.tsx';
 import { OrderTotal, PlanOrder } from './PlanOrder.tsx';
-import { ALERT, INNER_BOX, INPUT_LABEL, MAIN_BUTTON, PAGE_TEXT, SOFT_TEXT } from './styles.ts';
+import { ALERT, INNER_BOX, INPUT_LABEL, MAIN_BUTTON, SOFT_TEXT } from './styles.ts';
 
 interface PlanCheckoutModalProps {
   storeId: string;
@@ -30,12 +31,6 @@ export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, i
   const [errorMsg, setErrorMsg] = useState('');
   const key = `${encodeSelection(selection)}|${method}|${attempt}`;
   const isReady = loaded?.key === key;
-
-  useEffect(() => {
-    const closeOnEscape = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', closeOnEscape);
-    return () => window.removeEventListener('keydown', closeOnEscape);
-  }, [onClose]);
 
   useEffect(() => {
     let isStale = false;
@@ -72,13 +67,17 @@ export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, i
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4" role="dialog" aria-modal="true" aria-label="Contratar o plano">
-      <div
-        className={`max-h-[94vh] w-full max-w-3xl space-y-5 overflow-y-auto rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 dark:border-[#323A27] dark:bg-[#1D2218] ${PAGE_TEXT}`}
-      >
+    <Dialog label="Contratar o plano" onClose={onClose} isLocked={busy}>
+      <div className="space-y-5 p-5">
         <div className="flex items-start justify-between gap-3">
           <h2 className="text-lg font-bold">Contratar o plano</h2>
-          <button type="button" onClick={onClose} aria-label="Fechar" className="rounded-lg p-1.5 hover:bg-[#F1EBDB] dark:hover:bg-[#252B1E] cursor-pointer">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            aria-label="Fechar"
+            className="rounded-lg p-1.5 hover:bg-[#F1EBDB] disabled:opacity-50 dark:hover:bg-[#252B1E] cursor-pointer disabled:cursor-default"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -131,6 +130,6 @@ export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, i
           </>
         )}
       </div>
-    </div>
+    </Dialog>
   );
 };

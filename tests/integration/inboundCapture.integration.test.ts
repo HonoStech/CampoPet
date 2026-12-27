@@ -854,3 +854,36 @@ test('CAP-26: loja suspensa não busca nota, não dá ciência nem recebe aviso;
   assert.deepEqual(manifestCodes(), ['210210']);
   await received(phone, 1);
 });
+
+test('CAP-27: loja suspensa no meio da busca: a nota fica guardada e nenhuma ciência sai', async (t) => {
+  await turnOnAutomatic();
+  h.gov.inbound = [summary(2700)];
+  h.gov.handler = async (request, answer) => {
+    const reply = answer();
+    if (request.service === 'distribuicao') await h.db.doc(S).update({ status: 'suspended' });
+    return reply;
+  };
+  assert.deepEqual(await runClock(), { captured: 1 });
+  h.gov.handler = null;
+  assert.deepEqual([manifestCodes(), records('fiscalInbound').map((n) => n.manifestStatus)], [[], ['pendente']]);
+  assert.equal(h.db.dumpDoc(`fiscalInboundSchedule/${SYNTHETIC_STORE_1}`)?.problem || '', '', 'a busca terminou bem: não há problema para avisar');
+  await h.db.doc(S).update({ status: 'active' });
+  skipTime(t, 61 * 60_000);
+  await runClock();
+  assert.deepEqual(manifestCodes(), ['210210']);
+});
+
+test('PUSH-07: aparelho que se inscreve de novo enquanto o serviço responde "inscrição desfeita" continua ligado', async () => {
+  const phone = makeDevice();
+  await register(phone);
+  const path = `${S}/pushDevices/${phone.id}`;
+  stub.handler = async () => {
+    await h.db.doc(path).update({ createdAtMs: Date.now() + 1_000 });
+    return { status: 410 };
+  };
+  assert.equal((await call('POST', '/push/test', {})).json?.failed, 1);
+  assert.ok(h.db.dumpDoc(path), 'a inscrição nova fica');
+  stub.handler = () => ({ status: 410 });
+  await call('POST', '/push/test', {});
+  assert.equal(h.db.dumpDoc(path), undefined, 'a que não mudou sai');
+});

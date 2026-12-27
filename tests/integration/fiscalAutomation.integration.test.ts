@@ -1385,3 +1385,119 @@ test('SUS-01: loja suspensa não emite nota nova, mas a que já saiu é concluí
   assert.deepEqual((await listJobs()).map((j) => [j.status, j.lastErrorCode]), [['needs_action', 'FISCAL_STORE_SUSPENDED']]);
   assert.equal((await call('POST', `${API}/jobs/run`, {})).json?.authorized, 1);
 });
+
+test('FIL-18: a pausa também segura a nota que substituiria um envio perdido', async (t) => {
+  await turnOn('issue');
+  goOffline(['autorizacao', 'consulta'], true);
+  await sell();
+  goOnline();
+  const sent = h.gov.count('autorizacao');
+  await setFiscal({ emissionPaused: true });
+  skipTime(t, 2);
+  await runQueue();
+  assert.match((await listJobs())[0].lastError, /está pausada, e a SEFAZ ainda não respondeu/);
+  skipTime(t, 10);
+  await runQueue();
+  assert.deepEqual([h.gov.count('autorizacao'), (await listJobs()).map((j) => [j.status, j.lastErrorCode])], [sent, [['waiting', 'FISCAL_EMISSION_PAUSED']]]);
+  assert.match(String(records('fiscalDocuments')[0].friendlyError), /não recebeu/);
+
+  await setFiscal({ emissionPaused: false });
+  skipTime(t, 60);
+  await runQueue();
+  assert.deepEqual([h.gov.count('autorizacao'), records('fiscalDocuments')[0].status, (await listJobs()).length], [sent + 1, 'authorized', 0]);
+});
+
+test('FIL-19: com a cota do plano esgotada, o envio perdido é conferido, e outra nota espera o plano', async (t) => {
+  await turnOn('issue');
+  goOffline(['autorizacao', 'consulta'], true);
+  await sell();
+  goOnline();
+  const sent = h.gov.count('autorizacao');
+  const subscription = h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`);
+  const before = (await subscription.get()).data() as Json;
+  await subscription.update({ status: 'canceled', currentPeriodEnd: '2020-01-01', expirationEnforced: true });
+  const { invalidateOrganizationEntitlementCache } = await import('../../server/entitlementGuard.ts');
+  invalidateOrganizationEntitlementCache();
+  skipTime(t, 2);
+  await runQueue();
+  assert.match((await listJobs())[0].lastError, /plano da loja não permite outra nota agora, e a SEFAZ ainda não respondeu/);
+  skipTime(t, 10);
+  await runQueue();
+  const [job] = await listJobs();
+  assert.deepEqual([h.gov.count('autorizacao'), job.status], [sent, 'needs_action']);
+  await subscription.set(before);
+  invalidateOrganizationEntitlementCache();
+  await call('POST', `${API}/jobs/run`, {});
+  assert.deepEqual([h.gov.count('autorizacao'), (await listJobs()).length], [sent + 1, 0]);
+});
+
+test('AMB-08: envio de produção sem resposta, seguido de recusa, é conferido em produção mesmo com a loja de volta ao teste', async (t) => {
+  await setFiscal({ environment: 'producao' });
+  // A SEFAZ autoriza a primeira, a resposta se perde e a nota demora a aparecer na consulta.
+  h.gov.onAuthorization(async (_request, answer) => {
+    await answer();
+    throw connectionLost(true);
+  });
+  const sale = orderId(await sell({ issueFiscalDoc: '65' }));
+  const [first] = [...h.gov.notes.keys()];
+  const [job] = await listJobs();
+  h.gov.handler = (request, answer) => {
+    if (request.service === 'autorizacao') return authorizationReply('778', 'Rejeicao: Informado NCM inexistente', request.accessKey);
+    if (request.service !== 'consulta') return answer();
+    const note = h.gov.notes.get(first)!;
+    h.gov.notes.delete(first);
+    const missing = answer();
+    h.gov.notes.set(first, note);
+    return missing;
+  };
+  await call('POST', `${API}/jobs/run`, { jobId: job.id });
+  assert.equal((await listJobs())[0].lastErrorCode, '778');
+
+  await call('PUT', `${API}/config`, { environment: 'homologacao' });
+  goOnline();
+  skipTime(t, 6);
+  const sent = h.gov.count('autorizacao');
+  await call('POST', `${API}/jobs/run`, { jobId: job.id });
+  const note = records('fiscalDocuments')[0];
+  assert.deepEqual([note.status, note.environment, note.accessKey, h.gov.count('autorizacao')], ['authorized', 'production', first, sent]);
+  assert.deepEqual([read(`orders/${sale}`).fiscalDocStatus, (await listJobs()).length], ['authorized', 0]);
+});
+
+test('AMB-09: nota de teste que chega atrasada não apaga a pendência nem o lugar da nota de produção', async (t) => {
+  await turnOn('issue');
+  await setFiscal({ emissionPaused: true });
+  const sale = orderId(await sell());
+  await setFiscal({ emissionPaused: false });
+  const jobId = (await listJobs())[0].id;
+  const setEnvironment = (environment: string) => call('PUT', `${API}/config`, { environment });
+  // A loja viu o destino em produção, voltou ao teste e mandou a nota, que demora na SEFAZ.
+  await setEnvironment('producao');
+  await call('POST', `${API}/jobs/run`, { jobId });
+  const { askedScope } = (await listJobs())[0];
+  await setEnvironment('homologacao');
+  let release = () => {};
+  const stuck = new Promise<void>((resolve) => (release = resolve));
+  h.gov.onAuthorization(async (request, answer) => {
+    if (readXmlTag(request.xml, 'tpAmb') === '2') await stuck;
+    const reply = answer();
+    if (readXmlTag(request.xml, 'tpAmb') === '1') throw connectionLost(true);
+    return reply;
+  });
+  const late = call('POST', `${API}/jobs/run`, { jobId });
+  await waitFor(() => h.gov.count('autorizacao') === 1);
+
+  // Enquanto isso, a loja confirma produção, e a nota de verdade sai sem resposta.
+  await setEnvironment('producao');
+  skipTime(t, 4);
+  await call('POST', `${API}/jobs/run`, { jobId, confirmedScope: askedScope });
+  const real = () => records('fiscalDocuments').find((d) => d.environment === 'production')!;
+  assert.equal(real().status, 'pending_contingency');
+  release();
+  assert.equal((await late).status, 200);
+  assert.deepEqual([h.db.listEntries('fiscalJobs', false).length, read(`orders/${sale}`).fiscalDocId], [1, real().id]);
+
+  goOnline();
+  skipTime(t, 2);
+  await runQueue();
+  assert.deepEqual([real().status, read(`orders/${sale}`).fiscalDocStatus, (await listJobs()).length], ['authorized', 'authorized', 0]);
+});

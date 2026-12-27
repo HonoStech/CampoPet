@@ -10,7 +10,7 @@ export const MAIN_BUTTON =
   'inline-flex items-center justify-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-3 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer disabled:cursor-default';
 export const SIDE_BUTTON =
   'inline-flex items-center justify-center gap-2 rounded-lg border border-[#DFD6BE] px-4 py-2.5 text-sm font-semibold text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-50 dark:border-[#323A27] dark:text-[#F4F1E6] dark:hover:bg-[#252B1E] cursor-pointer disabled:cursor-default';
-export const TEXT_LINK = 'font-semibold text-[#3D4C20] underline dark:text-[#A9BD78] cursor-pointer';
+export const TEXT_LINK = 'font-semibold text-[#3D4C20] underline disabled:opacity-50 dark:text-[#A9BD78] cursor-pointer disabled:cursor-default';
 export const ALERT =
   'rounded-lg border border-[#964427]/40 bg-[#F8E9DF] px-3.5 py-2.5 text-xs font-medium text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]';
 export const NOTE =

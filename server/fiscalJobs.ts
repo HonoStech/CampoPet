@@ -78,6 +78,28 @@ export function queueIssue(
   });
 }
 
+const FINAL_STATUSES = ['authorized', 'canceled', 'inutilized'];
+
+/**
+ * A venda já tem nota: a pendência dela acabou. Uma nota de teste não encerra a pendência que outro processo assumiu,
+ * porque ele pode estar emitindo a de verdade.
+ */
+export async function closeJobOf(
+  db: Firestore,
+  sale: { storeId: string; orderOrSaleId: string; isReturn?: boolean },
+  doc: FiscalDocument,
+  claimId?: string,
+): Promise<void> {
+  if (!FINAL_STATUSES.includes(doc.status)) return;
+  const ref = fiscalJobRef(db, sale.storeId, sale.orderOrSaleId, sale.isReturn);
+  await db.runTransaction(async (tx) => {
+    const job = (await tx.get(ref)).data() as FiscalJob | undefined;
+    if (!job) return;
+    const isMine = claimId === undefined ? job.status !== 'running' : job.claimId === claimId;
+    if (isMine || doc.environment !== 'homologation') tx.delete(ref);
+  });
+}
+
 /**
  * Mantém a pendência igual à situação da nota, qualquer que seja a tela de onde ela foi emitida.
  * `request` fica de fora quando a emissão já gravou o que foi mesmo enviado: aí vale o que está na pendência.
@@ -90,13 +112,10 @@ export async function syncJobWithDocument(
   options: { request?: FiscalJobRequest; claimId?: string; problem?: { code: string; message: string } } = {},
 ): Promise<void> {
   const { request, claimId, problem } = options;
+  if (FINAL_STATUSES.includes(doc.status)) return closeJobOf(db, sale, doc, claimId);
   const ref = fiscalJobRef(db, sale.storeId, sale.orderOrSaleId, sale.isReturn);
   await db.runTransaction(async (tx) => {
     const existing = (await tx.get(ref)).data() as FiscalJob | undefined;
-    if (['authorized', 'canceled', 'inutilized'].includes(doc.status)) {
-      if (existing) tx.delete(ref);
-      return;
-    }
     const isRejected = doc.status === 'rejected';
     const isTakenOver = claimId !== undefined && existing?.claimId !== claimId;
     // Rejeição na tela de quem emitiu já está visível lá; só vira pendência se a nota era esperada pela fila.

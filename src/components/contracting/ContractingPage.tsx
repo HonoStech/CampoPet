@@ -65,6 +65,8 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
   const [selection, setSelection] = useState(initialSelection);
   const [company, setCompany] = useState<CompanyForm>({ legalName: '', storeName: '', cnpj: '', city: EMPTY_CITY, contactPhone: '' });
   const [isOpen, setIsOpen] = useState<boolean | null>(null);
+  const [openingAttempt, setOpeningAttempt] = useState(0);
+  const [openingError, setOpeningError] = useState('');
   const [openContractId, setOpenContractId] = useState('');
   const [terms, setTerms] = useState<ContractTerms | null>(null);
   const [busy, setBusy] = useState(false);
@@ -73,8 +75,8 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
   useEffect(() => {
     fetchContractingStatus()
       .then((status) => setIsOpen(status.isOpen))
-      .catch((err: unknown) => setErrorMsg(messageOf(err)));
-  }, []);
+      .catch((err: unknown) => setOpeningError(messageOf(err)));
+  }, [openingAttempt]);
 
   // Quem fechou a aba no meio do pagamento reencontra o pedido ao entrar.
   useEffect(() => {
@@ -209,8 +211,24 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
         <h2 className="text-lg font-bold">Escolha o plano</h2>
         <PlanOrder selection={selection} onChange={setSelection} />
         {alert}
-        {accountEmail ? (
-          <button type="button" onClick={() => goTo('company')} className={`w-full ${MAIN_BUTTON}`}>
+        {isOpen === null && openingError ? (
+          <>
+            <p role="alert" className={ALERT}>
+              {openingError}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setOpeningError('');
+                setOpeningAttempt((n) => n + 1);
+              }}
+              className={`w-full ${MAIN_BUTTON}`}
+            >
+              Tentar de novo
+            </button>
+          </>
+        ) : accountEmail ? (
+          <button type="button" disabled={isOpen === null} onClick={() => goTo('company')} className={`w-full ${MAIN_BUTTON}`}>
             Continuar
           </button>
         ) : (
@@ -272,7 +290,7 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
         </label>
         {alert}
         <div className="flex flex-wrap gap-2.5">
-          <button type="button" onClick={() => goTo('order')} className={SIDE_BUTTON}>
+          <button type="button" disabled={busy} onClick={() => goTo('order')} className={SIDE_BUTTON}>
             Voltar
           </button>
           <button type="submit" disabled={busy} className={`flex-1 ${MAIN_BUTTON}`}>
@@ -286,7 +304,7 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
       <section className={`space-y-4 ${BOX}`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-bold">Termos de uso e segurança de dados</h2>
-          <button type="button" onClick={() => goTo('company')} className={`text-sm ${TEXT_LINK}`}>
+          <button type="button" disabled={busy} onClick={() => goTo('company')} className={`text-sm ${TEXT_LINK}`}>
             Voltar e corrigir os dados
           </button>
         </div>
@@ -307,12 +325,12 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
             {accountEmail && (
               <span>
                 {accountEmail}{' '}
-                <button type="button" onClick={() => void onSignOut()} className={TEXT_LINK}>
+                <button type="button" disabled={busy} onClick={() => void onSignOut()} className={TEXT_LINK}>
                   Sair
                 </button>
               </span>
             )}
-            <button type="button" onClick={onExit} className={`inline-flex items-center gap-1 ${TEXT_LINK}`}>
+            <button type="button" disabled={busy} onClick={onExit} className={`inline-flex items-center gap-1 ${TEXT_LINK}`}>
               <ArrowLeft className="h-3.5 w-3.5" />
               Voltar aos planos
             </button>
@@ -342,6 +360,7 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
             Você já tem um pedido aguardando pagamento.{' '}
             <button
               type="button"
+              disabled={busy}
               onClick={() => {
                 setContractId(openContractId);
                 goTo('status');

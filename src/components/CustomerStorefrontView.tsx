@@ -219,6 +219,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     Record<string, Partial<RecurringSubscription>>
   >({});
   const [payerDocument, setPayerDocument] = useState('');
+  const [isDocumentChecked, setIsDocumentChecked] = useState(false);
+  const documentRef = useRef<HTMLInputElement>(null);
   const [copiedOrderPixId, setCopiedOrderPixId] = useState<string | null>(null);
   const checkoutIdempKeyRef = useRef<string>(makeSafeId('idemp'));
 
@@ -409,6 +411,13 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
   const needsPayerDocument = (method: PaymentMethodKey) =>
     !publicDemo && Boolean(checkoutOptions?.methodsRequiringDocument?.includes(method));
+  const documentProblem = validPayerDocument
+    ? ''
+    : needsPayerDocument(dynamicMethod)
+      ? 'Informe um CPF ou CNPJ válido para gerar a cobrança.'
+      : needsDeliveryDocument
+        ? 'Informe um CPF ou CNPJ válido: ele vai na nota fiscal da entrega.'
+        : '';
 
   const documentLabel = needsPayerDocument(dynamicMethod)
     ? 'CPF ou CNPJ de quem paga'
@@ -449,12 +458,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       setErrorBanner('Esta loja ainda não configurou uma forma de pagamento. Fale com o lojista para concluir a compra.');
       return;
     }
-    if (needsPayerDocument(dynamicMethod) && !isValidCpfOrCnpj(payerDocument)) {
-      setErrorBanner('Informe um CPF ou CNPJ válido para gerar a cobrança.');
-      return;
-    }
-    if (needsDeliveryDocument && !isValidCpfOrCnpj(payerDocument)) {
-      setErrorBanner('Informe um CPF ou CNPJ válido: ele vai na nota fiscal da entrega.');
+    if (documentProblem) {
+      setErrorBanner(null);
+      setIsDocumentChecked(true);
+      documentRef.current?.focus();
       return;
     }
 
@@ -983,7 +990,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           </div>
         )}
 
-        {errorBanner && (
+        {errorBanner && !cartOpen && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-sm text-[#964427]">
             <span className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 shrink-0" />
@@ -2205,6 +2212,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     )}
                     {(needsPayerDocument(dynamicMethod) || fulfillmentType === 'entrega') && (
                       <input
+                        ref={documentRef}
                         type="text"
                         inputMode="numeric"
                         required={needsPayerDocument(dynamicMethod) || needsDeliveryDocument}
@@ -2212,9 +2220,14 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         onChange={(e) => setPayerDocument(e.target.value)}
                         placeholder={documentLabel}
                         aria-label={documentLabel}
+                        aria-invalid={isDocumentChecked && documentProblem !== ''}
+                        aria-describedby="documento-do-pedido-erro"
                         className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
                       />
                     )}
+                    <p id="documento-do-pedido-erro" role="alert" className="text-[11px] font-medium text-[#964427] empty:hidden">
+                      {isDocumentChecked && documentProblem}
+                    </p>
                     {dynamicMethod === 'credit_card' && (checkoutOptions?.maxInstallments || 1) > 1 && (
                       <select
                         value={dynamicInstallments}
@@ -2266,6 +2279,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                 {/* Resumo e botoes finais */}
                 <div className="border-t border-[#DFD6BE] bg-[#FAF6EC] p-5 space-y-2.5">
+                  {errorBanner && (
+                    <p role="alert" className="rounded-lg border border-[#964427]/40 bg-[#F8E9DF] px-3 py-2 text-xs font-medium text-[#964427]">
+                      {errorBanner}
+                    </p>
+                  )}
                   <div className="space-y-1 text-xs tabular-nums">
                     <div className="flex justify-between text-[#4E5C2E]">
                       <span>Subtotal estimado</span>

@@ -1,8 +1,14 @@
 /** Cópia do contrato em PDF: o texto exato que foi aceito e o comprovante do aceite. */
+import { createRequire } from 'node:module';
 import PDFDocument from 'pdfkit';
 import { formatCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { parseLegalText, type LegalLine } from '../src/lib/legalText.ts';
 import type { ContractAcceptance } from '../src/types/domain.ts';
+
+// As fontes embutidas no PDF não têm letras como o "Ł": um nome com elas sairia com sinais trocados.
+const fontFile = (name: string) => createRequire(import.meta.url).resolve(`dejavu-fonts-ttf/ttf/${name}.ttf`);
+const REGULAR = fontFile('DejaVuSansCondensed');
+const BOLD = fontFile('DejaVuSansCondensed-Bold');
 
 const STYLE: Record<LegalLine['kind'], { size: number; gap: number; indent: number }> = {
   title: { size: 15, gap: 8, indent: 0 },
@@ -43,6 +49,7 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     margin: 56,
     bufferPages: true,
     lang: 'pt-BR',
+    font: REGULAR,
     info: { Title: `Contrato CampoPet ${acceptance.contractId}` },
   });
   const chunks: Buffer[] = [];
@@ -59,7 +66,7 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
       if (isTitle) pdf.moveDown(0.4);
       pdf.fontSize(size);
       spans.forEach(({ text: part, strong }, i) => {
-        pdf.font(strong || isTitle ? 'Helvetica-Bold' : 'Helvetica');
+        pdf.font(strong || isTitle ? BOLD : REGULAR);
         const options = { continued: i < spans.length - 1, paragraphGap: gap, lineGap: 1.5 };
         if (i === 0) pdf.text(part, pdf.page.margins.left + indent, undefined, { ...options, width: pdf.page.width - 112 - indent });
         else pdf.text(part, options);
@@ -77,7 +84,7 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     pdf.switchToPage(i);
     // O rodapé fica abaixo da margem: sem zerá-la, o texto abriria outra página.
     pdf.page.margins.bottom = 0;
-    pdf.font('Helvetica').fontSize(7.5).fillColor('#555555');
+    pdf.font(REGULAR).fontSize(7.5).fillColor('#555555');
     pdf.text(`Contrato ${acceptance.contractId} · página ${i + 1} de ${count}`, 56, pdf.page.height - 36, { width: pdf.page.width - 112, align: 'center' });
   }
   pdf.end();

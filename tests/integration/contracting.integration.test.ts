@@ -3,6 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { inflateSync } from 'node:zlib';
 import test, { after, before, beforeEach, type TestContext } from 'node:test';
 import { FieldValue } from 'firebase-admin/firestore';
 import { FakeMercadoPago, signedNotice } from './fakeMercadoPago.ts';
@@ -133,8 +134,8 @@ const view = async (contractId: string, token = visitor) =>
   (await h.request('GET', `/api/contracts/${contractId}`, { token })).json?.view as { contract: Json; payment: Json; hasPendingInvite: boolean };
 
 /** Contrata, paga e devolve os dados da loja criada. */
-async function contractAndPay(selection: PlanSelection = ESSENTIAL) {
-  const res = await contract(selection);
+async function contractAndPay(selection: PlanSelection = ESSENTIAL, company: Json = {}) {
+  const res = await contract(selection, { company });
   assert.equal(res.status, 200, res.text);
   const contractId = String(res.json?.contractId);
   const saved = (await read(`contracts/${contractId}`)) as Json;
@@ -373,13 +374,21 @@ test('CTR-08: quem já trabalha em uma loja não perde o acesso dela ao contrata
 
 test('CTR-09: a cópia do contrato sai em PDF só para quem aceitou ou administra a loja', async () => {
   await openContracting();
-  const { contractId } = await contractAndPay();
+  const { contractId } = await contractAndPay(ESSENTIAL, { legalName: 'Łukasz e Nguyễn Ltda' });
   const get = (token: string) => h.request('GET', `/api/contracts/${contractId}/document`, { token });
   const pdf = await get(visitor);
   assert.equal(pdf.status, 200, pdf.text.slice(0, 200));
   assert.equal(pdf.headers.get('content-type'), 'application/pdf');
   assert.equal(pdf.buffer.subarray(0, 5).toString(), '%PDF-');
   assert.ok((pdf.buffer.toString('latin1').match(/\/Type \/Page\b/g) || []).length > 8, 'texto inteiro, anexo e comprovante');
+  // A fonte leva dentro do PDF a letra de cada desenho: 0141 é "Ł" e 1ec5 é "ễ".
+  const letters = [...pdf.buffer.toString('latin1').matchAll(/stream\n([\s\S]*?)\nendstream/g)]
+    .map(([, data]) => Buffer.from(data, 'latin1'))
+    .filter((data) => data[0] === 0x78)
+    .map((data) => inflateSync(data).toString('latin1'))
+    .filter((text) => text.includes('beginbfrange'))
+    .join('');
+  assert.deepEqual([/<0141>/.test(letters), /<1ec5>/i.test(letters)], [true, true], 'o nome sai como foi escrito');
   assert.equal((await get(SYNTHETIC_TOKENS.adminS1)).status, 404);
   assert.equal((await h.request('GET', `/api/contracts/${contractId}`, { token: SYNTHETIC_TOKENS.adminS1 })).status, 404);
 });
@@ -686,6 +695,27 @@ test('CTR-22: registro de acesso com conta, endereço e hora, guardado por 6 mes
   at(t, '2027-08-10T15:00:00Z');
   await billingClock();
   assert.equal((await readAll('accessLogs')).length, 0);
+});
+
+test('CTR-39: o desligamento do servidor espera os registros de acesso que ainda estão sendo gravados, com prazo', async (t) => {
+  const { flushAccessLogs } = await import('../../server/accessLog.ts');
+  const original = h.db.doc.bind(h.db);
+  t.after(() => (h.db.doc = original));
+  let release = () => {};
+  const slow = new Promise<void>((resolve) => (release = resolve));
+  h.db.doc = ((path: string) => {
+    const ref = original(path);
+    if (!path.startsWith('accessLogs/')) return ref;
+    const set = ref.set.bind(ref);
+    return Object.assign(ref, { set: async (data: Json) => slow.then(() => set(data)) });
+  }) as typeof original;
+  await h.request('GET', '/api/contracts/mine', { token: visitor, headers: { 'x-forwarded-for': '198.51.100.40' } });
+  await flushAccessLogs(30);
+  assert.equal((await readAll('accessLogs')).length, 0, 'passado o prazo, o servidor desliga mesmo assim');
+  const flushed = flushAccessLogs(5_000);
+  release();
+  await flushed;
+  assert.equal((await readAll('accessLogs')).length, 1);
 });
 
 test('CTR-23: "Já paguei, conferir" acha o pagamento sem esperar o aviso, e só para quem administra', async () => {

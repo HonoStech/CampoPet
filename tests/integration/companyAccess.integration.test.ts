@@ -76,3 +76,17 @@ test('ACC-04: quem não trabalha na loja não mexe no pedido dela, nem com o có
   const moved = await advance(SYNTHETIC_TOKENS.adminS1, 'filial_acc');
   assert.equal(moved.status, 200, moved.text);
 });
+
+test('ACC-05: só o administrador recebe os dados das filiais; o gerente vê o nome, para transferir estoque', async () => {
+  const main = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}`) as Record<string, unknown>;
+  await h.db.doc('stores/filial_acc').set({ ...main, name: 'Filial', contactPhone: '16999990000' });
+  await h.db.doc('stores/filial_parada').set({ ...main, name: 'Fechada', status: 'suspended' });
+  const seen = async (token: string) => {
+    const { json } = await billing(token, SYNTHETIC_STORE_1);
+    return [(json?.stores as Array<{ id: string }>).map((s) => s.id).sort(), json?.transferTargets];
+  };
+  const targets = [{ id: 'filial_acc', name: 'Filial' }];
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.adminS1), [['filial_acc', SYNTHETIC_STORE_1], targets]);
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [[SYNTHETIC_STORE_1], targets]);
+  for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) assert.deepEqual(await seen(token), [[SYNTHETIC_STORE_1], []]);
+});

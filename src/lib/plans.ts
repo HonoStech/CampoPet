@@ -1,7 +1,10 @@
 import type { AddonDefinition, AddonId, PlanDefinition, PlanId } from '../types/domain.ts';
+import { formatBRL } from './utils.ts';
 
 export const TRIAL_DURATION_DAYS = 20;
 export const TRIAL_UNLOCKED_PLAN: PlanId = 'essential';
+
+const FISCAL_ADDON_BRL = 89.9;
 
 export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
   starter: {
@@ -35,7 +38,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'Fiado para cliente cadastrado, com registro dos recebimentos',
       'Lotes e validade com aviso de vencimento',
       'Catálogo on-line com até 100 produtos e pedidos pelo link',
-      'Notas fiscais pelo adicional fiscal (+R$ 89,90/mês)',
+      `Notas fiscais pelo adicional fiscal (+${formatBRL(FISCAL_ADDON_BRL)}/mês)`,
     ],
   },
   essential: {
@@ -125,7 +128,7 @@ export const ADDON_CATALOG: Record<AddonId, AddonDefinition> = {
     id: 'addon_fiscal',
     name: 'Add-on Fiscal NFC-e / NF-e',
     description: 'Libera a emissão de notas, a busca das notas de compra e 150 notas por mês.',
-    monthlyPriceBrl: 89.9,
+    monthlyPriceBrl: FISCAL_ADDON_BRL,
     eligiblePlans: ['starter'],
     unlocksFeatures: ['fiscal_nfce_nfe', 'supplier_xml_auto_import'],
     addsQuota: { fiscalDocuments: 150 },

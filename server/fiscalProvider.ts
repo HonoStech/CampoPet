@@ -56,7 +56,7 @@ import { resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
 import { maskDocument } from '../src/lib/masking.ts';
 import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
 import { NO_EXPIRY_DATE } from '../src/lib/utils.ts';
-import { assertEntitlementForStore } from './entitlementGuard.ts';
+import { assertEntitlementForStore, EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import {
   automationScope,
@@ -73,7 +73,7 @@ import {
   type InboundQueue,
 } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
-import { cancelJobRef, fiscalJobRef, queueNoteToCancel, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
+import { cancelJobRef, closeJobOf, fiscalJobRef, queueNoteToCancel, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
 import type {
   ContingencyType,
   FiscalEmissionInput,
@@ -259,7 +259,8 @@ export async function findSentEnvironment(
     const note = (await adminDb.doc(`stores/${storeId}/fiscalDocuments/${sale.fiscalDocId}`).get()).data() as FiscalDocument | undefined;
     if (note?.emissionLockId) found = [await locks.doc(note.emissionLockId).get()];
   }
-  const sent = found.map((d) => d.data() as StoredEmissionLock | undefined).filter((lock) => lock?.sentNotes?.length && lock.state !== 'completed');
+  // A tentativa seguinte pode já ter sido recusada: o envio anterior continua sem resposta.
+  const sent = found.map((d) => d.data() as StoredEmissionLock | undefined).filter((lock) => lock?.sentNotes?.length);
   // Havendo nas duas, a de produção é a que vale para o Fisco.
   return sent.some((lock) => lock?.environment === 'producao') ? 'producao' : sent[0]?.environment;
 }
@@ -283,6 +284,7 @@ const REFUSAL_REASONS: Record<string, string> = {
   FISCAL_ORDER_CANCELED: 'O pedido foi cancelado',
   FISCAL_STORE_SUSPENDED: 'A loja está suspensa',
   FISCAL_STORE_CHANGED: 'A loja mudou depois do envio',
+  FISCAL_EMISSION_PAUSED: 'A emissão de notas está pausada',
 };
 
 /** Depois disso, a emissão parada é retomada por quem pedir. */
@@ -861,6 +863,11 @@ export class FiscalService {
     if (!orderRef) return;
     await adminDb.runTransaction(async (tx) => {
       const order = (await tx.get(orderRef)).data() as StoreOrder | undefined;
+      // Uma nota de teste que chega atrasada não toma o lugar da de verdade.
+      if (doc.environment === 'homologation' && order?.fiscalDocId && order.fiscalDocId !== doc.id) {
+        const linked = (await tx.get(adminDb.doc(`stores/${doc.storeId}/fiscalDocuments/${order.fiscalDocId}`))).data() as FiscalDocument | undefined;
+        if (linked?.environment === 'production') return;
+      }
       const { customerDocument, customerAddress } = recipient;
       tx.set(
         orderRef,
@@ -1621,7 +1628,7 @@ export class FiscalService {
     if (linked) {
       // Uma venda tem uma nota só, qualquer que seja a tela ou o modelo pedido agora.
       if (linked.status === 'authorized') {
-        await fiscalJobRef(adminDb, request.storeId, request.orderOrSaleId).delete();
+        await closeJobOf(adminDb, request, linked, request.claimId);
         return linked;
       }
       if (ctx.environment !== 'producao' && linked.environment === 'production') return linked;
@@ -1657,8 +1664,9 @@ export class FiscalService {
     const lockRef = this.emissionLockRef(input.storeId, input.model, ctx.environment, externalRef);
     const otherLockRef = this.emissionLockRef(input.storeId, input.model === '55' ? '65' : '55', ctx.environment, externalRef);
     const lock = (await lockRef.get()).data() as StoredEmissionLock | undefined;
-    // Nota que já saiu só precisa ser concluída: plano, cota, pedido, cadastro e mudança da loja valem para emissão nova.
-    const isResuming = Boolean(lock?.sentNotes?.length) && lock?.state !== 'completed';
+    // Nota que já saiu só precisa ser concluída, mesmo que a tentativa seguinte tenha sido recusada: plano, cota, pausa,
+    // pedido, cadastro e mudança da loja valem para nota nova.
+    const isResuming = Boolean(lock?.sentNotes?.length);
     if (!isResuming && changedError) throw changedError;
     const legacy = await this.settleLegacyEmission(input, linked, lock, lockRef);
     if (legacy) {
@@ -1666,20 +1674,9 @@ export class FiscalService {
       return legacy;
     }
 
-    /** O que impede uma nota nova para esta venda. */
-    const refusal =
-      order?.status === 'cancelado'
-        ? new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.')
-        : ctx.isSuspended
-          ? new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A nota sai quando ela for reativada.')
-          : changedError;
-    if (!isResuming) {
-      if (refusal) throw refusal;
-      if (ctx.settings.emissionPaused) {
-        throw new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
-      }
-      await assertStoreEntitlement(input.storeId, 'fiscal', { checkQuota: true });
-    }
+    // Vale também para a nota que substituiria um envio perdido.
+    const refusal = await this.findEmissionRefusal(ctx, order, changedError);
+    if (!isResuming && refusal) throw refusal;
     ctx.gateway.assertReady();
     let built: BuiltEmission | undefined;
     let buildError: unknown;
@@ -1734,7 +1731,8 @@ export class FiscalService {
     const isLost = () => decision.sentNotes.length > 0 && pending.length === 0;
     const build = () => {
       if (refusal && !isLost()) {
-        throw new FiscalError(503, 'FISCAL_NOTE_UNANSWERED', `${REFUSAL_REASONS[refusal.code]}, e a SEFAZ ainda não respondeu se a nota existe.`, { recoverable: true });
+        const reason = REFUSAL_REASONS[refusal.code] || 'O plano da loja não permite outra nota agora';
+        throw new FiscalError(503, 'FISCAL_NOTE_UNANSWERED', `${reason}, e a SEFAZ ainda não respondeu se a nota existe.`, { recoverable: true });
       }
       if (refusal || !built) throw refusal || buildError;
       return { emission: { ...built.emission, serie, number }, content: built.content };
@@ -1796,6 +1794,27 @@ export class FiscalService {
     });
     if (failure && saved.status === 'pending_contingency') throw Object.assign(failure, { document: saved });
     return saved;
+  }
+
+  /** O que impede uma nota nova para esta venda. */
+  private async findEmissionRefusal(
+    ctx: FiscalContext,
+    order: Record<string, unknown> | null,
+    changedError: FiscalError | undefined,
+  ): Promise<FiscalError | EntitlementError | undefined> {
+    if (order?.status === 'cancelado') {
+      return new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
+    }
+    if (ctx.isSuspended) return new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A nota sai quando ela for reativada.');
+    if (changedError) return changedError;
+    if (ctx.settings.emissionPaused) return new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
+    try {
+      await assertStoreEntitlement(ctx.storeId, 'fiscal', { checkQuota: true });
+    } catch (err) {
+      if (err instanceof EntitlementError) return err;
+      throw err;
+    }
+    return undefined;
   }
 
   /** Envio feito pelo serviço antigo que ficou no meio do caminho: só a chave ou o lojista sabem se há nota. */
@@ -2194,9 +2213,7 @@ export class FiscalService {
       await this.countInQuota(doc.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`), saved);
     }
     await this.syncOrderNoteStatus(storeId, saved);
-    if (['authorized', 'canceled', 'inutilized'].includes(saved.status)) {
-      await fiscalJobRef(adminDb, storeId, doc.orderOrSaleId, doc.isReturn).delete();
-    }
+    await closeJobOf(adminDb, { ...doc, storeId }, saved);
     logStructured('info', 'fiscal.document.refreshed', correlationId, { storeId, docId: id, status: saved.status });
     return saved;
   }
@@ -2801,6 +2818,8 @@ export class FiscalService {
   }) {
     await assertStoreEntitlement(input.storeId, 'fiscal');
     const ctx = await this.loadStoreFiscalContext(input.storeId);
+    // A loja pode ter sido suspensa, ou a rotina desligada, enquanto a SEFAZ respondia à busca.
+    if (ctx.isSuspended) throw new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A resposta à nota volta a sair quando ela for reativada.');
     if (input.actorUid === 'system' && !isInboundAutomatic(ctx)) {
       throw new FiscalError(409, 'FISCAL_CONSENT_REQUIRED', 'A ciência automática está desligada nesta loja.');
     }
@@ -2913,10 +2932,10 @@ export class FiscalService {
           storeId,
           message: err instanceof Error ? err.message : 'erro',
         });
-        // SEFAZ fora do ar, certificado vencido ou recusado, rotina desligada no meio: insistir nas outras daria no mesmo.
+        // SEFAZ fora do ar, certificado vencido ou recusado, rotina desligada ou loja suspensa no meio: insistir nas outras daria no mesmo.
         isStopped =
           err instanceof GovConnectionError ||
-          (err instanceof FiscalError && (/^28\d$/.test(err.sefazCode || '') || /^FISCAL_(CERTIFICATE|CONSENT)/.test(err.code)));
+          (err instanceof FiscalError && (/^28\d$/.test(err.sefazCode || '') || /^FISCAL_(CERTIFICATE|CONSENT|STORE_SUSPENDED)/.test(err.code)));
         if (isStopped) break;
       }
     }

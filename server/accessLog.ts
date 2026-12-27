@@ -11,6 +11,8 @@ const MAX_REMEMBERED = 20_000;
 
 let currentHour = 0;
 const recorded = new Set<string>();
+/** Gravações que a resposta não esperou: o desligamento do servidor espera por elas. */
+const pending = new Set<Promise<void>>();
 
 async function record(uid: string, ip: string, port: string, correlationId: string): Promise<void> {
   const now = Date.now();
@@ -39,9 +41,18 @@ export function clientPort(req: Request): string {
 export function recordAccess(req: Request & { correlationId?: string }, res: Response, next: NextFunction): void {
   const request: SignedInRequest = {};
   res.on('finish', () => {
-    if (request.uid) void record(request.uid, req.ip || '', clientPort(req), req.correlationId || '');
+    if (!request.uid) return;
+    const writing = record(request.uid, req.ip || '', clientPort(req), req.correlationId || '').finally(() => pending.delete(writing));
+    pending.add(writing);
   });
   signedInRequest.run(request, next);
+}
+
+/** Espera as gravações que ainda estão a caminho, sem passar do prazo. */
+export async function flushAccessLogs(timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([Promise.all(pending), new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs)))]);
+  clearTimeout(timer);
 }
 
 /** Apaga os registros que passaram do prazo, poucos por vez. */
