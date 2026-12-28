@@ -411,7 +411,7 @@ export function useStoreCatalogLoader({
                 query(
                   collection(db, 'storeInvites'),
                   where('storeId', '==', storeId),
-                  limit(30),
+                  limit(200),
                 ),
                 {
                   module: 'settings',

@@ -8,7 +8,8 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
@@ -246,7 +247,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       if (err instanceof Error && (err.message.includes('Saldo insuficiente') || err.message.includes('vencido') || err.message.includes('não encontrado'))) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'controlledDispensing');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);

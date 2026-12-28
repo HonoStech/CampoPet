@@ -211,7 +211,7 @@ export function checkEntitlement(
     } else if (request.quota === 'activeUsers') {
       current = usage.activeUsersCount;
       limit = quotas.maxUsers;
-      label = 'usuários ativos';
+      label = 'pessoas com acesso, contando os convites em aberto';
     } else if (request.quota === 'activeStores') {
       current = usage.activeStoresCount;
       limit = quotas.maxStores;

@@ -1587,41 +1587,43 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                     Nota: {activeFiscalLabel}
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={readOnly}
-                    onClick={() => {
-                      if (!hasScaleFeature) {
-                        onEntitlementError(
-                          new ApiEntitlementError({
-                            code: 'FEATURE_NOT_INCLUDED',
-                            message:
-                              'Integração com etiquetas EAN-13 de balanças etiquetadoras está inclusa a partir do plano Essential.',
-                            correlationId: 'pdv_scale_demo_btn',
-                            upgradePlanId: 'essential',
-                          }),
-                        );
-                        return;
-                      }
-                      const scaleCode = '2000000025009';
-                      const parsed = parseScaleBarcodeEan13(scaleCode, variants);
-                      if (parsed?.matchedVariant) {
-                        addVariantToCart(parsed.matchedVariant, parsed.weightKg);
-                        setScaleBanner(
-                          `Etiqueta EAN-13 (${scaleCode}) lida: ${parsed.matchedVariant.productName} · ${formatKg(parsed.weightKg)}`,
-                        );
-                      } else {
-                        setScaleBanner(
-                          'Nenhum item a granel com código de balança encontrado nesta unidade.',
-                        );
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
-                    title="Testa leitura de etiqueta EAN-13 de balança (2,500 kg)"
-                  >
-                    <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
-                    EAN-13 2,5 kg
-                  </button>
+                  {(isDemoPresenter || publicDemo) && (
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      onClick={() => {
+                        if (!hasScaleFeature) {
+                          onEntitlementError(
+                            new ApiEntitlementError({
+                              code: 'FEATURE_NOT_INCLUDED',
+                              message:
+                                'Integração com etiquetas EAN-13 de balanças etiquetadoras está inclusa a partir do plano Essential.',
+                              correlationId: 'pdv_scale_demo_btn',
+                              upgradePlanId: 'essential',
+                            }),
+                          );
+                          return;
+                        }
+                        const scaleCode = '2000000025009';
+                        const parsed = parseScaleBarcodeEan13(scaleCode, variants);
+                        if (parsed?.matchedVariant) {
+                          addVariantToCart(parsed.matchedVariant, parsed.weightKg);
+                          setScaleBanner(
+                            `Etiqueta EAN-13 (${scaleCode}) lida: ${parsed.matchedVariant.productName} · ${formatKg(parsed.weightKg)}`,
+                          );
+                        } else {
+                          setScaleBanner(
+                            'Nenhum item a granel com código de balança encontrado nesta unidade.',
+                          );
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
+                      title="Testa leitura de etiqueta EAN-13 de balança (2,500 kg)"
+                    >
+                      <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
+                      EAN-13 2,5 kg
+                    </button>
+                  )}
                 </div>
               </div>
 

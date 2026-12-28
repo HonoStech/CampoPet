@@ -82,6 +82,7 @@ import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
 import { registerPurchaseRoutes } from './routes/purchaseRoutes.ts';
 import { registerTaxRoutes } from './routes/taxRoutes.ts';
+import { registerTeamRoutes } from './routes/teamRoutes.ts';
 import { registerPushRoutes } from './routes/pushRoutes.ts';
 import type { CallerAccessResult, RouteContext } from './routes/routeContext.ts';
 import {
@@ -98,6 +99,7 @@ import { makeServerId } from './serverIds.ts';
 import { isStaticFilePath, serveImages, setImageCache } from './staticImages.ts';
 import { transferStock } from './stockTransfer.ts';
 import { categoriesRef, toCategories, writeCategories } from './storeCategories.ts';
+import { countSeats, readTeam } from './storeTeam.ts';
 
 function extractRequestOrigin(req: Request): string {
   const rawProto = String(req.header('x-forwarded-proto') || req.protocol || 'http')
@@ -660,6 +662,7 @@ export function createApiApp(): express.Express {
   registerPushRoutes(app, routeContext);
   registerPurchaseRoutes(app, routeContext);
   registerTaxRoutes(app, routeContext);
+  registerTeamRoutes(app, routeContext);
   registerPaymentRoutes(app, routeContext);
   registerContractRoutes(app, routeContext);
 
@@ -691,7 +694,7 @@ export function createApiApp(): express.Express {
       const state = await ensureOrganizationStateForStore(storeId);
       const quotas = computeEffectiveQuotas(state.subscription);
 
-      const [invoices, contracts, storeDocs] = await Promise.all([
+      const [invoices, contracts, team, storeDocs] = await Promise.all([
         isManaging
           ? adminDb
               .collection(`organizations/${state.organization.id}/invoices`)
@@ -701,6 +704,7 @@ export function createApiApp(): express.Express {
               .then((s) => s.docs)
           : [],
         effectiveRole === 'admin' && !store.isDemo ? listContracts(state.organization.id) : [],
+        isManaging ? readTeam(state.organization.id, storeId) : null,
         isManaging
           ? adminDb
               .collection('stores')
@@ -717,7 +721,7 @@ export function createApiApp(): express.Express {
       res.status(200).json({
         organization: state.organization,
         subscription: state.subscription,
-        usage: state.usage,
+        usage: team ? { ...state.usage, activeUsersCount: countSeats(team) } : state.usage,
         quotas: {
           ...quotas,
           features: Array.from(quotas.features),

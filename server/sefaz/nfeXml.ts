@@ -23,16 +23,25 @@ export interface SignedNote {
 
 const PROCESS_VERSION = 'CampoPet 1.0';
 
-/** Dados da empresa que desenvolve o sistema, exigidos por parte dos estados (grupo infRespTec). */
-export function readTechnicalContact(env: NodeJS.ProcessEnv = process.env): ResponsavelTecnico | undefined {
+/**
+ * Dados da empresa que desenvolve o sistema, exigidos por parte dos estados (grupo infRespTec).
+ * Cada estado dá o próprio código de segurança (CSRT). Ele não sai na nota, só o hash: não pode ir para log nem tela.
+ */
+export function readTechnicalContact(uf: string, env: NodeJS.ProcessEnv = process.env): ResponsavelTecnico | undefined {
   const contact = {
     cnpj: String(env.FISCAL_TECH_CNPJ || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase(),
     contato: String(env.FISCAL_TECH_NAME || '').trim(),
     email: String(env.FISCAL_TECH_EMAIL || '').trim(),
     telefone: String(env.FISCAL_TECH_PHONE || '').replace(/\D/g, ''),
   };
-  return Object.values(contact).every(Boolean) ? contact : undefined;
+  if (!Object.values(contact).every(Boolean)) return undefined;
+  const [, idCSRT, csrt] = String(env[`FISCAL_TECH_CSRT_${uf}`] || '').trim().match(/^(\d{2}):(\S+)$/) ?? [];
+  return csrt ? { ...contact, idCSRT, csrt } : contact;
 }
+
+/** SHA-1 do CSRT seguido da chave de acesso (NT 2018.005). */
+export const csrtHash = (csrt: string, accessKey: string): string =>
+  crypto.createHash('sha1').update(csrt + accessKey, 'utf8').digest('base64');
 
 /** A SEFAZ recusa código numérico igual ao número da nota (rejeição 897). */
 function randomNumericCode(noteNumber: number): string {
@@ -93,13 +102,15 @@ export function buildQrCodeUrl(xml: string, accessKey: string, uf: string, priva
 
 /** A nota completa, ainda sem assinatura. A loja de demonstração para aqui; `fixed` mantém a chave dos exemplos. */
 export function buildUnsignedNote(props: NFeProps, fixed?: { yearMonth: string; code: string }): SignedNote {
-  const technicalContact = readTechnicalContact();
+  const technicalContact = readTechnicalContact(props.identificacao.uf);
   const built = new DefaultXmlBuilder().build({
     ...props,
     ...(technicalContact ? { responsavelTecnico: technicalContact } : {}),
   });
   const { xml: keyed, accessKey } = replaceAccessKey(built, props, fixed);
   let xml = keyed.replace(/<verProc>[^<]*<\/verProc>/, `<verProc>${PROCESS_VERSION}</verProc>`);
+  // A biblioteca calcula este hash com a chave que ela gerou, e não com a definitiva (rejeição 978).
+  if (technicalContact?.csrt) xml = xml.replace(/<hashCSRT>[^<]*</, `<hashCSRT>${csrtHash(technicalContact.csrt, accessKey)}<`);
   // Só operação a distância informa se houve intermediador (rejeição 435 no balcão).
   if (![2, 3, 4, 9].includes(props.identificacao.presencaComprador)) xml = xml.replace(/<indIntermed>\d<\/indIntermed>/, '');
   // No Simples vai só o grupo próprio (NT 2026.005, tabela 2.3); a biblioteca acrescenta o do regime regular zerado.

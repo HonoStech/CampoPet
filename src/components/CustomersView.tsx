@@ -22,7 +22,8 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
 import { maskDocument } from '../lib/masking.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import {
@@ -119,6 +120,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [customerForm, setCustomerForm] = useState(EMPTY_CUSTOMER_FORM);
   const [cepLoading, setCepLoading] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [showAnimalForm, setShowAnimalForm] = useState(false);
@@ -144,6 +146,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
   const loadCustomerDetails = async (customer: Customer) => {
     const reqId = ++detailsReqIdRef.current;
+    setDetailError(null);
     setSelectedCustomer(customer);
     setLoadingDetails(true);
     try {
@@ -184,11 +187,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       );
     } catch (err) {
       if (detailsReqIdRef.current !== reqId) return;
-      handleFirestoreError(
-        err,
-        OperationType.LIST,
-        `customers/${customer.id}/details`,
-      );
+      setDetailError(classifyError(err).userMessage);
     } finally {
       if (detailsReqIdRef.current === reqId) {
         setLoadingDetails(false);
@@ -373,11 +372,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       setShowCustomerModal(false);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(
-        err,
-        editingCustomerId ? OperationType.UPDATE : OperationType.CREATE,
-        'customers',
-      );
+      setFormError(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -413,11 +408,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       setShowAnimalForm(false);
       await loadCustomerDetails(selectedCustomer);
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.CREATE,
-        `customers/${selectedCustomer.id}/animals`,
-      );
+      setDetailError(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -431,11 +422,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       );
       await loadCustomerDetails(selectedCustomer);
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.DELETE,
-        `customers/${selectedCustomer.id}/animals/${animalId}`,
-      );
+      setDetailError(classifyError(err).userMessage);
     }
   };
 
@@ -463,11 +450,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       setShowPropertyForm(false);
       await loadCustomerDetails(selectedCustomer);
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.CREATE,
-        `customers/${selectedCustomer.id}/ruralProperties`,
-      );
+      setDetailError(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -493,6 +476,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
   const handleAnonymizeCustomerLgpd = async (c: Customer) => {
     if (!canManageCreditAndLgpd) return;
+    setDetailError(null);
     try {
       await updateDoc(doc(db, 'stores', storeId, 'customers', c.id), {
         name: `Cliente Anonimizado ${c.id.slice(-4)}`,
@@ -514,7 +498,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       });
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `customers/${c.id}`);
+      setDetailError(classifyError(err).userMessage);
     }
   };
 
@@ -706,6 +690,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   </button>
                 )}
               </div>
+              {detailError && (
+                <p role="alert" className="rounded-lg border border-[#B55835]/40 bg-[#F8E9DF] px-3.5 py-2.5 text-xs font-medium text-[#964427]">
+                  {detailError}
+                </p>
+              )}
 
               <div className="space-y-1.5 text-xs text-[#4E5C2E]">
                 <p className="flex items-center gap-1.5 text-[#2C3618]">

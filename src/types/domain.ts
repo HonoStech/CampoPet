@@ -417,6 +417,8 @@ export interface StoreInvite {
   role: 'admin' | 'manager' | 'cashier' | 'stockist' | 'customer';
   active: boolean;
   createdByUid: string;
+  /** Quem usou o convite. Cada um vale uma vez. */
+  acceptedByUid?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -836,7 +838,29 @@ export interface FiscalAutomationTerm {
 export type FiscalJobTrigger = 'counter' | 'delivery' | 'pickup' | 'manual';
 export type FiscalJobStatus = 'waiting' | 'running' | 'needs_action';
 
-/** Nota que devia ter saído e ainda não saiu. */
+export type FiscalSetupStepId =
+  | 'company'
+  | 'certificate'
+  | 'taxes'
+  | 'test_note'
+  | 'production'
+  | 'simples_rates'
+  | 'legacy_notes'
+  | 'issue'
+  | 'inbound'
+  | 'devices';
+
+/** Um passo para a loja começar a emitir, conferido pelo servidor. */
+export interface FiscalSetupStep {
+  id: FiscalSetupStepId;
+  title: string;
+  /** O que falta, ou como ficou. */
+  detail: string;
+  isDone: boolean;
+  /** A loja funciona sem ele. */
+  isOptional?: boolean;
+}
+
 /** O que a loja precisa saber sobre as notas sem abrir o Hub Fiscal. */
 export interface FiscalAlerts {
   needsAction: number;
@@ -846,6 +870,7 @@ export interface FiscalAlerts {
   emissionPaused: boolean;
 }
 
+/** Nota que devia ter saído e ainda não saiu. */
 export interface FiscalJobView {
   id: string;
   orderId: string;

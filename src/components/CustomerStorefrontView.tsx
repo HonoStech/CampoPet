@@ -54,7 +54,7 @@ import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx
 import { BrandLogo } from './BrandLogo.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { db } from '../lib/firebase.ts';
 import {
   addDaysIsoDate,
   formatBRL,
@@ -779,7 +779,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       setFeedback(`Assinatura de "${sub.productName}" atualizada.`);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `stores/${storeId}/subscriptions/${sub.id}`);
+      setErrorBanner(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }

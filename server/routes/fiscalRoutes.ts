@@ -10,6 +10,7 @@ import { FiscalError } from '../fiscalErrors.ts';
 import { listFiscalJobs } from '../fiscalJobs.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
 import { dismissFiscalJob, retryStoreJobs, runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
+import { readFiscalSetup } from '../fiscalSetup.ts';
 import type { FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
 import { resolveOrderModel } from '../fiscalSales.ts';
 import { runDueInboundCaptures } from '../inboundCapture.ts';
@@ -121,6 +122,19 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       res.status(200).json({ ok: true, config, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_CONFIG_READ_ERROR', 'Erro ao consultar configuração fiscal.', correlationId);
+    }
+  });
+
+  // 1a. GET /api/stores/:storeId/fiscal/setup — o que falta para a loja emitir
+  app.get('/api/stores/:storeId/fiscal/setup', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      await requireStoreRole(req, storeId, ['admin', 'manager']);
+      await assertStoreEntitlement(storeId, 'fiscal');
+      res.status(200).json({ ok: true, steps: await readFiscalSetup(storeId), correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'FISCAL_SETUP_ERROR', 'Não foi possível conferir o que falta para emitir.', correlationId);
     }
   });
 

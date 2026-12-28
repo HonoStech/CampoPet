@@ -152,6 +152,7 @@ const SuperAdminView = lazy(() =>
   })),
 );
 import {
+  acceptInviteViaServer,
   ApiEntitlementError,
   bootstrapDemoSaasViaServer,
   fetchOrgBillingOverview,
@@ -477,7 +478,8 @@ export default function App() {
         const snap = await trackedGetDoc(userRef, 'authProfile');
         let profile: UserProfile;
 
-        const findActiveInvite = async (): Promise<StoreInvite | null> => {
+        // O convite vale uma vez, e quem confere é o servidor.
+        const acceptOpenInvite = async (usedInviteId: string): Promise<UserProfile | null> => {
           if (!emailLower || !user.emailVerified) return null;
           const invSnap = await trackedGetDocs(
             query(
@@ -487,10 +489,15 @@ export default function App() {
             ),
             'authProfile',
           );
-          const match = invSnap.docs
-            .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
-            .find((inv) => inv.active);
-          return match || null;
+          for (const invite of invSnap.docs) {
+            if (invite.get('active') !== true || invite.id === usedInviteId) continue;
+            try {
+              return (await acceptInviteViaServer(invite.id)).profile;
+            } catch (err) {
+              setActionError(classifyError(err).userMessage);
+            }
+          }
+          return null;
         };
 
         if (!snap.exists()) {
@@ -517,32 +524,21 @@ export default function App() {
               active: true,
             };
           } else {
-            const invite = await findActiveInvite();
-            const initialRole: UserRole = invite ? invite.role : 'customer';
-            const initialStoreId = invite ? invite.storeId : '';
-            const inviteId = invite ? invite.id : '';
-
-            await setDoc(userRef, {
-              uid: user.uid,
-              email: emailLower,
-              displayName: user.displayName || emailLower || 'Usuário',
-              role: initialRole,
-              storeId: initialStoreId,
-              inviteId,
-              active: true,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            profile = {
-              id: user.uid,
-              uid: user.uid,
-              email: emailLower,
-              displayName: user.displayName || emailLower || 'Usuário',
-              role: initialRole,
-              storeId: initialStoreId,
-              inviteId,
-              active: true,
-            };
+            const invited = await acceptOpenInvite('');
+            if (invited) profile = invited;
+            else {
+              const customer = {
+                uid: user.uid,
+                email: emailLower,
+                displayName: user.displayName || emailLower || 'Usuário',
+                role: 'customer' as const,
+                storeId: '',
+                inviteId: '',
+                active: true,
+              };
+              await setDoc(userRef, { ...customer, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+              profile = { id: user.uid, ...customer };
+            }
           }
         } else {
           const raw = snap.data() as Partial<UserProfile>;
@@ -572,24 +568,8 @@ export default function App() {
               inviteId: '',
               active: true,
             };
-          } else if (profile.role === 'customer') {
-            const invite = await findActiveInvite();
-            if (invite) {
-              await updateDoc(userRef, {
-                role: invite.role,
-                storeId: invite.storeId,
-                inviteId: invite.id,
-                active: true,
-                updatedAt: serverTimestamp(),
-              });
-              profile = {
-                ...profile,
-                role: invite.role,
-                storeId: invite.storeId,
-                inviteId: invite.id,
-                active: true,
-              };
-            }
+          } else if (profile.role === 'customer' || !profile.active) {
+            profile = (await acceptOpenInvite(profile.inviteId)) ?? profile;
           }
         }
 
@@ -600,7 +580,7 @@ export default function App() {
 
         if (profile.role === 'super_admin') {
           await loadSuperAdminData();
-        } else if (profile.storeId && profile.role !== 'customer') {
+        } else if (profile.active && profile.storeId && profile.role !== 'customer') {
           await loadStoreWorkspaceData(profile.storeId, profile.role);
         } else {
           let isDemoOpen = false;
@@ -1362,6 +1342,11 @@ export default function App() {
               Você entrou como <strong>{userProfile.email}</strong> (perfil{' '}
               {ROLE_LABELS[userProfile.role]}). Peça o convite a quem administra a loja. Se a loja ainda não usa o CampoPet, contrate um plano.
             </p>
+            {actionError && (
+              <p role="alert" className="mt-3 rounded-lg bg-[#F8E9DF] px-3 py-2 text-sm font-medium text-[#964427]">
+                {actionError}
+              </p>
+            )}
             <div className="mt-5 flex flex-col gap-2.5">
               {canContract && (
                 <button
@@ -2091,7 +2076,6 @@ export default function App() {
                     storeId={activeStoreId}
                     entries={financialEntries}
                     customers={customers}
-                    feedAlertDaysBefore={mainSettings?.feedAlertDaysBefore ?? 7}
                     hasCrediarioFeature={hasCrediarioFeature}
                     hasFinancialFeature={hasFinancialFeature}
                     onUpgradeClick={() => handleNavigate('billing')}
@@ -2160,7 +2144,7 @@ export default function App() {
                     storeInvites={storeInvites}
                     auditLogs={auditLogs}
                     effectiveRole={effectiveRole}
-                    maxUsersQuota={orgBilling?.quotas.maxUsers}
+                    seats={orgBilling ? { used: orgBilling.usage.activeUsersCount, limit: orgBilling.quotas.maxUsers } : undefined}
                     actorUid={firebaseUser.uid}
                     actorEmail={userProfile.email}
                     onNavigate={(target) => handleNavigate(target)}

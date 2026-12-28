@@ -168,7 +168,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               },
               {
                 id: 'es_rbac',
-                label: '5. RBAC Granular (5 usuários)',
+                label: '5. Perfis de acesso (5 pessoas)',
                 detail: 'Use "Testar visão por perfil" na barra lateral',
                 action: () => onNavigate('settings'),
               },

@@ -21,7 +21,6 @@ interface FinancialViewProps {
   storeId: string;
   entries: FinancialEntry[];
   customers: Customer[];
-  feedAlertDaysBefore: number;
   hasCrediarioFeature?: boolean;
   hasFinancialFeature: boolean;
   onUpgradeClick: () => void;

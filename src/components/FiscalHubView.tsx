@@ -50,6 +50,7 @@ import { InboundPanel } from './fiscal/InboundPanel.tsx';
 import { LegacyNoteModal } from './fiscal/LegacyNoteModal.tsx';
 import { saveBlob } from './fiscal/panel.ts';
 import { ServiceInvoicePanel } from './fiscal/ServiceInvoicePanel.tsx';
+import { SetupSteps } from './fiscal/SetupSteps.tsx';
 import { TaxSetupPanel } from './fiscal/TaxSetupPanel.tsx';
 import { ReturnNoteModal } from './ReturnNoteModal.tsx';
 import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
@@ -58,6 +59,7 @@ import type {
   FiscalDocument,
   FiscalDocumentStatus,
   FiscalJobView,
+  FiscalSetupStepId,
   ProductVariant,
   SanitizedFiscalConfigDTO,
   StoreTenant,
@@ -78,6 +80,19 @@ const TAB_ROLES: Partial<Record<FiscalTab, readonly UserRole[]>> = {
   automation: MANAGERS,
   company: MANAGERS,
   inutilizar: MANAGERS,
+};
+
+const STEP_TABS: Record<FiscalSetupStepId, FiscalTab> = {
+  company: 'company',
+  certificate: 'company',
+  taxes: 'taxes',
+  test_note: 'docs',
+  production: 'company',
+  simples_rates: 'company',
+  legacy_notes: 'docs',
+  issue: 'automation',
+  inbound: 'inbound',
+  devices: 'inbound',
 };
 
 interface FiscalHubViewProps {
@@ -515,7 +530,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {/* Download mensal de XMLs emitidos: ícone exibido SOMENTE a partir do 1º dia do mês subsequente */}
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] px-2.5 py-1.5">
+            <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] px-2.5 py-1.5">
               <CalendarClock className="h-3.5 w-3.5 text-[#4E5C2E] dark:text-[#A9C27B]" />
               <label htmlFor="fiscal-monthly-xml-month" className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3] whitespace-nowrap">
                 XMLs do mês:
@@ -634,6 +649,18 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           <span>{errorMsg}</span>
           <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer"><X className="h-3.5 w-3.5" /></button>
         </div>
+      )}
+
+      {serverConfig && canManage && (
+        <SetupSteps
+          storeId={storeId}
+          config={serverConfig}
+          notesVersion={docsList}
+          onOpen={(step) => {
+            setTab(STEP_TABS[step]);
+            if (step === 'test_note') setShowEmitModal(true);
+          }}
+        />
       )}
 
       {/* ABA 1: BUSCA & CONSULTA DE NOTAS */}

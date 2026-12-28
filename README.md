@@ -22,7 +22,7 @@ npm run typecheck    # Checagem TypeScript (strict: true)
 npm run lint         # ESLint nas regras do Firestore + tsc --noEmit
 npm run lint:rules   # ESLint @firebase/eslint-plugin-security-rules
 npm run test         # Executa todos os testes unitários (tsx --test)
-npm run test:rules   # Testa firestore.rules no Firebase Emulator (requer Java 21 + firebase-tools)
+npm run test:rules   # Testa firestore.rules no Firebase Emulator (requer Java 25 + firebase-tools)
 npm run build        # Build de produção em dist/
 ```
 
@@ -38,8 +38,8 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 - `FISCAL_TICK_SECRET`: protege `POST /api/internal/fiscal/tick`. Enquanto está no ar, o servidor reenvia as notas pendentes a cada minuto, busca as de compra a cada hora, confere os pagamentos do plano a cada 10 minutos, repete as devoluções que falharam e apaga os registros de acesso com mais de 6 meses. Se a hospedagem o desliga quando ninguém usa (Cloud Run com mínimo zero), configure um agendador externo (Cloud Scheduler, cron) para chamar esse endereço a cada poucos minutos: ele faz tudo isso, não só a parte fiscal.
 - `FISCAL_HTTP_TIMEOUT_MS`: espera máxima por uma resposta da SEFAZ (padrão 30000).
 - `FISCAL_TECH_CNPJ`, `FISCAL_TECH_NAME`, `FISCAL_TECH_EMAIL`, `FISCAL_TECH_PHONE`: opcionais; empresa responsável pelo sistema, impressa na nota (alguns estados exigem). Só entram com os quatro preenchidos.
+- `FISCAL_TECH_CSRT_<UF>`: código de segurança do responsável técnico (CSRT) naquele estado, no formato `01:CODIGO`. A empresa do sistema pede na página da SEFAZ do estado. O Paraná já exige; nos demais, preencha quando passarem a exigir.
 - `APP_ENCRYPTION_KEY`: Chave do cofre de credenciais fiscais e de pagamento (obrigatória em produção).
-- `WHATSAPP_CLOUD_TOKEN`, `WHATSAPP_APP_SECRET`: WhatsApp Business Cloud API.
 
 ## Política de Retenção e LGPD
 

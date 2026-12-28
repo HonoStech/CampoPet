@@ -227,7 +227,7 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
     throw new FiscalError(
       409,
       'FISCAL_NFSE_LAYOUT_PENDING',
-      'Desde 01/03/2027 a nota de serviço do Simples precisa informar IBS e CBS, e o CampoPet ainda não envia esses campos. Emita pelo site nfse.gov.br.',
+      'Desde 01/03/2027 a nota de serviço do Simples precisa informar IBS e CBS, e o leiaute que o sistema usa ainda não tem esses campos. Emita pelo site nfse.gov.br.',
     );
   }
   const core = ctx.isDemo ? null : openCore(ctx);

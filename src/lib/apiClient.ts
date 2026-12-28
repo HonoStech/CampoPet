@@ -23,11 +23,12 @@ import type {
   FiscalAutomationTerm,
   FiscalDocument,
   FiscalDocumentItem,
-  FiscalReturnSource,
   FiscalDocumentStatus,
   FiscalEnvironment,
   FiscalIssueTriggers,
   FiscalJobView,
+  FiscalReturnSource,
+  FiscalSetupStep,
   InboundDfeDocument,
   InboundNotices,
   OrderStatus,
@@ -49,15 +50,17 @@ import type {
   StoreNotification,
   StoreOrder,
   StoreTenant,
+  TaxAudit,
   TaxChoice,
   TaxChoiceScope,
   TaxRegime,
   TaxSetupDraft,
-  TaxAudit,
   TaxSetupPreview,
   TaxSetupStatus,
   UnifiedCheckoutIntentResponse,
   UsageMeters,
+  UserProfile,
+  UserRole,
 } from '../types/domain.ts';
 import { encodeSelection, type PlanPaymentMethod, type PlanQuote, type PlanSelection } from './contracting.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
@@ -723,6 +726,10 @@ export function fetchStoreFiscalConfig(
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/config`, { method: 'GET' });
 }
 
+export function fetchFiscalSetupViaServer(storeId: string): Promise<{ ok: boolean; steps: FiscalSetupStep[] }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/setup`, { method: 'GET' });
+}
+
 export interface FiscalConfigPayload {
   environment?: FiscalEnvironment;
   cnpj?: string;
@@ -1128,6 +1135,25 @@ export function confirmInboundNoticesViaServer(
   ids: string[],
 ): Promise<{ ok: boolean; confirmed: number }> {
   return apiFetch(`${noticesPath(storeId)}/confirm`, { method: 'POST', body: { kind, ids } });
+}
+
+const teamPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/team`;
+
+export function inviteMemberViaServer(storeId: string, invite: { email: string; role: UserRole }): Promise<{ ok: boolean; inviteId: string }> {
+  return apiFetch(`${teamPath(storeId)}/invites`, { method: 'POST', body: invite });
+}
+
+export function setInviteViaServer(storeId: string, inviteId: string, active: boolean): Promise<{ ok: boolean }> {
+  return apiFetch(`${teamPath(storeId)}/invites/${encodeURIComponent(inviteId)}`, { method: 'PUT', body: { active } });
+}
+
+export function updateMemberViaServer(storeId: string, uid: string, patch: { role?: UserRole; active?: boolean }): Promise<{ ok: boolean }> {
+  return apiFetch(`${teamPath(storeId)}/members/${encodeURIComponent(uid)}`, { method: 'PUT', body: patch });
+}
+
+/** Dá o acesso do convite à conta que entrou. */
+export function acceptInviteViaServer(inviteId: string): Promise<{ ok: boolean; profile: UserProfile }> {
+  return apiFetch('/api/team/accept-invite', { method: 'POST', body: { inviteId } });
 }
 
 const notificationsPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/notifications`;

@@ -8,7 +8,8 @@ import test, { after, before, beforeEach, type TestContext } from 'node:test';
 import { readA1Certificate } from '../../server/sefaz/certificate.ts';
 import { GovConnectionError, openGovConnection, overrideGovConnection, sefazTransport } from '../../server/sefaz/transport.ts';
 import { findSchemaErrors } from '../../server/sefaz/xmlSchema.ts';
-import { readTechnicalContact } from '../../server/sefaz/nfeXml.ts';
+import { csrtHash, readTechnicalContact } from '../../server/sefaz/nfeXml.ts';
+import { mapSefazRejection } from '../../server/sefaz/rejections.ts';
 import type { FiscalError } from '../../server/fiscalErrors.ts';
 import {
   makeValidAccessKey,
@@ -318,10 +319,29 @@ test('MSG-05: SEFAZ parada, com erro interno ou resposta sem sentido não gasta 
 });
 
 test('MSG-06: responsável técnico do sistema entra na nota só quando está completo', async (t) => {
-  assert.equal(readTechnicalContact({}), undefined);
-  assert.equal(readTechnicalContact({ FISCAL_TECH_CNPJ: SYNTHETIC_STORE_1_CNPJ }), undefined);
+  assert.equal(readTechnicalContact('SP', {}), undefined);
+  assert.equal(readTechnicalContact('SP', { FISCAL_TECH_CNPJ: SYNTHETIC_STORE_1_CNPJ }), undefined);
   setEnv(t, { FISCAL_TECH_CNPJ: SYNTHETIC_STORE_1_CNPJ, FISCAL_TECH_NAME: 'Equipe Técnica', FISCAL_TECH_EMAIL: 'suporte@exemplo.com.br', FISCAL_TECH_PHONE: '1633334444' });
   await emit('nfe', 'msg-tec');
   const block = readXmlBlock(h.gov.lastNote, 'infRespTec');
   assert.deepEqual([readXmlTag(block, 'CNPJ'), readXmlTag(block, 'fone')], [SYNTHETIC_STORE_1_CNPJ, '1633334444']);
+});
+
+test('MSG-08: o hash do CSRT usa a chave definitiva da nota, e o código do estado não sai em lugar nenhum', async (t) => {
+  // Exemplo da Nota Técnica 2018.005.
+  assert.equal(csrtHash('G8063VRTNDMO886SFNK5LDUDEI24XJ22YIPO', '41180678393592000146558900000006041028190697'), 'aWv6LeEM4X6u4+qBI2OYZ8grigw=');
+  const secret = 'CSRTDETESTE0123456789ABCDEFGHIJKLMNO';
+  setEnv(t, {
+    FISCAL_TECH_CNPJ: SYNTHETIC_STORE_1_CNPJ, FISCAL_TECH_NAME: 'Equipe Técnica', FISCAL_TECH_EMAIL: 'suporte@exemplo.com.br', FISCAL_TECH_PHONE: '1633334444',
+    FISCAL_TECH_CSRT_SP: `01:${secret}`, FISCAL_TECH_CSRT_PR: '02:OUTRO',
+  });
+  for (const model of ['nfe', 'nfce'] as const) {
+    const answer = await emit(model, `msg-csrt-${model}`);
+    const block = readXmlBlock(h.gov.lastNote, 'infRespTec');
+    const accessKey = /Id="NFe(\d{44})"/.exec(h.gov.lastNote)?.[1] ?? '';
+    assert.deepEqual([readXmlTag(block, 'idCSRT'), readXmlTag(block, 'hashCSRT')], ['01', csrtHash(secret, accessKey)], model);
+    assert.equal([answer.text, h.gov.lastNote].join().includes(secret), false);
+  }
+  const refused = mapSefazRejection('975', 'Obrigatoria a informacao do identificador do CSRT e do Hash do CSRT');
+  assert.match(refused, /Não é erro da loja: quem resolve é a empresa responsável pelo sistema/);
 });

@@ -131,17 +131,6 @@ service cloud.firestore {
       return isVerifiedUser() && isDemoStore(storeId);
     }
 
-    function hasValidInviteForAuth(d) {
-      return isValidId(d.inviteId)
-        && exists(/databases/$(database)/documents/storeInvites/$(d.inviteId))
-        && get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.active == true
-        && (!('expiresAt' in get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data) || get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.expiresAt > request.time)
-        && get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.email == authEmailLower()
-        && d.role == get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.role
-        && d.storeId == get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.storeId
-        && d.active == true;
-    }
-
     function strRange(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
@@ -710,6 +699,7 @@ service cloud.firestore {
       }
     }
 
+    // A loja convida, aceita e muda a equipe pelo servidor, que confere o limite do plano e usa cada convite uma vez.
     match /storeInvites/{inviteId} {
       allow get: if isValidId(inviteId) && (
         isSuperAdmin() ||
@@ -725,7 +715,7 @@ service cloud.firestore {
         && incoming().createdByUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isSuperAdmin() || isStoreAdmin(incoming().storeId));
+        && isSuperAdmin();
       allow update: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
         && incoming().storeId == existing().storeId
@@ -733,8 +723,8 @@ service cloud.firestore {
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isSuperAdmin() || isStoreAdmin(existing().storeId));
-      allow delete: if isValidId(inviteId) && (isSuperAdmin() || isStoreAdmin(existing().storeId));
+        && isSuperAdmin();
+      allow delete: if isValidId(inviteId) && isSuperAdmin();
     }
 
     match /users/{userId} {
@@ -752,7 +742,6 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (hasSuperAdminClaim() && isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
-          (isOwner(userId) && incoming().uid == request.auth.uid && hasValidInviteForAuth(incoming())) ||
           (isOwner(userId) && incoming().uid == request.auth.uid && incoming().email.lower() == authEmailLower() && incoming().role == 'customer' && incoming().storeId == '' && incoming().inviteId == '' && incoming().active == true)
         );
       allow update: if isValidId(userId)
@@ -764,8 +753,6 @@ service cloud.firestore {
         && (
           (hasSuperAdminClaim() && isOwner(userId) && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
           (isSuperAdmin() && existing().role != 'super_admin' && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
-          (existing().storeId != '' && existing().role != 'super_admin' && isStoreAdmin(existing().storeId) && incoming().storeId == existing().storeId && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
-          (isOwner(userId) && existing().role == 'customer' && hasValidInviteForAuth(incoming())) ||
           (isOwner(userId) && incoming().role == existing().role && incoming().storeId == existing().storeId && incoming().inviteId == existing().inviteId && incoming().active == existing().active && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );
       allow delete: if false;

@@ -231,7 +231,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
 
   const meters = [
     { label: 'Caixas abertos', current: usage.activeRegistersCount, limit: quotas.maxRegisters },
-    { label: 'Pessoas com acesso', current: usage.activeUsersCount, limit: quotas.maxUsers },
+    { label: 'Pessoas com acesso e convites em aberto', current: usage.activeUsersCount, limit: quotas.maxUsers },
     { label: 'Lojas (CNPJ)', current: usage.activeStoresCount, limit: quotas.maxStores },
     { label: 'Notas emitidas no mês', current: usage.fiscalDocumentsCount, limit: quotas.fiscalMonthlyQuota },
   ];

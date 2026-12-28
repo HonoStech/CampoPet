@@ -26,7 +26,8 @@ import {
 } from '../lib/batchFactoring.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { roundQty3 } from '../lib/fefoEngine.ts';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import {
   calculateAbcCurve,
@@ -401,7 +402,7 @@ export const StockView: React.FC<StockViewProps> = ({
       ) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'bulkConversion');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);
@@ -467,7 +468,7 @@ export const StockView: React.FC<StockViewProps> = ({
       if (err instanceof Error && /não encontrada/i.test(err.message)) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'stockAdjustment');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);
@@ -594,7 +595,7 @@ export const StockView: React.FC<StockViewProps> = ({
       if (err instanceof Error && /não encontrada/i.test(err.message)) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'batches');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);
@@ -806,7 +807,7 @@ export const StockView: React.FC<StockViewProps> = ({
       ) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'batchFactoring');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);
@@ -843,7 +844,7 @@ export const StockView: React.FC<StockViewProps> = ({
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'productVariants');
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -879,7 +880,7 @@ export const StockView: React.FC<StockViewProps> = ({
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'batches');
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -999,7 +1000,7 @@ export const StockView: React.FC<StockViewProps> = ({
       ) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'writeOffBatch');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);

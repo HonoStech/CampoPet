@@ -64,6 +64,8 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
         port: Number(process.env.FIRESTORE_EMULATOR_HOST?.split(':')[1] || 8080),
       },
     });
+    // Um simulador já aberto guarda os dados da rodada anterior.
+    await testEnv.clearFirestore();
 
     await testEnv.withSecurityRulesDisabled(async (context) => {
       const db = context.firestore();
@@ -430,17 +432,28 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await assertFails(updateDoc(doc(as('dona'), 'users', 'dona'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
       await assertFails(updateDoc(doc(as('dona'), 'users', 'caixa'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
       await readsNothingOf('intruso', 'org_matriz', 'org_1');
-      await assertSucceeds(updateDoc(doc(as('intruso'), 'users', 'intruso'), { organizationId: '', updatedAt: serverTimestamp() }));
-      await assertFails(setDoc(doc(as('intruso'), 'storeInvites', 'inv_cumplice'), {
-        email: 'cumplice@x.com', storeId: 'org_matriz', storeName: 'Matriz', role: 'admin', active: true, createdByUid: 'intruso', ...stamps(),
-      }));
+      await assertFails(updateDoc(doc(as('intruso'), 'users', 'intruso'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
     });
 
-    it('convite legítimo é aceito, mas sem declarar outra empresa', async () => {
+    it('a equipe só muda pelo servidor: ninguém grava convite, aceita ou troca perfil direto no banco', async () => {
       const gerente = as('gerente');
-      const accepted = { ...profile('gerente', 'manager', 'org_outra', { inviteId: 'inv_gerente' }), ...stamps() };
-      await assertFails(setDoc(doc(gerente, 'users', 'gerente'), { ...accepted, organizationId: 'org_1' }));
-      await assertSucceeds(setDoc(doc(gerente, 'users', 'gerente'), accepted));
+      const accepted = profile('gerente', 'manager', 'org_outra', { inviteId: 'inv_gerente' });
+      await assertSucceeds(getDoc(doc(gerente, 'storeInvites', 'inv_gerente')));
+      await assertFails(setDoc(doc(gerente, 'users', 'gerente'), { ...accepted, ...stamps() }));
+      await assertSucceeds(setDoc(doc(gerente, 'users', 'gerente'), { ...profile('gerente', 'customer', ''), ...stamps() }));
+      const { role, storeId, inviteId } = accepted;
+      await assertFails(updateDoc(doc(gerente, 'users', 'gerente'), { role, storeId, inviteId, updatedAt: serverTimestamp() }));
+
+      const dona = as('dona');
+      await assertFails(setDoc(doc(dona, 'storeInvites', 'inv_direto'), {
+        email: 'novo@x.com', storeId: 'org_matriz', storeName: 'Matriz', role: 'cashier', active: true, createdByUid: 'dona', ...stamps(),
+      }));
+      await assertFails(updateDoc(doc(as('intruso'), 'storeInvites', 'inv_gerente'), { active: false, updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(dona, 'users', 'caixa'), { role: 'manager', updatedAt: serverTimestamp() }));
+      await assertFails(updateDoc(doc(dona, 'users', 'caixa'), { active: false, updatedAt: serverTimestamp() }));
+
+      // Depois que o servidor aceita, a pessoa lê a loja do convite e nada da outra empresa.
+      await testEnv.withSecurityRulesDisabled((context) => setDoc(doc(context.firestore(), 'users', 'gerente'), accepted));
       await assertSucceeds(getDoc(doc(gerente, 'stores', 'org_outra', 'orders', 'ord_1')));
       await readsNothingOf('gerente', 'org_matriz', 'org_1');
     });
