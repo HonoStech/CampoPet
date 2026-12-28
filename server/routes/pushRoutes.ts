@@ -15,7 +15,7 @@ export function registerPushRoutes(app: Express, ctx: RouteContext): void {
     const storeId = String(req.params.storeId || '').trim();
     if (!ctx.validIdRe.test(storeId)) throw new FiscalError(400, 'INVALID_STORE', 'ID de loja inválido.');
     const decoded = await verifyBearerToken(req.headers.authorization);
-    const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId);
+    const access = await ctx.resolveCallerAccess(decoded, storeId);
     if (!(INBOUND_ROLES as readonly string[]).includes(access.effectiveRole)) {
       throw new FiscalError(403, 'FORBIDDEN', 'Sem permissão para ver as notas de compra desta loja.');
     }

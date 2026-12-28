@@ -2,7 +2,7 @@
 
 ## Data Invariants
 1. **Super Admin Non-Fiscal Segregation & Provisioning Risk**:
-   - `super_admin` (authorized via Firebase Auth custom claim `super_admin: true`, maintained by `scripts/set-super-admin.ts`; legacy bootstrap fallback e-mail `aourui098@gmail.com` remains only until the custom claim is applied on production and then should be removed) can manage `/stores/{storeId}`, `/storeInvites/{inviteId}`, and `/users/{userId}` (platform provisioning only).
+   - `super_admin` (authorized via Firebase Auth custom claim `super_admin: true`, maintained by `scripts/set-super-admin.ts`, or via an active `/users/{uid}` record with role `super_admin`; no e-mail address has hard-coded access) can manage `/stores/{storeId}`, `/storeInvites/{inviteId}`, and `/users/{userId}` (platform provisioning only).
    - **Explicit Risk Notice**: Because `super_admin` provisions invites and roles, a compromised `super_admin` account can provision itself into a store via invite. **Mitigations**: require `email_verified == true`, MFA on the Google Workspace/Auth account, custom claim managed exclusively offline via Admin SDK (`scripts/set-super-admin.ts`), immutable `auditLogs`, and strict rule separation denying `super_admin` read/write access to all real subscriber store subcollections (`settings/*`, `products`, `productVariants`, `batches`, `stockMovements`, `customers`, `controlledDispensing`, `orders`, `subscriptions`, `auditLogs`).
    - Only the explicitly flagged fictional presentation sandbox `/stores/demo_campopet` (`isDemo == true`) allows preview reads.
 2. **Strict Cross-Store Fiscal & Inventory Isolation**:

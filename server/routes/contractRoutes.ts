@@ -1,5 +1,6 @@
 /** Contratação pelo site, desistência, cancelamento e a tela do administrador geral que cuida disso. */
 import type { Express, Request, Response } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import { decodeSelection, quotePlan, readPlanSelection, type PlanPaymentMethod, type PlanSelection } from '../../src/lib/contracting.ts';
 import { getSubscriptionPeriodState } from '../../src/lib/entitlements.ts';
 import type { BillingIssue, ServiceContract } from '../../src/types/domain.ts';
@@ -59,14 +60,18 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     }
   }
 
-  async function requireSigner(req: RequestWithCorrelation, correlationId: string): Promise<Signer> {
+  async function requireAccount(req: Request): Promise<DecodedIdToken> {
     const decoded = await verifyBearerToken(req.headers.authorization);
     if (!decoded.email || !decoded.email_verified) {
       throw new PaymentError(403, 'EMAIL_NOT_VERIFIED', 'Entre com uma conta do Google com e-mail confirmado.');
     }
+    return decoded;
+  }
+
+  function signerOf(req: Request, decoded: DecodedIdToken, correlationId: string): Signer {
     return {
       uid: decoded.uid,
-      email: decoded.email.trim().toLowerCase(),
+      email: (decoded.email || '').trim().toLowerCase(),
       displayName: String(decoded.name || '').trim(),
       ip: req.ip || '',
       port: clientPort(req),
@@ -75,11 +80,14 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     };
   }
 
+  const requireSigner = async (req: Request, correlationId: string) => signerOf(req, await requireAccount(req), correlationId);
+
   /** Administrador da loja. A loja suspensa também entra: ela precisa ver o plano, pagar e cancelar. */
   async function requireOwner(req: RequestWithCorrelation, correlationId: string, storeId: string) {
     if (!ctx.validIdRe.test(storeId)) throw new PaymentError(400, 'INVALID_STORE_ID', 'Loja inválida.');
-    const signer = await requireSigner(req, correlationId);
-    const { effectiveRole, store, displayName } = await ctx.resolveCallerAccess(signer.uid, signer.email, true, storeId, { allowSuspended: true });
+    const decoded = await requireAccount(req);
+    const signer = signerOf(req, decoded, correlationId);
+    const { effectiveRole, store, displayName } = await ctx.resolveCallerAccess(decoded, storeId, { allowSuspended: true });
     if (effectiveRole !== 'admin') {
       throw new PaymentError(403, 'FORBIDDEN', 'Só o proprietário da loja contrata, muda ou cancela o plano.');
     }
@@ -98,10 +106,10 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   async function requireContract(req: RequestWithCorrelation, correlationId: string): Promise<ServiceContract> {
     const id = String(req.params.contractId || '');
     if (!ctx.validIdRe.test(id)) throw new PaymentError(400, 'INVALID_CONTRACT', 'Contrato inválido.');
-    const signer = await requireSigner(req, correlationId);
+    const decoded = await requireAccount(req);
     const contract = await readContract(id);
-    if (contract.kind !== 'new_store' || contract.uid !== signer.uid) {
-      const access = await ctx.resolveCallerAccess(signer.uid, signer.email, true, contract.storeId, { allowSuspended: true }).catch(() => null);
+    if (contract.kind !== 'new_store' || contract.uid !== decoded.uid) {
+      const access = await ctx.resolveCallerAccess(decoded, contract.storeId, { allowSuspended: true }).catch(() => null);
       if (access?.effectiveRole !== 'admin' || access.store.organizationId !== contract.organizationId) {
         throw new PaymentError(404, 'CONTRACT_NOT_FOUND', 'Contrato não encontrado.');
       }

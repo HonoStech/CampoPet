@@ -29,7 +29,6 @@ interface OrdersViewProps {
   orders: StoreOrder[];
   canIssueFiscal?: boolean;
   readOnly?: boolean;
-  isDemoPresenter?: boolean;
   hasMoreOrders?: boolean;
   loadingMoreOrders?: boolean;
   onLoadMoreOrders?: () => Promise<void>;
@@ -76,7 +75,6 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   canIssueFiscal = false,
   readOnly = false,
-  isDemoPresenter = false,
   hasMoreOrders = false,
   loadingMoreOrders = false,
   onLoadMoreOrders,
@@ -125,7 +123,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setFeedback(null);
     setErrorMsg(null);
     try {
-      const { fiscalMessage } = await updateOrderStatusViaServer(order.id, storeId, nextStatus, isDemoPresenter);
+      const { fiscalMessage } = await updateOrderStatusViaServer(order.id, storeId, nextStatus);
       setCancelConfirmId(null);
       const outcome =
         nextStatus === 'cancelado' && order.paymentStatus === 'paid'

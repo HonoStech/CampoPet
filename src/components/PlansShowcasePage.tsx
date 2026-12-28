@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -12,15 +12,20 @@ import {
   User,
 } from 'lucide-react';
 import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_DURATION_DAYS } from '../lib/plans.ts';
-import { submitPlatformContactLead } from '../lib/apiClient.ts';
+import { fetchContractingStatus, fetchPublicTerms, submitPlatformContactLead } from '../lib/apiClient.ts';
+import type { PlanSelection } from '../lib/contracting.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { formatCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { formatBRL } from '../lib/utils.ts';
-import type { AddonId, BillingCycle, PlanId } from '../types/domain.ts';
+import type { AddonId, BillingCycle, ContractProvider, ContractTerms, PlanId } from '../types/domain.ts';
 import { BrandLogo } from './BrandLogo.tsx';
+import { TermsViewer } from './contracting/TermsViewer.tsx';
 import { EntryModeSwitcher } from './EntryModeSwitcher.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface PlansShowcasePageProps {
   onBack: () => void;
+  onContract: (selection: PlanSelection) => void;
   onOpenPublicCustomerDemo?: () => void;
   onOpenPublicPdvDemo?: () => void;
 }
@@ -39,85 +44,90 @@ const COMPARISON_ROWS: Array<{
   pro: string;
 }> = [
   {
-    label: 'Frentes de caixa (PDV simultâneo)',
-    starter: '1 caixa',
-    essential: 'Até 3 caixas',
-    pro: 'Ilimitados',
+    label: 'Caixas abertos ao mesmo tempo',
+    starter: '1',
+    essential: 'Até 3',
+    pro: 'Sem limite',
   },
   {
-    label: 'Usuários ativos com controle de perfil',
-    starter: 'Até 2 usuários',
-    essential: 'Até 5 usuários (RBAC)',
-    pro: 'Ilimitados',
+    label: 'Pessoas com acesso',
+    starter: 'Até 2',
+    essential: 'Até 5',
+    pro: 'Sem limite (teto técnico de 500)',
   },
   {
-    label: 'Lojas / CNPJs',
-    starter: '1 unidade',
-    essential: '1 unidade (+add-on)',
-    pro: 'Até 10 unidades (+add-on)',
+    label: 'Lojas (CNPJ)',
+    starter: '1 (mais com adicional)',
+    essential: '1 (mais com adicional)',
+    pro: 'Até 10 (mais com adicional)',
   },
   {
-    label: 'PDV Offline-First & Fracionamento a Granel',
-    starter: 'Incluso',
-    essential: 'Incluso',
-    pro: 'Incluso',
+    label: 'Venda sem internet e venda a granel por peso',
+    starter: 'Incluído',
+    essential: 'Incluído',
+    pro: 'Incluído',
   },
   {
-    label: 'Controle de Lotes & Validade FEFO',
-    starter: 'Incluso',
-    essential: 'Incluso',
-    pro: 'Incluso',
+    label: 'Lotes e validade',
+    starter: 'Incluído',
+    essential: 'Incluído',
+    pro: 'Incluído',
   },
   {
-    label: 'Crediário / Caderneta de Fiado',
-    starter: 'Incluso',
-    essential: 'Incluso',
-    pro: 'Incluso',
+    label: 'Fiado',
+    starter: 'Incluído',
+    essential: 'Incluído',
+    pro: 'Incluído',
   },
   {
-    label: 'Emissão Fiscal NFC-e / NF-e (Notaas)',
-    starter: 'Opcional (Add-on)',
-    essential: '500 notas/mês',
-    pro: '1.500+ notas/mês',
+    label: 'Notas fiscais (NFC-e, NF-e e NFS-e), manuais ou automáticas',
+    starter: 'Com adicional (150 por mês)',
+    essential: '500 por mês',
+    pro: '1.500 por mês',
   },
   {
-    label: 'Importação automática de XML de fornecedores',
-    starter: 'Opcional (Add-on)',
-    essential: 'Incluso',
-    pro: 'Incluso',
+    label: 'Busca automática das notas de compra',
+    starter: 'Com adicional',
+    essential: 'Incluído',
+    pro: 'Incluído',
   },
   {
-    label: 'Balança EAN-13 & impressora térmica 58/80mm',
+    label: 'Balança, etiqueta EAN-13 e cupom de 80 mm',
     starter: '—',
-    essential: 'Incluso',
-    pro: 'Incluso',
+    essential: 'Incluído',
+    pro: 'Incluído',
   },
   {
-    label: 'Financeiro completo (Contas a Pagar/Receber)',
+    label: 'Contas a pagar e a receber',
     starter: '—',
-    essential: 'Incluso',
-    pro: 'Incluso',
+    essential: 'Incluído',
+    pro: 'Incluído',
   },
   {
-    label: 'Multi-Loja consolidado & transferências',
-    starter: '—',
-    essential: 'Opcional (Add-on)',
-    pro: 'Incluso',
+    label: 'Transferência de saldo entre lojas',
+    starter: 'Com adicional de loja',
+    essential: 'Com adicional de loja',
+    pro: 'Incluído',
   },
   {
-    label: 'Auditoria tributária, Curva ABC & API',
+    label: 'Conferência do cadastro fiscal e Curva ABC',
     starter: '—',
     essential: '—',
-    pro: 'Incluso',
+    pro: 'Incluído',
   },
 ];
 
 export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
   onBack,
+  onContract,
   onOpenPublicCustomerDemo,
   onOpenPublicPdvDemo,
 }) => {
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
+  /** Quem presta o serviço. Só existe com a contratação pelo site aberta. */
+  const [provider, setProvider] = useState<ContractProvider | null>(null);
+  const [terms, setTerms] = useState<ContractTerms | null>(null);
+  const [termsError, setTermsError] = useState('');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [interestedPlan, setInterestedPlan] = useState<'starter' | 'essential' | 'pro' | 'indeciso'>('essential');
@@ -132,6 +142,22 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
     phone: string;
     interestedPlan: string;
   } | null>(null);
+
+  // Sem resposta, a página continua com o formulário de contato.
+  useEffect(() => {
+    fetchContractingStatus()
+      .then((status) => setProvider(status.isOpen ? status.provider : null))
+      .catch(() => undefined);
+  }, []);
+
+  const openTerms = async (planId: PlanId) => {
+    setTermsError('');
+    try {
+      setTerms((await fetchPublicTerms({ planId, billingCycle, addons: {} })).terms);
+    } catch (err) {
+      setTermsError(classifyError(err).userMessage);
+    }
+  };
 
   const handleSubmitContact = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -193,6 +219,7 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
 
   return (
     <div className="min-h-screen bg-[#FAF6EC] flex flex-col">
+      {terms && <TermsViewer terms={terms} onClose={() => setTerms(null)} />}
       <header className="sticky top-0 z-20 border-b border-[#DFD6BE] bg-[#FFFDF7]/95 backdrop-blur px-4 py-3.5 sm:px-6">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <BrandLogo size="md" />
@@ -224,13 +251,13 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
         <section className="text-center max-w-3xl mx-auto space-y-4">
           <div className="inline-flex items-center gap-2 rounded-full border border-[#556B2F]/30 bg-[#EBF0DB] px-3.5 py-1 text-xs font-semibold text-[#3D4C20]">
             <Sparkles className="h-3.5 w-3.5" />
-            Teste grátis por {TRIAL_DURATION_DAYS} dias sem cartão de crédito
+            Teste grátis de {TRIAL_DURATION_DAYS} dias, sem cartão: peça pelo formulário
           </div>
           <h1 className="text-3xl font-bold leading-tight text-[#2C3618] sm:text-4xl">
             Escolha o plano ideal para a sua agropecuária ou pet shop
           </h1>
           <p className="text-base text-[#4E5C2E] leading-relaxed">
-            Do pequeno balcão de ração à rede multi-loja: controle lotes FEFO, fracionamento a granel, crediário, PDV com balança Serial/USB e emissão fiscal NFC-e/NF-e em uma única plataforma.
+            Venda no balcão e pela internet, venda a granel com balança, lotes e validade, fiado e notas fiscais em um sistema só.
           </p>
 
           {/* Toggle Mensal / Anual */}
@@ -274,7 +301,7 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                   Teste o modo demonstração agora mesmo
                 </h2>
                 <p className="mt-1 text-xs leading-relaxed text-[#4E5C2E]">
-                  Explore a vitrine on-line do cliente ou teste na prática o PDV com balança Serial/USB, inserção automática após 1,5 s e lançamento manual de fallback.
+                  Veja a loja on-line como o cliente vê, ou venda no caixa com a balança ligada ao computador ou digitando o peso.
                 </p>
               </div>
               <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
@@ -308,8 +335,7 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
           {PLAN_ORDER.map((planId) => {
             const plan = PLAN_CATALOG[planId];
             const isPopular = planId === 'essential';
-            const displayPrice =
-              billingCycle === 'annual' ? plan.annualMonthlyPriceBrl : plan.monthlyPriceBrl;
+            const isAnnual = billingCycle === 'annual';
 
             return (
               <div
@@ -337,19 +363,15 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                 <div className="mt-6 border-y border-[#DFD6BE] py-5">
                   <div className="flex items-baseline gap-1.5">
                     <span className="text-3xl font-bold text-[#2C3618] tabular-nums">
-                      {formatBRL(displayPrice)}
+                      {formatBRL(isAnnual ? plan.annualTotalBrl : plan.monthlyPriceBrl)}
                     </span>
-                    <span className="text-xs font-medium text-[#4E5C2E]">/mês</span>
+                    <span className="text-xs font-medium text-[#4E5C2E]">{isAnnual ? 'por ano' : 'por mês'}</span>
                   </div>
-                  {billingCycle === 'annual' ? (
-                    <p className="mt-1 text-[11px] font-medium text-[#556B2F] tabular-nums">
-                      Cobrado anualmente ({formatBRL(plan.annualTotalBrl)}/ano) · {plan.annualDiscountPercent}% off
-                    </p>
-                  ) : (
-                    <p className="mt-1 text-[11px] text-[#4E5C2E]">
-                      Ou {formatBRL(plan.annualMonthlyPriceBrl)}/mês no plano anual
-                    </p>
-                  )}
+                  <p className="mt-1 text-xs text-[#4E5C2E] tabular-nums">
+                    {isAnnual
+                      ? `Dá ${formatBRL(plan.annualMonthlyPriceBrl)} por mês, pago de uma vez.`
+                      : `Ou ${formatBRL(plan.annualTotalBrl)} por ano, pago de uma vez.`}
+                  </p>
                 </div>
 
                 <ul className="mt-5 flex-1 space-y-2.5 text-sm text-[#2C3618]">
@@ -363,27 +385,41 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => scrollToContact(plan.id)}
+                  onClick={() => (provider ? onContract({ planId, billingCycle, addons: {} }) : scrollToContact(planId))}
                   className={`mt-6 w-full rounded-lg py-2.5 text-sm font-semibold transition-colors cursor-pointer ${
                     isPopular
                       ? 'bg-[#3D4C20] text-[#FFFDF7] hover:bg-[#4B5D28]'
                       : 'border border-[#3D4C20]/40 bg-[#FAF6EC] text-[#2C3618] hover:bg-[#EBF0DB]'
                   }`}
                 >
-                  Quero saber mais sobre {plan.name}
+                  {provider ? `Contratar ${plan.name}` : `Quero saber mais sobre ${plan.name}`}
                 </button>
+                {provider && (
+                  <p className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs font-semibold text-[#3D4C20]">
+                    <button type="button" onClick={() => void openTerms(planId)} className="underline cursor-pointer">
+                      Ler o contrato
+                    </button>
+                    <button type="button" onClick={() => scrollToContact(planId)} className="underline cursor-pointer">
+                      Tirar dúvidas
+                    </button>
+                  </p>
+                )}
               </div>
             );
           })}
         </section>
 
+        {termsError && (
+          <p role="alert" className="rounded-lg border border-[#B55835]/30 bg-[#F8E9DF] px-3.5 py-2.5 text-xs font-medium text-[#964427]">
+            {termsError}
+          </p>
+        )}
+
         {/* Add-ons */}
         <section className="rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 space-y-4">
           <div>
-            <h2 className="text-lg font-bold text-[#2C3618]">Módulos adicionais (Add-ons)</h2>
-            <p className="text-xs text-[#4E5C2E] mt-1">
-              Expanda sua operação sob demanda sem precisar mudar imediatamente de faixa de assinatura.
-            </p>
+            <h2 className="text-lg font-bold text-[#2C3618]">Adicionais</h2>
+            <p className="text-xs text-[#4E5C2E] mt-1">Some ao plano só o que falta, sem mudar de plano.</p>
           </div>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             {PUBLIC_ADDON_ORDER.map((aid) => {
@@ -410,10 +446,11 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
 
         {/* Tabela comparativa */}
         <section className="rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 space-y-4">
-          <h2 className="text-lg font-bold text-[#2C3618]">Comparativo rápido de vantagens</h2>
+          <h2 className="text-lg font-bold text-[#2C3618]">Compare os planos</h2>
           <div
-            className="overflow-x-auto focus:outline-none focus:ring-2 focus:ring-[#3D4C20]/40 rounded-lg"
+            className="overflow-x-auto rounded-lg focus:outline-none focus:ring-2 focus:ring-[#3D4C20]/40"
             tabIndex={0}
+            role="region"
             aria-label="Tabela comparativa de planos CampoPet"
           >
             <table className="w-full min-w-[620px] text-left text-xs">
@@ -453,19 +490,19 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
               Quer mais informações sobre os planos?
             </h2>
             <p className="text-sm leading-relaxed text-[#4E5C2E]">
-              Informe seu nome completo e número de telefone para WhatsApp. Sua solicitação é registrada na área exclusiva da CampoPet e encaminhada diretamente para nosso e-mail comercial para retornarmos rapidamente.
+              Deixe seu nome e um telefone com WhatsApp. A gente retorna para tirar dúvidas ou liberar o teste grátis.
             </p>
             <div className="space-y-2 rounded-xl border border-[#DFD6BE] bg-[#FAF6EC] p-4 text-xs text-[#4E5C2E]">
               <div className="flex items-start gap-2">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
                 <span>
-                  Seus dados são usados exclusivamente para retorno comercial da CampoPet (LGPD).
+                  Usamos seus dados só para responder a este contato.
                 </span>
               </div>
               <div className="flex items-start gap-2">
                 <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
                 <span>
-                  E-mail comercial: <strong className="text-[#2C3618]">erik.honorato_rod@outlook.com</strong>
+                  E-mail: <strong className="text-[#2C3618]">{provider?.contactEmail || 'erik.honorato_rod@outlook.com'}</strong>
                 </span>
               </div>
             </div>
@@ -578,8 +615,7 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                     className="mt-1.5 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2.5 text-sm text-[#2C3618] focus:border-[#3D4C20] focus:outline-none"
                   >
                     <option value="starter">
-                      Starter — {formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)}/mês (ou{' '}
-                      {formatBRL(PLAN_CATALOG.starter.annualMonthlyPriceBrl)}/mês anual)
+                      Starter — {formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)}/mês
                     </option>
                     <option value="essential">
                       Essential — {formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)}/mês (Mais Popular)
@@ -610,6 +646,19 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
           </div>
         </section>
       </main>
+
+      {provider && (
+        <footer className="border-t border-[#DFD6BE] bg-[#FFFDF7] px-4 py-6 text-xs leading-relaxed text-[#4E5C2E] sm:px-6">
+          <div className="mx-auto max-w-6xl">
+            <p>
+              <strong className="text-[#2C3618]">{provider.legalName}</strong> · {formatCpfOrCnpj(provider.document)} · {provider.address}
+            </p>
+            <p>
+              Atendimento: {provider.contactEmail} · {provider.contactPhone}. Privacidade e dados pessoais: {provider.privacyContact}.
+            </p>
+          </div>
+        </footer>
+      )}
     </div>
   );
 };

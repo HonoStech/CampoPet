@@ -8,19 +8,30 @@ import type {
   AddonId,
   BillingCycle,
   BillingInvoice,
+  BillingIssue,
+  CityServiceRules,
+  ContractCompany,
+  ContractingChecklistItem,
+  ContractingSettings,
+  ContractProvider,
+  ContractTerms,
+  ContractView,
+  DeliveryFiscalAddress,
   FeatureKey,
   FinancialEntry,
+  FiscalAlerts,
+  FiscalAutomationTerm,
   FiscalDocument,
+  FiscalDocumentItem,
+  FiscalReturnSource,
   FiscalDocumentStatus,
   FiscalEnvironment,
-  FiscalProviderKey,
-  FiscalReturnSource,
-  InboundAcceptanceMode,
+  FiscalIssueTriggers,
+  FiscalJobView,
   InboundDfeDocument,
-  OrderLineItem,
+  InboundNotices,
   OrderStatus,
   Organization,
-  OrganizationApiKey,
   OrganizationSubscription,
   PaymentMethodKey,
   PaymentProviderId,
@@ -29,8 +40,9 @@ import type {
   RegisterSession,
   SanitizedFiscalConfigDTO,
   SanitizedPaymentConfigDTO,
+  ServiceContract,
+  ServiceInvoice,
   StoreCheckoutOptionsDTO,
-  StoreNotification,
   StoreOrder,
   StoreTenant,
   TaxAreaRule,
@@ -38,11 +50,12 @@ import type {
   UnifiedCheckoutIntentResponse,
   UsageMeters,
 } from '../types/domain.ts';
+import { encodeSelection, type PlanPaymentMethod, type PlanQuote, type PlanSelection } from './contracting.ts';
 import type { InboundItemTaxOverrideInput } from './fiscalAutomation.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
 
 export class ApiEntitlementError extends AppOperationalError {
-  readonly code: string;
+  declare readonly code: string;
   readonly upgradePlanId?: PlanId;
   readonly addonId?: AddonId;
   readonly current?: number;
@@ -78,8 +91,10 @@ export interface ServerOrderRequestPayload {
   items: Array<{ variantId: string; qty: number }>;
   fulfillmentType: 'entrega' | 'retirada';
   deliveryAddress: string;
+  deliveryFiscalAddress?: DeliveryFiscalAddress;
+  customerDocument?: string;
   customerPhone: string;
-  paymentMethod: 'pix' | 'cartao' | 'dinheiro';
+  paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto';
   isRecurring: boolean;
   frequencyDays: number;
   idempotencyKey: string;
@@ -105,17 +120,23 @@ export interface OrgBillingOverviewResponse {
     features: FeatureKey[];
   };
   invoices: BillingInvoice[];
+  /** Contratos aceitos pela empresa. Só o administrador da loja recebe. */
+  contracts: ServiceContract[];
+  isStoreSuspended: boolean;
+  /** Lojas em que a pessoa pode entrar: todas as da empresa para o administrador, só a própria para o resto da equipe. */
   stores: StoreTenant[];
-  apiKeys: OrganizationApiKey[];
+  /** Outras lojas da empresa, para onde o administrador e o gerente transferem estoque. */
+  transferTargets: Array<Pick<StoreTenant, 'id' | 'name'>>;
   correlationId: string;
 }
 
-const FISCAL_TIMEOUT_MS = 35_000;
+/** A emissão espera a SEFAZ; desistir antes faria o operador reenviar uma nota já aceita. */
+const FISCAL_TIMEOUT_MS = 45_000;
 
 async function apiFetch<T>(
   url: string,
   options: {
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH';
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     body?: Record<string, unknown>;
     headers?: Record<string, string>;
     timeoutMs?: number;
@@ -198,6 +219,7 @@ async function apiFetch<T>(
       category: classified.category,
       correlationId: serverCid,
       statusCode: response.status,
+      code: data.error,
     });
   }
 
@@ -220,11 +242,12 @@ export function updateOrderStatusViaServer(
   orderId: string,
   storeId: string,
   nextStatus: OrderStatus,
-  asStoreStaff = false,
-): Promise<{ ok: boolean; status: OrderStatus; correlationId: string }> {
+): Promise<{ ok: boolean; status: OrderStatus; fiscalMessage?: string; correlationId: string }> {
   return apiFetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
     method: 'POST',
-    body: { storeId, nextStatus, asStoreStaff },
+    // Com a emissão automática ligada, a saída do pedido também emite a nota.
+    timeoutMs: FISCAL_TIMEOUT_MS,
+    body: { storeId, nextStatus },
   });
 }
 
@@ -241,33 +264,16 @@ export async function fetchPublicStoreCatalog(storeId: string): Promise<{
   variants: import('../types/domain.ts').ProductVariant[];
 }> {
   const correlationId = createCorrelationId('pub');
-  let response: Response;
-  try {
-    response = await fetch(
-      `/api/public/stores/${encodeURIComponent(storeId)}/catalog`,
-      {
-        method: 'GET',
-        headers: {
-          'X-Correlation-Id': correlationId,
-        },
-        signal: AbortSignal.timeout(12_000),
+  const response = await fetch(
+    `/api/public/stores/${encodeURIComponent(storeId)}/catalog`,
+    {
+      method: 'GET',
+      headers: {
+        'X-Correlation-Id': correlationId,
       },
-    );
-  } catch (err) {
-    const classified = classifyError(err);
-    throw new AppOperationalError({
-      message:
-        classified.category === 'timeout'
-          ? 'Tempo esgotado ao carregar o catálogo desta loja.'
-          : 'Sem conexão com a internet. Não foi possível carregar o catálogo desta loja.',
-      userMessage:
-        classified.category === 'timeout'
-          ? 'O carregamento do catálogo demorou mais que o esperado. Tente novamente.'
-          : 'Sem conexão com a internet. Conecte-se para carregar o catálogo desta loja pela primeira vez.',
-      category: classified.category === 'timeout' ? 'timeout' : 'network',
-      correlationId,
-    });
-  }
+      signal: AbortSignal.timeout(12_000),
+    },
+  );
   const data = (await response.json().catch(() => ({}))) as {
     ok?: boolean;
     message?: string;
@@ -308,29 +314,146 @@ export function fetchMyStoreOrders(
   });
 }
 
-export function fetchOrgBillingOverview(
-  storeId: string,
-): Promise<OrgBillingOverviewResponse> {
-  return apiFetch(`/api/org/billing?storeId=${encodeURIComponent(storeId)}`, {
+/** Com `checkPayment`, o servidor pergunta ao Mercado Pago sobre as cobranças em aberto antes de responder. */
+export function fetchOrgBillingOverview(storeId: string, checkPayment = false): Promise<OrgBillingOverviewResponse> {
+  return apiFetch(`/api/org/billing?storeId=${encodeURIComponent(storeId)}${checkPayment ? '&check=1' : ''}`, {
     method: 'GET',
+    timeoutMs: PAYMENT_TIMEOUT_MS,
   });
 }
 
-export function createSaasCheckoutViaServer(payload: {
-  storeId: string;
-  targetPlanId: PlanId;
-  billingCycle: BillingCycle;
-  paymentMethod: 'pix' | 'cartao_recorrente';
-  addons?: Partial<Record<AddonId, number>>;
-}): Promise<{
-  ok: boolean;
-  invoice: BillingInvoice;
-  subscription: OrganizationSubscription;
-  checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
-}> {
-  return apiFetch('/api/billing/checkout', {
+// ------------------------------------------------------------------ Contratação pelo site
+
+/** Criar a cobrança espera o Mercado Pago. */
+const PAYMENT_TIMEOUT_MS = 30_000;
+
+type CheckoutMode = 'mercadopago_live' | 'sandbox_simulation';
+
+/** Aceite como a tela manda: o servidor confere o texto pelo `termHash` e guarda a prova. */
+export interface AcceptancePayload {
+  termHash: string;
+  confirmations: boolean[];
+  declaredName: string;
+  jobTitle: string;
+}
+
+export type ContractCompanyInput = Pick<ContractCompany, 'legalName' | 'storeName' | 'cnpj' | 'cityCode' | 'contactPhone'>;
+
+async function publicGet<T>(url: string): Promise<T> {
+  const correlationId = createCorrelationId('pub');
+  const res = await fetch(url, { headers: { 'X-Correlation-Id': correlationId }, signal: AbortSignal.timeout(12_000) }).catch((err: unknown) => {
+    const { category, userMessage } = classifyError(err);
+    throw new AppOperationalError({ message: category, userMessage, category, correlationId });
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+  if (!res.ok) {
+    const { category, userMessage } = classifyError(new Error(data.message || `HTTP ${res.status}`), res.status);
+    const message = data.message || userMessage;
+    throw new AppOperationalError({ message, userMessage: message, category, correlationId, statusCode: res.status, code: data.error });
+  }
+  return data as T;
+}
+
+export function fetchContractingStatus(): Promise<{ isOpen: boolean; provider: ContractProvider | null }> {
+  return publicGet('/api/public/contracting');
+}
+
+export function fetchPublicTerms(selection: PlanSelection): Promise<{ quote: PlanQuote; terms: ContractTerms }> {
+  return publicGet(`/api/public/contract-terms?plan=${encodeURIComponent(encodeSelection(selection))}`);
+}
+
+export function createContractViaServer(
+  payload: PlanSelection & AcceptancePayload & { company: ContractCompanyInput },
+): Promise<{ contractId: string; checkoutUrl?: string; checkoutMode: CheckoutMode }> {
+  return apiFetch('/api/contracts', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { ...payload } });
+}
+
+/** Pedido aberto pela conta, para quem fechou a aba e voltou. */
+export function fetchOwnContract(): Promise<{ view: ContractView | null }> {
+  return apiFetch('/api/contracts/mine', { method: 'GET', timeoutMs: PAYMENT_TIMEOUT_MS });
+}
+
+const contractUrl = (contractId: string) => `/api/contracts/${encodeURIComponent(contractId)}`;
+
+export function fetchContract(contractId: string): Promise<{ view: ContractView }> {
+  return apiFetch(contractUrl(contractId), { method: 'GET', timeoutMs: PAYMENT_TIMEOUT_MS });
+}
+
+export function giveUpContractViaServer(contractId: string): Promise<{ view: ContractView }> {
+  return apiFetch(`${contractUrl(contractId)}/cancel`, { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS });
+}
+
+export function confirmSandboxContractViaServer(contractId: string): Promise<{ view: ContractView }> {
+  return apiFetch(`${contractUrl(contractId)}/confirm-sandbox`, { method: 'POST' });
+}
+
+export function downloadContractBlob(contractId: string): Promise<Blob> {
+  return fetchFileBlob(`${contractUrl(contractId)}/document`, 'Não foi possível baixar a cópia do contrato.');
+}
+
+/** Termo que a loja precisa aceitar antes de pagar; nulo quando ela já aceitou este mesmo texto. */
+export function fetchStoreTerms(
+  storeId: string,
+  selection: PlanSelection,
+  method: PlanPaymentMethod,
+): Promise<{ quote: PlanQuote; terms: ContractTerms | null }> {
+  const params = new URLSearchParams({ storeId, plan: encodeSelection(selection), method });
+  return apiFetch(`/api/billing/terms?${params.toString()}`, { method: 'GET' });
+}
+
+export function createSaasCheckoutViaServer(
+  payload: {
+    storeId: string;
+    targetPlanId: PlanId;
+    billingCycle: BillingCycle;
+    paymentMethod: PlanPaymentMethod;
+    addons: Partial<Record<AddonId, number>>;
+  } & Partial<AcceptancePayload>,
+): Promise<{ invoice: BillingInvoice; checkoutMode: CheckoutMode; contractId?: string }> {
+  return apiFetch('/api/billing/checkout', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { ...payload } });
+}
+
+/** Desistência em 7 dias. O pedido vale na hora, mesmo que a devolução termine depois. */
+export function withdrawPurchaseViaServer(storeId: string, invoiceId: string): Promise<{ isRefunded: boolean }> {
+  return apiFetch('/api/billing/withdraw', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId, invoiceId } });
+}
+
+export function stopAutomaticChargeViaServer(storeId: string): Promise<{ ok: boolean }> {
+  return apiFetch('/api/billing/cancel-recurrence', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId } });
+}
+
+/** Encerra o plano anual. Com `preview`, só mostra até quando vai o acesso e quanto volta. */
+export function endAnnualPlanViaServer(
+  storeId: string,
+  preview: boolean,
+): Promise<{ endRequest: NonNullable<OrganizationSubscription['endRequest']> }> {
+  return apiFetch('/api/billing/end-annual', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId, preview } });
+}
+
+export interface ContractingAdminResponse {
+  settings: ContractingSettings;
+  checklist: ContractingChecklistItem[];
+  /** Texto do contrato com o que falta preencher entre colchetes. */
+  terms: ContractTerms;
+  issues: BillingIssue[];
+  /** Endereço de avisos a cadastrar no painel do Mercado Pago. */
+  webhookUrl: string;
+}
+
+export function fetchContractingAdmin(): Promise<ContractingAdminResponse> {
+  return apiFetch('/api/super-admin/contracting', { method: 'GET' });
+}
+
+export function saveContractingAdmin(
+  settings: ContractingSettings,
+): Promise<Pick<ContractingAdminResponse, 'settings' | 'checklist'>> {
+  return apiFetch('/api/super-admin/contracting', { method: 'PUT', body: { ...settings } });
+}
+
+export function settleBillingIssueViaServer(issueId: string, action: 'refund' | 'resolve'): Promise<{ issues: BillingIssue[] }> {
+  return apiFetch(`/api/super-admin/billing-issues/${encodeURIComponent(issueId)}/${action}`, {
     method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
+    timeoutMs: PAYMENT_TIMEOUT_MS,
   });
 }
 
@@ -351,6 +474,7 @@ export function toggleAddonViaServer(
 ): Promise<{
   ok: boolean;
   subscription: OrganizationSubscription;
+  /** Presente quando ligar o adicional gerou uma cobrança; ele só vale depois de paga. */
   invoice?: BillingInvoice;
   checkoutMode?: 'mercadopago_live' | 'sandbox_simulation';
 }> {
@@ -429,108 +553,33 @@ export function syncPdvSaleViaServer(payload: PdvSalePayload): Promise<{
   order: StoreOrder;
   fiscalDoc?: FiscalDocument | null;
   fiscalWarning?: string;
+  /** A nota ainda está na fila de envio. */
+  fiscalPending?: boolean;
+  /** Venda feita sem internet que passou do limite de crédito do cliente. */
   creditWarning?: string;
 }> {
   return apiFetch('/api/pdv/sync-sale', {
     method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
   });
 }
 
-export function onboardFiscalCompanyViaServer(payload: {
-  storeId: string;
-  cnpj: string;
-  ie: string;
-  taxRegime: TaxRegime;
-  cscId: string;
-  cscToken: string;
-  nfceSerie: string;
-  nfceNextNumber: number;
-  nfeSerie: string;
-  nfeNextNumber: number;
-  pfxBase64?: string;
-  pfxPassword?: string;
-  a1CertSubject?: string;
-  a1CertExpiresAt?: string;
-  environment: 'homologation' | 'production' | 'simulator';
-}): Promise<{
-  ok: boolean;
-  notaasCompanyId: string;
-  hasA1Certificate: boolean;
-  mode: string;
-}> {
-  return apiFetch('/api/fiscal/onboard', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
+/** Emite a nota de um pedido; itens, desconto e total são lidos do pedido pelo servidor. */
 export function issueFiscalDocViaServer(payload: {
   storeId: string;
-  model: '65' | '55';
-  orderOrSaleId?: string;
-  clientTransactionId?: string;
+  /** Sem modelo, o servidor usa o que já foi pedido para esta venda. */
+  model?: '65' | '55';
+  orderOrSaleId: string;
   customerName: string;
   customerDocument?: string;
-  items?: Array<
-    OrderLineItem & {
-      name?: string;
-      ncm?: string;
-      cfop?: string;
-      csosn?: string;
-      unit?: string;
-    }
-  >;
-  discountBrl?: number;
-  totalBrl?: number;
+  customerAddress?: DeliveryFiscalAddress;
   paymentMethod: string;
-  contingencyOffline?: boolean;
   confirmResend?: boolean;
-}): Promise<{
-  ok: boolean;
-  document: FiscalDocument;
-  usageCount?: number;
-  quotaLimit?: number;
-  usageWarning80?: boolean;
-}> {
+}): Promise<{ ok: boolean; document: FiscalDocument }> {
   return apiFetch('/api/fiscal/issue', {
     method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export function cancelFiscalDocViaServer(
-  docId: string,
-  storeId: string,
-  reason: string,
-): Promise<{ ok: boolean; document: FiscalDocument }> {
-  return apiFetch(`/api/fiscal/${encodeURIComponent(docId)}/cancel`, {
-    method: 'POST',
-    body: { storeId, reason },
-  });
-}
-
-export function sendFiscalCceViaServer(
-  docId: string,
-  storeId: string,
-  correctionText: string,
-): Promise<{ ok: boolean; document: FiscalDocument }> {
-  return apiFetch(`/api/fiscal/${encodeURIComponent(docId)}/cce`, {
-    method: 'POST',
-    body: { storeId, correctionText },
-  });
-}
-
-export function inutilizeFiscalRangeViaServer(payload: {
-  storeId: string;
-  model: '65' | '55';
-  serie: string;
-  startNumber: number;
-  endNumber: number;
-  justification: string;
-}): Promise<{ ok: boolean; document: FiscalDocument }> {
-  return apiFetch('/api/fiscal/inutilizar', {
-    method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
   });
 }
@@ -557,7 +606,7 @@ export function settleFinancialEntryViaServer(
 export function createProBranchStoreViaServer(payload: {
   sourceStoreId: string;
   name: string;
-  cityUf: string;
+  cityCode: string;
   cnpj?: string;
   contactPhone?: string;
 }): Promise<{ ok: boolean; store: StoreTenant }> {
@@ -595,107 +644,6 @@ export function fetchProTaxAuditViaServer(storeId: string): Promise<{
 }> {
   return apiFetch(`/api/pro/tax-audit?storeId=${encodeURIComponent(storeId)}`, {
     method: 'GET',
-  });
-}
-
-export function createProApiKeyViaServer(payload: {
-  storeId: string;
-  label: string;
-  webhookUrl?: string;
-}): Promise<{
-  ok: boolean;
-  apiKey: OrganizationApiKey;
-  rawSecretOnce: string;
-}> {
-  return apiFetch('/api/pro/api-keys', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export interface StoreMercadoPagoStatusResponse {
-  ok: boolean;
-  store: {
-    connected: boolean;
-    environment: 'sandbox' | 'production';
-    publicKey: string;
-    maskedAccessToken: string;
-    hasWebhookSecret: boolean;
-    webhookUrl: string;
-  };
-  saas: {
-    configured: boolean;
-    webhookSecretConfigured: boolean;
-    webhookUrl: string;
-  };
-}
-
-export function fetchStoreMercadoPagoStatus(
-  storeId: string,
-): Promise<StoreMercadoPagoStatusResponse> {
-  return apiFetch(
-    `/api/payments/mercadopago/status?storeId=${encodeURIComponent(storeId)}`,
-    { method: 'GET' },
-  );
-}
-
-export function saveStoreMercadoPagoCredentialsViaServer(payload: {
-  storeId: string;
-  publicKey: string;
-  accessToken: string;
-  webhookSecret?: string;
-  environment: 'sandbox' | 'production';
-  verifyWithApi?: boolean;
-}): Promise<{
-  ok: boolean;
-  maskedAccessToken: string;
-  publicKey: string;
-  environment: 'sandbox' | 'production';
-  validationMode: 'mercadopago_verified' | 'sandbox_local';
-  accountNickname?: string;
-}> {
-  return apiFetch('/api/payments/mercadopago/credentials', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export function disconnectStoreMercadoPagoViaServer(
-  storeId: string,
-): Promise<{ ok: boolean }> {
-  return apiFetch('/api/payments/mercadopago/disconnect', {
-    method: 'POST',
-    body: { storeId },
-  });
-}
-
-export function createStoreOrderMercadoPagoPaymentViaServer(payload: {
-  storeId: string;
-  orderId: string;
-  method: 'pix' | 'checkout_pro';
-}): Promise<{
-  ok: boolean;
-  checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
-  paymentId?: string;
-  preferenceId?: string;
-  qrCode?: string;
-  qrCodeBase64?: string;
-  checkoutUrl?: string;
-  order: StoreOrder;
-}> {
-  return apiFetch('/api/payments/mercadopago/create', {
-    method: 'POST',
-    body: payload as unknown as Record<string, unknown>,
-  });
-}
-
-export function simulateStoreOrderPaidViaServer(
-  storeId: string,
-  orderId: string,
-): Promise<{ ok: boolean; orderStatus: OrderStatus }> {
-  return apiFetch('/api/payments/mercadopago/simulate-paid', {
-    method: 'POST',
-    body: { storeId, orderId },
   });
 }
 
@@ -774,7 +722,7 @@ export function resetAllApiKeysViaServer(): Promise<{
   });
 }
 
-// === FASE 1: API Fiscal Dual-Provider (Notaas & NNotas) ===
+// === Módulo fiscal: SEFAZ e NFS-e nacional ===
 
 export function fetchStoreFiscalConfig(
   storeId: string,
@@ -782,27 +730,29 @@ export function fetchStoreFiscalConfig(
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/config`, { method: 'GET' });
 }
 
+export interface FiscalConfigPayload {
+  environment?: FiscalEnvironment;
+  cnpj?: string;
+  razaoSocial?: string;
+  nomeFantasia?: string;
+  stateRegistration?: string;
+  municipalRegistration?: string;
+  phone?: string;
+  address?: Partial<Record<'logradouro' | 'numero' | 'complemento' | 'bairro' | 'cep', string>>;
+  uf?: string;
+  cityCode?: string;
+  taxRegime?: TaxRegime;
+  simplesRates?: { ibs: number; cbs: number };
+  nfceSerie?: string;
+  nfceNextNumber?: number;
+  nfeSerie?: string;
+  nfeNextNumber?: number;
+  emissionPaused?: boolean;
+}
+
 export function updateStoreFiscalConfig(
   storeId: string,
-  payload: {
-    provider?: FiscalProviderKey;
-    environment?: FiscalEnvironment;
-    cnpj?: string;
-    razaoSocial?: string;
-    nomeFantasia?: string;
-    stateRegistration?: string;
-    uf?: string;
-    taxRegime?: TaxRegime;
-    crt?: '1' | '3';
-    nfceSerie?: string;
-    nfceNextNumber?: number;
-    nfeSerie?: string;
-    nfeNextNumber?: number;
-    cscId?: string;
-    cscToken?: string;
-    apiKey?: string;
-    apiSecret?: string;
-  },
+  payload: FiscalConfigPayload,
 ): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/config`, {
     method: 'PUT',
@@ -810,17 +760,125 @@ export function updateStoreFiscalConfig(
   });
 }
 
-export function syncFiscalCompanyViaServer(
+export interface CityOption {
+  code: string;
+  name: string;
+}
+
+/** Municípios do estado, com o código IBGE. É tabela pública: não exige sessão. */
+export async function fetchCitiesOfUf(uf: string): Promise<CityOption[]> {
+  const res = await fetch(`/api/fiscal/municipios?uf=${encodeURIComponent(uf)}`, { signal: AbortSignal.timeout(12_000) });
+  const data = (await res.json().catch(() => ({}))) as { cities?: CityOption[]; message?: string };
+  if (!res.ok || !data.cities) throw new Error(data.message || 'Não foi possível carregar os municípios.');
+  return data.cities;
+}
+
+type AutomationKind = 'issue' | 'inbound';
+
+export function fetchFiscalAutomationTerm(
   storeId: string,
-): Promise<{ ok: boolean; companyId: string; status: string; message: string; provider: FiscalProviderKey }> {
-  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/companies/sync`, {
+  kind: AutomationKind,
+  triggers?: FiscalIssueTriggers,
+): Promise<{ ok: boolean; term: FiscalAutomationTerm }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/automation/${kind}/term`, {
     method: 'POST',
+    body: { triggers },
   });
+}
+
+export function setFiscalAutomationViaServer(
+  storeId: string,
+  kind: AutomationKind,
+  payload:
+    | { enabled: false }
+    | { enabled: true; triggers?: FiscalIssueTriggers; termHash: string; confirmations: boolean[]; declaredName: string },
+): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/automation/${kind}`, { method: 'PUT', body: payload });
+}
+
+export function fetchFiscalAlertsViaServer(storeId: string): Promise<{ ok: boolean; alerts: FiscalAlerts }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/alerts`, { method: 'GET' });
+}
+
+export function fetchFiscalJobsViaServer(storeId: string): Promise<{ ok: boolean; jobs: FiscalJobView[] }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/jobs`, { method: 'GET' });
+}
+
+/** Sem `jobId`, tenta todas as notas pendentes que não dependem de correção. */
+export function runFiscalJobsViaServer(
+  storeId: string,
+  job?: { jobId: string; confirmedScope: string },
+): Promise<{
+  ok: boolean;
+  processed?: number;
+  authorized?: number;
+  /** Quantas ficaram para o próximo clique. */
+  remaining?: number;
+  result?: { document: FiscalDocument | null; problem: string } | null;
+}> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/jobs/run`, {
+    method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
+    body: job || {},
+  });
+}
+
+export function dismissFiscalJobViaServer(storeId: string, jobId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+}
+
+const servicesUrl = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/fiscal/services`;
+
+export function fetchCityServiceRulesViaServer(storeId: string): Promise<{ ok: boolean; rules: CityServiceRules }> {
+  return apiFetch(`${servicesUrl(storeId)}/city`, { method: 'GET', timeoutMs: FISCAL_TIMEOUT_MS });
+}
+
+export function fetchServiceInvoicesViaServer(storeId: string): Promise<{ ok: boolean; invoices: ServiceInvoice[] }> {
+  return apiFetch(servicesUrl(storeId), { method: 'GET' });
+}
+
+export function issueServiceInvoiceViaServer(
+  storeId: string,
+  payload: {
+    requestId: string;
+    serviceKey: string;
+    description: string;
+    totalBrl: number;
+    customerName: string;
+    customerDocument: string;
+    customerEmail: string;
+  },
+): Promise<{ ok: boolean; invoice: ServiceInvoice }> {
+  return apiFetch(servicesUrl(storeId), { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: payload });
+}
+
+export function checkServiceInvoiceViaServer(storeId: string, id: string): Promise<{ ok: boolean; invoice: ServiceInvoice }> {
+  return apiFetch(`${servicesUrl(storeId)}/${encodeURIComponent(id)}/check`, { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS });
+}
+
+export function cancelServiceInvoiceViaServer(
+  storeId: string,
+  id: string,
+  payload: { reasonCode: number; reason: string },
+): Promise<{ ok: boolean; invoice: ServiceInvoice }> {
+  return apiFetch(`${servicesUrl(storeId)}/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
+    body: payload,
+  });
+}
+
+export function downloadServiceInvoiceBlob(storeId: string, id: string, kind: 'xml' | 'pdf'): Promise<Blob> {
+  return fetchFileBlob(`${servicesUrl(storeId)}/${encodeURIComponent(id)}/${kind}`, 'Falha ao baixar a nota de serviço.');
+}
+
+export function removeFiscalCertificateViaServer(storeId: string): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/certificate`, { method: 'DELETE' });
 }
 
 export function uploadFiscalCertificateViaServer(
   storeId: string,
-  payload: { pfxBase64: string; password: string; subject?: string; validUntil?: string },
+  payload: { pfxBase64: string; password: string },
 ): Promise<{
   ok: boolean;
   certificate: { installed: boolean; thumbprint: string; subject: string; validUntil: string; status: string };
@@ -833,7 +891,6 @@ export function uploadFiscalCertificateViaServer(
 
 export function testFiscalConnectionViaServer(storeId: string): Promise<{
   ok: boolean;
-  provider: FiscalProviderKey;
   environment: FiscalEnvironment;
   uf: string;
   sefazStatus: 'online' | 'unstable' | 'offline' | 'unconfigured';
@@ -845,27 +902,8 @@ export function testFiscalConnectionViaServer(storeId: string): Promise<{
 }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/test-connection`, {
     method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
   });
-}
-
-export interface FiscalRecipientAddressInput {
-  logradouro: string;
-  numero: string;
-  bairro: string;
-  codigoMunicipio: string;
-  cidade: string;
-  uf: string;
-  cep: string;
-}
-
-export function getFiscalReturnSourceViaServer(
-  storeId: string,
-  idOrKey: string,
-): Promise<{ ok: boolean; source: FiscalReturnSource }> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/fiscal/return-source/${encodeURIComponent(idOrKey)}`,
-    { method: 'GET' },
-  );
 }
 
 export function emitStoreFiscalDocViaServer(
@@ -877,47 +915,40 @@ export function emitStoreFiscalDocViaServer(
     customerName: string;
     customerDocument?: string;
     customerStateRegistration?: string;
-    customerUf?: string;
-    customerAddress?: FiscalRecipientAddressInput;
     paymentMethod: string;
     totalBrl?: number;
-    confirmResend?: boolean;
     operationNature?: string;
     isReturn?: boolean;
     referenceAccessKey?: string;
-    items: Array<{
-      productId?: string;
-      variantId?: string;
-      name: string;
-      ncm: string;
-      cfop: string;
-      unit: string;
-      qty: number;
-      unitPrice: number;
-      discountBrl?: number;
-      csosn?: string;
-      icmsPercent?: number;
-      pisPercent?: number;
-      cofinsPercent?: number;
-      monofasicoPisCofins?: boolean;
-      ibsPercent?: number;
-      cbsPercent?: number;
-      ibsCbsClass?: string;
-      originalItemNumber?: number;
-    }>;
+    customerUf?: string;
+    customerAddress?: DeliveryFiscalAddress;
+    isDelivery?: boolean;
+    confirmResend?: boolean;
+    items: Array<
+      { name: string; ncm: string; cfop: string; unit: string; qty: number; unitPrice: number } & Partial<FiscalDocumentItem>
+    >;
   },
 ): Promise<{ ok: boolean; document: FiscalDocument }> {
   const path = model === '55' ? 'nfe/emit' : 'nfce/emit';
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/${path}`, {
     method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
+  });
+}
+
+export function getFiscalReturnSourceViaServer(
+  storeId: string,
+  idOrKey: string,
+): Promise<{ ok: boolean; source: FiscalReturnSource }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/return-source/${encodeURIComponent(idOrKey)}`, {
+    method: 'GET',
   });
 }
 
 export function searchStoreFiscalDocumentsViaServer(
   storeId: string,
   filters: {
-    provider?: FiscalProviderKey;
     model?: '55' | '65';
     status?: FiscalDocumentStatus;
     startDate?: string;
@@ -938,7 +969,7 @@ export function searchStoreFiscalDocumentsViaServer(
   const qs = params.toString();
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents${qs ? `?${qs}` : ''}`,
-    // Com `refresh`, o servidor consulta o provedor antes de responder.
+    // Com `refresh`, o servidor consulta a SEFAZ antes de responder.
     { method: 'GET', ...(filters.refresh ? { timeoutMs: FISCAL_TIMEOUT_MS } : {}) },
   );
 }
@@ -953,7 +984,20 @@ export function refreshFiscalDocumentStatusViaServer(
   );
 }
 
-/** Nota como está gravada, sem consultar o provedor. */
+/** Encerra a nota que o serviço antigo não respondeu: pela chave do painel dele, ou declarando que ela não existe lá. */
+export function settleLegacyNoteViaServer(
+  storeId: string,
+  id: string,
+  answer: { accessKey: string } | { notIssued: true },
+): Promise<{ ok: boolean; document: FiscalDocument }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(id)}/legacy`, {
+    method: 'POST',
+    body: answer,
+    timeoutMs: FISCAL_TIMEOUT_MS,
+  });
+}
+
+/** Nota como está gravada, sem consultar a SEFAZ. */
 export function fetchStoredFiscalDocumentViaServer(
   storeId: string,
   idOrKey: string,
@@ -964,23 +1008,27 @@ export function fetchStoredFiscalDocumentViaServer(
   );
 }
 
+async function fetchFileBlob(url: string, fallbackMessage: string): Promise<Blob> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sessão não autenticada.');
+  const token = await user.getIdToken();
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+    throw new Error(errBody.message || fallbackMessage);
+  }
+  return res.blob();
+}
+
 export async function downloadFiscalArtifactBlob(
   storeId: string,
   idOrKey: string,
   kind: 'xml' | 'pdf',
 ): Promise<{ blob: Blob; filename: string }> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sessão não autenticada.');
-  const token = await user.getIdToken();
-  const res = await fetch(
+  const blob = await fetchFileBlob(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(idOrKey)}/${kind}`,
-    { headers: { Authorization: `Bearer ${token}` } },
+    `Falha ao baixar ${kind.toUpperCase()} fiscal.`,
   );
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-    throw new Error(errBody.message || `Falha ao baixar ${kind.toUpperCase()} fiscal.`);
-  }
-  const blob = await res.blob();
   const filename = `${kind === 'xml' ? 'nota' : 'danfe'}_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.${kind}`;
   return { blob, filename };
 }
@@ -992,7 +1040,7 @@ export function cancelStoreFiscalDocViaServer(
 ): Promise<{ ok: boolean; protocol: string; message: string }> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/documents/${encodeURIComponent(idOrKey)}/cancel`,
-    { method: 'POST', body: { reason } },
+    { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: { reason } },
   );
 }
 
@@ -1003,7 +1051,7 @@ export function sendStoreFiscalCceViaServer(
 ): Promise<{ ok: boolean; seq: number; protocol: string; message: string }> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/nfe/${encodeURIComponent(idOrKey)}/cce`,
-    { method: 'POST', body: { text } },
+    { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: { text } },
   );
 }
 
@@ -1013,24 +1061,17 @@ export function inutilizeStoreFiscalRangeViaServer(
 ): Promise<{ ok: boolean; protocol: string; message: string }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/inutilize`, {
     method: 'POST',
+    timeoutMs: FISCAL_TIMEOUT_MS,
     body: payload as unknown as Record<string, unknown>,
   });
 }
 
 export function searchInboundDfeViaServer(
   storeId: string,
-  lastNsu?: string,
-): Promise<{
-  ok: boolean;
-  lastNsu: string;
-  maxNsu: string;
-  provider: FiscalProviderKey;
-  inboundAcceptanceMode: InboundAcceptanceMode;
-  documents: InboundDfeDocument[];
-}> {
-  const qs = lastNsu ? `?lastNsu=${encodeURIComponent(lastNsu)}` : '';
-  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/search${qs}`, {
+): Promise<{ ok: boolean; documents: InboundDfeDocument[]; nextSearchAt?: string }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/search`, {
     method: 'GET',
+    timeoutMs: FISCAL_TIMEOUT_MS,
   });
 }
 
@@ -1042,8 +1083,44 @@ export function manifestInboundDfeViaServer(
 ): Promise<{ ok: boolean; protocol: string; status: InboundDfeDocument['manifestStatus']; message: string }> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/${encodeURIComponent(chave)}/manifest`,
-    { method: 'POST', body: { eventType, justification } },
+    { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: { eventType, justification } },
   );
+}
+
+const noticesPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/notices`;
+const pushPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/push`;
+
+export function fetchInboundNoticesViaServer(storeId: string): Promise<{ ok: boolean; notices: InboundNotices }> {
+  return apiFetch(noticesPath(storeId), { method: 'GET' });
+}
+
+export function confirmInboundNoticesViaServer(
+  storeId: string,
+  kind: 'acknowledged' | 'review',
+  ids: string[],
+): Promise<{ ok: boolean; confirmed: number }> {
+  return apiFetch(`${noticesPath(storeId)}/confirm`, { method: 'POST', body: { kind, ids } });
+}
+
+export function fetchPushStatusViaServer(storeId: string, device: string): Promise<{ ok: boolean; publicKey: string; isActive: boolean }> {
+  return apiFetch(`${pushPath(storeId)}?device=${encodeURIComponent(device)}`, { method: 'GET' });
+}
+
+export function savePushDeviceViaServer(storeId: string, subscription: PushSubscriptionJSON): Promise<{ ok: boolean }> {
+  return apiFetch(pushPath(storeId), { method: 'POST', body: { subscription } });
+}
+
+export function removePushDeviceViaServer(storeId: string, endpoint: string): Promise<{ ok: boolean }> {
+  return apiFetch(pushPath(storeId), { method: 'DELETE', body: { endpoint } });
+}
+
+/** Desliga o aparelho em todas as lojas da pessoa. */
+export function forgetPushDeviceViaServer(endpoint: string): Promise<{ ok: boolean }> {
+  return apiFetch('/api/push/device', { method: 'DELETE', body: { endpoint }, timeoutMs: 5_000 });
+}
+
+export function sendTestPushViaServer(storeId: string): Promise<{ ok: boolean; sent: number; failed: number }> {
+  return apiFetch(`${pushPath(storeId)}/test`, { method: 'POST', body: {} });
 }
 
 export async function downloadMonthlyFiscalXmlZipBlob(
@@ -1070,101 +1147,38 @@ export async function downloadMonthlyFiscalXmlZipBlob(
   };
 }
 
-export interface InboundIntegrationResponse {
-  ok: boolean;
-  acceptanceMode: InboundAcceptanceMode;
-  integratedNotesCount: number;
-  skippedAlreadyIntegratedCount: number;
-  skippedCnpjMismatchCount: number;
-  skippedManualModeCount: number;
-  updatedTaxNotesCount: number;
-  totalItemsIntegrated: number;
-  createdNotifications: StoreNotification[];
-  notes: InboundDfeDocument[];
-}
-
 export function autoIntegrateInboundDfeViaServer(
   storeId: string,
   payload: {
-    lastNsu?: string;
     targetAccessKey?: string;
     reapplyTaxOnly?: boolean;
-    triggerSource?: 'auto' | 'manual';
     itemOverrides?: InboundItemTaxOverrideInput[];
   } = {},
-): Promise<InboundIntegrationResponse> {
+): Promise<{
+  ok: boolean;
+  integratedNotesCount: number;
+  waitingManualCount?: number;
+  /** Compras de que a SEFAZ só mandou o resumo: o XML completo vem depois da ciência. */
+  waitingXmlCount?: number;
+  beingAnsweredCount?: number;
+  skippedAlreadyIntegratedCount: number;
+  updatedTaxNotesCount: number;
+  totalItemsIntegrated: number;
+  notes: InboundDfeDocument[];
+}> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/auto-integrate`,
-    { method: 'POST', body: payload as unknown as Record<string, unknown> },
-  );
-}
-
-export function acceptInboundNfeManuallyViaServer(
-  storeId: string,
-  chave: string,
-  itemOverrides?: InboundItemTaxOverrideInput[],
-): Promise<InboundIntegrationResponse> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/${encodeURIComponent(chave)}/accept`,
-    { method: 'POST', body: (itemOverrides ? { itemOverrides } : {}) as Record<string, unknown> },
+    { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: payload as unknown as Record<string, unknown> },
   );
 }
 
 export function updateStoreTaxAreaRulesViaServer(
   storeId: string,
-  payload: {
-    taxAreaRules?: Partial<TaxAreaRule>[];
-    inboundAcceptanceMode?: InboundAcceptanceMode;
-    autoIntegrateInboundNfe?: boolean;
-  },
+  payload: { taxAreaRules?: Partial<TaxAreaRule>[] },
 ): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
   return apiFetch(
     `/api/stores/${encodeURIComponent(storeId)}/fiscal/tax-areas`,
     { method: 'PUT', body: payload as unknown as Record<string, unknown> },
-  );
-}
-
-export function updateStoreInboundAcceptanceModeViaServer(
-  storeId: string,
-  mode: InboundAcceptanceMode,
-): Promise<{ ok: boolean; mode: InboundAcceptanceMode; config: SanitizedFiscalConfigDTO }> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/fiscal/acceptance-mode`,
-    { method: 'PUT', body: { mode } },
-  );
-}
-
-export function fetchStoreNotificationsViaServer(
-  storeId: string,
-  limit = 20,
-): Promise<{
-  ok: boolean;
-  notifications: StoreNotification[];
-  unreadCount: number;
-  inboundAcceptanceMode: InboundAcceptanceMode;
-}> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/notifications?limit=${encodeURIComponent(String(limit))}`,
-    { method: 'GET' },
-  );
-}
-
-export function markStoreNotificationReadViaServer(
-  storeId: string,
-  notificationId: string,
-): Promise<{ ok: boolean; notificationId: string }> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/notifications/${encodeURIComponent(notificationId)}/read`,
-    { method: 'POST', body: {} },
-  );
-}
-
-export function markAllStoreNotificationsReadViaServer(
-  storeId: string,
-): Promise<{ ok: boolean; updatedCount: number }> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/notifications/read-all`,
-    { method: 'POST', body: {} },
   );
 }
 
@@ -1221,12 +1235,9 @@ export function testStorePaymentConnectionViaServer(storeId: string): Promise<{
 
 export function registerPaymentWebhookViaServer(
   storeId: string,
-  replace = false,
+  replace: boolean,
 ): Promise<{ ok: boolean; status: 'registered' | 'conflict'; currentUrl?: string }> {
-  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/payments/webhook/register`, {
-    method: 'POST',
-    body: { replace },
-  });
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/payments/webhook`, { method: 'POST', body: { replace } });
 }
 
 export function createPdvDynamicPixViaServer(
@@ -1263,7 +1274,6 @@ export function createDynamicCheckoutIntentViaServer(
     orderId: string;
     method: PaymentMethodKey;
     installments?: number;
-    cardToken?: string;
     payerName?: string;
     payerDocument?: string;
   },

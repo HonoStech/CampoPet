@@ -1,14 +1,11 @@
+import { officialIbsCbsRates } from './ibsCbsRates.ts';
 import type {
-  InboundAcceptanceMode,
-  InboundDfeDocument,
+  FiscalDocument,
   InboundItemTaxAdjustment,
-  StoreNotification,
   TaxAreaKey,
   TaxAreaRule,
   TaxRegime,
 } from '../types/domain.ts';
-import { normalizeCnpj } from './fiscalIdentifiers.ts';
-import { officialIbsCbsRates } from './ibsCbsRates.ts';
 
 export const TAX_AREA_LABELS: Record<TaxAreaKey, string> = {
   racao_nutricao: 'Ração e Nutrição Animal',
@@ -550,91 +547,6 @@ export function filterFiscalEligibleItems<
   };
 }
 
-/**
- * Rateia desconto, frete e acréscimos do cabeçalho entre todos os itens pelo peso
- * do valor bruto, retornando apenas a soma referente aos itens elegíveis à nota fiscal.
- */
-export function apportionFiscalAdjustments<
-  T extends { excludeFromFiscal?: boolean; qty: number; unitPrice: number },
->(params: {
-  allItems: T[];
-  discountBrl?: number;
-  freightBrl?: number;
-  additionsBrl?: number;
-}): {
-  discountBrl?: number;
-  freightBrl?: number;
-  additionsBrl?: number;
-} {
-  const weights = params.allItems.map((item) =>
-    Math.max(0, toCents(Number(item.qty || 0) * Number(item.unitPrice || 0))),
-  );
-  const totalWeight = weights.reduce((sum, w) => sum + w, 0);
-
-  const allocateEligibleCents = (rawAmountBrl?: number): number | undefined => {
-    if (rawAmountBrl === undefined || rawAmountBrl === null || !Number.isFinite(rawAmountBrl)) {
-      return undefined;
-    }
-    const totalCents = Math.max(0, toCents(rawAmountBrl));
-    if (totalCents === 0 || totalWeight <= 0) return 0;
-
-    let remainingCents = totalCents;
-    let remainingWeight = totalWeight;
-    let eligibleCents = 0;
-
-    for (let i = 0; i < params.allItems.length; i++) {
-      const w = weights[i];
-      const shareCents =
-        i === params.allItems.length - 1 || remainingWeight <= w
-          ? remainingCents
-          : Math.round((remainingCents * w) / remainingWeight);
-      remainingCents -= shareCents;
-      remainingWeight -= w;
-      if (!params.allItems[i].excludeFromFiscal) {
-        eligibleCents += shareCents;
-      }
-    }
-    return fromCents(Math.max(0, eligibleCents));
-  };
-
-  return {
-    discountBrl: allocateEligibleCents(params.discountBrl),
-    freightBrl: allocateEligibleCents(params.freightBrl),
-    additionsBrl: allocateEligibleCents(params.additionsBrl),
-  };
-}
-
-export function isValidCClassTrib(value?: unknown): boolean {
-  return /^\d{6}$/.test(String(value ?? '').trim());
-}
-
-export function describeFiscalOutcome(doc: {
-  status?: string;
-  model?: string;
-  number?: number;
-  sefazMessage?: string;
-  friendlyError?: string;
-}): string {
-  const label = doc.model === '55' ? 'NF-e' : 'NFC-e';
-  const numPart = doc.number ? ` #${doc.number}` : '';
-  switch (doc.status) {
-    case 'authorized':
-      return `${label}${numPart} autorizada pela SEFAZ.`;
-    case 'processing':
-      return `${label}${numPart} enviada e aguardando retorno da SEFAZ.`;
-    case 'pending_contingency':
-      return `${label}${numPart} emitida em contingência offline.`;
-    case 'rejected':
-      return `${label}${numPart} rejeitada: ${doc.friendlyError || doc.sefazMessage || 'revise os dados fiscais.'}`;
-    case 'canceled':
-      return `${label}${numPart} cancelada.`;
-    case 'inutilized':
-      return `${label}${numPart} inutilizada.`;
-    default:
-      return `${label}${numPart} registrada.`;
-  }
-}
-
 // =============================================================================
 // F03 — ARITMÉTICA EM CENTAVOS E CONSISTÊNCIA CONTÁBIL FISCAL
 // =============================================================================
@@ -692,7 +604,7 @@ export interface FiscalAccountingResult {
 
 /**
  * Valida a consistência contábil entre itens, descontos, frete/acréscimos e total informado
- * usando aritmética inteira em centavos. Rejeita divergências antes do envio ao provedor.
+ * usando aritmética inteira em centavos. Rejeita divergências antes do envio à SEFAZ.
  */
 export function validateAndNormalizeFiscalTotals(params: {
   items: FiscalAccountingItemInput[];
@@ -847,6 +759,8 @@ export function resolveOutboundSaleCfop(params: {
   storeUf?: string;
   customerUf?: string;
   isReturn?: boolean;
+  /** Devolução de uma venda da própria loja: a mercadoria volta a entrar. */
+  isEntry?: boolean;
 }): string {
   const cleanCfop = String(params.rawCfop || '').replace(/\D/g, '').slice(0, 4);
   const cleanCsosn = String(params.csosn || '').replace(/\D/g, '');
@@ -867,6 +781,10 @@ export function resolveOutboundSaleCfop(params: {
     cleanCfop === '5403' ||
     cleanCfop === '6403';
 
+  if (params.isReturn && params.isEntry) {
+    if (isInterstate) return isSt ? '2411' : '2202';
+    return isSt ? '1411' : '1202';
+  }
   if (params.isReturn) {
     if (isInterstate) return isSt ? '6411' : '6202';
     return isSt ? '5411' : '5202';
@@ -941,48 +859,33 @@ export function computeRegularRegimeIbsCbs(params: {
   storeIbsPercent?: number;
   storeCbsPercent?: number;
   ibsCbsClass?: string;
-  taxYear?: number;
+  /** Data da tributação (AAAA-MM-DD). A alíquota oficial da vigência, quando existe, vale mais que a do cadastro. */
+  taxDate?: string;
 }): RegularRegimeIbsCbsItem | undefined {
   if (params.taxRegime !== 'regime_regular') {
     return undefined;
   }
 
-  const official = typeof params.taxYear === 'number' ? officialIbsCbsRates(params.taxYear) : undefined;
-  const officialIbs =
-    official !== undefined
-      ? Math.round((official.ibsState + official.ibsCity) * 100) / 100
-      : undefined;
+  const configuredIbs =
+    typeof params.itemIbsPercent === 'number' && Number.isFinite(params.itemIbsPercent)
+      ? params.itemIbsPercent
+      : typeof params.storeIbsPercent === 'number' && Number.isFinite(params.storeIbsPercent)
+        ? params.storeIbsPercent
+        : undefined;
 
-  const pIBS =
-    officialIbs !== undefined
-      ? officialIbs
-      : typeof params.itemIbsPercent === 'number' && Number.isFinite(params.itemIbsPercent)
-        ? params.itemIbsPercent
-        : typeof params.storeIbsPercent === 'number' && Number.isFinite(params.storeIbsPercent)
-          ? params.storeIbsPercent
-          : undefined;
-
-  const rawConfiguredCbs =
+  const configuredCbs =
     typeof params.itemCbsPercent === 'number' && Number.isFinite(params.itemCbsPercent)
       ? params.itemCbsPercent
       : typeof params.storeCbsPercent === 'number' && Number.isFinite(params.storeCbsPercent)
         ? params.storeCbsPercent
         : undefined;
 
-  // Após o ano-teste de 2026, 0,9% deixa de valer como fallback para CBS se o Senado ainda não fixou a alíquota do ano.
-  const isStaleTestYearCbs =
-    typeof params.taxYear === 'number' &&
-    params.taxYear > 2026 &&
-    official?.cbs === undefined &&
-    rawConfiguredCbs !== undefined &&
-    Math.abs(rawConfiguredCbs - 0.9) < 0.0001;
-
-  const pCBS =
-    official?.cbs !== undefined
-      ? official.cbs
-      : isStaleTestYearCbs
-        ? undefined
-        : rawConfiguredCbs;
+  const isConfigured = configuredIbs !== undefined && configuredCbs !== undefined;
+  const official = isConfigured && params.taxDate ? officialIbsCbsRates(params.taxDate) : undefined;
+  // Depois do ano-teste, 0,9% no cadastro é sobra de 2026, não a alíquota do ano.
+  const isStaleTestRate = (params.taxDate ?? '') >= '2027-01-01' && Number(configuredCbs) <= 0.9;
+  const pIBS = official ? official.ibsState + official.ibsCity : configuredIbs;
+  const pCBS = official?.cbs ?? (isStaleTestRate ? undefined : configuredCbs);
 
   if (pIBS === undefined || pCBS === undefined || pIBS < 0 || pCBS < 0 || pIBS > 100 || pCBS > 100) {
     const err = new Error(
@@ -1002,7 +905,7 @@ export function computeRegularRegimeIbsCbs(params: {
     vIBS: fromCents(vIbsCents),
     pCBS: Math.round(pCBS * 100) / 100,
     vCBS: fromCents(vCbsCents),
-    ...(params.ibsCbsClass ? { cClassTrib: params.ibsCbsClass } : {}),
+    ...(isValidCClassTrib(params.ibsCbsClass) ? { cClassTrib: String(params.ibsCbsClass).trim() } : {}),
   };
 }
 
@@ -1037,6 +940,10 @@ export function canTransitionFiscalStatus(
   }
 }
 
+/** Nota que o serviço antigo recebeu e não respondeu. Sem a chave, que só o painel dele tem, a SEFAZ não pode ser consultada. */
+export const isUnansweredLegacyNote = (doc: Pick<FiscalDocument, 'provider' | 'environment' | 'status'>) =>
+  doc.provider !== 'sefaz' && doc.environment !== 'simulator' && ['processing', 'pending_contingency'].includes(doc.status);
+
 // =============================================================================
 // F22 — COMPETÊNCIA MENSAL COM FUSO AMERICA/SAO_PAULO
 // =============================================================================
@@ -1069,269 +976,131 @@ export function getYearMonthSaoPaulo(issuedAt: string | Date | null | undefined)
 }
 
 // =============================================================================
-// ACEITE MANUAL vs AUTOMÁTICO (AUTO) DE NF-e DESTINADAS AO CNPJ DO LOJISTA
+// REGIME, UF E SITUAÇÃO TRIBUTÁRIA — fonte única usada na tela e na emissão
 // =============================================================================
 
-export function normalizeInboundAcceptanceMode(
-  rawMode?: unknown,
-  legacyAutoFlag?: unknown,
-): InboundAcceptanceMode {
-  if (typeof rawMode === 'string') {
-    const upper = rawMode.trim().toUpperCase();
-    if (upper === 'AUTO') return 'AUTO';
-    if (upper === 'MANUAL') return 'MANUAL';
-  }
-  if (typeof legacyAutoFlag === 'boolean') {
-    return legacyAutoFlag ? 'AUTO' : 'MANUAL';
-  }
-  return 'MANUAL';
+interface FiscalIdentitySource {
+  taxRegime?: unknown;
+  uf?: unknown;
+  cityUf?: unknown;
 }
 
-export type InboundAutoAcceptanceReasonCode =
-  | 'ELIGIBLE'
-  | 'MANUAL_MODE_REQUIRED'
-  | 'ALREADY_INTEGRATED'
-  | 'REJECTED_BY_MERCHANT'
-  | 'STORE_CNPJ_MISSING'
-  | 'NOTE_DEST_CNPJ_MISSING'
-  | 'CNPJ_MISMATCH'
-  | 'XML_UNAVAILABLE';
-
-export interface InboundAutoAcceptanceDecision {
-  eligible: boolean;
-  reasonCode: InboundAutoAcceptanceReasonCode;
-  reason: string;
-  resolvedStoreCnpj: string;
-  resolvedDestCnpj: string;
-  cnpjMatches: boolean;
-  shouldConfirmOperation: boolean;
+function parseTaxRegime(value: unknown): TaxRegime | undefined {
+  return value === 'regime_regular' || value === 'simples_nacional' || value === 'mei' ? value : undefined;
 }
 
-/**
- * Avalia de forma determinística se uma NF-e recebida pode ser aceita (Confirmação da Operação)
- * e integrada ao estoque automaticamente.
- * Regras obrigatórias:
- * - Em modo MANUAL, nunca aceita automaticamente (exige acionamento manual explícito).
- * - Exige CNPJ do lojista (14 caracteres) e CNPJ destinatário da nota (14 caracteres) estritamente iguais.
- * - Nunca aceita notas já marcadas como desconhecimento ou operação não realizada.
- * - Nunca reintegra notas já integradas ao estoque.
- */
-export function evaluateInboundAutoAcceptance(params: {
-  acceptanceMode: InboundAcceptanceMode;
-  storeCnpj?: string | null;
-  noteDestinationCnpj?: string | null;
-  xmlDestinationCnpj?: string | null;
-  manifestStatus: InboundDfeDocument['manifestStatus'];
-  importedToStock?: boolean;
-  hasXmlContent: boolean;
-  isManualTrigger?: boolean;
-}): InboundAutoAcceptanceDecision {
-  const resolvedStoreCnpj = normalizeCnpj(params.storeCnpj);
-  const resolvedDestCnpj = normalizeCnpj(params.xmlDestinationCnpj || params.noteDestinationCnpj);
-  const cnpjMatches =
-    resolvedStoreCnpj.length === 14 &&
-    resolvedDestCnpj.length === 14 &&
-    resolvedStoreCnpj === resolvedDestCnpj;
-
-  if (!params.isManualTrigger && params.acceptanceMode !== 'AUTO') {
-    return {
-      eligible: false,
-      reasonCode: 'MANUAL_MODE_REQUIRED',
-      reason: 'Loja configurada em aceite MANUAL: aguardando confirmação expressa do lojista.',
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches,
-      shouldConfirmOperation: false,
-    };
-  }
-
-  if (params.importedToStock) {
-    return {
-      eligible: false,
-      reasonCode: 'ALREADY_INTEGRATED',
-      reason: 'Nota fiscal já integrada ao estoque anteriormente.',
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches,
-      shouldConfirmOperation: false,
-    };
-  }
-
-  if (params.manifestStatus === 'desconhecimento' || params.manifestStatus === 'nao_realizada') {
-    return {
-      eligible: false,
-      reasonCode: 'REJECTED_BY_MERCHANT',
-      reason: `Nota fiscal com manifestação "${params.manifestStatus}" não pode receber aceite automático.`,
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches,
-      shouldConfirmOperation: false,
-    };
-  }
-
-  if (resolvedStoreCnpj.length !== 14) {
-    return {
-      eligible: false,
-      reasonCode: 'STORE_CNPJ_MISSING',
-      reason: 'CNPJ da loja não cadastrado ou inválido (14 caracteres obrigatórios para aceite).',
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches: false,
-      shouldConfirmOperation: false,
-    };
-  }
-
-  if (resolvedDestCnpj.length !== 14) {
-    return {
-      eligible: false,
-      reasonCode: 'NOTE_DEST_CNPJ_MISSING',
-      reason: 'CNPJ destinatário ausente ou incompleto na NF-e recebida.',
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches: false,
-      shouldConfirmOperation: false,
-    };
-  }
-
-  if (!cnpjMatches) {
-    return {
-      eligible: false,
-      reasonCode: 'CNPJ_MISMATCH',
-      reason: 'CNPJ destinatário da NF-e diverge do CNPJ cadastrado para esta loja.',
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches: false,
-      shouldConfirmOperation: false,
-    };
-  }
-
-  if (!params.hasXmlContent) {
-    return {
-      eligible: false,
-      reasonCode: 'XML_UNAVAILABLE',
-      reason: 'XML completo da NF-e ainda indisponível (documento-resumo resNFe).',
-      resolvedStoreCnpj,
-      resolvedDestCnpj,
-      cnpjMatches: true,
-      shouldConfirmOperation: params.manifestStatus === 'pendente',
-    };
-  }
-
-  return {
-    eligible: true,
-    reasonCode: 'ELIGIBLE',
-    reason: 'NF-e elegível para aceite (Confirmação da Operação) e entrada automática de estoque.',
-    resolvedStoreCnpj,
-    resolvedDestCnpj,
-    cnpjMatches: true,
-    shouldConfirmOperation: params.manifestStatus !== 'confirmacao',
-  };
+/** O Hub Fiscal manda; sem definição lá, vale o cadastro da loja. */
+export function resolveStoreTaxRegime(fiscal: FiscalIdentitySource, store: FiscalIdentitySource): TaxRegime {
+  return parseTaxRegime(fiscal.taxRegime) || parseTaxRegime(store.taxRegime) || 'simples_nacional';
 }
 
-const MANIFEST_STATUS_RANK: Record<InboundDfeDocument['manifestStatus'], number> = {
-  pendente: 0,
-  ciencia: 1,
-  confirmacao: 2,
-  desconhecimento: 2,
-  nao_realizada: 2,
+/** UF do emitente; retorna '' quando não há como saber (a emissão não pode supor SP). */
+export function resolveStoreUf(fiscal: FiscalIdentitySource, store: FiscalIdentitySource): string {
+  const explicit = String(fiscal.uf || '').trim().toUpperCase().slice(0, 2);
+  if (/^[A-Z]{2}$/.test(explicit)) return explicit;
+  const match = String(store.cityUf || '').trim().match(/(?:^|[^A-Za-z])([A-Za-z]{2})$/);
+  return match ? match[1].toUpperCase() : '';
+}
+
+/** Código de Regime Tributário da nota. Tem de ser o mesmo do cadastro na Receita (rejeição 180). */
+export function crtForRegime(regime: TaxRegime): '1' | '3' | '4' {
+  if (regime === 'mei') return '4';
+  return regime === 'regime_regular' ? '3' : '1';
+}
+
+const CSOSN_TO_CST: Record<string, string> = {
+  '101': '00',
+  '102': '00',
+  '103': '40',
+  '201': '10',
+  '202': '10',
+  '203': '30',
+  '300': '41',
+  '400': '41',
+  '500': '60',
+  '900': '90',
 };
 
-/**
- * Mescla um documento DistDF-e recém-consultado com o registro persistido no Firestore
- * sem jamais regredir `importedToStock`, `manifestStatus`, `taxAdjustments` ou metadados de aceite.
- */
-export function mergePersistedInboundNote(
-  incoming: InboundDfeDocument,
-  existing?: Partial<InboundDfeDocument> | null,
-): InboundDfeDocument {
-  if (!existing) return { ...incoming };
+const CST_TO_CSOSN: Record<string, string> = {
+  '00': '102',
+  '10': '202',
+  '20': '102',
+  '30': '203',
+  '40': '400',
+  '41': '400',
+  '50': '400',
+  '51': '900',
+  '60': '500',
+  '70': '202',
+  '90': '900',
+};
 
-  const incomingRank = MANIFEST_STATUS_RANK[incoming.manifestStatus] ?? 0;
-  const existingStatus = existing.manifestStatus;
-  const existingRank = existingStatus ? (MANIFEST_STATUS_RANK[existingStatus] ?? 0) : -1;
-  const resolvedManifestStatus =
-    existingStatus && existingRank >= incomingRank ? existingStatus : incoming.manifestStatus;
+/** CST (regime regular) e CSOSN (Simples) são exclusivos: converte o código do cadastro para o do regime. */
+export function resolveIcmsSituationCode(raw: unknown, regime: TaxRegime): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (regime === 'regime_regular') {
+    if (digits.length === 3) return CSOSN_TO_CST[digits] || '00';
+    return digits ? digits.padStart(2, '0') : '00';
+  }
+  if (digits.length === 3) return digits;
+  return digits ? CST_TO_CSOSN[digits.padStart(2, '0')] || '102' : '102';
+}
 
-  const alreadyImported = Boolean(existing.importedToStock || incoming.importedToStock);
-  const resolvedXmlContent = incoming.xmlContent || existing.xmlContent;
-
-  return {
-    ...incoming,
-    manifestStatus: resolvedManifestStatus,
-    xmlAvailable: Boolean(incoming.xmlAvailable || existing.xmlAvailable || resolvedXmlContent),
-    ...(resolvedXmlContent ? { xmlContent: resolvedXmlContent } : {}),
-    importedToStock: alreadyImported,
-    ...(existing.integratedItemsCount !== undefined
-      ? { integratedItemsCount: existing.integratedItemsCount }
-      : {}),
-    ...(existing.autoIntegratedAt ? { autoIntegratedAt: existing.autoIntegratedAt } : {}),
-    ...(existing.acceptanceModeApplied
-      ? { acceptanceModeApplied: existing.acceptanceModeApplied }
-      : {}),
-    ...(existing.acceptedAt ? { acceptedAt: existing.acceptedAt } : {}),
-    ...(existing.acceptedByUid ? { acceptedByUid: existing.acceptedByUid } : {}),
-    ...(Array.isArray(existing.taxAdjustments) && existing.taxAdjustments.length > 0
-      ? { taxAdjustments: existing.taxAdjustments }
-      : {}),
-  };
+/** cClassTrib da Reforma Tributária tem 6 dígitos; os 3 primeiros são o CST do IBS/CBS. */
+export function isValidCClassTrib(value: unknown): boolean {
+  return /^\d{6}$/.test(String(value ?? '').trim());
 }
 
 /**
- * Constrói o payload sanitizado de notificação do Painel Principal do lojista
- * para aceite e entrada de estoque de NF-e, respeitando rigorosamente os limites do schema Firestore.
+ * Quando parte dos itens fica fora da nota, desconto, frete e acréscimos acompanham os itens que ficaram.
  */
-export function buildInboundAcceptanceNotificationPayload(params: {
-  storeId: string;
-  accessKey: string;
-  nfeNumber: string;
-  nfeSerie: string;
-  supplierName: string;
-  totalBrl: number;
-  itemsIntegratedCount: number;
-  batchesCreatedCount: number;
-  acceptanceMode: InboundAcceptanceMode;
-  createdAtIso?: string;
-}): Omit<StoreNotification, 'createdAt' | 'updatedAt'> {
-  const safeKey = String(params.accessKey || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60);
-  const idSuffix = (safeKey.slice(-16) || 'nfe').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const id = `notif_nfe_${idSuffix}`.slice(0, 128);
-  const numberClean = String(params.nfeNumber || 'S/N').slice(0, 30);
-  const serieClean = String(params.nfeSerie || '001').slice(0, 10);
-  const supplierClean = String(params.supplierName || 'Fornecedor').slice(0, 120);
-  const totalClean = Math.max(0, Math.round((Number(params.totalBrl) || 0) * 100) / 100);
-  const itemsCount = Math.max(0, Math.round(Number(params.itemsIntegratedCount) || 0));
-  const batchesCount = Math.max(0, Math.round(Number(params.batchesCreatedCount) || 0));
-  const isAuto = params.acceptanceMode === 'AUTO';
-  const formattedTotal = totalClean.toLocaleString('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  });
-
-  const title = isAuto
-    ? `Aceite automático e entrada no estoque · NF-e #${numberClean}`
-    : `Aceite manual e entrada no estoque · NF-e #${numberClean}`;
-
-  const message = isAuto
-    ? `NF-e #${numberClean} (Série ${serieClean}) de ${supplierClean} no valor de ${formattedTotal} foi aceita automaticamente (CNPJ confirmado) com entrada de ${itemsCount} item(ns) e ${batchesCount} lote(s) no estoque.`
-    : `NF-e #${numberClean} (Série ${serieClean}) de ${supplierClean} no valor de ${formattedTotal} foi aceita manualmente com entrada de ${itemsCount} item(ns) e ${batchesCount} lote(s) no estoque.`;
-
+export function apportionFiscalAdjustments(params: {
+  allItems: Array<{ excludeFromFiscal?: boolean; qty: number; unitPrice: number }>;
+  discountBrl?: number;
+  freightBrl?: number;
+  additionsBrl?: number;
+}): { discountBrl: number; freightBrl: number; additionsBrl: number } {
+  let allCents = 0;
+  let fiscalCents = 0;
+  for (const it of params.allItems) {
+    const cents = computeFiscalItemTotalCents(Number(it.qty), Number(it.unitPrice));
+    allCents += cents;
+    if (!it.excludeFromFiscal) fiscalCents += cents;
+  }
+  const share = (value?: number) =>
+    allCents > 0 ? fromCents(Math.round((toCents(value ?? 0) * fiscalCents) / allCents)) : 0;
   return {
-    id,
-    storeId: String(params.storeId).slice(0, 128),
-    type: isAuto ? 'inbound_nfe_auto_accepted' : 'inbound_nfe_manual_accepted',
-    title: title.slice(0, 160),
-    message: message.slice(0, 500),
-    acceptanceMode: params.acceptanceMode,
-    nfeAccessKey: safeKey,
-    nfeNumber: numberClean,
-    nfeSerie: serieClean,
-    supplierName: supplierClean,
-    totalBrl: totalClean,
-    itemsIntegratedCount: itemsCount,
-    batchesCreatedCount: batchesCount,
-    read: false,
-    createdAtIso: (params.createdAtIso || new Date().toISOString()).slice(0, 40),
+    discountBrl: share(params.discountBrl),
+    freightBrl: share(params.freightBrl),
+    additionsBrl: share(params.additionsBrl),
   };
 }
 
+/** Data (AAAA-MM-DD) no fuso de São Paulo para um instante ISO. */
+export function getDateSaoPaulo(iso: string | null | undefined): string {
+  if (!iso) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? '' : getCalendarDateSaoPaulo(date);
+}
 
+/** Frase para o operador: "emitida" só quando a SEFAZ autorizou. */
+export function describeFiscalOutcome(
+  doc: Pick<FiscalDocument, 'model' | 'number' | 'status' | 'friendlyError'>,
+): string {
+  const label = `${doc.model === '65' ? 'NFC-e' : 'NF-e'} nº ${doc.number}`;
+  switch (doc.status) {
+    case 'authorized':
+      return `${label} autorizada pela SEFAZ.`;
+    case 'processing':
+      return `${label} enviada; aguardando a resposta da SEFAZ.`;
+    case 'pending_contingency':
+      return `${label} ainda não foi transmitida. O envio é tentado de novo sozinho; acompanhe em Pendências.`;
+    case 'canceled':
+      return `${label} está cancelada.`;
+    case 'inutilized':
+      return `${label} está inutilizada.`;
+    default:
+      return `${label} foi rejeitada: ${doc.friendlyError || 'confira os dados fiscais'}`;
+  }
+}

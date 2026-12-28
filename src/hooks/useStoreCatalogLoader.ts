@@ -92,6 +92,7 @@ export function useStoreCatalogLoader({
 
   const [hasMoreCatalog, setHasMoreCatalog] = useState(false);
   const [loadingMoreCatalog, setLoadingMoreCatalog] = useState(false);
+  /** Data da cópia deste aparelho que está na tela. Vazio quando os dados vieram do servidor. */
   const [offlineSnapshotAt, setOfflineSnapshotAt] = useState<string | null>(null);
   const lastProductDocRef = useRef<QueryDocumentSnapshot | null>(null);
   const loadedSectionsRef = useRef<Set<string>>(new Set());
@@ -650,25 +651,23 @@ export function useStoreCatalogLoader({
           );
         }
       } catch (err) {
-        const offlineFallback = await resolveOfflineWorkspaceFallback(storeId);
-        if (offlineFallback) {
-          setProducts(offlineFallback.snapshot.products);
-          setVariants(offlineFallback.snapshot.variants);
-          setBatches(offlineFallback.snapshot.batches);
-          setCustomers(offlineFallback.snapshot.customers);
-          setOfflineSnapshotAt(offlineFallback.updatedAtIso);
-          setCurrentStore((prev) =>
-            prev && prev.id === storeId
-              ? prev
-              : ({
-                  id: storeId,
-                  name: 'Loja (modo offline)',
-                  cityUf: '',
-                  status: 'active',
-                } as StoreTenant),
+        // Só sem conexão a cópia do aparelho entra no lugar. Quem perdeu o acesso à loja não a vê.
+        const offlineCopy = classifyError(err).category === 'network' ? await resolveOfflineWorkspaceFallback(storeId) : null;
+        if (offlineCopy) {
+          setProducts(offlineCopy.snapshot.products);
+          setVariants(offlineCopy.snapshot.variants);
+          setBatches(offlineCopy.snapshot.batches);
+          setCustomers(offlineCopy.snapshot.customers);
+          setOfflineSnapshotAt(offlineCopy.updatedAtIso);
+          setCurrentStore((shown) =>
+            shown?.id === storeId
+              ? shown
+              : ({ id: storeId, name: 'Loja (modo offline)', cityUf: '', status: 'active' } as StoreTenant),
           );
           return;
         }
+        // A loja suspensa não deixa ler os dados dela. O plano vem do servidor, para quem administra pagar e voltar a usar.
+        if (role === 'admin') await refreshOrgBilling(storeId);
         handleFirestoreError(err, OperationType.LIST, `stores/${storeId}`);
       } finally {
         setLoadingData(false);

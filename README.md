@@ -30,7 +30,7 @@ npm run build        # Build de produção em dist/
 
 Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` para segredos):
 
-- `NODE_ENV=production`: obrigatória na hospedagem. Sem ela o servidor sobe em modo de desenvolvimento e não reenvia sozinho as notas pendentes nem busca as de compra.
+- `NODE_ENV=production`: `npm start` já liga. Se a hospedagem iniciar o servidor por outro comando, configure: sem ela o servidor sobe em modo de desenvolvimento e não reenvia sozinho as notas pendentes nem busca as de compra.
 - `APP_URL`: Origem pública da aplicação, com `https://`. É para onde o Mercado Pago devolve quem pagou o plano, e identifica o remetente das notificações.
 - `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS. O endereço dos avisos e os eventos estão em [`docs/contratacao.md`](docs/contratacao.md).
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
@@ -55,7 +55,7 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
      npx tsx scripts/set-super-admin.ts <UID_DO_ADMIN>
      ```
    - Saia e entre de novo com essa conta. `npm run audit:producao` informa quantas contas já têm a permissão.
-   - Após confirmar o login com a claim ativa, remova o fallback `BOOTSTRAP_SUPER_ADMIN_EMAIL` de `firestore.rules`, `server/app.ts` e `src/App.tsx`.
+   - Nenhum e-mail tem acesso fixo no código. Entra como administrador geral quem tem essa permissão ou o cadastro ativo em `users` com o perfil `super_admin`.
 2. **Firebase App Check**: Ative **reCAPTCHA Enterprise** no Firebase Console (App Check) e restrinja a API Key web por *HTTP referrer* no Google Cloud Console.
 3. **Plano Blaze & Secret Manager** (se migrar de Express para Cloud Functions):
    - Migre segredos para o Google Secret Manager e publique `functions/` com `firebase deploy --only functions`.
