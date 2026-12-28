@@ -11,36 +11,28 @@ import type {
   FiscalEnvironment,
   FiscalReturnSource,
   InboundDfeDocument,
-  InboundItemTaxAdjustment,
   OrderLineItem,
   Product,
   ProductVariant,
   SanitizedFiscalConfigDTO,
+  StockEntryResult,
   StoreMainSettings,
   StoreOrder,
-  TaxAreaRule,
   TaxRegime,
 } from '../src/types/domain.ts';
 import { TAX_REGIME_LABELS } from '../src/types/domain.ts';
 import {
   canTransitionFiscalStatus,
-  computeInboundItemTaxAdjustment,
   computeRegularRegimeIbsCbs,
   crtForRegime,
   filterFiscalEligibleItems,
   getDateSaoPaulo,
   getMonthlyXmlAvailability,
   getYearMonthSaoPaulo,
-  inferUfFromAccessKey,
   isUnansweredLegacyNote,
   apportionFiscalAdjustments,
-  mergeTaxAreaRules,
-  resolveIcmsSituationCode,
-  resolveOutboundSaleCfop,
   resolveStoreTaxRegime,
-  TAX_AREA_LABELS,
   validateAndNormalizeFiscalTotals,
-  type InboundItemTaxOverrideInput,
   getCalendarDateSaoPaulo,
 } from '../src/lib/fiscalAutomation.ts';
 import {
@@ -52,10 +44,10 @@ import {
   normalizeCpfOrCnpj,
   normalizeNfeAccessKey,
 } from '../src/lib/fiscalIdentifiers.ts';
-import { resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
+import { officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
 import { maskDocument } from '../src/lib/masking.ts';
 import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
-import { NO_EXPIRY_DATE } from '../src/lib/utils.ts';
+import { resolveEmissionTaxes, type EmissionOperation } from './emissionTaxes.ts';
 import { assertEntitlementForStore, EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import {
@@ -85,7 +77,25 @@ import type {
   PreparedNote,
   RemoteNote,
 } from './fiscalTypes.ts';
-import { announceInbound, captureScope, listAwaitingAcknowledgement, listOpenInbound, remindUnanswered, scheduleCapture } from './inboundNotices.ts';
+import {
+  enterPurchase,
+  otherOperationWarning,
+  planQuestions,
+  readCapturedNote,
+  REFUSED_MANIFEST,
+  stockEntryRef,
+  type PurchaseNote,
+} from './inboundEntry.ts';
+import {
+  announceInbound,
+  announceNewProducts,
+  captureScope,
+  listAwaitingAcknowledgement,
+  listOpenInbound,
+  listReview,
+  remindUnanswered,
+  scheduleCapture,
+} from './inboundNotices.ts';
 import { openInboundQueue, saveInboundQueue } from './inboundQueue.ts';
 import { logStructured } from './logger.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
@@ -93,7 +103,6 @@ import { listServiceInvoiceXmls } from './nfse.ts';
 import { assertCertificateBelongsToStore, assertCertificateInForce, readA1Certificate, type A1Certificate } from './sefaz/certificate.ts';
 import { renderDanfe } from './sefaz/danfe.ts';
 import { FINAL_ACKNOWLEDGE_CODES, mapSefazRejection, SefazRejection, SPENT_NUMBER_CODES } from './sefaz/rejections.ts';
-import { isOrdinaryPurchase } from './sefaz/inboundXml.ts';
 import { GovConnectionError } from './sefaz/transport.ts';
 import { stripUndefined } from './stripUndefined.ts';
 import { buildZipBuffer } from './zipBuilder.ts';
@@ -361,8 +370,6 @@ function applyRemote(base: FiscalDocument, note: PreparedNote, remote: RemoteNot
   };
 }
 
-const REFUSED_MANIFEST = new Set<InboundDfeDocument['manifestStatus']>(['desconhecimento', 'nao_realizada']);
-
 /** Fornecedor e itens de uma compra, com os tributos que a devolução precisa repetir. */
 function parsePurchaseForReturn(xml: string): {
   party: Omit<FiscalReturnSource, 'kind' | 'accessKey' | 'items'>;
@@ -396,7 +403,7 @@ function parsePurchaseForReturn(xml: string): {
         ncm: it.ncm,
         unit: it.unit,
         qty: it.quantity,
-        unitPrice: rate(details[idx] || '', 'vUnCom') ?? it.unitCost,
+        unitPrice: it.unitPrice,
         discountBrl: it.discountBrl,
         icmsPercent: rate(details[idx] || '', 'pICMS'),
         pisPercent: rate(details[idx] || '', 'pPIS'),
@@ -943,17 +950,13 @@ export class FiscalService {
    * F05: resolve itens completos a partir de produto/variante ou pedido armazenado,
    * valida campos obrigatórios (descrição, NCM 8 dígitos) e aplica CFOP de saída (F04).
    */
-  private async resolveAndValidateEmissionItems(params: {
-    storeId: string;
-    rawItems: FiscalEmissionItem[];
-    model: '55' | '65';
-    storeUf: string;
-    customerUf?: string;
-    taxRegime: TaxRegime;
-    isReturn?: boolean;
-    isEntry?: boolean;
-  }): Promise<FiscalEmissionItem[]> {
-    const sourceItems = params.rawItems.filter((it) => !it.excludeFromFiscal);
+  private async resolveAndValidateEmissionItems(
+    ctx: FiscalContext,
+    rawItems: FiscalEmissionItem[],
+    operation: EmissionOperation,
+  ): Promise<FiscalEmissionItem[]> {
+    const { storeId } = ctx;
+    const sourceItems = rawItems.filter((it) => !it.excludeFromFiscal);
 
     if (sourceItems.length === 0) {
       const err = new Error('A emissão fiscal exige ao menos um item elegível.');
@@ -974,7 +977,7 @@ export class FiscalService {
     if (variantIds.size > 0) {
       await Promise.all(
         Array.from(variantIds).map(async (vid) => {
-          const snap = await adminDb.doc(`stores/${params.storeId}/productVariants/${vid}`).get();
+          const snap = await adminDb.doc(`stores/${storeId}/productVariants/${vid}`).get();
           if (snap.exists) {
             const v = { id: snap.id, ...(snap.data() as Omit<ProductVariant, 'id'>) };
             variantsMap.set(vid, v);
@@ -988,7 +991,7 @@ export class FiscalService {
     if (productIds.size > 0) {
       await Promise.all(
         Array.from(productIds).map(async (pid) => {
-          const snap = await adminDb.doc(`stores/${params.storeId}/products/${pid}`).get();
+          const snap = await adminDb.doc(`stores/${storeId}/products/${pid}`).get();
           if (snap.exists) {
             productsMap.set(pid, { id: snap.id, ...(snap.data() as Omit<Product, 'id'>) });
           }
@@ -997,6 +1000,7 @@ export class FiscalService {
     }
 
     const resolved: FiscalEmissionItem[] = [];
+    const pending: string[] = [];
     for (let i = 0; i < sourceItems.length; i += 1) {
       const raw = sourceItems[i];
       const variant = raw.variantId ? variantsMap.get(raw.variantId) : undefined;
@@ -1019,8 +1023,10 @@ export class FiscalService {
         throw err;
       }
 
-      const cleanNcm = String(raw.ncm || product?.ncm || '').replace(/\D/g, '');
-      if (cleanNcm.length !== 8) {
+      const usesTable = product?.taxByTable === true && !operation.isReturn;
+      const cleanNcm = String((usesTable ? '' : raw.ncm) || product?.ncm || '').replace(/\D/g, '');
+      // No produto que segue a tabela, o NCM que falta entra na lista de impostos pendentes, junto com o resto.
+      if (cleanNcm.length !== 8 && !usesTable) {
         const err = new Error(
           `NCM inválido ou ausente no item #${i + 1} (${name}). Informe um NCM válido de 8 dígitos.`,
         );
@@ -1029,20 +1035,8 @@ export class FiscalService {
         throw err;
       }
 
-      const csosn = resolveIcmsSituationCode(raw.csosn || product?.csosn, params.taxRegime);
-      const rawCfop = String(raw.cfop || product?.cfop || '').replace(/\D/g, '');
-
-      // F04: sempre calcula CFOP de saída adequado (nunca reutiliza CFOP de entrada 1xxx/2xxx/3xxx)
-      const outboundCfop = resolveOutboundSaleCfop({
-        rawCfop,
-        csosn,
-        icmsSt: raw.icmsSt,
-        model: params.model,
-        storeUf: params.storeUf,
-        customerUf: params.customerUf,
-        isReturn: params.isReturn,
-        isEntry: params.isEntry,
-      });
+      const taxes = resolveEmissionTaxes(raw, product, ctx, operation);
+      if (taxes.missing.length > 0) pending.push(`${name}: falta ${taxes.missing.join(' e ')}`);
 
       const unit = String(raw.unit || product?.unit || 'UN').trim().toUpperCase().slice(0, 10) || 'UN';
 
@@ -1052,25 +1046,21 @@ export class FiscalService {
         sku: raw.sku || variant?.sku || product?.sku,
         name,
         ncm: cleanNcm,
-        cfop: outboundCfop,
-        csosn,
-        cest: raw.cest || product?.cest || undefined,
-        origin: raw.origin || product?.origin,
+        ...taxes.fields,
         gtin: raw.gtin || variant?.barcode,
         unit,
         qty: Number(raw.qty),
         unitPrice: Number(raw.unitPrice),
         discountBrl: raw.discountBrl,
         originalItemNumber: raw.originalItemNumber,
-        icmsSt: raw.icmsSt,
-        icmsPercent: raw.icmsPercent ?? product?.icmsPercent,
-        pisPercent: raw.pisPercent ?? product?.pisPercent,
-        cofinsPercent: raw.cofinsPercent ?? product?.cofinsPercent,
-        monofasicoPisCofins: raw.monofasicoPisCofins ?? product?.monofasicoPisCofins,
-        ibsPercent: raw.ibsPercent !== undefined ? raw.ibsPercent : product?.ibsPercent,
-        cbsPercent: raw.cbsPercent !== undefined ? raw.cbsPercent : product?.cbsPercent,
-        ibsCbsClass: raw.ibsCbsClass || product?.ibsCbsClass,
       });
+    }
+    if (pending.length > 0) {
+      throw new FiscalError(
+        422,
+        'FISCAL_ITEM_TAX_PENDING',
+        `A nota não sai com imposto pendente. ${pending.slice(0, 5).join('; ')}${pending.length > 5 ? `; e mais ${pending.length - 5}` : ''}. Complete em Hub Fiscal > Impostos.`,
+      );
     }
 
     return resolved;
@@ -1142,13 +1132,8 @@ export class FiscalService {
     if (!snap.exists) return [];
     const order = this.readOrderForEmission(snap.data() as Record<string, unknown>);
     const ctx = await this.loadStoreFiscalContext(storeId);
-    const items = await this.resolveAndValidateEmissionItems({
-      storeId,
-      rawItems: order.items,
-      model: doc.model,
-      storeUf: ctx.uf,
-      taxRegime: ctx.taxRegime,
-    });
+    // Só para mostrar o que pode voltar: imposto pendente não impede a devolução.
+    const items = await this.resolveAndValidateEmissionItems(ctx, order.items, { model: doc.model, isReturn: true });
     const totals = validateAndNormalizeFiscalTotals({ items, discountBrl: order.discountBrl });
     return items.map((it, idx) =>
       stripUndefined({
@@ -1296,13 +1281,9 @@ export class FiscalService {
     const order = requestedItems.length === 0 && sale.order ? this.readOrderForEmission(sale.order) : null;
 
     // F04 + F05: resolve itens completos (descrição, NCM, CFOP de saída)
-    const resolvedItems = await this.resolveAndValidateEmissionItems({
-      storeId: input.storeId,
-      rawItems: order?.items ?? requestedItems,
+    const resolvedItems = await this.resolveAndValidateEmissionItems(ctx, order?.items ?? requestedItems, {
       model: input.model,
-      storeUf: ctx.uf,
       customerUf: input.customerUf,
-      taxRegime,
       isReturn: input.isReturn,
       isEntry,
     });
@@ -1322,13 +1303,16 @@ export class FiscalService {
     if (taxRegime === 'regime_regular') {
       storeRates = ((await adminDb.doc(`stores/${input.storeId}/settings/main`).get()).data() || {}) as Partial<StoreMainSettings>;
     }
+    const official = officialIbsCbsRates(taxDate);
     const items: FiscalEmissionItem[] = resolvedItems.map((it, idx) => {
       const norm = accounting.items[idx];
+      const isByTable = it.taxVersion !== undefined;
       const ibsCbs = computeRegularRegimeIbsCbs({
         taxRegime,
         itemNetCents: norm.itemNetCents,
-        itemIbsPercent: it.ibsPercent,
-        itemCbsPercent: it.cbsPercent,
+        // Quem segue a tabela não digita alíquota de IBS e CBS: vale a oficial da data.
+        itemIbsPercent: isByTable && official ? official.ibsState + official.ibsCity : it.ibsPercent,
+        itemCbsPercent: isByTable && official ? official.cbs : it.cbsPercent,
         storeIbsPercent: typeof storeRates.ibsRatePercent === 'number' ? storeRates.ibsRatePercent : undefined,
         storeCbsPercent: typeof storeRates.cbsRatePercent === 'number' ? storeRates.cbsRatePercent : undefined,
         ibsCbsClass: it.ibsCbsClass,
@@ -1394,13 +1378,20 @@ export class FiscalService {
         unitPrice: it.unitPrice,
         discountBrl: it.discountBrl,
         csosn: it.csosn,
+        cfop: it.cfop,
+        cest: it.cest,
+        origin: it.origin,
         icmsPercent: it.icmsPercent,
+        icmsReductionPercent: it.icmsReductionPercent,
+        fcpPercent: it.fcpPercent,
+        cBenef: it.cBenef,
+        pisCofins: it.pisCofins,
         pisPercent: it.pisPercent,
         cofinsPercent: it.cofinsPercent,
-        monofasicoPisCofins: it.monofasicoPisCofins,
         ibsPercent: it.ibsPercent,
         cbsPercent: it.cbsPercent,
         ibsCbsClass: it.ibsCbsClass,
+        taxVersion: it.taxVersion,
       })),
     });
     return { emission, payloadHash, content };
@@ -2769,14 +2760,14 @@ export class FiscalService {
     }
     if (canSearch) await remindUnanswered(ctx, correlationId);
     const soonest = Date.now() + 60_000;
-    if (!ctx.isDemo) await scheduleCapture(ctx.storeId, hasMoreToAcknowledge ? soonest : Math.max(nextSearchAtMs, soonest));
+    if (!ctx.isDemo) await scheduleCapture(ctx.storeId, hasMoreToAcknowledge ? soonest : Math.max(nextSearchAtMs, soonest), { isDone: canSearch });
     return { nextSearchAtMs, startDate: queue.inboundStartDate };
   }
 
   /** Lê a fila da SEFAZ página a página. O que já foi gravado fica, mesmo que a página seguinte falhe. */
   private async readInboundQueue(ctx: FiscalContext, queue: InboundQueue, correlationId: string) {
     const arrived = new Map<string, InboundDfeDocument>();
-    const store = async (page: InboundPage) => (await this.storeInboundPage(ctx, page)).forEach((doc) => arrived.set(doc.id, doc));
+    const store = async (page: InboundPage) => (await this.storeInboundPage(ctx, page, correlationId)).forEach((doc) => arrived.set(doc.id, doc));
     let cursor = queue.lastInboundNsu;
     let missed = queue.inboundMissed;
     let nextSearchAtMs = 0;
@@ -2835,7 +2826,7 @@ export class FiscalService {
   }
 
   /** Grava as notas recebidas e devolve as que a loja ainda não tinha. */
-  private async storeInboundPage(ctx: FiscalContext, page: InboundPage): Promise<InboundDfeDocument[]> {
+  private async storeInboundPage(ctx: FiscalContext, page: InboundPage, correlationId: string): Promise<InboundDfeDocument[]> {
     const collection = adminDb.collection(`stores/${ctx.storeId}/fiscalInbound`);
     // As primeiras versões usavam só o fim da chave no endereço, e duas notas podiam cair no mesmo.
     const locate = async ({ id, accessKey }: InboundDfeDocument) => {
@@ -2843,10 +2834,13 @@ export class FiscalService {
       return old.data()?.accessKey === accessKey ? old : collection.doc(id).get();
     };
     const known = await Promise.all(page.documents.map(locate));
+    // A loja pode ter importado o arquivo do fornecedor antes de a SEFAZ entregar a nota.
+    const entries = await Promise.all(page.documents.map(({ accessKey }) => stockEntryRef(ctx.storeId, accessKey).get()));
     const batch = adminDb.batch();
     page.documents.forEach((doc, idx) => {
-      const { importedToStock, xmlAvailable, acknowledgeBy, answerBy, ...received } = doc;
+      const { xmlAvailable, acknowledgeBy, answerBy, ...received } = doc;
       const previous = (known[idx].data() || {}) as Partial<InboundDfeDocument>;
+      const isInStock = previous.importedToStock || entries[idx].exists || doc.importedToStock;
       const manifestStatus = previous.manifestStatus || doc.manifestStatus;
       const isOpen = !previous.canceledBySupplier;
       // F19 + Regra 5: remove quaisquer propriedades undefined (ex.: documento-resumo sem xmlContent)
@@ -2857,12 +2851,12 @@ export class FiscalService {
           id: known[idx].id,
           // O que a loja já fez com a nota (importar, manifestar) não é desfeito por uma nova consulta, nem se
           // acontecer durante ela: o que já está gravado não é reescrito.
-          importedToStock: previous.importedToStock === undefined ? importedToStock : undefined,
+          importedToStock: previous.importedToStock === undefined ? isInStock : undefined,
           manifestStatus: previous.manifestStatus ? undefined : manifestStatus,
           acknowledgeBy: isOpen && manifestStatus === 'pendente' && !previous.acknowledgeProblem ? acknowledgeBy : undefined,
           answerBy: isOpen && ['pendente', 'ciencia'].includes(manifestStatus) ? answerBy : undefined,
           xmlAvailable: Boolean(xmlAvailable || previous.xmlContent),
-          stockQueued: xmlAvailable && !previous.importedToStock && previous.stockQueued === undefined ? true : undefined,
+          stockQueued: xmlAvailable && !isInStock && previous.stockQueued === undefined ? true : undefined,
           captureScope: captureScope(ctx),
           updatedAt: FieldValue.serverTimestamp(),
         }),
@@ -2870,12 +2864,30 @@ export class FiscalService {
       );
     });
     await batch.commit();
+    const canceledInStock: InboundDfeDocument[] = [];
     for (const accessKey of page.canceledKeys) {
       const match = await collection.where('accessKey', '==', accessKey).limit(1).get();
-      if (!match.empty) await match.docs[0].ref.update({ canceledBySupplier: true, ...NO_DEADLINES, updatedAt: FieldValue.serverTimestamp() });
+      const ref = match.docs[0]?.ref;
+      const note = ref && (await this.cancelInbound(ref));
+      if (note) canceledInStock.push(note);
     }
+    announceInbound(ctx, 'canceled', canceledInStock, correlationId);
     // O resumo e o XML da mesma nota podem vir juntos.
     return [...new Map(page.documents.filter((_, i) => !known[i].exists).map((doc) => [doc.id, doc])).values()];
+  }
+
+  /** O fornecedor cancelou a nota. Devolve a que já estava no estoque: a loja precisa conferir a mercadoria. */
+  private cancelInbound(ref: FirebaseFirestore.DocumentReference): Promise<InboundDfeDocument | null> {
+    return adminDb.runTransaction(async (tx) => {
+      const note = (await tx.get(ref)).data() as InboundDfeDocument;
+      const isNews = !note.canceledBySupplier;
+      const isInStock = note.importedToStock === true;
+      const review = isInStock
+        ? { stockReview: true, stockQuestions: ['O fornecedor cancelou esta nota depois de ela entrar no estoque. Confira a mercadoria e ajuste o saldo, se for o caso.'] }
+        : { stockReview: false, stockQueued: false, stockQuestions: [] };
+      tx.update(ref, { canceledBySupplier: true, ...NO_DEADLINES, ...(isNews ? review : {}), updatedAt: FieldValue.serverTimestamp() });
+      return isNews && isInStock ? { ...note, id: ref.id } : null;
+    });
   }
 
   /**
@@ -2895,15 +2907,14 @@ export class FiscalService {
     return [...notes, ...open.filter((n) => !listed.has(n.id))].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
   }
 
-  /** A nota pedida ou, sem pedido, as recentes e todas cujo XML chegou e ainda não foi tratado. */
-  private async listStockCandidates(ctx: FiscalContext, accessKey: string): Promise<InboundDfeDocument[]> {
-    const collection = adminDb.collection(`stores/${ctx.storeId}/fiscalInbound`);
-    const snap = await (accessKey ? collection.where('accessKey', '==', accessKey).limit(1) : collection.where('stockQueued', '==', true).limit(100)).get();
-    const found = snap.docs
-      .map((d) => ({ ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id }))
-      .filter((n) => !n.captureScope || n.captureScope === captureScope(ctx));
-    if (accessKey) return found;
-    return [...new Map([...(await this.listStoredInbound(ctx)), ...found].map((n) => [n.id, n])).values()];
+  /** Notas com o XML completo que a entrada ainda não tratou e as que esperam uma resposta da loja, da mais antiga para a mais nova. */
+  private async listStockQueue(ctx: FiscalContext): Promise<InboundDfeDocument[]> {
+    const inScope = adminDb.collection(`stores/${ctx.storeId}/fiscalInbound`).where('captureScope', '==', captureScope(ctx));
+    const [arrived, review] = await Promise.all([inScope.where('stockQueued', '==', true).limit(100).get(), listReview(ctx)]);
+    const queued = arrived.docs.map((d) => ({ ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id }));
+    return [...new Map([...queued, ...review].map((n) => [n.id, n])).values()]
+      .filter((n) => !n.importedToStock && n.xmlContent)
+      .sort((a, b) => a.issuedAt.localeCompare(b.issuedAt));
   }
 
   async manifestInboundDfe(input: {
@@ -3040,36 +3051,6 @@ export class FiscalService {
     announceInbound(ctx, 'acknowledged', done, correlationId);
     // Sem nenhum avanço, repetir em seguida só cansaria a SEFAZ.
     return done.length > 0 && !isStopped && waiting.length > 20;
-  }
-
-  async updateTaxAreaRules(input: {
-    storeId: string;
-    taxAreaRules?: Partial<TaxAreaRule>[];
-    actorUid: string;
-    correlationId: string;
-  }): Promise<SanitizedFiscalConfigDTO> {
-    await assertStoreEntitlement(input.storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(input.storeId);
-    const mergedRules = input.taxAreaRules
-      ? mergeTaxAreaRules(input.taxAreaRules)
-      : mergeTaxAreaRules(ctx.settings.taxAreaRules);
-
-    await adminDb.doc(`stores/${input.storeId}/settings/fiscal`).set(
-      stripUndefined({
-        taxAreaRules: mergedRules,
-        updatedByUid: input.actorUid,
-        updatedAtIso: new Date().toISOString(),
-        updatedAt: FieldValue.serverTimestamp(),
-      }),
-      { merge: true },
-    );
-
-    logStructured('info', 'fiscal.tax_areas.updated', input.correlationId, {
-      storeId: input.storeId,
-      rulesCount: mergedRules.length,
-    });
-
-    return this.getSanitizedConfig(input.storeId);
   }
 
   async downloadMonthlyXmlZip(
@@ -3222,500 +3203,86 @@ export class FiscalService {
     };
   }
 
-  async autoIntegrateInboundNfe(input: {
-    storeId: string;
-    targetAccessKey?: string;
-    reapplyTaxOnly?: boolean;
-    itemOverrides?: InboundItemTaxOverrideInput[];
-    actorUid: string;
-    actorName?: string;
-    correlationId: string;
-  }): Promise<{
-    integratedNotesCount: number;
-    /** Notas anteriores ao início da captura, devoluções e remessas, à espera de lançamento manual. */
-    waitingManualCount: number;
-    waitingXmlCount: number;
-    /** Resposta da loja a caminho da SEFAZ: a nota entra depois, se não for uma recusa. */
-    beingAnsweredCount: number;
-    skippedAlreadyIntegratedCount: number;
-    updatedTaxNotesCount: number;
-    totalItemsIntegrated: number;
-    notes: InboundDfeDocument[];
-  }> {
+  /**
+   * Busca as compras e lança no estoque as que não deixam dúvida. As outras ficam para a loja, com a pergunta: uma
+   * resposta vale para todas as notas com o mesmo item, que entram na passagem seguinte.
+   */
+  async autoIntegrateInboundNfe(input: { storeId: string; actorUid: string; actorName?: string; correlationId: string }): Promise<StockEntryResult> {
     await assertStoreEntitlement(input.storeId, 'fiscal');
+    const searching = await this.loadStoreFiscalContext(input.storeId);
+    const { startDate } = await this.captureInbound(searching, input.correlationId);
+    // A SEFAZ pode demorar. Se nesse tempo a loja foi suspensa, desligou a rotina ou trocou de CNPJ, nada entra.
     const ctx = await this.loadStoreFiscalContext(input.storeId);
-    const storeCnpj = normalizeCnpj(String(ctx.storeData.cnpj || ''));
-    const storeUf = ctx.uf;
-    const taxRegime = ctx.taxRegime;
-    const areaRules = mergeTaxAreaRules(ctx.settings.taxAreaRules);
-
-    const [mainSettingsSnap, categoriesSnap, variantsSnap] = await Promise.all([
-      adminDb.doc(`stores/${input.storeId}/settings/main`).get(),
-      adminDb.collection(`stores/${input.storeId}/catalogCategories`).limit(20).get(),
-      adminDb.collection(`stores/${input.storeId}/productVariants`).limit(500).get(),
-    ]);
-
-    const mainSettings = mainSettingsSnap.exists
-      ? (mainSettingsSnap.data() as Partial<StoreMainSettings>)
-      : {};
-    const storeIbsPercent =
-      typeof mainSettings.ibsRatePercent === 'number' ? mainSettings.ibsRatePercent : undefined;
-    const storeCbsPercent =
-      typeof mainSettings.cbsRatePercent === 'number' ? mainSettings.cbsRatePercent : undefined;
-
-    const defaultCategoryDoc = categoriesSnap.docs[0];
-    const defaultCategoryId = defaultCategoryDoc?.id || 'cat_racao';
-    const defaultCategoryName = String(defaultCategoryDoc?.data()?.name || 'Geral / Entrada NF-e').slice(0, 60);
-
-    const variantsList: ProductVariant[] = variantsSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<ProductVariant, 'id'>),
-    }));
-
-    const { startDate: captureStart } = await this.captureInbound(ctx, input.correlationId);
-    const targetKeyNorm = input.targetAccessKey ? normalizeNfeAccessKey(input.targetAccessKey) : '';
-    const candidateNotes = await this.listStockCandidates(ctx, targetKeyNorm);
-    let integratedNotesCount = 0;
-    let waitingManualCount = 0;
-    let waitingXmlCount = 0;
-    let beingAnsweredCount = 0;
-    let skippedAlreadyIntegratedCount = 0;
-    let updatedTaxNotesCount = 0;
-    let totalItemsIntegrated = 0;
+    const isAllowed = !ctx.isSuspended && (input.actorUid !== 'system' || isInboundAutomatic(ctx)) && captureScope(ctx) === captureScope(searching);
+    const actor = { uid: input.actorUid, name: input.actorName || 'Entrada automática de NF-e', isAutomatic: isInboundAutomatic(ctx) };
 
     const leftToStore: InboundDfeDocument[] = [];
-    const leaveToStore = async (note: InboundDfeDocument, needsReview: boolean) => {
-      if (!note.stockQueued) return;
-      await adminDb.doc(`stores/${input.storeId}/fiscalInbound/${note.id}`).update({ stockQueued: false, stockReview: needsReview });
-      if (needsReview) leftToStore.push(note);
+    const leaveToStore = async (note: InboundDfeDocument, reasons: string[]) => {
+      const stockQuestions = reasons.slice(0, 20).map((reason) => reason.slice(0, 300));
+      const isNews = await adminDb.runTransaction(async (tx) => {
+        const ref = adminDb.doc(`stores/${ctx.storeId}/fiscalInbound/${note.id}`);
+        const fresh = (await tx.get(ref)).data() as InboundDfeDocument;
+        // Alguém da loja lançou a nota ou leu o aviso neste meio-tempo.
+        if (fresh.importedToStock || (!fresh.stockQueued && !fresh.stockReview)) return false;
+        const isSame = fresh.stockReview && JSON.stringify(stockQuestions) === JSON.stringify(fresh.stockQuestions ?? []);
+        if (!isSame) tx.update(ref, { stockQueued: false, stockReview: stockQuestions.length > 0, stockQuestions });
+        return stockQuestions.length > 0 && !fresh.stockReview;
+      });
+      if (isNews) leftToStore.push({ ...note, stockQuestions });
     };
-    const overridesList = Array.isArray(input.itemOverrides) ? input.itemOverrides : [];
-    const actorName = String(input.actorName || 'Integração Automática NF-e').slice(0, 120);
 
-    for (const note of candidateNotes) {
-      // Nota que a loja recusou não é compra dela.
-      if (REFUSED_MANIFEST.has(note.manifestStatus) || (note.canceledBySupplier && !note.importedToStock)) continue;
-      // F19: tolera documento-resumo (resNFe) sem XML sem derrubar a integração
-      if (!note.xmlContent || !String(note.xmlContent).trim()) {
-        if (!note.importedToStock) waitingXmlCount += 1;
-        continue;
-      }
-      // Compra anterior à captura já deve estar no estoque, e devolução ou remessa não é compra: só entram a pedido.
-      if (!targetKeyNorm && !note.importedToStock && (note.issuedAt < captureStart || !isOrdinaryPurchase(note.xmlContent))) {
-        waitingManualCount += 1;
-        // Compra com item bonificado ou outra operação: a loja é avisada, uma vez, para conferir e lançar.
-        await leaveToStore(note, note.issuedAt >= captureStart);
-        continue;
-      }
-
-      let parsed;
+    let integratedNotesCount = 0;
+    let totalItemsIntegrated = 0;
+    let beingAnsweredCount = 0;
+    const productsToCheck: string[] = [];
+    for (const note of isAllowed ? await this.listStockQueue(ctx) : []) {
+      let purchase: PurchaseNote | null = null;
       try {
-        parsed = parseNfeSupplierXml(note.xmlContent);
-      } catch {
-        await leaveToStore(note, true);
+        // Compra de antes da primeira busca já deve estar no estoque: só entra a pedido.
+        purchase = note.issuedAt < startDate ? null : readCapturedNote(ctx, note);
+      } catch (err) {
+        const problem = err instanceof Error ? err.message : 'O XML desta nota não pôde ser lido.';
+        await leaveToStore(note, [otherOperationWarning(String(note.xmlContent)), problem].filter(Boolean));
         continue;
       }
-
-      // F25: comparação de CNPJ compatível com formato numérico e alfanumérico
-      const destCnpj = normalizeCnpj(parsed.destinationCnpj || note.destinationCnpj || '');
-      if (!ctx.isDemo && storeCnpj.length === 14 && destCnpj.length === 14 && destCnpj !== storeCnpj) {
-        await leaveToStore(note, false);
+      if (!purchase) {
+        await leaveToStore(note, []);
         continue;
       }
-
-      const normalizedAccessKey = normalizeNfeAccessKey(parsed.nfeKey || note.accessKey);
-      const lockAccessKeyId = (normalizedAccessKey || note.id || crypto.randomUUID()).replace(/[^a-zA-Z0-9_-]/g, '_');
-
-      const alreadyImported = Boolean(note.importedToStock);
-      if (alreadyImported && !input.reapplyTaxOnly) {
-        skippedAlreadyIntegratedCount += 1;
-        continue;
-      }
-
-      const emitterUf = parsed.supplierUf || inferUfFromAccessKey(parsed.nfeKey) || storeUf;
-      const taxAdjustments: InboundItemTaxAdjustment[] = [];
-
-      const preparedItems = parsed.items.map((item, idx) => {
-        const override = overridesList.find(
-          (ov) =>
-            (ov.itemIndex !== undefined && ov.itemIndex === idx) ||
-            (ov.gtin && item.gtin && ov.gtin === item.gtin),
-        );
-        const taxAdj = computeInboundItemTaxAdjustment({
-          itemNumber: idx + 1,
-          productName: item.name,
-          ncm: item.ncm,
-          gtin: item.gtin,
-          xmlCfop: item.cfop,
-          storeUf,
-          emitterUf,
-          taxRegime,
-          storeIbsPercent,
-          storeCbsPercent,
-          areaRules,
-          itemOverride: override,
+      try {
+        const outcome = await enterPurchase(ctx, purchase, actor);
+        if (outcome.status === 'entered') {
+          integratedNotesCount += 1;
+          totalItemsIntegrated += outcome.itemsCount;
+          productsToCheck.push(...outcome.toCheck);
+        } else if (outcome.status === 'asks_store') await leaveToStore(note, planQuestions(outcome.plan));
+        else if (outcome.status === 'being_answered') beingAnsweredCount += 1;
+        else if (outcome.status !== 'in_stock') await leaveToStore(note, []);
+      } catch (err) {
+        // Uma nota com problema não segura as outras: ela continua na fila para a próxima passagem.
+        logStructured('error', 'fiscal.inbound.entry_failed', input.correlationId, {
+          storeId: ctx.storeId,
+          accessKey: note.accessKey,
+          message: err instanceof Error ? err.message : 'erro',
         });
-        taxAdjustments.push(taxAdj);
-
-        // F04: grava no cadastro do produto o CFOP de SAÍDA adequado (mantendo o CFOP de entrada em taxAdjustments)
-        const outboundSaleCfop = resolveOutboundSaleCfop({
-          rawCfop: taxAdj.cfop,
-          csosn: taxAdj.csosn,
-          icmsSt: taxAdj.csosn === '500' || taxAdj.csosn === '60',
-          model: '65',
-          storeUf,
-        });
-
-        const normItemName = item.name.trim().toLowerCase();
-        const matchedVariant = variantsList.find(
-          (v) =>
-            (item.gtin && v.barcode && v.barcode === item.gtin) ||
-            (item.supplierCode && v.sku && v.sku.toLowerCase() === item.supplierCode.toLowerCase()) ||
-            v.productName.trim().toLowerCase() === normItemName,
-        );
-
-        return { item, taxAdj, outboundSaleCfop, matchedVariant, itemIndex: idx };
-      });
-
-      const inboundDocId = (note.id || `dfe_${lockAccessKeyId.slice(-16)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
-      const inboundRef = adminDb.doc(`stores/${input.storeId}/fiscalInbound/${inboundDocId}`);
-      // F20: trava atômica por chave de acesso impede duplicação mesmo se note.id variar ou houver concorrência
-      const integrationLockRef = adminDb.doc(`stores/${input.storeId}/fiscalInboundIntegrations/${lockAccessKeyId}`);
-
-      const txOutcome = await adminDb.runTransaction(async (tx) => {
-        const [freshInboundSnap, integrationLockSnap] = await Promise.all([
-          tx.get(inboundRef),
-          tx.get(integrationLockRef),
-        ]);
-        const freshInboundData = freshInboundSnap.exists
-          ? (freshInboundSnap.data() as Partial<InboundDfeDocument>)
-          : {};
-        const isAlreadyImportedInDb = Boolean(freshInboundData.importedToStock || integrationLockSnap.exists);
-
-        // A loja pode ter recusado a compra, ou o fornecedor cancelado a nota, enquanto a entrada era preparada.
-        const isRefused = freshInboundData.manifestStatus && REFUSED_MANIFEST.has(freshInboundData.manifestStatus);
-        if (isAlreadyImportedInDb ? !input.reapplyTaxOnly : isRefused || freshInboundData.canceledBySupplier) {
-          return { status: 'skipped' as const, itemsCount: 0 };
-        }
-        // Pode ser uma recusa: a nota fica para a próxima passagem.
-        if (!isAlreadyImportedInDb && Number(freshInboundData.answeringUntilMs || 0) > Date.now()) {
-          return { status: 'being_answered' as const, itemsCount: 0 };
-        }
-
-        // Pre-read all matched variants inside transaction
-        const matchedVariantSnaps = new Map<string, ProductVariant>();
-        for (const entry of preparedItems) {
-          if (entry.matchedVariant && !matchedVariantSnaps.has(entry.matchedVariant.id)) {
-            const vRef = adminDb.doc(`stores/${input.storeId}/productVariants/${entry.matchedVariant.id}`);
-            const vSnap = await tx.get(vRef);
-            if (vSnap.exists) {
-              matchedVariantSnaps.set(entry.matchedVariant.id, {
-                id: vSnap.id,
-                ...(vSnap.data() as Omit<ProductVariant, 'id'>),
-              });
-            }
-          }
-        }
-
-        const runningQty = new Map<string, number>();
-        for (const [vid, v] of matchedVariantSnaps.entries()) {
-          runningQty.set(vid, Number(v.stockQty) || 0);
-        }
-
-        // Se só estiver reaplicando ajuste de alíquotas por item/área, atualiza produtos sem duplicar estoque
-        if (isAlreadyImportedInDb && input.reapplyTaxOnly) {
-          for (const { matchedVariant, taxAdj, outboundSaleCfop } of preparedItems) {
-            if (!matchedVariant) continue;
-            const prodRef = adminDb.doc(`stores/${input.storeId}/products/${matchedVariant.productId}`);
-            tx.set(
-              prodRef,
-              stripUndefined({
-                ...(taxAdj.ncm ? { ncm: taxAdj.ncm } : {}),
-                cfop: outboundSaleCfop,
-                csosn: taxAdj.csosn,
-                monofasicoPisCofins: taxAdj.monofasicoPisCofins,
-                taxArea: taxAdj.taxArea,
-                icmsPercent: taxAdj.icmsPercent,
-                pisPercent: taxAdj.pisPercent,
-                cofinsPercent: taxAdj.cofinsPercent,
-                ibsPercent: taxAdj.ibsPercent,
-                cbsPercent: taxAdj.cbsPercent,
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-              { merge: true },
-            );
-          }
-
-          tx.set(
-            inboundRef,
-            stripUndefined({
-              taxAdjustments,
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          );
-          return { status: 'tax_updated' as const, itemsCount: preparedItems.length };
-        }
-
-        // Integração automática completa (produtos + alíquotas ajustadas + lotes FEFO multi-<rastro> + estoque + movimentação)
-        for (const { item, taxAdj, outboundSaleCfop, matchedVariant, itemIndex } of preparedItems) {
-          const qty = Math.max(0.001, Math.round((Number(item.quantity) || 1) * 1000) / 1000);
-          const unitCost = Math.max(0, Math.round((Number(item.unitCost) || 0) * 100) / 100);
-          let targetProductId = matchedVariant?.productId || '';
-          let targetVariantId = matchedVariant?.id || '';
-          let targetProductName = matchedVariant?.productName || item.name.slice(0, 140);
-          let targetVariantLabel = matchedVariant?.label || (item.unit || 'UN').slice(0, 60);
-
-          if (matchedVariant && matchedVariantSnaps.has(matchedVariant.id)) {
-            const prodRef = adminDb.doc(`stores/${input.storeId}/products/${matchedVariant.productId}`);
-            tx.set(
-              prodRef,
-              stripUndefined({
-                ...(taxAdj.ncm ? { ncm: taxAdj.ncm } : {}),
-                cfop: outboundSaleCfop,
-                csosn: taxAdj.csosn,
-                monofasicoPisCofins: taxAdj.monofasicoPisCofins,
-                taxArea: taxAdj.taxArea,
-                icmsPercent: taxAdj.icmsPercent,
-                pisPercent: taxAdj.pisPercent,
-                cofinsPercent: taxAdj.cofinsPercent,
-                ibsPercent: taxAdj.ibsPercent,
-                cbsPercent: taxAdj.cbsPercent,
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-              { merge: true },
-            );
-          } else {
-            const safeSuffix = crypto
-              .createHash('sha256')
-              .update(`${lockAccessKeyId}:${itemIndex}:${item.gtin || item.supplierCode || item.name}`)
-              .digest('hex')
-              .slice(0, 10);
-            targetProductId = `prd_nfe_${safeSuffix}`;
-            targetVariantId = `var_nfe_${safeSuffix}`;
-            const sku = (item.supplierCode || `NFE-${parsed.nfeNumber || safeSuffix}`).slice(0, 40);
-            const salePrice = Math.round(unitCost * 1.35 * 100) / 100 || 1;
-            const marginPercent = salePrice > 0 ? Math.round(((salePrice - unitCost) / salePrice) * 10000) / 100 : 0;
-
-            tx.set(
-              adminDb.doc(`stores/${input.storeId}/products/${targetProductId}`),
-              stripUndefined({
-                name: targetProductName,
-                sku,
-                categoryId: defaultCategoryId,
-                categoryName: defaultCategoryName,
-                subdivision: TAX_AREA_LABELS[taxAdj.taxArea].slice(0, 60),
-                productType: 'Entrada NF-e Automática',
-                brand: parsed.supplierName.slice(0, 80),
-                supplier: parsed.supplierName.slice(0, 120),
-                description: `Integrado automaticamente via NF-e #${parsed.nfeNumber} (${taxAdj.adjustmentNote})`.slice(0, 1000),
-                indication: '',
-                imageUrl: '',
-                restrictionType: 'livre',
-                ncm: taxAdj.ncm.slice(0, 12),
-                cest: '',
-                cfop: outboundSaleCfop.slice(0, 8),
-                csosn: taxAdj.csosn.slice(0, 8),
-                origin: '0',
-                unit: (item.unit || 'UN').slice(0, 10),
-                gtin: (item.gtin || '').slice(0, 20),
-                ibsCbsClass: '',
-                monofasicoPisCofins: taxAdj.monofasicoPisCofins,
-                taxArea: taxAdj.taxArea,
-                icmsPercent: taxAdj.icmsPercent,
-                pisPercent: taxAdj.pisPercent,
-                cofinsPercent: taxAdj.cofinsPercent,
-                ibsPercent: taxAdj.ibsPercent,
-                cbsPercent: taxAdj.cbsPercent,
-                active: true,
-                createdAt: FieldValue.serverTimestamp(),
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-            );
-
-            tx.set(
-              adminDb.doc(`stores/${input.storeId}/productVariants/${targetVariantId}`),
-              stripUndefined({
-                productId: targetProductId,
-                productName: targetProductName,
-                label: targetVariantLabel,
-                sku: sku.slice(0, 50),
-                barcode: (item.gtin || '').slice(0, 30),
-                packWeightKg: 0,
-                isBulk: false,
-                bulkSourceVariantId: '',
-                costPrice: unitCost,
-                salePrice,
-                marginPercent,
-                stockQty: qty,
-                minStock: 2,
-                reservedQty: 0,
-                manualEntry: false,
-                excludeFromFiscal: false,
-                active: true,
-                createdAt: FieldValue.serverTimestamp(),
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-            );
-            runningQty.set(targetVariantId, qty);
-          }
-
-          const prevQty =
-            matchedVariant && matchedVariantSnaps.has(matchedVariant.id)
-              ? (runningQty.get(targetVariantId) ?? 0)
-              : 0;
-          const nextQty =
-            matchedVariant && matchedVariantSnaps.has(matchedVariant.id)
-              ? Math.round((prevQty + qty) * 1000) / 1000
-              : qty;
-
-          if (matchedVariant && matchedVariantSnaps.has(matchedVariant.id)) {
-            runningQty.set(targetVariantId, nextQty);
-            tx.update(
-              adminDb.doc(`stores/${input.storeId}/productVariants/${targetVariantId}`),
-              stripUndefined({
-                stockQty: nextQty,
-                ...(unitCost > 0 ? { costPrice: unitCost } : {}),
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-            );
-          }
-
-          // F21: gera um lote FEFO para cada elemento <rastro> do item, validando quantidade e validade
-          const rastroBatches =
-            Array.isArray(item.batches) && item.batches.length > 0
-              ? item.batches.map((b) => ({
-                  batchCode: (b.batchCode || `NFE-${parsed.nfeNumber || 'AUTO'}`).slice(0, 60),
-                  quantity: Math.max(0.001, Math.round((Number(b.quantity) || 0) * 1000) / 1000),
-                  expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(b.expiresAt || '') ? b.expiresAt : NO_EXPIRY_DATE,
-                }))
-              : [
-                  {
-                    batchCode: (item.batchCode || `NFE-${parsed.nfeNumber || 'AUTO'}`).slice(0, 60),
-                    quantity: qty,
-                    expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(item.expiresAt || '') ? item.expiresAt : NO_EXPIRY_DATE,
-                  },
-                ];
-
-          let rollingMovementQty = prevQty;
-          for (let rIdx = 0; rIdx < rastroBatches.length; rIdx += 1) {
-            const rb = rastroBatches[rIdx];
-            const batchId = `lot_dfe_${lockAccessKeyId.slice(-16)}_i${itemIndex}_r${rIdx}`;
-            const movId = `mov_dfe_${lockAccessKeyId.slice(-16)}_i${itemIndex}_r${rIdx}`;
-            const afterBatchQty = Math.round((rollingMovementQty + rb.quantity) * 1000) / 1000;
-
-            tx.set(
-              adminDb.doc(`stores/${input.storeId}/batches/${batchId}`),
-              stripUndefined({
-                variantId: targetVariantId,
-                productId: targetProductId,
-                productName: targetProductName,
-                variantLabel: targetVariantLabel,
-                batchCode: rb.batchCode,
-                expiresAt: rb.expiresAt,
-                quantity: rb.quantity,
-                initialQty: rb.quantity,
-                costPrice: unitCost,
-                supplierName: parsed.supplierName.slice(0, 120),
-                nfeNumber: (parsed.nfeNumber || note.number || '').slice(0, 30),
-                nfeKey: (normalizedAccessKey || note.accessKey).slice(0, 60),
-                manualEntry: false,
-                excludeFromFiscal: false,
-                status: 'ativo',
-                createdAt: FieldValue.serverTimestamp(),
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-            );
-
-            tx.set(
-              adminDb.doc(`stores/${input.storeId}/stockMovements/${movId}`),
-              stripUndefined({
-                variantId: targetVariantId,
-                productId: targetProductId,
-                productName: targetProductName,
-                variantLabel: targetVariantLabel,
-                batchId,
-                batchCode: rb.batchCode,
-                movementType: 'entrada_xml',
-                quantityDelta: rb.quantity,
-                previousQty: rollingMovementQty,
-                newQty: afterBatchQty,
-                reason: `Integração auto NF-e #${parsed.nfeNumber || note.number} (${taxAdj.taxAreaLabel} · ICMS ${taxAdj.icmsPercent}% · CFOP ${taxAdj.cfop})`.slice(0, 240),
-                nfeKey: (normalizedAccessKey || note.accessKey).slice(0, 60),
-                actorUid: input.actorUid,
-                actorName,
-                createdAt: FieldValue.serverTimestamp(),
-              }),
-            );
-            rollingMovementQty = afterBatchQty;
-          }
-        }
-
-        const integratedAtIso = new Date().toISOString();
-        tx.set(
-          integrationLockRef,
-          stripUndefined({
-            accessKey: normalizedAccessKey || note.accessKey,
-            inboundDocId,
-            integratedItemsCount: preparedItems.length,
-            integratedAt: integratedAtIso,
-            actorUid: input.actorUid,
-            createdAt: FieldValue.serverTimestamp(),
-          }),
-        );
-
-        tx.set(
-          inboundRef,
-          stripUndefined({
-            importedToStock: true,
-            stockQueued: false,
-            stockReview: false,
-            integratedItemsCount: preparedItems.length,
-            autoIntegratedAt: integratedAtIso,
-            destinationCnpj: destCnpj || storeCnpj,
-            taxAdjustments,
-            updatedAt: FieldValue.serverTimestamp(),
-          }),
-          { merge: true },
-        );
-
-        return { status: 'integrated' as const, itemsCount: preparedItems.length };
-      });
-
-      if (txOutcome.status === 'integrated') {
-        integratedNotesCount += 1;
-        totalItemsIntegrated += txOutcome.itemsCount;
-      } else if (txOutcome.status === 'tax_updated') {
-        updatedTaxNotesCount += 1;
-      } else if (txOutcome.status === 'being_answered') {
-        beingAnsweredCount += 1;
-      } else {
-        skippedAlreadyIntegratedCount += 1;
       }
     }
-
     announceInbound(ctx, 'review', leftToStore, input.correlationId);
+    announceNewProducts(ctx, productsToCheck, input.correlationId);
+
     const notes = await this.listStoredInbound(ctx);
-
-    logStructured('info', 'fiscal.inbound.auto_integrated', input.correlationId, {
-      storeId: input.storeId,
+    const isWaiting = (n: InboundDfeDocument) => !n.importedToStock && !n.canceledBySupplier && !REFUSED_MANIFEST.has(n.manifestStatus);
+    const result = {
       integratedNotesCount,
-      waitingManualCount,
-      updatedTaxNotesCount,
-      skippedAlreadyIntegratedCount,
       totalItemsIntegrated,
-    });
-
-    return {
-      integratedNotesCount,
-      waitingManualCount,
-      waitingXmlCount,
+      productsToCheckCount: productsToCheck.length,
+      waitingManualCount: notes.filter((n) => isWaiting(n) && n.xmlContent).length - beingAnsweredCount,
+      waitingXmlCount: notes.filter((n) => isWaiting(n) && !n.xmlContent).length,
       beingAnsweredCount,
-      skippedAlreadyIntegratedCount,
-      updatedTaxNotesCount,
-      totalItemsIntegrated,
-      notes,
+      skippedAlreadyIntegratedCount: notes.filter((n) => n.importedToStock).length - integratedNotesCount,
     };
+    logStructured('info', 'fiscal.inbound.auto_integrated', input.correlationId, { storeId: ctx.storeId, ...result });
+    return { ...result, notes };
   }
 }
 

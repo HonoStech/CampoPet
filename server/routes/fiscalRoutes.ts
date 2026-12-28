@@ -1,19 +1,9 @@
 /** Rotas fiscais do CampoPet: autenticação, papel do usuário e isolamento por loja. A regra fica em `fiscalProvider.ts`. */
 import crypto from 'node:crypto';
 import type { Express, Response } from 'express';
-import {
-  apportionFiscalAdjustments,
-  filterFiscalEligibleItems,
-  type InboundItemTaxOverrideInput,
-} from '../../src/lib/fiscalAutomation.ts';
-import type {
-  FiscalAlerts,
-  FiscalDocumentStatus,
-  ServiceInvoice,
-  TaxAreaRule,
-  TaxRegime,
-} from '../../src/types/domain.ts';
-import { adminDb, verifyBearerToken } from '../firebaseAdmin.ts';
+import { apportionFiscalAdjustments, filterFiscalEligibleItems } from '../../src/lib/fiscalAutomation.ts';
+import type { FiscalAlerts, FiscalDocumentStatus, ServiceInvoice, TaxRegime, UserRole } from '../../src/types/domain.ts';
+import { adminDb } from '../firebaseAdmin.ts';
 import { buildAutomationTerm, readTriggers, setAutomation, type AutomationKind } from '../fiscalConsent.ts';
 import { loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
 import { FiscalError } from '../fiscalErrors.ts';
@@ -39,6 +29,7 @@ import {
 } from '../nfse.ts';
 import { runBillingClock } from '../serverClock.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
+import { readSigningActor, requireStoreAccess } from './storeAccess.ts';
 
 const TEXT_FIELDS = [
   'environment', 'cnpj', 'razaoSocial', 'nomeFantasia', 'stateRegistration', 'municipalRegistration', 'phone', 'uf', 'cityCode',
@@ -117,25 +108,8 @@ function resolveEmissionAmounts(body: Record<string, unknown>) {
 }
 
 export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
-  async function requireStoreRole(
-    req: RequestWithCorrelation,
-    storeId: string,
-    allowedRoles: Array<'admin' | 'manager' | 'cashier' | 'stockist'>,
-  ) {
-    if (!ctx.validIdRe.test(storeId)) {
-      const err = new Error('ID de loja inválido.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-    const decoded = await verifyBearerToken(req.headers.authorization);
-    const access = await ctx.resolveCallerAccess(decoded, storeId);
-    if (!allowedRoles.includes(access.effectiveRole as 'admin' | 'manager' | 'cashier' | 'stockist')) {
-      const err = new Error('Sem permissão para operar o módulo fiscal desta loja.');
-      (err as Error & { statusCode?: number }).statusCode = 403;
-      throw err;
-    }
-    return { decoded, access };
-  }
+  const requireStoreRole = (req: RequestWithCorrelation, storeId: string, roles: readonly UserRole[]) =>
+    requireStoreAccess(ctx, req, storeId, roles, 'Sem permissão para operar o módulo fiscal desta loja.');
 
   // 1. GET /api/stores/:storeId/fiscal/config — configuração fiscal sanitizada
   app.get('/api/stores/:storeId/fiscal/config', async (req: RequestWithCorrelation, res: Response) => {
@@ -190,6 +164,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const storeId = String(req.params.storeId || '').trim();
       await requireStoreRole(req, storeId, ['admin']);
       const fiscal = await loadFiscalContext(adminDb, storeId);
+      // O que impede de ligar aparece antes da leitura, e não depois do nome digitado.
+      fiscal.gateway.assertReady();
       const triggers = readTriggers((req.body as { triggers?: unknown } | undefined)?.triggers);
       res.status(200).json({ ok: true, term: buildAutomationTerm(fiscal, automationKind(req.params.kind), triggers), correlationId });
     } catch (err) {
@@ -201,8 +177,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const profile = (await adminDb.doc(`users/${decoded.uid}`).get()).data() as { role?: string } | undefined;
+      const caller = await requireStoreRole(req, storeId, ['admin', 'manager']);
       const body = (req.body || {}) as Record<string, unknown>;
       const kind = automationKind(req.params.kind);
       await setAutomation(adminDb, {
@@ -213,15 +188,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         termHash: typeof body.termHash === 'string' ? body.termHash : '',
         confirmations: body.confirmations,
         declaredName: typeof body.declaredName === 'string' ? body.declaredName : '',
-        actor: {
-          uid: decoded.uid,
-          email: decoded.email || '',
-          // O administrador da plataforma opera a loja de demonstração como dono, mas não aceita em nome dela.
-          role: decoded.super_admin === true || profile?.role === 'super_admin' ? 'super_admin' : access.effectiveRole,
-          ip: req.ip || '',
-          userAgent: req.header('user-agent') || '',
-          correlationId,
-        },
+        actor: await readSigningActor(req, caller, correlationId),
       });
       // As notas que já esperavam pela ciência entram na próxima passagem.
       if (kind === 'inbound' && body.enabled === true && !storeId.startsWith('demo_')) await scheduleCapture(storeId);
@@ -621,60 +588,17 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 11b. POST /api/stores/:storeId/fiscal/inbound/auto-integrate — integra automaticamente todas as NF-e destinadas ao CNPJ da loja com ajuste de alíquota por item e área
+  // 11b. POST /api/stores/:storeId/fiscal/inbound/auto-integrate — lança no estoque as compras que não deixam dúvida
   app.post('/api/stores/:storeId/fiscal/inbound/auto-integrate', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
-      const body = (req.body || {}) as {
-        targetAccessKey?: string;
-        reapplyTaxOnly?: boolean;
-        itemOverrides?: InboundItemTaxOverrideInput[];
-      };
-      const result = await fiscalService.autoIntegrateInboundNfe({
-        storeId,
-        targetAccessKey: typeof body.targetAccessKey === 'string' ? body.targetAccessKey : undefined,
-        reapplyTaxOnly: Boolean(body.reapplyTaxOnly),
-        itemOverrides: Array.isArray(body.itemOverrides) ? body.itemOverrides : undefined,
-        actorUid: decoded.uid,
-        actorName: access.displayName,
-        correlationId,
-      });
+      const result = await fiscalService.autoIntegrateInboundNfe({ storeId, actorUid: decoded.uid, actorName: access.displayName, correlationId });
+      if (result.integratedNotesCount > 0) ctx.invalidatePublicCatalogCache(storeId);
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
-      ctx.sendErrorResponse(
-        res,
-        err,
-        'FISCAL_AUTO_INTEGRATE_ERROR',
-        'Erro ao integrar automaticamente as notas destinadas ao CNPJ da loja.',
-        correlationId,
-      );
-    }
-  });
-
-  // 11c. PUT /api/stores/:storeId/fiscal/tax-areas — salva a tabela de alíquotas por área
-  app.put('/api/stores/:storeId/fiscal/tax-areas', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
-      const body = (req.body || {}) as { taxAreaRules?: Partial<TaxAreaRule>[] };
-      const config = await fiscalService.updateTaxAreaRules({
-        storeId,
-        taxAreaRules: Array.isArray(body.taxAreaRules) ? body.taxAreaRules : undefined,
-        actorUid: decoded.uid,
-        correlationId,
-      });
-      res.status(200).json({ ok: true, config, correlationId });
-    } catch (err) {
-      ctx.sendErrorResponse(
-        res,
-        err,
-        'FISCAL_TAX_AREAS_ERROR',
-        'Erro ao salvar regras de alíquota por área.',
-        correlationId,
-      );
+      ctx.sendErrorResponse(res, err, 'FISCAL_AUTO_INTEGRATE_ERROR', 'Erro ao lançar no estoque as notas contra o CNPJ da loja.', correlationId);
     }
   });
 

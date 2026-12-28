@@ -28,19 +28,20 @@ type Kind = 'awaiting' | 'acknowledged' | 'unanswered' | 'review';
 const KINDS: Kind[] = ['awaiting', 'acknowledged', 'unanswered', 'review'];
 /** Cada confirmação vale só para as notas que a pessoa viu. */
 const MAX_SHOWN = 20;
+const MAX_QUESTIONS = 3;
 
 const plural = (count: number, one: string, many: string) => (count === 1 ? one : `${count} ${many}`);
 const HEADINGS: Record<Kind, (count: number) => string> = {
   awaiting: (n) => plural(n, '1 nota nova contra o CNPJ da loja', 'notas novas contra o CNPJ da loja'),
   acknowledged: (n) => plural(n, 'O sistema registrou a ciência de 1 nota', 'notas com a ciência registrada pelo sistema'),
   unanswered: (n) => plural(n, 'Falta responder 1 compra', 'compras sem resposta'),
-  review: (n) => plural(n, '1 nota não entrou no estoque', 'notas não entraram no estoque'),
+  review: (n) => plural(n, '1 nota para conferir no estoque', 'notas para conferir no estoque'),
 };
 const EXPLANATIONS: Record<Kind, string> = {
   awaiting: 'Dar ciência informa ao Fisco que você sabe da nota e libera o XML completo. Não confirma a compra.',
   acknowledged: 'Confira se as compras são da loja. Depois, confirme ou recuse cada uma em até 90 dias da autorização da nota.',
   unanswered: 'O prazo está acabando. Sem resposta, o Fisco considera a compra confirmada.',
-  review: 'Tem item que não é compra comum, como bonificação ou devolução. Confira e lance pelo Hub Fiscal.',
+  review: 'Só a loja sabe responder o que está escrito em cada uma. Resolva no Hub Fiscal, aba "Notas de compra".',
 };
 
 const snoozeKey = (storeId: string) => `campopet_notas_adiadas:${storeId}`;
@@ -62,6 +63,15 @@ function writeSnoozed(storeId: string, ids: string[]): void {
     // Navegador sem armazenamento: a janela volta na próxima consulta.
   }
 }
+
+const StockQuestions: React.FC<{ questions: string[] }> = ({ questions }) => (
+  <ul className={`list-disc pl-4 ${TEXT}`}>
+    {questions.slice(0, MAX_QUESTIONS).map((question) => (
+      <li key={question}>{question}</li>
+    ))}
+    {questions.length > MAX_QUESTIONS && <li>E mais {questions.length - MAX_QUESTIONS}.</li>}
+  </ul>
+);
 
 /**
  * Notas emitidas contra o CNPJ da loja: ciência manual e confirmação das que o sistema registrou.
@@ -167,7 +177,7 @@ export const InboundNoticePopup: React.FC<InboundNoticePopupProps> = ({
   const confirmRead = (kind: 'acknowledged' | 'review', notes: InboundNotice[]) =>
     void run(async () => {
       await confirmInboundNoticesViaServer(storeId, kind, notes.map((n) => n.id));
-      if (kind === 'review') return 'Leitura confirmada. As notas ficam no Hub Fiscal para você lançar no estoque.';
+      if (kind === 'review') return 'Leitura confirmada. O que falta responder fica no Hub Fiscal, aba "Notas de compra".';
       return 'Leitura confirmada. As compras ficam no Hub Fiscal para você confirmar ou recusar.';
     });
 
@@ -225,6 +235,7 @@ export const InboundNoticePopup: React.FC<InboundNoticePopupProps> = ({
                       {kind === 'awaiting' && note.acknowledgeBy && `. Ciência até ${formatDateTimeBR(note.acknowledgeBy)}`}
                       {(kind === 'acknowledged' || kind === 'unanswered') && note.answerBy && `. Responder até ${formatDateTimeBR(note.answerBy)}`}
                     </p>
+                    {kind === 'review' && <StockQuestions questions={note.stockQuestions ?? []} />}
                   </div>
                   {refusing?.id === note.id ? (
                     <div className="space-y-2">

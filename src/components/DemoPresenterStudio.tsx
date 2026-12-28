@@ -145,7 +145,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'es_xml',
                 label: '1. Importar XML NF-e Fornecedor',
-                detail: 'Carregue XML exemplo c/ lote, custo e margem automática',
+                detail: 'Carregue o XML de exemplo: lote, custo e impostos entram sozinhos',
                 action: () => onNavigate('stock', 'xml'),
               },
               {

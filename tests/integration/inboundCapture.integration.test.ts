@@ -143,8 +143,9 @@ async function received(device: Device, count: number) {
   while (mine().length < count && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
   // Um aviso a mais também seria erro.
   await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(mine().length, count, 'quantidade de notificações no aparelho');
-  return mine().map((c) => device.open(c.bytes!));
+  const messages = mine().map((c) => device.open(c.bytes!));
+  assert.equal(messages.length, count, `notificações no aparelho: ${messages.map((m) => `${m.title} (${m.body})`).join(' | ')}`);
+  return messages;
 }
 
 // ----------------------------------------------------------------------------
@@ -324,8 +325,9 @@ test('CAP-07: devolução, remessa e nota de entrada do fornecedor não entram s
   skipTime(t, 61 * 60_000);
   await runClock();
   assert.deepEqual(inStock(), ['Compra Comum']);
-  const chosen = await call('POST', '/fiscal/inbound/auto-integrate', { targetAccessKey: keyOf(151) });
-  assert.equal(chosen.json?.integratedNotesCount, 1, 'a pedido do lojista, entra');
+  const chosen = await call('POST', '/stock/purchases', { accessKey: keyOf(151), confirmed: true });
+  assert.equal(chosen.status, 201, 'a pedido do lojista, entra');
+  assert.deepEqual(inStock().sort(), ['Compra Comum', 'Em Comodato']);
 });
 
 // ----------------------------------------------------------------------------
@@ -553,6 +555,8 @@ test('CAP-19: trocar de ambiente e voltar não fura a espera de uma hora nem rec
 });
 
 test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de venda', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
   h.gov.inbound = [summary(2800)];
   let finish = () => {};
   const slow = new Promise<void>((resolve) => (finish = resolve));
@@ -567,8 +571,9 @@ test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de vend
     return collection(path);
   }) as typeof collection;
   const clocks = (await import('../../server/serverClock.ts')).startServerClock(20);
+  const stopClocks = () => clocks.forEach((clock) => clearInterval(clock));
   t.after(() => {
-    clocks.forEach((clock) => clearInterval(clock));
+    stopClocks();
     h.db.collection = collection;
   });
   const deadline = performance.now() + 2_000;
@@ -578,6 +583,10 @@ test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de vend
   const during = salePasses - before;
   finish();
   assert.ok(during >= 3, `a fila de vendas rodou ${during} vezes durante a espera`);
+  // Quando a SEFAZ responde, a busca termina e avisa. Sem esperar, o aviso cairia no teste seguinte.
+  stopClocks();
+  const [push] = await received(phone, 1);
+  assert.match(push.body, /NF-e 2800/);
 });
 
 test('CAP-21: compra com bonificação fica para a loja conferir, com aviso; resposta dada em outro sistema não gera lembrete', async (t) => {

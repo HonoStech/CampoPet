@@ -16,6 +16,7 @@ import {
 } from '../../src/lib/fiscalAutomation.ts';
 import { normalizeCpfOrCnpj } from '../../src/lib/fiscalIdentifiers.ts';
 import {
+  computeIcms,
   ibsCbsReductionPercent,
   isTaxCollected,
   officialIbsCbsRates,
@@ -125,7 +126,7 @@ export function allocateByWeight(amountBrl: number, weights: number[]): number[]
 }
 
 /** CST de ICMS que destaca imposto e por isso exige alíquota. */
-const CST_WITH_RATE = new Set(['00', '10', '20', '51', '70', '90']);
+export const CST_WITH_RATE = new Set(['00', '10', '20', '51', '70', '90']);
 /** Substituição tributária cobrada nesta nota: depende de MVA e base que o cadastro não tem. */
 const NEEDS_ST_CALCULATION = new Set(['10', '30', '70', '201', '202', '203']);
 
@@ -133,6 +134,9 @@ interface ItemContext {
   label: string;
   situation: string;
   icmsPercent: number;
+  icmsReductionPercent: number;
+  fcpPercent: number;
+  /** Redução da alíquota do IBS e da CBS. */
   reductionPercent: number;
 }
 
@@ -160,8 +164,21 @@ function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, i
     );
   }
 
-  if (needsRate && !(Number(icmsPercent) >= 0 && Number(icmsPercent) <= 100)) {
-    throw new FiscalError(422, 'FISCAL_ICMS_RATE_INVALID', `A alíquota de ICMS do ${label} precisa ficar entre 0% e 100%. Corrija o cadastro do produto.`);
+  const isTaxedSale = !input.isReturn && (situation === '00' || situation === '20');
+  if (needsRate && !(Number(icmsPercent) >= 0 && Number(icmsPercent) <= 100 && !(isTaxedSale && icmsPercent === 0))) {
+    throw new FiscalError(
+      422,
+      'FISCAL_ICMS_RATE_INVALID',
+      `A alíquota de ICMS do ${label} precisa ser maior que 0% e de até 100%. Corrija o cadastro do produto.`,
+    );
+  }
+  const icmsReductionPercent = regular && situation === '20' ? Number(item.icmsReductionPercent || 0) : 0;
+  if (regular && situation === '20' && !input.isReturn && !(icmsReductionPercent > 0 && icmsReductionPercent < 100)) {
+    throw new FiscalError(
+      422,
+      'FISCAL_ICMS_REDUCTION_REQUIRED',
+      `Informe quanto a base do ICMS do ${label} é reduzida: o CST 20 exige o percentual.`,
+    );
   }
 
   const classTrib = String(item.ibsCbsClass || '').trim();
@@ -184,6 +201,8 @@ function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, i
     label,
     situation,
     icmsPercent: needsRate ? Number(icmsPercent) : 0,
+    icmsReductionPercent,
+    fcpPercent: needsRate && interstate === null ? item.fcpPercent ?? 0 : 0,
     reductionPercent: reductionPercent ?? 0,
   };
 }
@@ -203,16 +222,18 @@ function toOrigin(raw: unknown): ICMSProps['origem'] {
   return (code >= 0 && code <= 8 ? code : 0) as ICMSProps['origem'];
 }
 
-function buildIcms(regular: boolean, ctx: ItemContext, origin: unknown, baseCents: number, icmsCents: number): ICMSProps {
+function buildIcms(regular: boolean, ctx: ItemContext, origin: unknown, amounts: ReturnType<typeof computeIcms>): ICMSProps {
   const origem = toOrigin(origin);
   if (!regular) return { origem, csosn: ctx.situation };
   if (!CST_WITH_RATE.has(ctx.situation)) return { origem, cst: ctx.situation };
   return {
     origem,
     cst: ctx.situation,
-    baseCalculo: fromCents(baseCents),
+    baseCalculo: fromCents(amounts.baseCents),
+    ...(ctx.icmsReductionPercent ? { percentualReducaoBase: ctx.icmsReductionPercent } : {}),
     aliquota: ctx.icmsPercent,
-    valor: fromCents(icmsCents),
+    valor: fromCents(amounts.icmsCents),
+    ...(ctx.fcpPercent ? { aliquotaFcp: ctx.fcpPercent, valorFcp: fromCents(amounts.fcpCents) } : {}),
   };
 }
 
@@ -228,8 +249,9 @@ function buildPisCofins(regular: boolean, item: FiscalEmissionItem, baseCents: n
   // PIS/COFINS deixa de existir quando a CBS passa a ser cobrada (LC 214/2025, art. 542).
   if (regular && isTaxCollected(date)) return { pis: buildContribution('08'), cofins: buildContribution('08') };
   // Monofásico: já recolhido na indústria.
-  if (item.monofasicoPisCofins) return { pis: buildContribution('04'), cofins: buildContribution('04') };
+  if (item.pisCofins === 'monofasico') return { pis: buildContribution('04'), cofins: buildContribution('04') };
   if (!regular) return { pis: buildContribution('49'), cofins: buildContribution('49') };
+  if (item.pisCofins === 'aliquota_zero') return { pis: buildContribution('06'), cofins: buildContribution('06') };
   return {
     pis: buildContribution('01', baseCents, item.pisPercent ?? DEFAULT_PIS_PERCENT),
     cofins: buildContribution('01', baseCents, item.cofinsPercent ?? DEFAULT_COFINS_PERCENT),
@@ -338,6 +360,9 @@ const SIMPLES_NOTICE = {
   simples_nacional: 'DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.',
   mei: 'DOCUMENTO EMITIDO POR MEI OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.',
 };
+/** Desde 01/04/2026 a alíquota zero de PIS e COFINS paga 10% da padrão no regime regular; a nota precisa citar a lei. */
+const ZERO_RATE_CUT_START = '2026-04-01';
+const ZERO_RATE_CUT_NOTICE = 'OPERACAO COM ALIQUOTA ZERO DE PIS/PASEP E COFINS SUJEITA A REDUCAO LINEAR DA LEI COMPLEMENTAR 224/2025.';
 
 export interface NfeBuildOptions {
   issuer: FiscalIssuer;
@@ -373,6 +398,8 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
           freightCents: toCents(freight[idx]),
           additionsCents: toCents(additions[idx]),
           icmsPercent: contexts[idx].icmsPercent,
+          icmsReductionPercent: contexts[idx].icmsReductionPercent,
+          fcpPercent: contexts[idx].fcpPercent,
           reductionPercent: contexts[idx].reductionPercent,
           rates: { ibsState: ibs.state, ibsCity: ibs.city, cbs: it.ibsCbs?.pCBS ?? 0 },
         };
@@ -390,7 +417,8 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       additionsCents: toCents(additions[idx]),
     };
     const baseCents = amounts.productCents - amounts.discountCents + amounts.freightCents + amounts.additionsCents;
-    const icmsCents = percentOf(baseCents, ctx.icmsPercent);
+    const icms = computeIcms(baseCents, ctx);
+    const icmsCents = icms.icmsCents + icms.fcpCents;
     const { pis, cofins } = buildPisCofins(regular, it, baseCents - icmsCents, taxDate);
     // A base do IBS/CBS não inclui os tributos que ele substitui (LC 214/2025, art. 12, § 2º).
     const ibsCbs = buildIbsCbs(
@@ -412,6 +440,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       descricao: isTestNfce ? HOMOLOGATION_ITEM : cleanText(it.name, 120),
       ncm: it.ncm,
       ...(cest.length === 7 ? { cest } : {}),
+      ...(regular && it.cBenef ? { codigoBeneficioFiscal: it.cBenef } : {}),
       ...(gtin ? { ean: gtin } : {}),
       cfop: it.cfop,
       unidade: cleanText(it.unit, 6) || 'UN',
@@ -421,7 +450,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       ...(amounts.discountCents ? { valorDesconto: fromCents(amounts.discountCents) } : {}),
       ...(amounts.freightCents ? { valorFrete: fromCents(amounts.freightCents) } : {}),
       ...(amounts.additionsCents ? { outrasDespesas: fromCents(amounts.additionsCents) } : {}),
-      icms: buildIcms(regular, ctx, it.origin, baseCents, icmsCents),
+      icms: buildIcms(regular, ctx, it.origin, icms),
       pis,
       cofins,
       ...(ibsCbs ? { ibsCbs: ibsCbs.group } : {}),
@@ -485,6 +514,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
     transporte: buildTransport(input, issuer),
     pagamento: { pagamentos: [buildPayment(input)] },
     ...(regular ? {} : { informacoesComplementares: SIMPLES_NOTICE[input.taxRegime === 'mei' ? 'mei' : 'simples_nacional'] }),
+    ...(taxDate >= ZERO_RATE_CUT_START && products.some((p) => p.pis.cst === '06') ? { informacoesFisco: ZERO_RATE_CUT_NOTICE } : {}),
     ...(taxesOnTop ? { valorTotalNota: fromCents(noteCents) } : {}),
   };
 }

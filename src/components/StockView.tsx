@@ -11,11 +11,9 @@ import {
   ClipboardList,
   FileSpreadsheet,
   Layers,
-  PackageCheck,
   Plus,
   Scale,
   TrendingUp,
-  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -31,11 +29,6 @@ import { roundQty3 } from '../lib/fefoEngine.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import {
-  parseNfeSupplierXml,
-  SAMPLE_SUPPLIER_NFE_XML,
-  type ParsedNfeDocument,
-} from '../lib/nfeXmlParser.ts';
-import {
   calculateAbcCurve,
   daysUntil,
   describeBatchExpiry,
@@ -46,12 +39,16 @@ import {
   makeSafeId,
   NO_EXPIRY_DATE,
   sortBatchesFefo,
+  textFilter,
 } from '../lib/utils.ts';
 import type {
   ProductBatch,
   ProductVariant,
   StockMovement,
 } from '../types/domain.ts';
+import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
+import { XmlEntryTab } from './XmlEntryTab.tsx';
 
 export type StockTab = 'balances' | 'batches' | 'xml' | 'abc' | 'movements';
 
@@ -69,6 +66,23 @@ interface StockViewProps {
 
 const NON_FISCAL_NOTICE =
   'Venda de mercadoria sem nota fiscal pode gerar multa. Marque só com orientação do contador: o item sai do estoque, fica fora da nota e a venda é registrada na auditoria.';
+
+interface StockSearchProps {
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+}
+
+const StockSearch: React.FC<StockSearchProps> = ({ value, onChange, label }) => (
+  <input
+    type="search"
+    value={value}
+    onChange={(e) => onChange(e.target.value)}
+    placeholder={label}
+    aria-label={label}
+    className="w-full max-w-md rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
+  />
+);
 
 export const StockView: React.FC<StockViewProps> = ({
   storeId,
@@ -101,7 +115,7 @@ export const StockView: React.FC<StockViewProps> = ({
   // Modal Novo Lote Manual (com suporte a fatoramento 5, 10 e 15 e marcação Sem NF)
   const [showNewBatchModal, setShowNewBatchModal] = useState(false);
   const [newBatchForm, setNewBatchForm] = useState({
-    variantId: variants[0]?.id || '',
+    variantId: '',
     batchCode: '',
     expiresAt: '',
     quantity: 10,
@@ -121,9 +135,9 @@ export const StockView: React.FC<StockViewProps> = ({
   const [factorTargetVariantId, setFactorTargetVariantId] = useState('');
   const [factorBatchCode, setFactorBatchCode] = useState('');
 
-  // Importacao XML NF-e Fornecedor
-  const [parsedXml, setParsedXml] = useState<ParsedNfeDocument | null>(null);
-  const [xmlMappings, setXmlMappings] = useState<Record<number, string>>({});
+  const [search, setSearch] = useState('');
+  const [shown, setShown] = useState(LIST_STEP);
+  const [isLowOnly, setIsLowOnly] = useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -148,6 +162,12 @@ export const StockView: React.FC<StockViewProps> = ({
     (b) => b.quantity > 0 && isBatchExpired(b.expiresAt),
   ).length;
 
+  const matches = textFilter(search);
+  const listedVariants = variants.filter(
+    (v) => (!isLowOnly || v.stockQty <= v.minStock) && matches(v.productName, v.label, v.sku, v.barcode),
+  );
+  const listedBatches = sortedBatches.filter((b) => matches(b.productName, b.variantLabel, b.batchCode, b.supplierName, b.nfeNumber));
+
   const abcRows = calculateAbcCurve(variants);
   const purchaseSuggestions = variants.filter(
     (v) => v.active && v.stockQty <= v.minStock,
@@ -157,7 +177,7 @@ export const StockView: React.FC<StockViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     setNewBatchForm({
-      variantId: variants[0]?.id || '',
+      variantId: '',
       batchCode: '',
       expiresAt: '',
       quantity: defaultFactor > 1 ? 1 : 5,
@@ -986,161 +1006,21 @@ export const StockView: React.FC<StockViewProps> = ({
     }
   };
 
-  const processXmlText = (xmlText: string) => {
+  // As janelas cobrem a faixa do topo: o motivo da recusa aparece dentro delas.
+  const dialogError = errorMsg && (
+    <p role="alert" className="text-xs font-medium text-[#964427]">
+      {errorMsg}
+    </p>
+  );
+
+  const finishPurchase = (message: string) => {
     setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const parsed = parseNfeSupplierXml(xmlText);
-      setParsedXml(parsed);
-      const autoMap: Record<number, string> = {};
-      parsed.items.forEach((item, idx) => {
-        const match = variants.find(
-          (v) =>
-            (item.gtin && v.barcode === item.gtin) ||
-            (item.supplierCode && v.sku === item.supplierCode),
-        );
-        if (match) {
-          autoMap[idx] = match.id;
-        }
-      });
-      setXmlMappings(autoMap);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Erro ao interpretar XML.',
-      );
-    }
-  };
-
-  const handleXmlFileUpload = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-  ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    processXmlText(text);
-  };
-
-  const handleConfirmXmlEntry = async () => {
-    if (!parsedXml) return;
-    const mappedEntries = parsedXml.items
-      .map((item, idx) => ({
-        item,
-        variant: variants.find((v) => v.id === xmlMappings[idx]),
-      }))
-      .filter(
-        (pair): pair is { item: typeof pair.item; variant: ProductVariant } =>
-          !!pair.variant && pair.item.quantity > 0,
-      );
-
-    if (mappedEntries.length === 0) {
-      setErrorMsg('Vincule ao menos 1 item do XML a uma variação cadastrada.');
-      return;
-    }
-
-    const uniqueVariantIds = Array.from(
-      new Set(mappedEntries.map((entry) => entry.variant.id)),
-    );
-
-    setSaving(true);
-    setErrorMsg(null);
-    try {
-      await trackedRunTransaction(
-        db,
-        async (tx) => {
-          // Read every unique mapped variant fresh inside the transaction so multiple
-          // XML lines pointing to the same variant accumulate cleanly instead of overwriting.
-          const freshVariants = new Map<string, ProductVariant>();
-          const runningQty = new Map<string, number>();
-
-          for (const vid of uniqueVariantIds) {
-            const vRef = doc(db, 'stores', storeId, 'productVariants', vid);
-            const snap = await tx.get(vRef);
-            if (!snap.exists()) {
-              throw new Error(`Variação vinculada (${vid}) não encontrada.`);
-            }
-            const data = snap.data() as ProductVariant;
-            freshVariants.set(vid, data);
-            runningQty.set(vid, Number(data.stockQty) || 0);
-          }
-
-          for (const { item, variant } of mappedEntries) {
-            const freshVar = freshVariants.get(variant.id)!;
-            const prevQty = runningQty.get(variant.id) ?? 0;
-            const nextQty = Number((prevQty + item.quantity).toFixed(3));
-            runningQty.set(variant.id, nextQty);
-
-            const batchId = makeSafeId('lot');
-            const expiresAt = item.expiresAt || NO_EXPIRY_DATE;
-
-            tx.set(doc(db, 'stores', storeId, 'batches', batchId), {
-              variantId: variant.id,
-              productId: freshVar.productId,
-              productName: freshVar.productName,
-              variantLabel: freshVar.label,
-              batchCode: item.batchCode || `NF-${parsedXml.nfeNumber}`,
-              expiresAt,
-              quantity: item.quantity,
-              initialQty: item.quantity,
-              costPrice: item.unitCost || freshVar.costPrice,
-              supplierName: parsedXml.supplierName.slice(0, 120),
-              nfeNumber: parsedXml.nfeNumber.slice(0, 30),
-              status: isBatchExpired(expiresAt) ? 'vencido' : 'ativo',
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-
-            tx.set(doc(db, 'stores', storeId, 'stockMovements', makeSafeId('mov')), {
-              variantId: variant.id,
-              productId: freshVar.productId,
-              productName: freshVar.productName,
-              variantLabel: freshVar.label,
-              batchId,
-              batchCode: item.batchCode || `NF-${parsedXml.nfeNumber}`,
-              movementType: 'entrada_xml',
-              quantityDelta: item.quantity,
-              previousQty: prevQty,
-              newQty: nextQty,
-              reason: `Importação NF-e #${parsedXml.nfeNumber} (${parsedXml.supplierName.slice(0, 40)})`,
-              nfeKey: parsedXml.nfeKey.slice(0, 60),
-              actorUid,
-              actorName,
-              createdAt: serverTimestamp(),
-            });
-          }
-
-          for (const vid of uniqueVariantIds) {
-            tx.update(doc(db, 'stores', storeId, 'productVariants', vid), {
-              stockQty: runningQty.get(vid) ?? 0,
-              updatedAt: serverTimestamp(),
-            });
-          }
-        },
-        {
-          module: 'StockView',
-          logicalPath: 'stores/{storeId}/xmlImport',
-          docsEstimate: uniqueVariantIds.length,
-        },
-      );
-
-      invalidateStoreCatalogCache(storeId);
-      setParsedXml(null);
-      setFeedback(
-        `NF-e #${parsedXml.nfeNumber} importada: ${mappedEntries.length} item(ns) lançados em estoque e lote.`,
-      );
-      await onRefresh();
-    } catch (err) {
-      if (err instanceof Error && /não encontrada/i.test(err.message)) {
-        setErrorMsg(err.message);
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'xmlImport');
-      }
-    } finally {
-      setSaving(false);
-    }
+    setFeedback(message);
+    void onRefresh();
   };
 
   return (
-    <div className="space-y-6">
+    <div className="light-only space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
@@ -1191,7 +1071,11 @@ export const StockView: React.FC<StockViewProps> = ({
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id as StockTab)}
+              onClick={() => {
+                setActiveTab(tab.id as StockTab);
+                setSearch('');
+                setShown(LIST_STEP);
+              }}
               className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 active
                   ? 'bg-[#3D4C20] text-[#FFFDF7]'
@@ -1236,6 +1120,16 @@ export const StockView: React.FC<StockViewProps> = ({
             </div>
           )}
 
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <StockSearch value={search} onChange={setSearch} label="Procurar produto, SKU ou código de barras" />
+            <label className="flex items-center gap-2 text-xs text-[#2C3618] cursor-pointer">
+              <input type="checkbox" checked={isLowOnly} onChange={(e) => setIsLowOnly(e.target.checked)} className="h-4 w-4 accent-[#3D4C20]" />
+              Só o que está no mínimo ou abaixo
+            </label>
+            <span className="text-xs text-[#4E5C2E] tabular-nums">
+              {listedVariants.length} de {variants.length}
+            </span>
+          </div>
           <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-[#DFD6BE] bg-[#FAF6EC] text-xs font-medium text-[#4E5C2E]">
@@ -1249,7 +1143,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#DFD6BE]">
-                {variants.map((v) => {
+                {listedVariants.slice(0, shown).map((v) => {
                   const isLow = v.stockQty <= v.minStock;
                   return (
                     <tr key={v.id} className="hover:bg-[#FAF6EC]">
@@ -1330,7 +1224,9 @@ export const StockView: React.FC<StockViewProps> = ({
                 })}
               </tbody>
             </table>
+            {listedVariants.length === 0 && <p className="p-6 text-center text-xs text-[#4E5C2E]">Nenhum produto encontrado.</p>}
           </div>
+          <ShowMore total={listedVariants.length} shown={shown} onMore={setShown} />
         </div>
       )}
 
@@ -1387,6 +1283,7 @@ export const StockView: React.FC<StockViewProps> = ({
             </div>
           </div>
 
+          {sortedBatches.length > 0 && <StockSearch value={search} onChange={setSearch} label="Procurar lote, produto, fornecedor ou nota" />}
           <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] overflow-x-auto">
             {sortedBatches.length === 0 ? (
               <div className="p-8 text-center">
@@ -1421,7 +1318,7 @@ export const StockView: React.FC<StockViewProps> = ({
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-[#DFD6BE] bg-[#FAF6EC] text-xs font-medium text-[#4E5C2E]">
                   <tr>
-                    <th className="px-4 py-3">Ordem FEFO / Lote</th>
+                    <th className="px-4 py-3">Lote, do que vence primeiro</th>
                     <th className="px-4 py-3">Produto / Embalagem</th>
                     <th className="px-4 py-3">Validade</th>
                     <th className="px-4 py-3 text-right">Saldo do lote</th>
@@ -1430,7 +1327,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFD6BE]">
-                  {sortedBatches.map((b, idx) => {
+                  {listedBatches.slice(0, shown).map((b) => {
                     const days = daysUntil(b.expiresAt);
                     const expired = days < 0;
                     const expiringSoon = !expired && days <= 30;
@@ -1439,7 +1336,7 @@ export const StockView: React.FC<StockViewProps> = ({
                       <tr key={b.id} className="hover:bg-[#FAF6EC]">
                         <td className="px-4 py-3 font-mono text-xs">
                           <span className="font-semibold text-[#2C3618]">
-                            #{idx + 1} · {b.batchCode}
+                            {b.batchCode}
                           </span>
                           {b.nfeNumber && (
                             <p className="text-[#4E5C2E]">NF-e {b.nfeNumber}</p>
@@ -1546,163 +1443,14 @@ export const StockView: React.FC<StockViewProps> = ({
                 </tbody>
               </table>
             )}
+            {sortedBatches.length > 0 && listedBatches.length === 0 && <p className="p-6 text-center text-xs text-[#4E5C2E]">Nenhum lote encontrado.</p>}
           </div>
+          <ShowMore total={listedBatches.length} shown={shown} onMore={setShown} />
         </div>
       )}
 
-      {/* ABA 3: Importar XML NF-e Fornecedor */}
       {activeTab === 'xml' && (
-        <div className="space-y-4 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h2 className="text-base font-semibold text-[#2C3618]">
-                Entrada de estoque por XML da NF-e do fornecedor
-              </h2>
-              <p className="mt-1 text-xs text-[#4E5C2E]">
-                Lê produtos, quantidades, custos, NCM, lote (&lt;nLote&gt;) e validade (&lt;dVal&gt;) automaticamente.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <label className="inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap">
-                <Upload className="h-4 w-4" />
-                Selecionar arquivo .XML
-                <input
-                  type="file"
-                  accept=".xml,text/xml"
-                  onChange={handleXmlFileUpload}
-                  className="hidden"
-                />
-              </label>
-              <button
-                type="button"
-                onClick={() => processXmlText(SAMPLE_SUPPLIER_NFE_XML)}
-                className="rounded-lg border border-[#DFD6BE] px-3.5 py-2 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
-              >
-                Carregar XML de exemplo
-              </button>
-              {!readOnly && (
-                <button
-                  type="button"
-                  onClick={() => openManualBatchModal(1)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3.5 py-2 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Lançar manualmente
-                </button>
-              )}
-            </div>
-          </div>
-
-          {parsedXml && (
-            <div className="space-y-4 border-t border-[#DFD6BE] pt-4">
-              <div className="grid grid-cols-1 gap-3 rounded-lg bg-[#FAF6EC] p-4 text-xs sm:grid-cols-3">
-                <div>
-                  <span className="text-[#4E5C2E]">Fornecedor</span>
-                  <p className="font-semibold text-[#2C3618]">
-                    {parsedXml.supplierName}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[#4E5C2E]">NF-e / Emissão</span>
-                  <p className="font-mono font-semibold text-[#2C3618]">
-                    Nº {parsedXml.nfeNumber} · {formatDateBR(parsedXml.issuedAt)}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[#4E5C2E]">Chave de acesso</span>
-                  <p className="truncate font-mono text-[#2C3618]">
-                    {parsedXml.nfeKey || '—'}
-                  </p>
-                </div>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-[#DFD6BE] text-[#4E5C2E]">
-                    <tr>
-                      <th className="py-2 pr-3">Item do XML</th>
-                      <th className="py-2 pr-3">Lote / Validade</th>
-                      <th className="py-2 pr-3 text-right">Qtde / Custo</th>
-                      <th className="py-2">Vincular à variação da loja</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#DFD6BE]">
-                    {parsedXml.items.map((item, idx) => (
-                      <tr key={item.itemNumber}>
-                        <td className="py-3 pr-3">
-                          <p className="font-medium text-[#2C3618]">
-                            {item.name}
-                          </p>
-                          <p className="font-mono text-[#4E5C2E]">
-                            EAN {item.gtin || '—'} · NCM {item.ncm}
-                          </p>
-                        </td>
-                        <td className="py-3 pr-3 font-mono tabular-nums">
-                          <p>{item.batchCode}</p>
-                          <p className="text-[#4E5C2E]">
-                            {item.expiresAt
-                              ? formatDateBR(item.expiresAt)
-                              : 'Sem validade no XML: informe na aba de lotes'}
-                          </p>
-                        </td>
-                        <td className="py-3 pr-3 text-right font-mono tabular-nums">
-                          <p className="font-semibold text-[#2C3618]">
-                            +{item.quantity} {item.unit}
-                          </p>
-                          <p className="text-[#4E5C2E]">
-                            {formatBRL(item.unitCost)}
-                          </p>
-                        </td>
-                        <td className="py-3">
-                          <select
-                            value={xmlMappings[idx] || ''}
-                            onChange={(e) =>
-                              setXmlMappings({
-                                ...xmlMappings,
-                                [idx]: e.target.value,
-                              })
-                            }
-                            className="w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-xs"
-                          >
-                            <option value="">Ignorar este item</option>
-                            {variants.map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {v.productName} — {v.label} ({v.sku})
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setParsedXml(null)}
-                  className="rounded-lg border border-[#DFD6BE] px-4 py-2 text-xs font-medium text-[#4E5C2E]"
-                >
-                  Descartar
-                </button>
-                <button
-                  type="button"
-                  disabled={saving || readOnly}
-                  onClick={handleConfirmXmlEntry}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#B55835] px-5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#964427] disabled:opacity-50 cursor-pointer"
-                >
-                  <PackageCheck className="h-4 w-4" />
-                  {readOnly
-                    ? 'Simulação visual (somente leitura)'
-                    : saving
-                      ? 'Lançando...'
-                      : 'Confirmar entrada no estoque'}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
+        <XmlEntryTab storeId={storeId} variants={variants} readOnly={readOnly} onEntered={finishPurchase} onManualEntry={() => openManualBatchModal(1)} />
       )}
 
       {/* ABA 4: Curva ABC e Sugestao de Compra */}
@@ -1726,7 +1474,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFD6BE]">
-                  {abcRows.map((row) => (
+                  {abcRows.slice(0, shown).map((row) => (
                     <tr key={row.variantId}>
                       <td className="py-2.5 pr-2 font-mono font-bold text-[#3D4C20]">
                         Classe {row.abcClass}
@@ -1748,6 +1496,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 </tbody>
               </table>
             </div>
+            <ShowMore total={abcRows.length} shown={shown} onMore={setShown} />
           </div>
 
           <div className="lg:col-span-5 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
@@ -1763,7 +1512,7 @@ export const StockView: React.FC<StockViewProps> = ({
               </p>
             ) : (
               <div className="mt-4 divide-y divide-[#DFD6BE]">
-                {purchaseSuggestions.map((v) => {
+                {purchaseSuggestions.slice(0, shown).map((v) => {
                   const suggestedQty = Math.max(1, Math.ceil(v.minStock * 2 - v.stockQty));
                   return (
                     <div
@@ -1789,6 +1538,7 @@ export const StockView: React.FC<StockViewProps> = ({
                     </div>
                   );
                 })}
+                <ShowMore total={purchaseSuggestions.length} shown={shown} onMore={setShown} />
               </div>
             )}
           </div>
@@ -1926,6 +1676,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 );
               })()}
 
+              {dialogError}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1993,6 +1744,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm"
                 />
               </div>
+              {dialogError}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -2036,27 +1788,13 @@ export const StockView: React.FC<StockViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleCreateBatch} className="mt-4 space-y-3.5">
-              <div>
-                <label className="block text-xs font-medium text-[#4E5C2E]">
-                  Produto / Embalagem
-                </label>
-                <select
-                  value={newBatchForm.variantId}
-                  onChange={(e) =>
-                    setNewBatchForm({
-                      ...newBatchForm,
-                      variantId: e.target.value,
-                    })
-                  }
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-                >
-                  {variants.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.productName} — {v.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <SearchPicker
+                {...VARIANT_SEARCH}
+                label="Produto / Embalagem"
+                items={variants}
+                value={newBatchForm.variantId}
+                onChange={(variantId) => setNewBatchForm({ ...newBatchForm, variantId })}
+              />
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
@@ -2330,6 +2068,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 )}
               </div>
 
+              {dialogError}
               <div className="flex justify-end gap-2 border-t border-[#DFD6BE] pt-3">
                 <button
                   type="button"
@@ -2340,7 +2079,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || !newBatchForm.variantId}
                   className="rounded-lg bg-[#3D4C20] px-4 py-2 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-50 cursor-pointer"
                 >
                   {saving ? 'Salvando...' : 'Salvar lote'}
@@ -2517,23 +2256,13 @@ export const StockView: React.FC<StockViewProps> = ({
                       </div>
                     </div>
 
-                    <div>
-                      <label className="block text-xs font-medium text-[#4E5C2E]">
-                        Variação de destino (onde o saldo fatorado será creditado)
-                      </label>
-                      <select
-                        value={factorTargetVariantId}
-                        onChange={(e) => setFactorTargetVariantId(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-                      >
-                        {variants.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.productName} — {v.label} (atual:{' '}
-                            {v.isBulk ? formatKg(v.stockQty) : `${v.stockQty} un`})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    <SearchPicker
+                      {...VARIANT_SEARCH}
+                      label="Variação de destino (onde o saldo fatorado será creditado)"
+                      items={variants}
+                      value={factorTargetVariantId}
+                      onChange={setFactorTargetVariantId}
+                    />
 
                     {sourceBatch && (
                       <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3.5 text-xs space-y-1.5 tabular-nums">
@@ -2565,6 +2294,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 );
               })()}
 
+              {dialogError}
               <div className="flex justify-end gap-2 border-t border-[#DFD6BE] pt-3">
                 <button
                   type="button"

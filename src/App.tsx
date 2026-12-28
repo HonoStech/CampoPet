@@ -204,7 +204,7 @@ export default function App() {
   const [simulatedRole, setSimulatedRole] = useState<UserRole | null>(null);
 
   const [isReturningToPlan] = useState(() => isPlanPaymentReturn(window.location.search));
-  const [section, setSection] = useState<AdminSection>(isReturningToPlan ? 'billing' : 'dashboard');
+  const [requestedSection, setSection] = useState<AdminSection>(isReturningToPlan ? 'billing' : 'dashboard');
   const [stockTab, setStockTab] = useState<StockTab>('balances');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -314,6 +314,11 @@ export default function App() {
     effectiveRole === 'cashier' ||
     effectiveRole === 'stockist';
 
+  // Financeiro e Multi-Loja leem dados que as regras só abrem para a gerência e para a visita à demonstração.
+  const isManagement = effectiveRole === 'admin' || effectiveRole === 'manager' || isDemoReadonly;
+  const openableSection = (id: AdminSection): AdminSection => (isManagement || (id !== 'financial' && id !== 'pro') ? id : 'dashboard');
+  const section = openableSection(requestedSection);
+
   const handleEntitlementError = useCallback((err: ApiEntitlementError) => {
     setEntitlementModal({
       open: true,
@@ -369,22 +374,16 @@ export default function App() {
     fiscalDocuments,
     financialEntries,
     stockTransfers,
-    hasMoreCatalog,
-    loadingMoreCatalog,
     offlineSnapshotAt,
     loadCustomerDemoData,
     loadSectionOnDemand,
     loadStoreWorkspaceData,
-    handleLoadMoreCatalog,
     resetLoadedSections,
     clearWorkspaceState,
   } = useStoreCatalogLoader({
-    demoMode,
-    activeStoreId,
     orgIdFallback: orgBilling?.organization?.id || '',
     refreshOrgBilling,
     setCustomerOrders,
-    onActionError: setActionError,
   });
 
   const loadingData = loadingSuperAdmin || loadingWorkspaceData;
@@ -411,8 +410,9 @@ export default function App() {
     onActionError: setActionError,
   });
 
-  const loadSuperAdminData = useCallback(async () => {
-    setLoadingSuperAdmin(true);
+  const loadSuperAdminData = useCallback(async ({ isUpdate = false } = {}) => {
+    // Atualizar não fecha a tela: a mensagem do que acabou de ser feito continua nela.
+    if (!isUpdate) setLoadingSuperAdmin(true);
     try {
       const [storesSnap, invitesSnap, usersSnap] = await Promise.all([
         trackedGetDocs(query(collection(db, 'stores'), orderBy('name'), limit(50)), {
@@ -659,17 +659,19 @@ export default function App() {
     }
     setSeeding(true);
     try {
-      const { seedStoreDatabase } = await import('./lib/seedData.ts');
-      await seedStoreDatabase(
-        activeStoreId,
-        currentStore.name,
-        currentStore.cityUf,
-        firebaseUser.uid,
-        userProfile.displayName,
-        Boolean(currentStore.isDemo),
-        userProfile.email,
-      );
-      invalidateStoreCatalogCache(activeStoreId);
+      const { createInitialCategories, seedDemoDatabase } = await import('./lib/seedData.ts');
+      if (currentStore.isDemo) {
+        await seedDemoDatabase(
+          activeStoreId,
+          currentStore.name,
+          currentStore.cityUf,
+          firebaseUser.uid,
+          userProfile.displayName,
+          userProfile.email,
+        );
+      } else {
+        await createInitialCategories(activeStoreId);
+      }
       setNeedsSeed(false);
       await refreshActiveWorkspace();
     } catch (err) {
@@ -877,17 +879,7 @@ export default function App() {
       setStockTab(subTab as StockTab);
     }
     setMobileMenuOpen(false);
-    if (
-      activeStoreId &&
-      (target === 'stock' ||
-        target === 'controlled' ||
-        target === 'settings' ||
-        target === 'pdv' ||
-        target === 'fiscal' ||
-        target === 'financial' ||
-        target === 'pro' ||
-        target === 'billing')
-    ) {
+    if (activeStoreId) {
       void loadSectionOnDemand(
         target,
         activeStoreId,
@@ -906,7 +898,9 @@ export default function App() {
       setContracting(screen.contracting);
       setShowPlansInfo(screen.plans);
       setPublicDemoMode(screen.demo);
-      if (screen.section !== section) handleNavigate(screen.section);
+      const shown = { ...screen, section: openableSection(screen.section) };
+      if (shown.section !== section) handleNavigate(shown.section);
+      return shown;
     },
   );
 
@@ -942,6 +936,8 @@ export default function App() {
   const logOut = async () => {
     await forgetPushDevice();
     await endSession();
+    // Quem entrar depois neste navegador começa no painel, e não na tela da pessoa anterior.
+    setSection('dashboard');
   };
 
   const combinedStoreOrders = React.useMemo(() => {
@@ -1231,9 +1227,6 @@ export default function App() {
               actorEmail={userProfile.email}
               isPresenter={isSuperAdmin}
               resettingDemo={resettingDemo}
-              hasMoreCatalog={hasMoreCatalog}
-              loadingMoreCatalog={loadingMoreCatalog}
-              onLoadMoreCatalog={handleLoadMoreCatalog}
               onRefresh={() =>
                 loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid, true)
               }
@@ -1341,7 +1334,7 @@ export default function App() {
                     invites={platformInvites}
                     usersList={usersList}
                     actorUid={firebaseUser.uid}
-                    onRefresh={loadSuperAdminData}
+                    onRefresh={() => loadSuperAdminData({ isUpdate: true })}
                     onOpenDemoStore={handleOpenDemoPresenter}
                     onOpenCustomerDemo={handleOpenCustomerDemo}
                     openingDemo={openingDemo}
@@ -1501,7 +1494,7 @@ export default function App() {
   const hasTaxAudit = effectiveFeatures.includes('tax_audit_intelligence');
   const hasAdvancedReports = effectiveFeatures.includes('advanced_reports');
 
-  const navItems: {
+  const allSections: {
     id: AdminSection;
     label: string;
     icon: React.FC<{ className?: string }>;
@@ -1539,6 +1532,7 @@ export default function App() {
     { id: 'billing', label: 'Meu Plano & Uso', icon: CreditCard },
     { id: 'settings', label: 'Configurações', icon: Settings },
   ];
+  const navItems = allSections.filter(({ id }) => openableSection(id) === id);
 
   const handleIssueFiscalForOrder = async (ord: StoreOrder, recipient?: OrderNoteRecipient): Promise<string | null> => {
     if (!activeStoreId || isDemoReadonly) return null;
@@ -1663,6 +1657,7 @@ export default function App() {
                   onChange={(e) => {
                     const val = e.target.value as UserRole;
                     setSimulatedRole(val === 'admin' ? null : val);
+                    setSection('dashboard');
                   }}
                   className="mt-1 w-full rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 >
@@ -1930,10 +1925,12 @@ export default function App() {
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
                     <Sparkles className="h-4 w-4" />
-                    Unidade pronta! Carregue o catálogo inicial desta loja
+                    {currentStore?.isDemo ? 'Carregue os dados de exemplo da demonstração' : 'Comece pelas categorias da loja'}
                   </h2>
                   <p className="mt-1 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
-                    Inicializa as 6 categorias, produtos, lotes FEFO e clientes apenas dentro do estoque e ambiente isolado desta unidade.
+                    {currentStore?.isDemo
+                      ? 'Categorias, produtos, lotes e clientes fictícios, só nesta loja de demonstração.'
+                      : 'Rações, Medicamentos, Acessórios, Utensílios, Pesca e Jardinagem. Depois, cadastre os produtos em Catálogo ou dê entrada na primeira nota de compra.'}
                   </p>
                 </div>
                 <button
@@ -1943,8 +1940,10 @@ export default function App() {
                   className="rounded-lg bg-[#3D4C20] px-4 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {seeding
-                    ? 'Carregando dados...'
-                    : 'Carregar dados iniciais da loja'}
+                    ? 'Criando...'
+                    : currentStore?.isDemo
+                      ? 'Carregar dados de exemplo'
+                      : 'Criar as categorias'}
                 </button>
               </div>
             )}
@@ -1971,6 +1970,12 @@ export default function App() {
                     batches={batches}
                     movements={movements}
                     pendingOrdersCount={pendingOrdersCount}
+                    hasFiscalFeature={hasFiscalFeature}
+                    arrivals={
+                      !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole)
+                        ? { isOwner: effectiveRole === 'admin', refreshSignal: inboundRefresh, onStockChanged: refreshActiveWorkspace }
+                        : undefined
+                    }
                     onNavigate={handleNavigate}
                   />
                 )}
@@ -1994,17 +1999,7 @@ export default function App() {
                     isDemoPresenter={isDemoPresenter}
                     onEntitlementError={handleEntitlementError}
                     onNavigateToBilling={() => handleNavigate('billing')}
-                    onRefresh={async () => {
-                      await loadSectionOnDemand(
-                        'pdv',
-                        activeStoreId,
-                        effectiveRole,
-                        isDemoReadonly,
-                        true,
-                        currentStore?.organizationId,
-                      );
-                      await refreshActiveWorkspace();
-                    }}
+                    onRefresh={refreshActiveWorkspace}
                   />
                 )}
 
@@ -2040,6 +2035,7 @@ export default function App() {
                     products={products}
                     variants={variants}
                     effectiveRole={effectiveRole}
+                    hasFiscalFeature={hasFiscalFeature}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
@@ -2077,25 +2073,16 @@ export default function App() {
                   <FiscalHubView
                     storeId={activeStoreId}
                     currentStore={currentStore}
-                    isOwner={effectiveRole === 'admin'}
+                    role={effectiveRole}
                     inboundSignal={hubInboundSignal}
                     fiscalDocuments={fiscalDocuments}
+                    variants={variants}
                     usageMeters={orgBilling?.usage}
                     fiscalQuota={orgBilling?.quotas.fiscalMonthlyQuota ?? 0}
                     hasFiscalFeature={hasFiscalFeature}
                     onUpgradeClick={() => handleNavigate('billing')}
                     onEntitlementError={handleEntitlementError}
-                    onRefresh={async () => {
-                      await loadSectionOnDemand(
-                        'fiscal',
-                        activeStoreId,
-                        effectiveRole,
-                        isDemoReadonly,
-                        true,
-                        currentStore?.organizationId,
-                      );
-                      await refreshOrgBilling(activeStoreId);
-                    }}
+                    onRefresh={refreshActiveWorkspace}
                   />
                 )}
 

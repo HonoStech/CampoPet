@@ -39,16 +39,18 @@ export function resolveTaxDate(todayIso: string, returnedAccessKey?: string): st
   return key.length === 44 ? `20${key.slice(2, 4)}-${key.slice(4, 6)}-01` : todayIso.slice(0, 10);
 }
 
-/** Redução de alíquota por classificação tributária; só as conferidas para o ramo. */
-const REDUCTION_BY_CLASS: Record<string, number> = {
-  '000001': 0,
-  // Insumos agropecuários e aquícolas do Anexo IX (LC 214/2025, art. 138).
-  '200038': 60,
+/** Classificações tributárias conferidas para o ramo, com a redução de alíquota de cada uma. */
+export const IBS_CBS_CLASSES: Record<string, { text: string; reductionPercent: number }> = {
+  '000001': { text: 'tributação integral', reductionPercent: 0 },
+  // Anexo VIII (LC 214/2025, art. 136).
+  '200035': { text: 'higiene pessoal e limpeza, redução de 60%', reductionPercent: 60 },
+  // Produto agropecuário, da pesca ou florestal (art. 137).
+  '200036': { text: 'produto agropecuário in natura, redução de 60%', reductionPercent: 60 },
+  // Insumos agropecuários e aquícolas do Anexo IX (art. 138).
+  '200038': { text: 'insumo agropecuário, redução de 60%', reductionPercent: 60 },
 };
 
-export function ibsCbsReductionPercent(cClassTrib: string): number | undefined {
-  return REDUCTION_BY_CLASS[cClassTrib];
-}
+export const ibsCbsReductionPercent = (cClassTrib: string): number | undefined => IBS_CBS_CLASSES[cClassTrib]?.reductionPercent;
 
 export interface TaxIncludedItem {
   /** Preço cheio, desconto, frete e acréscimos como o cliente vê, com os tributos dentro. */
@@ -58,6 +60,10 @@ export interface TaxIncludedItem {
   additionsCents: number;
   /** ICMS destacado, que sai da base do IBS/CBS; 0 quando o item não destaca. */
   icmsPercent: number;
+  /** Redução da base do ICMS (CST 20) e fundo de pobreza, cobrado sobre a mesma base. */
+  icmsReductionPercent?: number;
+  fcpPercent?: number;
+  /** Redução da alíquota do IBS e da CBS. */
   reductionPercent: number;
   /** As mesmas alíquotas do destaque do item: sem alíquota oficial no ano, cada produto pode ter a sua. */
   rates: Required<IbsCbsRates>;
@@ -76,6 +82,14 @@ export interface TaxExclusiveItem {
 
 export const percentOf = (cents: number, percent: number) => Math.round((cents * Math.round(percent * 10_000)) / 1_000_000);
 
+type IcmsRule = Pick<TaxIncludedItem, 'icmsPercent' | 'icmsReductionPercent' | 'fcpPercent'>;
+
+/** ICMS do item como a nota destaca: a redução sai da base e o fundo de pobreza (FCP) usa a mesma base. */
+export function computeIcms(cents: number, rule: IcmsRule): { baseCents: number; icmsCents: number; fcpCents: number } {
+  const baseCents = rule.icmsReductionPercent ? percentOf(cents, 100 - rule.icmsReductionPercent) : cents;
+  return { baseCents, icmsCents: percentOf(baseCents, rule.icmsPercent), fcpCents: percentOf(baseCents, rule.fcpPercent ?? 0) };
+}
+
 /**
  * O preço anunciado ao consumidor já inclui os tributos, mas a nota leva o produto sem IBS/CBS e soma os dois por fora.
  * Devolve os valores da nota cujo total é o que o cliente pagou, no máximo um centavo abaixo quando o arredondamento
@@ -87,10 +101,11 @@ export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveIte
     const keep = 1 - it.reductionPercent / 100;
     const effective = [it.rates.ibsState, it.rates.ibsCity, it.rates.cbs].map((p) => p * keep);
     const totalFor = (base: number) => {
-      const taxable = base - percentOf(base, it.icmsPercent);
-      return base + effective.reduce((sum, p) => sum + percentOf(taxable, p), 0);
+      const { icmsCents, fcpCents } = computeIcms(base, it);
+      return base + effective.reduce((sum, p) => sum + percentOf(base - icmsCents - fcpCents, p), 0);
     };
-    const factor = 1 + (1 - it.icmsPercent / 100) * (effective.reduce((a, b) => a + b, 0) / 100);
+    const icmsShare = ((it.icmsPercent + (it.fcpPercent ?? 0)) / 100) * (1 - (it.icmsReductionPercent ?? 0) / 100);
+    const factor = 1 + (1 - icmsShare) * (effective.reduce((a, b) => a + b, 0) / 100);
     let base = Math.round(target / factor);
     while (totalFor(base) > target) base -= 1;
     while (totalFor(base + 1) <= target) base += 1;

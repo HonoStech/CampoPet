@@ -37,7 +37,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'Vendas mesmo sem internet e venda a granel por peso',
       'Fiado para cliente cadastrado, com registro dos recebimentos',
       'Lotes e validade com aviso de vencimento',
-      'Catálogo on-line com até 100 produtos e pedidos pelo link',
+      'Catálogo on-line com pedidos pelo link',
       `Notas fiscais pelo adicional fiscal (+${formatBRL(FISCAL_ADDON_BRL)}/mês)`,
     ],
   },

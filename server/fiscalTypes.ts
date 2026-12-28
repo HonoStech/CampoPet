@@ -1,6 +1,6 @@
 /** Dados de entrada da emissão, comuns ao gerador do XML e ao serviço fiscal. */
 import type { RegularRegimeIbsCbsItem } from '../src/lib/fiscalAutomation.ts';
-import type { FiscalDocumentStatus, InboundDfeDocument, TaxRegime } from '../src/types/domain.ts';
+import type { FiscalDocumentStatus, InboundDfeDocument, PisCofinsKind, TaxRegime } from '../src/types/domain.ts';
 
 export interface FiscalEmissionItem {
   productId?: string;
@@ -22,15 +22,22 @@ export interface FiscalEmissionItem {
   /** CSOSN (Simples) ou CST (regime regular), já convertido para o regime da loja. */
   csosn?: string;
   cest?: string;
-  icmsSt?: boolean;
   icmsPercent?: number;
+  /** Redução da base do ICMS (CST 20), fundo de pobreza (FCP) e código do benefício no estado. */
+  icmsReductionPercent?: number;
+  fcpPercent?: number;
+  cBenef?: string;
   pisPercent?: number;
   cofinsPercent?: number;
+  pisCofins?: PisCofinsKind;
+  /** Notas e cadastros anteriores à tabela de impostos: equivale a `pisCofins: 'monofasico'`. */
   monofasicoPisCofins?: boolean;
   ibsPercent?: number;
   cbsPercent?: number;
   ibsCbsClass?: string;
   ibsCbs?: RegularRegimeIbsCbsItem;
+  /** Versão da tabela de impostos que calculou o item. */
+  taxVersion?: number;
   excludeFromFiscal?: boolean;
   /** Na devolução: posição do item na nota original. */
   originalItemNumber?: number;

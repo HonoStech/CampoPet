@@ -104,6 +104,9 @@ export function buildUnsignedNote(props: NFeProps, fixed?: { yearMonth: string; 
   if (![2, 3, 4, 9].includes(props.identificacao.presencaComprador)) xml = xml.replace(/<indIntermed>\d<\/indIntermed>/, '');
   // No Simples vai só o grupo próprio (NT 2026.005, tabela 2.3); a biblioteca acrescenta o do regime regular zerado.
   if (props.emitente.regimeTributario === 1 && xml.includes('<gTribSN>')) xml = xml.replace(/<gIBSCBS>.*?<\/gIBSCBS>/gs, '');
+  // O fundo de pobreza da própria venda já está no preço; a biblioteca o soma de novo ao total da nota (rejeição 610).
+  const povertyFund = Number(readTag(xml.slice(xml.indexOf('<ICMSTot>')), 'vFCP'));
+  if (povertyFund > 0) xml = xml.replace(/<vNF>([^<]*)<\/vNF>/, (_, total: string) => `<vNF>${(Number(total) - povertyFund).toFixed(2)}</vNF>`);
   // Alguns autorizadores de NFC-e recusam acentos.
   if (props.identificacao.modelo === '65') xml = xml.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   return { xml: plainQuotes(xml), accessKey };

@@ -6,6 +6,7 @@ import { formatCnpj, normalizeCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import type { OrganizationSubscription, ServiceContract, UserProfile } from '../src/types/domain.ts';
 import { issueRecord, issueRef } from './billingIssues.ts';
 import { adminDb } from './firebaseAdmin.ts';
+import { writeCategories } from './storeCategories.ts';
 
 export interface PendingStore {
   contract: ServiceContract;
@@ -77,6 +78,7 @@ export function writeNewStore(
     ...stamps,
   });
   tx.set(adminDb.doc(`stores/${storeId}/settings/fiscal`), { uf: company.uf, cityCode: company.cityCode });
+  writeCategories(adminDb, tx, storeId);
 
   if (worksElsewhere) {
     // O convite fica esperando a pessoa ser desligada da outra loja.

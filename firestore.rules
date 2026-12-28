@@ -299,7 +299,8 @@ service cloud.firestore {
           'brand', 'supplier', 'description', 'indication', 'imageUrl', 'restrictionType',
           'ncm', 'cest', 'cfop', 'csosn', 'origin', 'unit', 'gtin', 'ibsCbsClass',
           'monofasicoPisCofins', 'taxArea', 'icmsPercent', 'pisPercent', 'cofinsPercent',
-          'ibsPercent', 'cbsPercent', 'active', 'createdAt', 'updatedAt'
+          'ibsPercent', 'cbsPercent', 'taxByTable', 'taxChoice', 'stPaid', 'stPaidFrom',
+          'active', 'createdAt', 'updatedAt'
         ])
         && strRange(d.name, 2, 140)
         && strRange(d.sku, 1, 40)
@@ -328,6 +329,7 @@ service cloud.firestore {
         && (!('cofinsPercent' in d) || numBounded(d.cofinsPercent, 100))
         && (!('ibsPercent' in d) || numBounded(d.ibsPercent, 100))
         && (!('cbsPercent' in d) || numBounded(d.cbsPercent, 100))
+        && (!('taxByTable' in d) || d.taxByTable is bool)
         && d.active is bool
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -881,6 +883,17 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Versões da tabela de impostos: o servidor grava e ninguém altera.
+      match /taxSetupVersions/{versionId} {
+        allow get, list: if isValidId(storeId) && isStoreManagerOrAdmin(storeId);
+        allow write: if false;
+      }
+
+      // Produto do fornecedor já ligado ao produto da loja.
+      match /supplierItems/{linkId} {
+        allow read, write: if false;
+      }
+
       match /serviceInvoices/{invoiceId} {
         allow read, write: if false;
       }
@@ -916,6 +929,8 @@ service cloud.firestore {
         allow create: if isValidId(storeId) && isValidId(productId)
           && isStoreManagerOrAdmin(storeId)
           && isValidProduct(incoming())
+          // O ajuste de imposto e o ICMS-ST já pago só o servidor escreve, com registro de quem mudou.
+          && !incoming().keys().hasAny(['taxChoice', 'stPaid', 'stPaidFrom'])
           && (
             exists(/databases/$(database)/documents/stores/$(storeId)/catalogCategories/$(incoming().categoryId)) ||
             existsAfter(/databases/$(database)/documents/stores/$(storeId)/catalogCategories/$(incoming().categoryId))
@@ -925,6 +940,7 @@ service cloud.firestore {
         allow update: if isValidId(storeId) && isValidId(productId)
           && isStoreManagerOrAdmin(storeId)
           && isValidProduct(incoming())
+          && !incoming().diff(existing()).affectedKeys().hasAny(['taxByTable', 'taxChoice', 'stPaid', 'stPaidFrom'])
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time;
         allow delete: if isValidId(storeId) && isValidId(productId) && isStoreAdmin(storeId);

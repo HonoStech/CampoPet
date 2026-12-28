@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2026-12-v1';
+export const TERMS_VERSION = '2026-12-v2';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -22,9 +22,9 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
   crediario_caderneta:
     'Venda fiado para cliente cadastrado, com saldo devedor e registro dos recebimentos. O sistema não envia cobrança ao cliente.',
   fiscal_nfce_nfe:
-    'Emissão de NFC-e e NF-e enviadas à SEFAZ do estado com o certificado digital A1 da loja, e de NFS-e pelo sistema nacional, onde o município aceita. Os casos que o sistema não atende estão na cláusula 14.',
+    'Emissão de NFC-e e NF-e enviadas à SEFAZ do estado com o certificado digital A1 da loja, e de NFS-e pelo sistema nacional, onde o município aceita. Os impostos de cada item saem de uma tabela que o proprietário confere e confirma na primeira configuração: os produtos cadastrados depois e os que chegam por nota de compra seguem a tabela pelo NCM. Os casos que o sistema não atende estão na cláusula 14.',
   supplier_xml_auto_import:
-    'Busca automática das NF-e emitidas contra o CNPJ da loja, com aviso, ciência, confirmação ou recusa, e entrada dos itens no estoque com custo, lote e validade, quando o fornecedor informa. Começa depois que a loja envia o certificado A1 e escolhe o ambiente de produção. A ciência e a entrada sem confirmação dependem de um aceite próprio do proprietário.',
+    'Busca automática das NF-e emitidas contra o CNPJ da loja, com aviso, ciência, confirmação ou recusa, e entrada dos itens no estoque com custo, lote e validade, quando o fornecedor informa. Se a nota deixa dúvida sobre o produto ou sobre quantas unidades vêm na embalagem, o sistema pergunta à loja antes de lançar. Produto novo fica fora da venda até a loja dar o preço, salvo se o proprietário escolher vender com a margem dele. Começa depois que a loja envia o certificado A1 e escolhe o ambiente de produção. A ciência e a entrada sem confirmação dependem de um aceite próprio do proprietário.',
   peripherals_scale_thermal:
     'Leitura de etiqueta de balança EAN-13 com o peso no código e, no Chrome ou Edge de computador, leitura de balança serial ou USB compatível. Impressão do cupom pelo navegador em bobina de 80 mm.',
   financial_module:
@@ -39,7 +39,7 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
 
 /** Recursos que todo plano tem e que não dependem de uma chave no sistema. */
 export const COMMON_TERMS = [
-  'Catálogo on-line com até 100 produtos, em um endereço próprio, com pedidos feitos pelos clientes da loja.',
+  'Catálogo on-line em um endereço próprio, com pedidos feitos pelos clientes da loja.',
   'Quatro perfis de acesso: administrador, gerente, caixa e estoquista, com permissões fixas. Não há permissão personalizada por pessoa.',
 ];
 
@@ -155,7 +155,7 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 12.6. Se suspeitar de acesso indevido, avise a gente na hora.
 ## 13. Responsabilidades da loja na parte fiscal
 13.1. **A loja é responsável pelas notas que emite. O sistema monta, assina e envia a nota com os dados que a loja cadastrou.**
-13.2. **Cabe à loja informar e manter corretos o CNPJ, a inscrição estadual e o regime de impostos. Em cada produto, cabe a ela informar NCM, CEST, CFOP, origem, código de tributação e alíquotas. Confira tudo com o seu contador antes da primeira nota e sempre que a lei ou o cadastro mudar.**
+13.2. **Cabe à loja informar e manter corretos o CNPJ, a inscrição estadual, o regime de impostos e, em cada produto, o NCM e a origem. O sistema sugere os impostos dos itens em uma tabela, pelo NCM. A tabela só vale depois que o proprietário confere e confirma, e a loja pode mudar os impostos de um produto. O que for digitado no produto é responsabilidade da loja. Confira a tabela com o seu contador antes da primeira nota, quando o sistema pedir a revisão e sempre que a lei ou o cadastro mudar.**
 13.3. Os avisos e sugestões do sistema ajudam, mas não substituem o contador.
 13.4. Venda registrada não é nota emitida. A nota só vale depois de autorizada. Confira a situação de cada nota e corrija as que forem recusadas.
 13.5. Os prazos para cancelar, corrigir ou inutilizar notas são da loja.

@@ -1,4 +1,4 @@
-import type { SanitizedFiscalConfigDTO } from '../../types/domain.ts';
+import type { SanitizedFiscalConfigDTO, StockEntryResult } from '../../types/domain.ts';
 
 /** O que todo painel do Hub Fiscal recebe: a ação roda com o aviso de sucesso ou erro na faixa do topo. */
 export interface FiscalPanelProps {
@@ -30,8 +30,24 @@ export const DANGER =
 export const WARNING =
   'rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200';
 
+export const countLabel = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
 export const formatDateTimeBR = (iso: string) =>
   iso ? new Date(iso).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' }) : '';
+
+/** O que aconteceu com as compras quando alguém mandou buscar e lançar no estoque. */
+export function describeEntry(res: StockEntryResult): string {
+  const parts = [
+    res.integratedNotesCount > 0
+      ? `${countLabel(res.integratedNotesCount, 'nota lançada', 'notas lançadas')} no estoque, com ${countLabel(res.totalItemsIntegrated, 'item', 'itens')}.`
+      : 'Nenhuma nota nova para lançar.',
+    res.productsToCheckCount > 0 && `${countLabel(res.productsToCheckCount, 'produto novo', 'produtos novos')} sem preço: confira em Catálogo.`,
+    res.waitingManualCount > 0 && `${countLabel(res.waitingManualCount, 'nota espera', 'notas esperam')} você conferir na lista.`,
+    res.waitingXmlCount > 0 && `${countLabel(res.waitingXmlCount, 'compra', 'compras')} ainda sem o XML completo: dê ciência e aguarde a próxima busca.`,
+    res.beingAnsweredCount > 0 && `${countLabel(res.beingAnsweredCount, 'nota', 'notas')} com a resposta a caminho da SEFAZ: tente de novo em alguns minutos.`,
+  ];
+  return parts.filter(Boolean).join(' ');
+}
 
 export function saveBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);

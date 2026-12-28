@@ -15,6 +15,13 @@ export function parseBrlInput(raw: string): number | null {
   return (cents + (Number(fraction[2] || 0) >= 5 ? 1 : 0)) / 100;
 }
 
+/** Lê uma quantidade ou um percentual digitado ("1.250,5", "12,5" ou "12.5"). `null` quando não dá para entender. */
+export function parseDecimalInput(raw: string): number | null {
+  const clean = raw.replace(/\s/g, '');
+  if (/^([1-9]\d{0,2}(\.\d{3})+|\d+)(,\d+)?$/.test(clean)) return Number(clean.replace(/\./g, '').replace(',', '.'));
+  return /^\d+\.\d+$/.test(clean) ? Number(clean) : null;
+}
+
 export function formatBRL(value: number): string {
   return new Intl.NumberFormat('pt-BR', {
     style: 'currency',
@@ -22,11 +29,13 @@ export function formatBRL(value: number): string {
   }).format(Number.isFinite(value) ? value : 0);
 }
 
+/** Quantidade com até três casas: "1.250,5". */
+export function formatQty(value: number): string {
+  return new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 3 }).format(Number.isFinite(value) ? value : 0);
+}
+
 export function formatKg(value: number): string {
-  return `${new Intl.NumberFormat('pt-BR', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 3,
-  }).format(Number.isFinite(value) ? value : 0)} kg`;
+  return `${formatQty(value)} kg`;
 }
 
 export function formatDateBR(isoDate: string): string {
@@ -82,6 +91,15 @@ export function normalizeSearchText(input: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+}
+
+/** Busca por palavras, em qualquer ordem: todas precisam aparecer em algum dos textos. */
+export function textFilter(search: string): (...texts: string[]) => boolean {
+  const words = normalizeSearchText(search).split(' ').filter(Boolean);
+  return (...texts) => {
+    const all = normalizeSearchText(texts.join(' '));
+    return words.every((word) => all.includes(word));
+  };
 }
 
 export function sanitizeSlug(input: string): string {

@@ -290,6 +290,8 @@ test('CTR-05: aceite gravado com prova, link do Checkout Pro e loja criada só d
   const store = (await read(`stores/${storeId}`)) as Json;
   assert.deepEqual([store.name, store.cnpj, store.status, store.plan], ['Pet Center Prado', formatCnpj(NEW_CNPJ), 'active', 'essential']);
   assert.deepEqual(await read(`stores/${storeId}/settings/fiscal`), { uf: 'SP', cityCode: '3543402' });
+  assert.equal((await readAll(`stores/${storeId}/catalogCategories`)).length, 6, 'a loja já consegue cadastrar produto');
+  assert.deepEqual([await readAll(`stores/${storeId}/products`), await readAll(`stores/${storeId}/customers`)], [[], []]);
   const user = (await read(`users/${visitorUid}`)) as Json;
   assert.deepEqual([user.role, user.storeId, user.active], ['admin', storeId, true]);
   const sub = await subscriptionOf(organizationId);

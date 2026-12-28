@@ -74,6 +74,57 @@ export function parseStoreIdFromUrl(
   return null;
 }
 
+/** O que a loja virtual mostra do produto. Fornecedor e dados fiscais não saem da loja. */
+export function toPublicProduct(p: Product): Product {
+  return {
+    id: p.id,
+    name: p.name,
+    sku: p.sku || '',
+    categoryId: p.categoryId,
+    categoryName: p.categoryName,
+    subdivision: p.subdivision || '',
+    productType: p.productType || '',
+    brand: p.brand || '',
+    supplier: '',
+    description: p.description || '',
+    indication: p.indication || '',
+    imageUrl: p.imageUrl ? canonicalizeProductImageUrl(p.imageUrl, p) : '',
+    restrictionType: p.restrictionType || 'livre',
+    ncm: '',
+    cest: '',
+    cfop: '',
+    csosn: '',
+    origin: '',
+    unit: p.unit || 'UN',
+    gtin: '',
+    ibsCbsClass: '',
+    active: true,
+  };
+}
+
+/** Preço de custo e margem não saem da loja. O saldo já vem sem o que está reservado. */
+export function toPublicVariant(v: ProductVariant): ProductVariant {
+  const available = Math.max(0, Math.round(((Number(v.stockQty) || 0) - (Number(v.reservedQty) || 0)) * 1000) / 1000);
+  return {
+    id: v.id,
+    productId: v.productId,
+    productName: v.productName,
+    label: v.label,
+    sku: v.sku || '',
+    barcode: '',
+    packWeightKg: Number(v.packWeightKg) || 1,
+    isBulk: Boolean(v.isBulk),
+    bulkSourceVariantId: '',
+    costPrice: 0,
+    salePrice: Math.max(0, Number(v.salePrice) || 0),
+    marginPercent: 0,
+    stockQty: available,
+    minStock: 0,
+    reservedQty: 0,
+    active: true,
+  };
+}
+
 /**
  * Filtra rigorosamente o catálogo público de um lojista para nunca expor
  * preço de custo, margem, fornecedor, dados fiscais internos, CNPJ ou e-mail do proprietário.
@@ -109,68 +160,15 @@ export function sanitizePublicStoreCatalog(input: {
       active: true,
     }));
 
-  const publicProducts: Product[] = products
+  const publicProducts = products
     .filter((p) => p.active !== false)
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map((p) => ({
-      id: p.id,
-      name: p.name,
-      sku: p.sku || '',
-      categoryId: p.categoryId,
-      categoryName: p.categoryName,
-      subdivision: p.subdivision || '',
-      productType: p.productType || '',
-      brand: p.brand || '',
-      supplier: '', // omitido na vitrine pública
-      description: p.description || '',
-      indication: p.indication || '',
-      imageUrl: p.imageUrl
-        ? canonicalizeProductImageUrl(p.imageUrl, {
-            categoryId: p.categoryId,
-            categoryName: p.categoryName,
-            name: p.name,
-          })
-        : '',
-      restrictionType: p.restrictionType || 'livre',
-      ncm: '',
-      cest: '',
-      cfop: '',
-      csosn: '',
-      origin: '',
-      unit: p.unit || 'UN',
-      gtin: '',
-      ibsCbsClass: '',
-      active: true,
-    }));
-
+    .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'))
+    .map(toPublicProduct);
   const activeProductIds = new Set(publicProducts.map((p) => p.id));
-
-  const publicVariants: ProductVariant[] = variants
+  const publicVariants = variants
     .filter((v) => v.active !== false && activeProductIds.has(v.productId))
-    .map((v) => {
-      const available = Math.max(
-        0,
-        Math.round(((Number(v.stockQty) || 0) - (Number(v.reservedQty) || 0)) * 1000) / 1000,
-      );
-      return {
-        id: v.id,
-        productId: v.productId,
-        productName: v.productName,
-        label: v.label,
-        sku: v.sku || '',
-        barcode: '',
-        packWeightKg: Number(v.packWeightKg) || 1,
-        isBulk: Boolean(v.isBulk),
-        bulkSourceVariantId: '',
-        costPrice: 0, // omitido na vitrine pública
-        salePrice: Math.max(0, Number(v.salePrice) || 0),
-        marginPercent: 0, // omitido na vitrine pública
-        stockQty: available,
-        minStock: 0,
-        reservedQty: 0,
-        active: true,
-      };
-    });
+    .sort((a, b) => a.productName.localeCompare(b.productName, 'pt-BR'))
+    .map(toPublicVariant);
 
   return {
     store: publicStore,

@@ -845,7 +845,7 @@ test('F19 + F20 + F21: DistDF-e resumo sem XML, integração idempotente por cha
   assert.equal(int1.status, 200, `auto-integrate 1 falhou: ${int1.text}`);
   assert.equal(int2.status, 200, `auto-integrate 2 falhou: ${int2.text}`);
 
-  // Verifica estoque e 2 lotes FEFO distintos (F21) + CFOP de saída gravado no produto (F04)
+  // Verifica estoque e 2 lotes FEFO distintos (F21) + impostos da venda pela tabela da loja (F04)
   const variants = h.db.listEntries(`stores/${SYNTHETIC_STORE_1}/productVariants`, false);
   const vacVar = variants.find((v) => String(v.data.productName || '').includes('Vacina V10'));
   assert.ok(vacVar, 'variante Vacina V10 deve ter sido criada');
@@ -863,7 +863,7 @@ test('F19 + F20 + F21: DistDF-e resumo sem XML, integração idempotente por cha
   assert.equal(lotB?.data.expiresAt, '2027-09-30');
 
   const prod = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/products/${vacVar.data.productId}`);
-  assert.ok(String(prod?.cfop || '').startsWith('5'), `produto importado deve salvar CFOP de saída, recebeu ${prod?.cfop}`);
+  assert.deepEqual([prod?.taxByTable, prod?.ncm, prod?.cfop, prod?.active], [true, '30023090', '', false], 'o CFOP da compra (5403) não vira o da venda');
 
   // F21 extra: parser XML rejeita XXE e rejeita soma de <rastro> divergente de <qCom>
   const { parseNfeSupplierXml } = await import('../../src/lib/nfeXmlParser.ts');

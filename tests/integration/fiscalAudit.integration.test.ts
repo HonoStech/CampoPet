@@ -697,8 +697,8 @@ test('FIS-36: notas recebidas — cursor, resumo, compra antiga fora do estoque,
   assert.equal(second.json?.integratedNotesCount, 1, 'resumo entra quando o XML é liberado');
   assert.ok(cursors().slice(1).every((c) => c >= 7), 'a consulta continua do cursor guardado');
 
-  const manual = await post('/inbound/auto-integrate', { targetAccessKey: antiga.accessKey });
-  assert.equal(manual.json?.integratedNotesCount, 1, 'a compra antiga entra quando o lojista pede');
+  const manual = await h.request('POST', `/api/${S}/stock/purchases`, { token: admin, body: { accessKey: antiga.accessKey } });
+  assert.equal(manual.status, 201, 'a compra antiga entra quando o lojista pede');
   assert.equal(lots().length, 3);
   assert.ok(!lots().includes(cancelada.accessKey), 'nota cancelada pelo fornecedor não dá entrada');
 });

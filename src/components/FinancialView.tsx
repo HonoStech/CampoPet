@@ -15,6 +15,7 @@ import {
 import { classifyError } from '../lib/errorHandling.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry } from '../types/domain.ts';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface FinancialViewProps {
   storeId: string;
@@ -47,12 +48,13 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   );
   const [description, setDescription] = useState('');
   const [counterpartyName, setCounterpartyName] = useState('');
-  const [amountStr, setAmountStr] = useState('150.00');
+  const [amountStr, setAmountStr] = useState('');
   const [dueDate, setDueDate] = useState(todayIsoDate());
   const [category, setCategory] = useState('Caderneta / Crediário');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [shownCount, setShownCount] = useState(LIST_STEP);
 
   useEffect(() => {
     if (!hasFinancialFeature) {
@@ -85,16 +87,17 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
 
   const repurchaseCandidates = useMemo(() => {
     const today = todayIsoDate();
+    const openDebts = new Map<string, number>();
+    for (const e of entries) {
+      if (e.customerId && e.status !== 'pago') openDebts.set(e.customerId, (openDebts.get(e.customerId) ?? 0) + e.amountBrl);
+    }
     return customers
       .filter((c) => !c.anonymized && Boolean(c.whatsapp))
       .map((c) => {
         const daysSince = c.lastPurchaseAt
           ? Math.max(0, -daysUntil(c.lastPurchaseAt, today))
           : 30;
-        const openDebt = entries
-          .filter((e) => e.customerId === c.id && e.status !== 'pago')
-          .reduce((sum, e) => sum + e.amountBrl, 0);
-        return { customer: c, daysSince, openDebt };
+        return { customer: c, daysSince, openDebt: openDebts.get(c.id) ?? 0 };
       })
       .filter((item) => item.daysSince >= 20 || item.openDebt > 0)
       .sort((a, b) => b.daysSince - a.daysSince);
@@ -130,6 +133,17 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     return e.type === tab;
   });
 
+  const openCreate = () => {
+    if (!hasFinancialFeature) setEntryType('crediario');
+    setDescription('');
+    setCounterpartyName('');
+    setAmountStr('');
+    setDueDate(todayIsoDate());
+    setCategory('Caderneta / Crediário');
+    setErrorMsg(null);
+    setModalOpen(true);
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -151,8 +165,6 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         dueDate,
       });
       setModalOpen(false);
-      setDescription('');
-      setCounterpartyName('');
       setFeedback('Lançamento financeiro registrado.');
       await onRefresh();
     } catch (err) {
@@ -195,10 +207,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => {
-            setEntryType(hasFinancialFeature ? entryType : 'crediario');
-            setModalOpen(true);
-          }}
+          onClick={openCreate}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -279,6 +288,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 return;
               }
               setTab(item.id);
+              setShownCount(LIST_STEP);
             }}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold cursor-pointer ${
               tab === item.id
@@ -311,7 +321,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             </p>
           ) : (
             <div className="space-y-2">
-              {repurchaseCandidates.map(({ customer, daysSince, openDebt }) => (
+              {repurchaseCandidates.slice(0, shownCount).map(({ customer, daysSince, openDebt }) => (
                 <div
                   key={customer.id}
                   className="flex flex-col gap-2 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 sm:flex-row sm:items-center sm:justify-between dark:border-[#323A27] dark:bg-[#141710]"
@@ -335,6 +345,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   </div>
                 </div>
               ))}
+              <ShowMore total={repurchaseCandidates.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>
@@ -358,7 +369,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleEntries.map((entry) => (
+                  {visibleEntries.slice(0, shownCount).map((entry) => (
                     <tr
                       key={entry.id}
                       className="border-b border-[#DFD6BE]/60 dark:border-[#323A27]/60"
@@ -412,6 +423,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   ))}
                 </tbody>
               </table>
+              <ShowMore total={visibleEntries.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>
@@ -498,6 +510,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 <input
                   type="text"
                   required
+                  inputMode="decimal"
+                  placeholder="0,00"
                   value={amountStr}
                   onChange={(e) => setAmountStr(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
@@ -515,6 +529,11 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
               />
             </div>
+            {errorMsg && (
+              <p role="alert" className="text-xs font-medium text-[#964427] dark:text-[#F0997B]">
+                {errorMsg}
+              </p>
+            )}
             <button
               type="submit"
               disabled={busy}

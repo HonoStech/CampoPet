@@ -25,6 +25,7 @@ import type {
   ProductVariant,
   StockMovement,
 } from '../types/domain.ts';
+import { StockArrivalsPanel } from './fiscal/StockArrivalsPanel.tsx';
 import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
 
 export type AdminSection =
@@ -50,6 +51,9 @@ interface DashboardHomeProps {
   batches: ProductBatch[];
   movements: StockMovement[];
   pendingOrdersCount?: number;
+  hasFiscalFeature: boolean;
+  /** Vazio para quem não cuida das compras da loja. */
+  arrivals?: Pick<React.ComponentProps<typeof StockArrivalsPanel>, 'isOwner' | 'refreshSignal' | 'onStockChanged'>;
   onNavigate: (section: AdminSection, subTab?: string) => void;
 }
 
@@ -62,6 +66,8 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   batches,
   movements,
   pendingOrdersCount = 0,
+  hasFiscalFeature,
+  arrivals,
   onNavigate,
 }) => {
   const activeCustomers = customers.filter((c) => !c.anonymized);
@@ -155,6 +161,10 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
           storeName={storeName || 'Sua Loja'}
           compact
         />
+      )}
+
+      {storeId && arrivals && (
+        <StockArrivalsPanel key={storeId} storeId={storeId} hasFiscalFeature={hasFiscalFeature} onNavigate={onNavigate} {...arrivals} />
       )}
 
       {/* KPIs principais */}

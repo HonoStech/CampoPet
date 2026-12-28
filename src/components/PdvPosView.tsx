@@ -40,8 +40,8 @@ import {
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { saveBlob } from './fiscal/panel.ts';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
 import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
-import { maskDocument } from '../lib/masking.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
   buildOutboxSyncPayload,
@@ -66,7 +66,7 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { describeBatchExpiry, formatBRL, formatKg, makeSafeId, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
+import { describeBatchExpiry, formatBRL, formatKg, makeSafeId, parseBrlInput, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
   FeatureKey,
@@ -235,7 +235,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [cashBusy, setCashBusy] = useState(false);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const customerSelectRef = useRef<HTMLSelectElement | null>(null);
   const discountInputRef = useRef<HTMLInputElement | null>(null);
   const manualWeightRef = useRef<HTMLInputElement | null>(null);
   const lastAddedVariantRef = useRef<string | null>(null);
@@ -782,19 +781,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
   };
 
-  const filteredVariants = useMemo(() => {
-    const q = searchInput.trim().toLowerCase();
-    const active = variants.filter((v) => v.active);
-    if (!q) return active.slice(0, 24);
-    return active
-      .filter(
-        (v) =>
-          v.productName.toLowerCase().includes(q) ||
-          v.label.toLowerCase().includes(q) ||
-          v.sku.toLowerCase().includes(q) ||
-          (v.barcode || '').toLowerCase().includes(q),
-      )
-      .slice(0, 24);
+  const { filteredVariants, offSaleVariant } = useMemo(() => {
+    const matches = textFilter(searchInput);
+    const found = variants.filter((v) => matches(v.productName, v.label, v.sku, v.barcode || ''));
+    const onSale = found.filter((v) => v.active);
+    return { filteredVariants: onSale.slice(0, 24), offSaleVariant: onSale.length === 0 ? found[0] : undefined };
   }, [searchInput, variants]);
 
   const nonFiscalVariantIds = useMemo(() => {
@@ -934,6 +925,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
   };
 
+  /** A próxima venda começa sem nada desta: cliente, desconto, pagamento e nota. */
+  const startNextSale = useCallback(() => {
+    setCart([]);
+    setSelectedCustomerId('');
+    setPaymentMethod('pix');
+    setDiscountPercent(0);
+    setCashReceived('');
+    setFiscalMode(isNoteAutomatic ? '65' : 'none');
+  }, [isNoteAutomatic]);
+
   const handleFinalizeSale = useCallback(async () => {
     if (readOnly) {
       setErrorMsg('Modo demonstração somente leitura: vendas no PDV desabilitadas.');
@@ -1030,9 +1031,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       });
       await loadOutbox();
       setReceipt(buildLocalReceipt(undefined, null, undefined, true));
-      setCart([]);
-      setCashReceived('');
-      setDiscountPercent(0);
+      startNextSale();
       setFeedback(
         'Sem conexão no momento: venda salva com segurança no cache local (IndexedDB) e será sincronizada ao reconectar.',
       );
@@ -1040,9 +1039,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
     if (publicDemo) {
       setReceipt(buildLocalReceipt(undefined, null, 'Cupom gerado em modo demonstração local.', false));
-      setCart([]);
-      setCashReceived('');
-      setDiscountPercent(0);
+      startNextSale();
       setFeedback(
         `Venda demonstrativa finalizada (${formatBRL(totals.totalBrl)}). Crie sua conta para emitir NFC-e e gravar no estoque real.`,
       );
@@ -1061,9 +1058,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setReceipt(
         buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning || res.creditWarning, false),
       );
-      setCart([]);
-      setCashReceived('');
-      setDiscountPercent(0);
+      startNextSale();
       setFeedback(
         `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa FEFO automática.`,
       );
@@ -1099,6 +1094,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     publicDemo,
     readOnly,
     selectedCustomer,
+    startNextSale,
     storeId,
     totals,
     typedDocument,
@@ -1229,9 +1225,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
         registerName: registerNameInput.trim() || 'Caixa 01 · Balcão',
         openingFloatBrl,
       });
-      setCashModalOpen(false);
+      // Só dá para vender quando a tela recebe o turno novo. Até lá, a janela mostra que está abrindo.
+      await onRefresh().finally(() => setCashModalOpen(false));
       setFeedback('Caixa aberto com sucesso.');
-      await onRefresh();
     } catch (err) {
       if (err instanceof ApiEntitlementError) {
         setCashModalOpen(false);
@@ -1969,7 +1965,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
                   {filteredVariants.length === 0 ? (
                     <div className="col-span-full rounded-xl border border-dashed border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-xs text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
-                      Nenhum produto encontrado para &ldquo;{searchInput}&rdquo;. Limpe a busca ou tente outro código.
+                      {offSaleVariant
+                        ? `${offSaleVariant.productName} está fora da venda${offSaleVariant.salePrice > 0 ? '' : ', porque ainda não tem preço'}. O gerente ou o proprietário resolve em Catálogo.`
+                        : `Nenhum produto encontrado para “${searchInput}”. Limpe a busca ou tente outro código.`}
                     </div>
                   ) : (
                     filteredVariants.map((variant) => {
@@ -2431,22 +2429,14 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Cliente / CPF na nota
-                </label>
-                <select
-                  ref={customerSelectRef}
+                <SearchPicker
+                  {...CUSTOMER_SEARCH}
+                  label="Cliente / CPF na nota"
+                  items={customers}
                   value={selectedCustomerId}
-                  onChange={(e) => setSelectedCustomerId(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                >
-                  <option value="">Consumidor Final (sem cadastro)</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} {c.document ? `(${maskDocument(c.document)})` : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setSelectedCustomerId}
+                  emptyText="Consumidor Final (sem cadastro)"
+                />
               </div>
 
               <div>

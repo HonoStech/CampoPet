@@ -203,7 +203,10 @@ export async function runDueFiscalJobs(
 }
 
 /** Pararam por um motivo que não está na nota: basta tentar de novo depois de resolvido. */
-const RETRY_WITH_THE_REST = new Set(['PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED', 'FISCAL_STORE_SUSPENDED', SCOPE_CHANGED]);
+const RETRY_WITH_THE_REST = new Set([
+  'PLAN_LIMIT_EXCEEDED', 'SUBSCRIPTION_INACTIVE', 'FEATURE_NOT_INCLUDED', 'FISCAL_AUTOMATION_OFF', 'FISCAL_EMISSION_PAUSED',
+  'FISCAL_STORE_SUSPENDED', SCOPE_CHANGED, 'FISCAL_TAX_SETUP_REQUIRED', 'FISCAL_ITEM_TAX_PENDING',
+]);
 /** Com o último lote, ainda cabe na espera do navegador. */
 const RETRY_ALL_MS = 12_000;
 
@@ -241,4 +244,22 @@ export async function retryStoreJobs(
     authorized += results.filter((r) => r?.document?.status === 'authorized').length;
   }
   return { processed, authorized, remaining: queue.length };
+}
+
+const isWaitingForTaxes = (job: FiscalJob | undefined) =>
+  job?.kind === 'issue' && job.status === 'needs_action' && ['FISCAL_TAX_SETUP_REQUIRED', 'FISCAL_ITEM_TAX_PENDING'].includes(job.lastErrorCode || '');
+
+/** A loja completou os impostos: as notas que só esperavam por isso voltam para a fila. */
+export async function resumeTaxJobs(storeId: string): Promise<number> {
+  const snap = await adminDb.collection('fiscalJobs').where('storeId', '==', storeId).limit(200).get();
+  const stopped = snap.docs.filter((d) => isWaitingForTaxes(d.data() as FiscalJob));
+  await Promise.all(
+    stopped.map(({ ref }) =>
+      adminDb.runTransaction(async (tx) => {
+        if (!isWaitingForTaxes((await tx.get(ref)).data() as FiscalJob | undefined)) return;
+        tx.update(ref, { status: 'waiting', attempts: 0, nextAttemptAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp() });
+      }),
+    ),
+  );
+  return stopped.length;
 }

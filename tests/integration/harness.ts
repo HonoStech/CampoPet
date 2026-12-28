@@ -11,7 +11,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import zlib from 'node:zlib';
-import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+import { FieldValue, type Firestore, Timestamp } from 'firebase-admin/firestore';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiApp } from '../../server/app.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
@@ -225,8 +225,11 @@ function compareValues(a: unknown, b: unknown): number {
   if (a === undefined || a === null) return -1;
   if (b === undefined || b === null) return 1;
   if (typeof a === 'number' && typeof b === 'number') return a - b;
-  const sa = a instanceof Date ? a.toISOString() : String(a);
-  const sb = b instanceof Date ? b.toISOString() : String(b);
+  // Aqui a hora do servidor fica gravada como texto ISO.
+  const textOf = (value: unknown) => (value instanceof Timestamp ? value.toDate() : value);
+  const [ta, tb] = [textOf(a), textOf(b)];
+  const sa = ta instanceof Date ? ta.toISOString() : String(ta);
+  const sb = tb instanceof Date ? tb.toISOString() : String(tb);
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
@@ -261,6 +264,10 @@ class FakeDocSnapshot {
 
   data(): Record<string, unknown> | undefined {
     return this._data ? cloneValue(this._data) : undefined;
+  }
+
+  get updateTime(): Timestamp {
+    return Timestamp.fromDate(new Date(String(this._data?.updatedAt ?? 0)));
   }
 }
 
@@ -387,6 +394,15 @@ class FakeQuery {
       n,
       this.startAfterSnap,
     );
+  }
+
+  count(): { get: () => Promise<{ data: () => { count: number } }> } {
+    return {
+      get: async () => {
+        const { size } = await this.get();
+        return { data: () => ({ count: size }) };
+      },
+    };
   }
 
   startAfter(docSnap: FakeDocSnapshot): FakeQuery {

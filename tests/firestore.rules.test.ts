@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -20,6 +21,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import { STAFF_ROLES } from '../src/types/domain.ts';
 
 const PROJECT_ID = 'campopet-rules-test';
 let testEnv: RulesTestEnvironment;
@@ -443,6 +445,17 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await readsNothingOf('gerente', 'org_matriz', 'org_1');
     });
 
+    it('dona e gerente listam a equipe da própria loja; o caixa e outra empresa, não', async () => {
+      const team = (uid: string) =>
+        getDocs(query(collection(as(uid), 'users'), where('storeId', '==', 'org_matriz'), where('role', 'in', STAFF_ROLES)));
+      for (const uid of ['dona', 'gerencia']) {
+        await assertSucceeds(team(uid));
+        assert.deepEqual((await team(uid)).docs.map((d) => d.id).sort(), ['caixa', 'dona', 'gerencia']);
+      }
+      await assertFails(team('caixa'));
+      await assertFails(team('intruso'));
+    });
+
     it('quem administra a matriz entra na filial da mesma empresa; gerente e caixa ficam só na loja deles', async () => {
       const dona = as('dona');
       await assertSucceeds(getDoc(doc(dona, 'stores', 'org_filial', 'orders', 'ord_1')));
@@ -530,6 +543,46 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     const save = (taxRegime: string) => updateDoc(settings, { taxRegime, updatedByUid: 'admin_b', updatedAt: serverTimestamp() });
     await assertSucceeds(save('mei'));
     await assertFails(save('lucro_inventado'));
+  });
+
+  it('IMPOSTOS: o navegador cria produto na tabela da loja, mas não muda imposto, ICMS-ST pago nem o registro das versões', async () => {
+    const adminA = testEnv.authenticatedContext('admin_a', { email: 'admin@alpha.com', email_verified: true }).firestore();
+    const target = (...path: string[]) => doc(adminA, 'stores', 'store_a', ...path);
+    const product = {
+      name: 'Ração Teste', sku: 'RAC-1', categoryId: 'cat_a', categoryName: 'Rações', subdivision: 'Cães', productType: 'Seca',
+      brand: '', supplier: '', description: '', indication: '', imageUrl: '', restrictionType: 'livre', ncm: '23091000', cest: '',
+      cfop: '', csosn: '', origin: '0', unit: 'UN', gtin: '', ibsCbsClass: '', active: true,
+    };
+    const stamp = { createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+    // Como o servidor grava o produto que chegou em nota do fornecedor.
+    const fromServer = { ...product, taxByTable: true, stPaid: true, stPaidFrom: 'nota 10', taxChoice: { ncm: '23091000', icms: 'normal' } };
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      const now = Timestamp.now();
+      await setDoc(doc(db, 'stores', 'store_a', 'catalogCategories', 'cat_a'), { name: 'Rações' });
+      await setDoc(doc(db, 'stores', 'store_a', 'products', 'prd_nota'), { ...fromServer, createdAt: now, updatedAt: now });
+      await setDoc(doc(db, 'stores', 'store_a', 'taxSetupVersions', '1'), { version: 1 });
+      await setDoc(doc(db, 'stores', 'store_a', 'supplierItems', 'link_1'), { variantId: 'v1' });
+    });
+    await assertSucceeds(setDoc(target('products', 'prd_tabela'), { ...product, taxByTable: true, ...stamp }));
+    await assertSucceeds(setDoc(target('products', 'prd_digitado'), { ...product, csosn: '102', cfop: '5102', ...stamp }));
+    await assertFails(setDoc(target('products', 'prd_falso'), { ...product, taxByTable: 'sim', ...stamp }));
+    for (const field of ['taxChoice', 'stPaid', 'stPaidFrom'] as const) {
+      await assertFails(setDoc(target('products', `prd_${field}`), { ...product, taxByTable: true, [field]: fromServer[field], ...stamp }));
+    }
+    // O resto do cadastro continua editável, com os campos do servidor intactos.
+    const saved = target('products', 'prd_nota');
+    await assertSucceeds(updateDoc(saved, { name: 'Ração Nova', ncm: '23099090', updatedAt: serverTimestamp() }));
+    for (const change of [{ taxByTable: false }, { stPaid: false }, { stPaidFrom: 'eu' }, { taxChoice: { ncm: '23091000', icms: 'st_paga' } }]) {
+      await assertFails(updateDoc(saved, { ...change, updatedAt: serverTimestamp() }));
+    }
+
+    await assertSucceeds(getDoc(target('taxSetupVersions', '1')));
+    await assertFails(setDoc(target('taxSetupVersions', '1'), { version: 1, forged: true }));
+    await assertFails(getDoc(target('supplierItems', 'link_1')));
+    await assertFails(setDoc(target('supplierItems', 'link_1'), { variantId: 'v2' }));
+    const cashierA = testEnv.authenticatedContext('cashier_a', { email: 'caixa@alpha.com', email_verified: true }).firestore();
+    await assertFails(getDoc(doc(cashierA, 'stores', 'store_a', 'taxSetupVersions', '1')));
   });
 
   it('LOTE: lote criado pela nota do fornecedor (com nfeKey) aceita validade e baixa', async () => {

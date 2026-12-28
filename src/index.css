@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
-@custom-variant dark (&:where(.dark, .dark *));
+/* Dentro de `.light-only`, telas que ainda não têm tema escuro, tudo fica claro. */
+@custom-variant dark (&:where(.dark, .dark *):not(:where(.light-only, .light-only *)));
 
 @theme {
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
@@ -39,6 +40,16 @@
   html.dark body {
     background-color: #141710;
     color: #F4F1E6;
+  }
+
+  .light-only {
+    color: var(--color-ink-900);
+  }
+
+  html.dark .light-only {
+    border-radius: 1rem;
+    background-color: var(--color-canvas);
+    padding: 1rem;
   }
 
   h1,

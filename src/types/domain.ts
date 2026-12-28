@@ -538,6 +538,15 @@ export interface FiscalDocumentItem {
   ibsPercent?: number;
   cbsPercent?: number;
   ibsCbsClass?: string;
+  cfop?: string;
+  cest?: string;
+  origin?: string;
+  pisCofins?: PisCofinsKind;
+  icmsReductionPercent?: number;
+  fcpPercent?: number;
+  cBenef?: string;
+  /** Versão da tabela de impostos que calculou o item. */
+  taxVersion?: number;
 }
 
 /** Nota que pode ser devolvida, com o saldo de cada item. */
@@ -608,49 +617,153 @@ export interface FiscalDocument {
   updatedAt?: unknown;
 }
 
-export type TaxAreaKey =
-  | 'racao_nutricao'
-  | 'farmacia_veterinaria'
-  | 'agropecuaria_defensivos'
-  | 'higiene_acessorios'
-  | 'sementes_insumos'
+/** Categorias da tabela de impostos da loja. */
+export type TaxGroupKey =
+  | 'racao_pet'
+  | 'racao_producao'
+  | 'medicamento_vet'
+  | 'vacina_vet'
+  | 'defensivo_agro'
+  | 'domissanitario'
+  | 'higiene_pet'
+  | 'semente_adubo'
+  | 'grao_alimento'
+  | 'acessorios'
+  | 'animal_vivo'
   | 'geral';
 
-export interface TaxAreaRule {
-  area: TaxAreaKey;
-  label: string;
-  icmsPercent: number;
-  pisPercent: number;
-  cofinsPercent: number;
-  ibsPercent: number;
-  cbsPercent: number;
-  cfopEntradaInterna: string;
-  cfopEntradaInterestadual: string;
-  csosnPadrao: string;
-  monofasicoPisCofins: boolean;
-  icmsSt: boolean;
+/** Animal de estimação ou criação: muda a redução do IBS e da CBS. */
+export type TaxPurpose = 'pet' | 'producao';
+
+export type PisCofinsKind = 'tributado' | 'monofasico' | 'aliquota_zero';
+
+/** ICMS da venda. `nota` segue o que a nota do fornecedor provar sobre a substituição tributária (ST). */
+export type IcmsTreatment = 'nota' | 'normal' | 'st_paga' | 'reduzida' | 'isento';
+
+/** O que a loja decidiu para um produto ou para um NCM. O que faltar vem da tabela. */
+export interface TaxChoice {
+  group?: TaxGroupKey;
+  purpose?: TaxPurpose;
+  icms?: IcmsTreatment;
+  icmsPercent?: number;
+  icmsReductionPercent?: number;
+  cBenef?: string;
+  cest?: string;
+  pisCofins?: PisCofinsKind;
+  ibsCbsClass?: string;
+  /** CSOSN ou CST fora dos casos acima, indicado pelo contador. */
+  situation?: string;
 }
 
-export interface InboundItemTaxAdjustment {
-  itemNumber: number;
+export interface TaxGroupRule {
+  icms: IcmsTreatment;
+  icmsPercent?: number;
+  icmsReductionPercent?: number;
+  cBenef?: string;
+  purpose?: TaxPurpose;
+  /** A loja preferiu tratar a categoria inteira como tributada, sem usar a lista da lei. */
+  ignorePisCofinsList?: boolean;
+}
+
+export interface NcmTaxRule extends TaxChoice {
+  ncm: string;
+}
+
+/** Respostas da primeira configuração. */
+export interface TaxSetupDraft {
+  /** Só no regime regular: define as alíquotas de PIS e COFINS. */
+  profit?: 'presumido' | 'real';
+  /** Só no regime regular: alíquota interna de ICMS e do fundo de pobreza (FCP) do estado da loja. */
+  icmsPercent?: number;
+  fcpPercent?: number;
+  groups: Record<TaxGroupKey, TaxGroupRule>;
+  ncmRules: NcmTaxRule[];
+  /** Produto que chega em nota e a loja ainda não tem: entra inativo para conferir ou já à venda, com a margem dada. */
+  newProducts: { active: boolean; markupPercent?: number };
+  accountantName?: string;
+  accountantCrc?: string;
+}
+
+/** Tabela confirmada. Vale só para a empresa, o estado e o regime em que foi confirmada. */
+export interface TaxSetup extends TaxSetupDraft {
+  version: number;
+  cnpj: string;
+  uf: string;
+  regime: TaxRegime;
+  confirmedAt: string;
+  confirmedByName: string;
+  /** Quando a loja deve conferir de novo: a lei muda. */
+  reviewBy: string;
+  hash: string;
+}
+
+/** O que a tela de ajuste precisa saber do produto. */
+export type TaxableProduct = Pick<Product, 'id' | 'name' | 'ncm' | 'cest' | 'origin' | 'taxByTable' | 'taxChoice' | 'stPaid' | 'stPaidFrom'>;
+
+export interface TaxProductNote extends TaxableProduct {
+  /** O que falta, o que conferir ou por que o produto ficou fora da tabela. */
+  text: string;
+}
+
+/** O que a tabela faz com os produtos da loja. As listas vêm cortadas; os totais, não. */
+export interface TaxImpact {
+  byTableTotal: number;
+  /** Continuam com os códigos digitados no cadastro. */
+  typedTotal: number;
+  changedTotal: number;
+  /** Produtos com a mesma mudança vêm juntos. */
+  changes: { before: string; after: string; count: number; names: string[] }[];
+  /** Sem imposto resolvido: a nota deles não sai. */
+  pendingTotal: number;
+  pending: TaxProductNote[];
+  reviewTotal: number;
+  review: TaxProductNote[];
+  /** Usam códigos que a tabela não produz e por isso não entram nela. */
+  outsideTotal: number;
+  outside: TaxProductNote[];
+}
+
+export interface TaxSetupStatus {
+  setup: TaxSetup | null;
+  /** Por que a tabela não vale agora; vazio quando vale. */
+  problem: string;
+  /** Confirmada há mais de seis meses. */
+  isReviewDue: boolean;
+  store: { razaoSocial: string; cnpj: string; uf: string; regime: TaxRegime };
+  /** Nulo enquanto a tabela não vale. */
+  impact: TaxImpact | null;
+}
+
+/** Prévia que o proprietário confere antes de confirmar. */
+export interface TaxSetupPreview {
+  problems: string[];
+  confirmations: string[];
+  /** Identifica exatamente esta tabela e estes textos. */
+  hash: string;
+  impact: TaxImpact;
+}
+
+export interface TaxAuditFinding {
+  productId: string;
   productName: string;
   ncm: string;
-  gtin: string;
-  taxArea: TaxAreaKey;
-  taxAreaLabel: string;
-  emitterUf: string;
-  storeUf: string;
-  interstate: boolean;
-  cfop: string;
-  csosn: string;
-  icmsPercent: number;
-  pisPercent: number;
-  cofinsPercent: number;
-  ibsPercent: number;
-  cbsPercent: number;
-  monofasicoPisCofins: boolean;
-  adjustmentNote: string;
+  /** `alerta`: a nota não sai ou sai errada. `info`: vale perguntar ao contador. */
+  severity: 'alerta' | 'info';
+  finding: string;
 }
+
+/** Conferência dos impostos de todo o catálogo. */
+export interface TaxAudit {
+  auditedProductsCount: number;
+  /** Produtos com PIS e COFINS já pagos na indústria. No Simples, essa receita vai separada no PGDAS. */
+  monofasicoCount: number;
+  /** Motivo para a tabela de impostos não valer, quando há produto que depende dela. */
+  problem: string;
+  findings: TaxAuditFinding[];
+}
+
+/** `produto`: só este. `ncm`: todos com o mesmo código. `digitado`: volta aos códigos escritos no cadastro. */
+export type TaxChoiceScope = 'produto' | 'ncm' | 'digitado';
 
 /** Aceite do lojista que mantém uma rotina fiscal ligada. */
 export interface FiscalAutomationConsentRef {
@@ -799,9 +912,65 @@ export interface SanitizedFiscalConfigDTO {
     };
     inbound: { enabled: boolean; suspendedReason: string; acceptedByName: string; acceptedAt: string };
   };
-  taxAreaRules?: TaxAreaRule[];
+  /** Tabela de impostos confirmada e por que ela não vale agora (vazio quando vale). */
+  taxSetup: TaxSetup | null;
+  taxSetupProblem: string;
   isDemo: boolean;
   updatedAt?: string;
+}
+
+export interface InboundStockItem {
+  name: string;
+  productName: string;
+  isNew: boolean;
+  units: number;
+  unitCostBrl: number;
+  /** Impostos da venda deste produto no momento da entrada. */
+  taxes: string;
+  notices: string[];
+}
+
+/** Item de uma compra antes de entrar no estoque. */
+export interface PurchaseItemView {
+  index: number;
+  name: string;
+  supplierCode: string;
+  gtin: string;
+  ncm: string;
+  unit: string;
+  quantity: number;
+  /** Variação da loja que recebe o item; vazio quando é produto novo. */
+  variantId: string;
+  productName: string;
+  /** Unidades da loja em cada unidade da nota. */
+  unitsPerPackage: number;
+  /** Custo total do item, já com o que foi pago por fora e sem o imposto que a loja recupera. */
+  costBrl: number;
+  taxes: string;
+  /** O que só a loja sabe. Sem resposta, a nota não entra. */
+  question?: string;
+  notices: string[];
+}
+
+export interface PurchasePreview {
+  accessKey: string;
+  number: string;
+  supplierName: string;
+  issuedAt: string;
+  totalBrl: number;
+  alreadyInStock: boolean;
+  /** Por que os impostos dos produtos ainda não saem sozinhos; vazio quando a tabela da loja está valendo. */
+  taxProblem: string;
+  /** Motivos para a loja conferir e confirmar antes de lançar. */
+  warnings: string[];
+  items: PurchaseItemView[];
+}
+
+export interface PurchaseAnswer {
+  itemIndex: number;
+  /** Variação da loja, `new` para criar o produto ou `skip` para não lançar o item. */
+  target: string;
+  unitsPerPackage: number;
 }
 
 export interface InboundDfeDocument {
@@ -825,7 +994,10 @@ export interface InboundDfeDocument {
   stockReview?: boolean;
   integratedItemsCount?: number;
   autoIntegratedAt?: string;
-  taxAdjustments?: InboundItemTaxAdjustment[];
+  /** O que entrou no estoque com a nota. */
+  stockItems?: InboundStockItem[];
+  /** O que a loja precisa responder ou conferir para a nota entrar, ou o que aconteceu com ela depois. */
+  stockQuestions?: string[];
   /** O fornecedor cancelou a nota depois de emitir. */
   canceledBySupplier?: boolean;
   /**
@@ -851,7 +1023,50 @@ export interface InboundDfeDocument {
   provider: FiscalProviderKey;
 }
 
-export type InboundNotice = Pick<InboundDfeDocument, 'id' | 'accessKey' | 'issuerName' | 'issuerCnpjMasked' | 'number' | 'issuedAt' | 'totalBrl' | 'acknowledgeBy' | 'answerBy' | 'importedToStock'>;
+export type InboundNotice = Pick<
+  InboundDfeDocument,
+  'id' | 'accessKey' | 'issuerName' | 'issuerCnpjMasked' | 'number' | 'issuedAt' | 'totalBrl' | 'acknowledgeBy' | 'answerBy' | 'importedToStock' | 'stockQuestions'
+>;
+
+/** Resultado de uma passagem da entrada automática. */
+export interface StockEntryResult {
+  integratedNotesCount: number;
+  totalItemsIntegrated: number;
+  /** Produtos novos que entraram sem preço, à espera da loja. */
+  productsToCheckCount: number;
+  waitingManualCount: number;
+  /** Compras de que a SEFAZ só mandou o resumo: o XML completo vem depois da ciência. */
+  waitingXmlCount: number;
+  beingAnsweredCount: number;
+  skippedAlreadyIntegratedCount: number;
+  notes: InboundDfeDocument[];
+}
+
+/** `AUTO`: a rotina que o proprietário ligou com a ciência dele. `MANUAL`: alguém da loja lançou a nota. */
+export type InboundAcceptanceMode = 'MANUAL' | 'AUTO';
+
+/** Compra que entrou no estoque, como aparece no painel da loja. */
+export interface StoreNotification {
+  id: string;
+  storeId: string;
+  type: 'inbound_nfe_auto_accepted' | 'inbound_nfe_manual_accepted';
+  title: string;
+  message: string;
+  acceptanceMode: InboundAcceptanceMode;
+  nfeAccessKey: string;
+  nfeNumber: string;
+  nfeSerie: string;
+  supplierName: string;
+  totalBrl: number;
+  itemsIntegratedCount: number;
+  batchesCreatedCount: number;
+  read: boolean;
+  readAt?: string;
+  readByUid?: string;
+  createdAtIso: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
 
 /** O que a janela de aviso mostra. */
 export interface InboundNotices {
@@ -861,10 +1076,13 @@ export interface InboundNotices {
   acknowledged: InboundNotice[];
   /** Compras sem confirmação nem recusa, com o prazo no fim. */
   unanswered: InboundNotice[];
-  /** Compras que a entrada automática não lançou no estoque, por não serem compra comum. */
+  /** Compras que esperam uma resposta para entrar no estoque e notas canceladas depois de entrarem. */
   review: InboundNotice[];
   /** Por que a busca parou, quando depende da loja (certificado vencido, por exemplo). */
   problem: string;
+  /** Vazios enquanto a loja não fez a primeira busca. */
+  lastSearchAt: string;
+  nextSearchAt: string;
   isAutomatic: boolean;
   /** Loja em homologação: as notas não têm valor fiscal. */
   isTest: boolean;
@@ -1057,12 +1275,18 @@ export interface Product {
   gtin: string;
   ibsCbsClass: string;
   monofasicoPisCofins?: boolean;
-  taxArea?: TaxAreaKey;
   icmsPercent?: number;
   pisPercent?: number;
   cofinsPercent?: number;
   ibsPercent?: number;
   cbsPercent?: number;
+  /** Impostos calculados pela tabela da loja. Ausente: valem os códigos digitados no cadastro. */
+  taxByTable?: boolean;
+  /** Ajuste só deste produto; nenhuma compra muda. Vale para o NCM em que foi feito. */
+  taxChoice?: NcmTaxRule;
+  /** A última compra provou que o ICMS-ST já foi pago (ou que não foi), e qual nota provou. */
+  stPaid?: boolean;
+  stPaidFrom?: string;
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -1355,6 +1579,9 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   entregue: 'Entregue',
   cancelado: 'Cancelado',
 };
+
+/** Perfis de quem trabalha na loja. */
+export const STAFF_ROLES: readonly UserRole[] = ['admin', 'manager', 'cashier', 'stockist'];
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Administrador Geral',

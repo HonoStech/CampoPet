@@ -52,6 +52,7 @@ import {
 } from '../lib/storeLink.ts';
 import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import {
@@ -116,9 +117,6 @@ interface CustomerStorefrontViewProps {
   authLoading?: boolean;
   onRequestAuthForCheckout?: () => Promise<boolean>;
   resettingDemo: boolean;
-  hasMoreCatalog?: boolean;
-  loadingMoreCatalog?: boolean;
-  onLoadMoreCatalog?: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onResetDemo?: () => Promise<void>;
   onSwitchToMerchant?: () => Promise<void>;
@@ -147,9 +145,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   authLoading = false,
   onRequestAuthForCheckout,
   resettingDemo,
-  hasMoreCatalog = false,
-  loadingMoreCatalog = false,
-  onLoadMoreCatalog,
   onRefresh,
   onResetDemo,
   onSwitchToMerchant,
@@ -157,6 +152,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 }) => {
   const [section, setSection] = useState<CustomerSection>('catalog');
   const [searchTerm, setSearchTerm] = useState('');
+  const [shownCount, setShownCount] = useState(LIST_STEP);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
   const [selectedSpecies, setSelectedSpecies] = useState<string>('ALL');
 
@@ -1152,7 +1148,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                  {filteredProducts.map((product, idx) => {
+                  {filteredProducts.slice(0, shownCount).map((product, idx) => {
                     const pVariants = getProductVariants(product.id);
                     const activeVariant = getActiveVariant(product.id);
                     const isRestricted =
@@ -1192,7 +1188,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                           <div className="p-5">
                             <p className="text-xs text-[#4E5C2E]">
-                              {product.categoryName} · {product.subdivision} · {product.brand}
+                              {[product.categoryName, product.subdivision, product.brand].filter(Boolean).join(' · ')}
                             </p>
                             <h2 className="mt-1.5 text-base font-semibold leading-snug text-[#2C3618]">
                               {product.name}
@@ -1332,18 +1328,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 </div>
               )}
 
-              {hasMoreCatalog && onLoadMoreCatalog && (
-                <div className="flex justify-center pt-2">
-                  <button
-                    type="button"
-                    disabled={loadingMoreCatalog}
-                    onClick={() => onLoadMoreCatalog()}
-                    className="rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-5 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-60 cursor-pointer"
-                  >
-                    {loadingMoreCatalog ? 'Carregando mais itens...' : 'Carregar mais produtos'}
-                  </button>
-                </div>
-              )}
+              <ShowMore total={filteredProducts.length} shown={shownCount} onMore={setShownCount} />
             </section>
           </div>
         )}

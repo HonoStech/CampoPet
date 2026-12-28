@@ -1,116 +1,6 @@
 import { officialIbsCbsRates } from './ibsCbsRates.ts';
-import type {
-  FiscalDocument,
-  InboundItemTaxAdjustment,
-  TaxAreaKey,
-  TaxAreaRule,
-  TaxRegime,
-} from '../types/domain.ts';
-
-export const TAX_AREA_LABELS: Record<TaxAreaKey, string> = {
-  racao_nutricao: 'Ração e Nutrição Animal',
-  farmacia_veterinaria: 'Farmácia Veterinária',
-  agropecuaria_defensivos: 'Agropecuária e Defensivos',
-  higiene_acessorios: 'Higiene, Banho e Acessórios',
-  sementes_insumos: 'Sementes, Adubos e Insumos',
-  geral: 'Geral / Outros Itens',
-};
-
-export const TAX_AREA_KEYS: TaxAreaKey[] = [
-  'racao_nutricao',
-  'farmacia_veterinaria',
-  'agropecuaria_defensivos',
-  'higiene_acessorios',
-  'sementes_insumos',
-  'geral',
-];
-
-export const DEFAULT_TAX_AREA_RULES: TaxAreaRule[] = [
-  {
-    area: 'racao_nutricao',
-    label: TAX_AREA_LABELS.racao_nutricao,
-    icmsPercent: 12,
-    pisPercent: 1.65,
-    cofinsPercent: 7.6,
-    ibsPercent: 0.1,
-    cbsPercent: 0.9,
-    cfopEntradaInterna: '1102',
-    cfopEntradaInterestadual: '2102',
-    csosnPadrao: '102',
-    monofasicoPisCofins: false,
-    icmsSt: false,
-  },
-  {
-    area: 'farmacia_veterinaria',
-    label: TAX_AREA_LABELS.farmacia_veterinaria,
-    icmsPercent: 17,
-    pisPercent: 0,
-    cofinsPercent: 0,
-    ibsPercent: 0.1,
-    cbsPercent: 0.9,
-    cfopEntradaInterna: '1403',
-    cfopEntradaInterestadual: '2403',
-    csosnPadrao: '500',
-    monofasicoPisCofins: true,
-    icmsSt: true,
-  },
-  {
-    area: 'agropecuaria_defensivos',
-    label: TAX_AREA_LABELS.agropecuaria_defensivos,
-    icmsPercent: 7,
-    pisPercent: 0,
-    cofinsPercent: 0,
-    ibsPercent: 0.1,
-    cbsPercent: 0.9,
-    cfopEntradaInterna: '1102',
-    cfopEntradaInterestadual: '2102',
-    csosnPadrao: '102',
-    monofasicoPisCofins: true,
-    icmsSt: false,
-  },
-  {
-    area: 'higiene_acessorios',
-    label: TAX_AREA_LABELS.higiene_acessorios,
-    icmsPercent: 18,
-    pisPercent: 1.65,
-    cofinsPercent: 7.6,
-    ibsPercent: 0.1,
-    cbsPercent: 0.9,
-    cfopEntradaInterna: '1403',
-    cfopEntradaInterestadual: '2403',
-    csosnPadrao: '500',
-    monofasicoPisCofins: false,
-    icmsSt: true,
-  },
-  {
-    area: 'sementes_insumos',
-    label: TAX_AREA_LABELS.sementes_insumos,
-    icmsPercent: 4,
-    pisPercent: 0,
-    cofinsPercent: 0,
-    ibsPercent: 0.1,
-    cbsPercent: 0.9,
-    cfopEntradaInterna: '1102',
-    cfopEntradaInterestadual: '2102',
-    csosnPadrao: '102',
-    monofasicoPisCofins: true,
-    icmsSt: false,
-  },
-  {
-    area: 'geral',
-    label: TAX_AREA_LABELS.geral,
-    icmsPercent: 18,
-    pisPercent: 1.65,
-    cofinsPercent: 7.6,
-    ibsPercent: 0.1,
-    cbsPercent: 0.9,
-    cfopEntradaInterna: '1102',
-    cfopEntradaInterestadual: '2102',
-    csosnPadrao: '102',
-    monofasicoPisCofins: false,
-    icmsSt: false,
-  },
-];
+import { formatBRL } from './utils.ts';
+import type { FiscalDocument, InboundAcceptanceMode, StoreNotification, TaxRegime } from '../types/domain.ts';
 
 const IBGE_UF_BY_CODE: Record<string, string> = {
   '11': 'RO',
@@ -142,275 +32,10 @@ const IBGE_UF_BY_CODE: Record<string, string> = {
   '53': 'DF',
 };
 
-const SOUTH_SOUTHEAST_EXCEPT_ES = new Set(['SP', 'RJ', 'MG', 'PR', 'SC', 'RS']);
-
-export function clampRatePercent(value: unknown, fallback: number): number {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.round(Math.min(100, Math.max(0, n)) * 100) / 100;
-}
-
-export function sanitizeCfop(value: unknown, fallback: string): string {
-  const digits = String(value || '').replace(/\D/g, '').slice(0, 4);
-  return digits.length === 4 ? digits : fallback;
-}
-
-export function sanitizeCsosn(value: unknown, fallback: string): string {
-  const digits = String(value || '').replace(/\D/g, '').slice(0, 4);
-  return digits.length >= 2 ? digits : fallback;
-}
-
-export function mergeTaxAreaRules(customRules?: Partial<TaxAreaRule>[] | null): TaxAreaRule[] {
-  const customMap = new Map<TaxAreaKey, Partial<TaxAreaRule>>();
-  if (Array.isArray(customRules)) {
-    for (const rule of customRules) {
-      if (rule && rule.area && TAX_AREA_KEYS.includes(rule.area)) {
-        customMap.set(rule.area, rule);
-      }
-    }
-  }
-
-  return DEFAULT_TAX_AREA_RULES.map((def) => {
-    const custom = customMap.get(def.area);
-    if (!custom) return { ...def };
-    const monofasico =
-      typeof custom.monofasicoPisCofins === 'boolean'
-        ? custom.monofasicoPisCofins
-        : def.monofasicoPisCofins;
-    return {
-      area: def.area,
-      label: TAX_AREA_LABELS[def.area],
-      icmsPercent: clampRatePercent(custom.icmsPercent, def.icmsPercent),
-      pisPercent: monofasico ? 0 : clampRatePercent(custom.pisPercent, def.pisPercent),
-      cofinsPercent: monofasico ? 0 : clampRatePercent(custom.cofinsPercent, def.cofinsPercent),
-      ibsPercent: clampRatePercent(custom.ibsPercent, def.ibsPercent),
-      cbsPercent: clampRatePercent(custom.cbsPercent, def.cbsPercent),
-      cfopEntradaInterna: sanitizeCfop(custom.cfopEntradaInterna, def.cfopEntradaInterna),
-      cfopEntradaInterestadual: sanitizeCfop(
-        custom.cfopEntradaInterestadual,
-        def.cfopEntradaInterestadual,
-      ),
-      csosnPadrao: sanitizeCsosn(custom.csosnPadrao, def.csosnPadrao),
-      monofasicoPisCofins: monofasico,
-      icmsSt: typeof custom.icmsSt === 'boolean' ? custom.icmsSt : def.icmsSt,
-    };
-  });
-}
-
 export function inferUfFromAccessKey(accessKey?: string): string {
   const digits = String(accessKey || '').replace(/\D/g, '');
   if (digits.length < 2) return '';
   return IBGE_UF_BY_CODE[digits.slice(0, 2)] || '';
-}
-
-export function classifyItemTaxArea(ncm?: string, productName?: string): TaxAreaKey {
-  const cleanNcm = String(ncm || '').replace(/\D/g, '');
-  const lowerName = String(productName || '').toLowerCase();
-
-  if (cleanNcm.startsWith('2309') || cleanNcm.startsWith('2308')) {
-    return 'racao_nutricao';
-  }
-  if (
-    cleanNcm.startsWith('3002') ||
-    cleanNcm.startsWith('3003') ||
-    cleanNcm.startsWith('3004') ||
-    cleanNcm.startsWith('3005') ||
-    cleanNcm.startsWith('3006')
-  ) {
-    return 'farmacia_veterinaria';
-  }
-  if (cleanNcm.startsWith('3808')) {
-    return 'agropecuaria_defensivos';
-  }
-  if (
-    cleanNcm.startsWith('1209') ||
-    cleanNcm.startsWith('3101') ||
-    cleanNcm.startsWith('3102') ||
-    cleanNcm.startsWith('3103') ||
-    cleanNcm.startsWith('3104') ||
-    cleanNcm.startsWith('3105')
-  ) {
-    return 'sementes_insumos';
-  }
-  if (
-    cleanNcm.startsWith('3304') ||
-    cleanNcm.startsWith('3305') ||
-    cleanNcm.startsWith('3307') ||
-    cleanNcm.startsWith('3401') ||
-    cleanNcm.startsWith('4201') ||
-    cleanNcm.startsWith('9503') ||
-    cleanNcm.startsWith('3924')
-  ) {
-    return 'higiene_acessorios';
-  }
-
-  // Fallback semântico por descrição do item
-  if (/(raç[aã]o|racao|petisco|sach[eê]|sal mineral|suplemento|feno|nutri)/i.test(lowerName)) {
-    return 'racao_nutricao';
-  }
-  if (/(antipulga|verm[ií]fugo|vacina|antibi[oó]tico|veterin|rem[eé]dio|carrapaticida|col[ií]rio)/i.test(lowerName)) {
-    return 'farmacia_veterinaria';
-  }
-  if (/(herbicida|fungicida|inseticida|defensivo|formicida|raticida|veneno)/i.test(lowerName)) {
-    return 'agropecuaria_defensivos';
-  }
-  if (/(semente|adubo|fertilizante|substrato|calc[aá]rio|h[uú]mus)/i.test(lowerName)) {
-    return 'sementes_insumos';
-  }
-  if (/(shampoo|condicionador|coleira|guia|brinquedo|comedouro|bebedouro|tapete|areia sanit|higiene)/i.test(lowerName)) {
-    return 'higiene_acessorios';
-  }
-  return 'geral';
-}
-
-export interface InboundItemTaxOverrideInput {
-  itemIndex?: number;
-  gtin?: string;
-  taxArea?: TaxAreaKey;
-  icmsPercent?: number;
-  pisPercent?: number;
-  cofinsPercent?: number;
-  ibsPercent?: number;
-  cbsPercent?: number;
-  cfop?: string;
-  csosn?: string;
-  monofasicoPisCofins?: boolean;
-}
-
-export interface ComputeInboundItemTaxParams {
-  itemNumber: number;
-  productName: string;
-  ncm: string;
-  gtin?: string;
-  xmlCfop?: string;
-  storeUf?: string;
-  emitterUf?: string;
-  taxRegime?: TaxRegime;
-  storeIbsPercent?: number;
-  storeCbsPercent?: number;
-  areaRules?: TaxAreaRule[];
-  itemOverride?: InboundItemTaxOverrideInput;
-}
-
-export function computeInboundItemTaxAdjustment(
-  params: ComputeInboundItemTaxParams,
-): InboundItemTaxAdjustment {
-  const rules = mergeTaxAreaRules(params.areaRules);
-  const resolvedArea: TaxAreaKey =
-    params.itemOverride?.taxArea && TAX_AREA_KEYS.includes(params.itemOverride.taxArea)
-      ? params.itemOverride.taxArea
-      : classifyItemTaxArea(params.ncm, params.productName);
-
-  const areaRule = rules.find((r) => r.area === resolvedArea) || rules[rules.length - 1];
-  const storeUf = String(params.storeUf || 'SP').toUpperCase().slice(0, 2);
-  const emitterUf = String(params.emitterUf || storeUf).toUpperCase().slice(0, 2);
-  const isInterstate = Boolean(emitterUf && storeUf && emitterUf !== storeUf);
-
-  const monofasico =
-    typeof params.itemOverride?.monofasicoPisCofins === 'boolean'
-      ? params.itemOverride.monofasicoPisCofins
-      : areaRule.monofasicoPisCofins;
-
-  // ICMS interestadual: 7% de Sul/Sudeste (exceto ES) para N/NE/CO/ES; 12% demais casos interestaduais
-  let baseIcms = areaRule.icmsPercent;
-  const notes: string[] = [];
-  if (isInterstate) {
-    const interstateCap =
-      SOUTH_SOUTHEAST_EXCEPT_ES.has(emitterUf) && !SOUTH_SOUTHEAST_EXCEPT_ES.has(storeUf)
-        ? 7
-        : 12;
-    if (baseIcms > interstateCap) {
-      baseIcms = interstateCap;
-      notes.push(`ICMS interestadual ${emitterUf}→${storeUf} ajustado (${interstateCap}%)`);
-    } else {
-      notes.push(`Operação interestadual ${emitterUf}→${storeUf}`);
-    }
-  } else {
-    notes.push(`Operação interna (${storeUf})`);
-  }
-
-  const icmsPercent =
-    params.itemOverride?.icmsPercent !== undefined
-      ? clampRatePercent(params.itemOverride.icmsPercent, baseIcms)
-      : baseIcms;
-
-  const pisPercent = monofasico
-    ? 0
-    : params.itemOverride?.pisPercent !== undefined
-      ? clampRatePercent(params.itemOverride.pisPercent, areaRule.pisPercent)
-      : areaRule.pisPercent;
-
-  const cofinsPercent = monofasico
-    ? 0
-    : params.itemOverride?.cofinsPercent !== undefined
-      ? clampRatePercent(params.itemOverride.cofinsPercent, areaRule.cofinsPercent)
-      : areaRule.cofinsPercent;
-
-  const defaultIbs =
-    typeof params.storeIbsPercent === 'number' && Number.isFinite(params.storeIbsPercent)
-      ? clampRatePercent(params.storeIbsPercent, areaRule.ibsPercent)
-      : areaRule.ibsPercent;
-  const defaultCbs =
-    typeof params.storeCbsPercent === 'number' && Number.isFinite(params.storeCbsPercent)
-      ? clampRatePercent(params.storeCbsPercent, areaRule.cbsPercent)
-      : areaRule.cbsPercent;
-
-  const ibsPercent =
-    params.itemOverride?.ibsPercent !== undefined
-      ? clampRatePercent(params.itemOverride.ibsPercent, defaultIbs)
-      : defaultIbs;
-  const cbsPercent =
-    params.itemOverride?.cbsPercent !== undefined
-      ? clampRatePercent(params.itemOverride.cbsPercent, defaultCbs)
-      : defaultCbs;
-
-  const baseCfop = isInterstate
-    ? areaRule.cfopEntradaInterestadual
-    : areaRule.cfopEntradaInterna;
-  const cfop = params.itemOverride?.cfop
-    ? sanitizeCfop(params.itemOverride.cfop, baseCfop)
-    : baseCfop;
-
-  const defaultCsosn =
-    params.taxRegime === 'regime_regular'
-      ? areaRule.icmsSt
-        ? '60'
-        : '00'
-      : areaRule.csosnPadrao;
-  const csosn = params.itemOverride?.csosn
-    ? sanitizeCsosn(params.itemOverride.csosn, defaultCsosn)
-    : defaultCsosn;
-
-  if (monofasico) {
-    notes.push('PIS/COFINS monofásico (alíquota 0%)');
-  }
-  if (areaRule.icmsSt) {
-    notes.push('Sujeito a ICMS-ST');
-  }
-  if (params.itemOverride && Object.keys(params.itemOverride).length > 0) {
-    notes.push('Ajuste individual por item aplicado');
-  }
-
-  return {
-    itemNumber: params.itemNumber,
-    productName: params.productName,
-    ncm: String(params.ncm || '').replace(/\D/g, ''),
-    gtin: params.gtin || '',
-    taxArea: resolvedArea,
-    taxAreaLabel: TAX_AREA_LABELS[resolvedArea],
-    emitterUf,
-    storeUf,
-    interstate: isInterstate,
-    cfop,
-    csosn,
-    icmsPercent,
-    pisPercent,
-    cofinsPercent,
-    ibsPercent,
-    cbsPercent,
-    monofasicoPisCofins: monofasico,
-    adjustmentNote: notes.join(' · '),
-  };
 }
 
 // =============================================================================
@@ -751,6 +376,8 @@ export function validateAndNormalizeFiscalTotals(params: {
 // F04 — RESOLUÇÃO DE CFOP DE SAÍDA (NUNCA REUTILIZAR CFOP DE ENTRADA 1xxx/2xxx/3xxx)
 // =============================================================================
 
+const ST_CFOPS = new Set(['1403', '2403', '5403', '6403', '5405', '6404', '5656', '6656', '5667', '6667']);
+
 export function resolveOutboundSaleCfop(params: {
   rawCfop?: string;
   csosn?: string;
@@ -762,24 +389,14 @@ export function resolveOutboundSaleCfop(params: {
   /** Devolução de uma venda da própria loja: a mercadoria volta a entrar. */
   isEntry?: boolean;
 }): string {
-  const cleanCfop = String(params.rawCfop || '').replace(/\D/g, '').slice(0, 4);
-  const cleanCsosn = String(params.csosn || '').replace(/\D/g, '');
-  const storeUf = String(params.storeUf || 'SP').trim().toUpperCase().slice(0, 2);
+  const cfop = String(params.rawCfop || '').replace(/\D/g, '').slice(0, 4);
+  const situation = String(params.csosn || '').replace(/\D/g, '');
+  const storeUf = String(params.storeUf || '').trim().toUpperCase().slice(0, 2);
   const customerUf = String(params.customerUf || '').trim().toUpperCase().slice(0, 2);
-  // NFC-e (Modelo 65) é sempre operação presencial/interna (5xxx); NF-e (55) pode ser interestadual (6xxx)
-  const isInterstate =
-    params.model === '55' && Boolean(customerUf) && Boolean(storeUf) && customerUf !== storeUf;
-
-  const isSt =
-    Boolean(params.icmsSt) ||
-    cleanCsosn === '500' ||
-    cleanCsosn === '60' ||
-    cleanCfop === '1403' ||
-    cleanCfop === '2403' ||
-    cleanCfop === '5405' ||
-    cleanCfop === '6404' ||
-    cleanCfop === '5403' ||
-    cleanCfop === '6403';
+  // NFC-e (Modelo 65) é sempre operação interna (5xxx); NF-e (55) pode ser interestadual (6xxx).
+  const isInterstate = params.model === '55' && Boolean(customerUf) && Boolean(storeUf) && customerUf !== storeUf;
+  // O CST ou CSOSN diz se o ICMS-ST já foi pago; o CFOP digitado só decide quando ele falta (rejeições 382 e 386).
+  const isSt = situation ? situation === '500' || situation === '60' : Boolean(params.icmsSt) || ST_CFOPS.has(cfop);
 
   if (params.isReturn && params.isEntry) {
     if (isInterstate) return isSt ? '2411' : '2202';
@@ -790,31 +407,12 @@ export function resolveOutboundSaleCfop(params: {
     return isSt ? '5411' : '5202';
   }
 
-  // Se o CFOP informado já é de saída (5xxx interna ou 6xxx interestadual) compatível com a operação, preserva
-  if (cleanCfop.length === 4) {
-    const first = cleanCfop[0];
-    if (!isInterstate && first === '5') {
-      return cleanCfop;
-    }
-    if (isInterstate && first === '6') {
-      return cleanCfop;
-    }
-    // Se veio 5xxx em operação interestadual, converte prefixo 5 -> 6 (ex.: 5102 -> 6102; 5405 -> 6404)
-    if (isInterstate && first === '5') {
-      if (cleanCfop === '5405') return '6404';
-      return `6${cleanCfop.slice(1)}`;
-    }
-    // Se veio 6xxx em operação interna (ex.: NFC-e), converte para interno
-    if (!isInterstate && first === '6') {
-      if (cleanCfop === '6404') return '5405';
-      return `5${cleanCfop.slice(1)}`;
-    }
+  // O CFOP de saída do cadastro fica, ajustado ao destino, enquanto não contradiz o CST. O de entrada nunca é reaproveitado.
+  if (/^[56]\d{3}$/.test(cfop) && ST_CFOPS.has(cfop) === isSt) {
+    if (isInterstate) return cfop === '5405' ? '6404' : `6${cfop.slice(1)}`;
+    return cfop === '6404' ? '5405' : `5${cfop.slice(1)}`;
   }
-
-  // Nunca reutiliza CFOP de entrada (1xxx, 2xxx, 3xxx) nem vazio
-  if (isInterstate) {
-    return isSt ? '6404' : '6102';
-  }
+  if (isInterstate) return isSt ? '6404' : '6102';
   return isSt ? '5405' : '5102';
 }
 
@@ -1035,6 +633,9 @@ const CST_TO_CSOSN: Record<string, string> = {
   '90': '900',
 };
 
+/** Os únicos que a SEFAZ aceita do MEI (NT 2024.001, rejeição 782). */
+const MEI_CSOSN = new Set(['102', '300', '400', '900']);
+
 /** CST (regime regular) e CSOSN (Simples) são exclusivos: converte o código do cadastro para o do regime. */
 export function resolveIcmsSituationCode(raw: unknown, regime: TaxRegime): string {
   const digits = String(raw ?? '').replace(/\D/g, '');
@@ -1042,8 +643,8 @@ export function resolveIcmsSituationCode(raw: unknown, regime: TaxRegime): strin
     if (digits.length === 3) return CSOSN_TO_CST[digits] || '00';
     return digits ? digits.padStart(2, '0') : '00';
   }
-  if (digits.length === 3) return digits;
-  return digits ? CST_TO_CSOSN[digits.padStart(2, '0')] || '102' : '102';
+  const csosn = digits.length === 3 ? digits : (digits && CST_TO_CSOSN[digits.padStart(2, '0')]) || '102';
+  return regime === 'mei' && !MEI_CSOSN.has(csosn) ? '102' : csosn;
 }
 
 /** cClassTrib da Reforma Tributária tem 6 dígitos; os 3 primeiros são o CST do IBS/CBS. */
@@ -1103,4 +704,61 @@ export function describeFiscalOutcome(
     default:
       return `${label} foi rejeitada: ${doc.friendlyError || 'confira os dados fiscais'}`;
   }
+}
+
+const count = (amount: number, one: string, many: string) => `${amount} ${amount === 1 ? one : many}`;
+
+/** Aviso do painel da loja para a compra que entrou no estoque. Os tamanhos são os do `firebase-blueprint.json`. */
+export function buildInboundAcceptanceNotificationPayload(params: {
+  storeId: string;
+  accessKey: string;
+  nfeNumber: string;
+  nfeSerie: string;
+  supplierName: string;
+  totalBrl: number;
+  itemsIntegratedCount: number;
+  batchesCreatedCount: number;
+  acceptanceMode: InboundAcceptanceMode;
+  /** Quem da loja lançou a nota. */
+  acceptedByName?: string;
+  /** Produtos que a loja nunca vendeu e que esperam preço. */
+  newProductsCount?: number;
+  createdAtIso?: string;
+}): Omit<StoreNotification, 'createdAt' | 'updatedAt'> {
+  const isAuto = params.acceptanceMode === 'AUTO';
+  const nfeNumber = params.nfeNumber.slice(0, 30);
+  const nfeSerie = params.nfeSerie.slice(0, 10);
+  const supplierName = params.supplierName.slice(0, 120);
+  const totalBrl = fromCents(toCents(params.totalBrl));
+  const items = params.itemsIntegratedCount;
+  const newProducts = params.newProductsCount ?? 0;
+  const by = isAuto ? 'aceita automaticamente' : `aceita por ${(params.acceptedByName || 'alguém da loja').slice(0, 80)}`;
+  const entry =
+    items === 0
+      ? 'a loja deixou todos os itens fora do estoque.'
+      : `${items === 1 ? 'entrou' : 'entraram'} no estoque ${count(items, 'item', 'itens')}, em ${count(params.batchesCreatedCount, 'lote', 'lotes')}.`;
+  const sentences = [
+    `NF-e ${nfeNumber}, série ${nfeSerie}, de ${supplierName}, no valor de ${formatBRL(totalBrl)}, ${by}: ${entry}`,
+    newProducts > 0 && `${count(newProducts, 'produto novo espera', 'produtos novos esperam')} o preço em Catálogo.`,
+    // Entrar no estoque não responde ao Fisco: a loja ainda diz se a compra é dela.
+    isAuto && 'Confirmar ou recusar a compra na SEFAZ continua com a loja.',
+  ];
+  return {
+    // A chave inteira: o fim dela se repete entre fornecedores que numeram as notas do mesmo jeito.
+    id: `notif_nfe_${params.accessKey}`,
+    storeId: params.storeId,
+    type: isAuto ? 'inbound_nfe_auto_accepted' : 'inbound_nfe_manual_accepted',
+    title: `${isAuto ? 'Aceite automático' : 'Aceite manual'} e entrada no estoque: NF-e ${nfeNumber}`,
+    message: sentences.filter(Boolean).join(' '),
+    acceptanceMode: params.acceptanceMode,
+    nfeAccessKey: params.accessKey,
+    nfeNumber,
+    nfeSerie,
+    supplierName,
+    totalBrl,
+    itemsIntegratedCount: items,
+    batchesCreatedCount: params.batchesCreatedCount,
+    read: false,
+    createdAtIso: params.createdAtIso ?? new Date().toISOString(),
+  };
 }

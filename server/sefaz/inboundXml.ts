@@ -16,8 +16,11 @@ function deadlines(authorizedAt: string): Pick<InboundDfeDocument, 'acknowledgeB
   return { acknowledgeBy: after(ACKNOWLEDGE_DAYS), answerBy: after(ANSWER_DAYS) };
 }
 
-/** Vendas e transferências. Devolução, remessa, bonificação, comodato, conserto e ajuste têm outros códigos. */
-const PURCHASE_CFOP = /^[56](1\d\d|40\d|65[1-689])$/;
+/**
+ * Vendas em que a mercadoria chega à loja junto com a nota. Transferência, consignação já recebida, entrega a terceiros,
+ * combustível para uso próprio, devolução, remessa e bonificação têm outros códigos.
+ */
+const PURCHASE_CFOP = /^[56](10[1-9]|110|11[5-7]|40[1-5]|65[25])$/;
 
 /** Compra comum pode entrar sozinha no estoque; as outras notas o lojista confere e lança. */
 export function isOrdinaryPurchase(xml: string): boolean {

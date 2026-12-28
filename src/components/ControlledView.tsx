@@ -10,6 +10,8 @@ import {
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import {
   calculateRecipeExpiry,
   describeBatchExpiry,
@@ -61,9 +63,9 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       p.restrictionType === 'agrotoxico',
   );
 
-  const [productId, setProductId] = useState(restrictedProducts[0]?.id || '');
+  const [productId, setProductId] = useState('');
   const [batchId, setBatchId] = useState('');
-  const [customerId, setCustomerId] = useState(customers[0]?.id || '');
+  const [customerId, setCustomerId] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [sipeagroNumber, setSipeagroNumber] = useState('');
   const [recipeNumber, setRecipeNumber] = useState('');
@@ -75,6 +77,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [shownCount, setShownCount] = useState(LIST_STEP);
 
   const selectedProduct = restrictedProducts.find((p) => p.id === productId);
   const availableBatches = sortBatchesFefo(
@@ -224,8 +227,17 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       );
 
       invalidateStoreCatalogCache(storeId);
+      // A próxima retenção é de outra receita: o comprador e o profissional desta não podem ir junto.
+      setProductId('');
+      setBatchId('');
+      setCustomerId('');
+      setQuantity(1);
       setSipeagroNumber('');
       setRecipeNumber('');
+      setContinuousUse(false);
+      setRecipeIssuedAt(todayIsoDate());
+      setProfessionalName('');
+      setProfessionalRegistry('');
       setFeedback(
         `Retenção registrada e saldo do lote ${result.batchCode} atualizado.`,
       );
@@ -286,7 +298,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="light-only space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
@@ -340,23 +352,17 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
           </h2>
 
           <div>
-            <label className="block text-xs font-medium text-[#4E5C2E]">
-              Produto restrito *
-            </label>
-            <select
+            <SearchPicker
+              label="Produto restrito *"
+              placeholder="Nome do produto"
+              items={restrictedProducts}
+              textOf={(p) => p.name}
               value={productId}
-              onChange={(e) => {
-                setProductId(e.target.value);
+              onChange={(id) => {
+                setProductId(id);
                 setBatchId('');
               }}
-              className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-            >
-              {restrictedProducts.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            />
             {selectedProduct && (
               <p className="mt-1 text-xs text-[#964427]">
                 {RESTRICTION_LABELS[selectedProduct.restrictionType]}
@@ -399,22 +405,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-[#4E5C2E]">
-              Comprador *
-            </label>
-            <select
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-            >
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.document || 'Sem doc.'})
-                </option>
-              ))}
-            </select>
-          </div>
+          <SearchPicker {...CUSTOMER_SEARCH} label="Comprador *" items={customers} value={customerId} onChange={setCustomerId} />
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -532,7 +523,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFD6BE]">
-                  {records.map((r) => (
+                  {records.slice(0, shownCount).map((r) => (
                     <tr key={r.id}>
                       <td className="py-3 pr-3">
                         <p className="font-medium text-[#2C3618]">
@@ -565,6 +556,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                   ))}
                 </tbody>
               </table>
+              <ShowMore total={records.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>

@@ -11,13 +11,13 @@ import {
 } from 'firebase/firestore';
 import { invalidateStoreCatalogCache } from './catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { INITIAL_CATEGORIES } from './initialCategories.ts';
 import { trackedGetDoc, trackedGetDocs } from './queryMetrics.ts';
 import { addDaysIsoDate, computeMarginPercent, todayIsoDate } from './utils.ts';
 import { CANONICAL_PRODUCT_IMAGES } from './imageAssets.ts';
 import {
   DEMO_ORG_ID,
   DEMO_STORE_ID,
-  type CatalogCategory,
   type ControlledDispensing,
   type Customer,
   type CustomerAnimal,
@@ -30,145 +30,6 @@ import {
   type StoreMainSettings,
   type StoreOrder,
 } from '../types/domain.ts';
-
-export const INITIAL_CATEGORIES: Omit<CatalogCategory, 'createdAt' | 'updatedAt'>[] = [
-  {
-    id: 'cat_racoes',
-    name: 'Rações',
-    slug: 'racoes',
-    subdivisionLabel: 'Espécie',
-    subdivisions: [
-      'Cães',
-      'Gatos',
-      'Aves',
-      'Peixes',
-      'Roedores e coelhos',
-      'Bovinos',
-      'Equinos',
-      'Suínos',
-      'Ovinos e caprinos',
-    ],
-    productTypes: [
-      'Filhote',
-      'Adulto',
-      'Sênior',
-      'Postura',
-      'Engorda',
-      'Sal mineral',
-      'Petiscos',
-      'Granel',
-    ],
-    sortOrder: 1,
-    active: true,
-  },
-  {
-    id: 'cat_medicamentos',
-    name: 'Medicamentos',
-    slug: 'medicamentos',
-    subdivisionLabel: 'Espécie',
-    subdivisions: [
-      'Cães',
-      'Gatos',
-      'Aves',
-      'Peixes',
-      'Bovinos',
-      'Equinos',
-      'Suínos',
-      'Ovinos e caprinos',
-    ],
-    productTypes: [
-      'Antiparasitários',
-      'Vermífugos',
-      'Vacinas',
-      'Suplementos',
-      'Curativos',
-    ],
-    sortOrder: 2,
-    active: true,
-  },
-  {
-    id: 'cat_acessorios',
-    name: 'Acessórios',
-    slug: 'acessorios',
-    subdivisionLabel: 'Espécie',
-    subdivisions: [
-      'Cães',
-      'Gatos',
-      'Aves',
-      'Peixes',
-      'Roedores e coelhos',
-      'Equinos',
-    ],
-    productTypes: [
-      'Coleiras',
-      'Guias',
-      'Camas',
-      'Brinquedos',
-      'Arranhadores',
-      'Selaria',
-    ],
-    sortOrder: 3,
-    active: true,
-  },
-  {
-    id: 'cat_utensilios',
-    name: 'Utensílios',
-    slug: 'utensilios',
-    subdivisionLabel: 'Espécie',
-    subdivisions: [
-      'Cães',
-      'Gatos',
-      'Aves',
-      'Peixes',
-      'Bovinos',
-      'Equinos',
-      'Suínos',
-    ],
-    productTypes: [
-      'Comedouros',
-      'Bebedouros',
-      'Gaiolas',
-      'Aquários',
-      'Ordenha',
-      'Seringas',
-    ],
-    sortOrder: 4,
-    active: true,
-  },
-  {
-    id: 'cat_pesca',
-    name: 'Pesca',
-    slug: 'pesca',
-    subdivisionLabel: 'Peixe-alvo',
-    subdivisions: [
-      'Tilápia',
-      'Traíra',
-      'Tucunaré',
-      'Pacu e tambaqui',
-      'Pintado',
-    ],
-    productTypes: ['Varas', 'Molinetes', 'Linhas', 'Anzóis', 'Iscas', 'Massas'],
-    sortOrder: 5,
-    active: true,
-  },
-  {
-    id: 'cat_jardinagem',
-    name: 'Jardinagem',
-    slug: 'jardinagem',
-    subdivisionLabel: 'Cultivo',
-    subdivisions: ['Flores', 'Hortaliças', 'Frutíferas', 'Gramados'],
-    productTypes: [
-      'Sementes',
-      'Mudas',
-      'Adubos',
-      'Substratos',
-      'Vasos',
-      'Ferramentas',
-    ],
-    sortOrder: 6,
-    active: true,
-  },
-];
 
 export const PRODUCT_IMAGES = CANONICAL_PRODUCT_IMAGES;
 
@@ -219,13 +80,27 @@ async function getExistingIdsSet(pathSegments: [string, ...string[]]): Promise<S
   return new Set(snap.docs.map((d) => d.id));
 }
 
-export async function seedStoreDatabase(
+/** Categorias de uma loja que ainda não tem nenhuma. Produto, estoque e cliente de exemplo ficam só na demonstração. */
+export async function createInitialCategories(storeId: string): Promise<void> {
+  const batch = writeBatch(db);
+  for (const { id, ...category } of INITIAL_CATEGORIES) {
+    batch.set(doc(db, 'stores', storeId, 'catalogCategories', id), {
+      ...category,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+  invalidateStoreCatalogCache(storeId);
+}
+
+/** Dados fictícios da loja de demonstração. */
+export async function seedDemoDatabase(
   storeId: string,
   storeName: string,
   cityUf: string,
   actorUid: string,
   actorName: string,
-  isDemo = false,
   actorEmail = '',
 ): Promise<void> {
   const today = todayIsoDate();
@@ -237,8 +112,8 @@ export async function seedStoreDatabase(
     const mainSettings: StoreMainSettings = {
       storeName: storeName || 'CampoPet — Agropecuária e Pet Shop',
       cityUf: cityUf || 'Ribeirão Preto / SP',
-      cnpj: isDemo ? '12.345.678/0001-90' : '',
-      stateRegistration: isDemo ? '582.110.442.119' : '',
+      cnpj: '12.345.678/0001-90',
+      stateRegistration: '582.110.442.119',
       taxRegime: 'simples_nacional',
       inactivityActiveDays: 30,
       inactivityAttentionDays: 60,
@@ -318,8 +193,8 @@ export async function seedStoreDatabase(
         origin: '0',
         unit: 'SC',
         gtin: '7898123450011',
-        ibsCbsClass: 'CST 01 · CClass 2001',
-        monofasicoPisCofins: true,
+        ibsCbsClass: '000001',
+        monofasicoPisCofins: false,
         active: true,
       },
       {
@@ -343,7 +218,7 @@ export async function seedStoreDatabase(
         origin: '0',
         unit: 'FR',
         gtin: '7898123450042',
-        ibsCbsClass: 'CST 01 · CClass 3010',
+        ibsCbsClass: '000001',
         monofasicoPisCofins: true,
         active: true,
       },
@@ -368,8 +243,8 @@ export async function seedStoreDatabase(
         origin: '0',
         unit: 'FR',
         gtin: '7898123450088',
-        ibsCbsClass: 'CST 01 · CClass 3010',
-        monofasicoPisCofins: false,
+        ibsCbsClass: '000001',
+        monofasicoPisCofins: true,
         active: true,
       },
       {
@@ -393,7 +268,7 @@ export async function seedStoreDatabase(
         origin: '0',
         unit: 'UN',
         gtin: '7898123450112',
-        ibsCbsClass: 'CST 01 · CClass 1001',
+        ibsCbsClass: '000001',
         active: true,
       },
       {
@@ -417,7 +292,7 @@ export async function seedStoreDatabase(
         origin: '0',
         unit: 'UN',
         gtin: '7898123450155',
-        ibsCbsClass: 'CST 01 · CClass 1001',
+        ibsCbsClass: '000001',
         active: true,
       },
       {
@@ -441,7 +316,7 @@ export async function seedStoreDatabase(
         origin: '0',
         unit: 'KIT',
         gtin: '7898123450199',
-        ibsCbsClass: 'CST 01 · CClass 1002',
+        ibsCbsClass: '000001',
         active: true,
       },
     ];
@@ -676,10 +551,7 @@ export async function seedStoreDatabase(
         nfeNumber: '12105',
         status: 'ativo',
       },
-    ];
-
-    if (isDemo) {
-      batches.push({
+      {
         id: 'lot_supl_vencido',
         variantId: 'var_supl_100ml',
         productId: 'prod_suplemento_bovino',
@@ -693,8 +565,8 @@ export async function seedStoreDatabase(
         supplierName: 'AgroSaúde Brasil',
         nfeNumber: '11890',
         status: 'vencido',
-      });
-    }
+      },
+    ];
 
     const lotBatch = writeBatch(db);
     for (const b of batches) {
@@ -773,10 +645,7 @@ export async function seedStoreDatabase(
         notes: 'Compra sal mineral e suplementos mensalmente.',
         anonymized: false,
       },
-    ];
-
-    if (isDemo) {
-      customers.push({
+      {
         id: 'cust_agro_boasafra',
         name: 'Fazenda Boa Safra Agropecuária Ltda',
         personType: 'PJ',
@@ -803,8 +672,8 @@ export async function seedStoreDatabase(
         creditBalance: 1250,
         notes: 'Faturamento mensal via boleto 28 dias.',
         anonymized: false,
-      });
-    }
+      },
+    ];
 
     const custBatch = writeBatch(db);
     for (const c of customers) {
@@ -860,117 +729,111 @@ export async function seedStoreDatabase(
     );
 
     // 7. Movimentacoes iniciais e registro controlado demonstrativo (colecoes imutaveis: criar apenas se nao existir)
-    if (isDemo) {
-      const seedMovements: Omit<StockMovement, 'createdAt'>[] = [
-        {
-          id: 'mov_seed_01',
-          variantId: 'var_racao_15kg',
-          productId: 'prod_racao_campoforte',
-          productName: 'Ração CampoForte Cães Adultos Frango e Arroz',
-          variantLabel: 'Saco 15 kg',
-          batchId: 'lot_racao_02',
-          batchCode: 'CF-2026-B9',
-          movementType: 'entrada_xml',
-          quantityDelta: 10,
-          previousQty: 4,
-          newQty: 14,
-          reason: 'Entrada automática XML NF-e 48291 — NutriCampo Distribuidora',
-          nfeKey: '35260412345678000190550010000482911000482915',
-          actorUid,
-          actorName: safeActorName,
-        },
-        {
-          id: 'mov_seed_02',
-          variantId: 'var_racao_15kg',
-          productId: 'prod_racao_campoforte',
-          productName: 'Ração CampoForte Cães Adultos Frango e Arroz',
-          variantLabel: 'Saco 15 kg',
-          batchId: 'lot_racao_01',
-          batchCode: 'CF-2026-A1',
-          movementType: 'conversao_granel_saida',
-          quantityDelta: -2,
-          previousQty: 16,
-          newQty: 14,
-          reason: 'Abertura de 2 sacos (30 kg) para abastecer dispenser granel',
-          nfeKey: '',
-          actorUid,
-          actorName: safeActorName,
-        },
-        {
-          id: 'mov_seed_03',
-          variantId: 'var_racao_granel',
-          productId: 'prod_racao_campoforte',
-          productName: 'Ração CampoForte Cães Adultos Frango e Arroz',
-          variantLabel: 'Granel (por kg)',
-          batchId: 'lot_racao_01',
-          batchCode: 'CF-2026-A1',
-          movementType: 'conversao_granel_entrada',
-          quantityDelta: 30,
-          previousQty: 0,
-          newQty: 30,
-          reason: 'Conversão automática Saco 15 kg -> +30 kg no granel',
-          nfeKey: '',
-          actorUid,
-          actorName: safeActorName,
-        },
-      ];
+    const seedMovements: Omit<StockMovement, 'createdAt'>[] = [
+      {
+        id: 'mov_seed_01',
+        variantId: 'var_racao_15kg',
+        productId: 'prod_racao_campoforte',
+        productName: 'Ração CampoForte Cães Adultos Frango e Arroz',
+        variantLabel: 'Saco 15 kg',
+        batchId: 'lot_racao_02',
+        batchCode: 'CF-2026-B9',
+        movementType: 'entrada_xml',
+        quantityDelta: 10,
+        previousQty: 4,
+        newQty: 14,
+        reason: 'Entrada automática XML NF-e 48291 — NutriCampo Distribuidora',
+        nfeKey: '35260412345678000190550010000482911000482915',
+        actorUid,
+        actorName: safeActorName,
+      },
+      {
+        id: 'mov_seed_02',
+        variantId: 'var_racao_15kg',
+        productId: 'prod_racao_campoforte',
+        productName: 'Ração CampoForte Cães Adultos Frango e Arroz',
+        variantLabel: 'Saco 15 kg',
+        batchId: 'lot_racao_01',
+        batchCode: 'CF-2026-A1',
+        movementType: 'conversao_granel_saida',
+        quantityDelta: -2,
+        previousQty: 16,
+        newQty: 14,
+        reason: 'Abertura de 2 sacos (30 kg) para abastecer dispenser granel',
+        nfeKey: '',
+        actorUid,
+        actorName: safeActorName,
+      },
+      {
+        id: 'mov_seed_03',
+        variantId: 'var_racao_granel',
+        productId: 'prod_racao_campoforte',
+        productName: 'Ração CampoForte Cães Adultos Frango e Arroz',
+        variantLabel: 'Granel (por kg)',
+        batchId: 'lot_racao_01',
+        batchCode: 'CF-2026-A1',
+        movementType: 'conversao_granel_entrada',
+        quantityDelta: 30,
+        previousQty: 0,
+        newQty: 30,
+        reason: 'Conversão automática Saco 15 kg -> +30 kg no granel',
+        nfeKey: '',
+        actorUid,
+        actorName: safeActorName,
+      },
+    ];
 
-      const movBatch = writeBatch(db);
-      let hasMovWrites = false;
-      for (const m of seedMovements) {
-        if (!existingMovIds.has(m.id)) {
-          const { id: movId, ...movData } = m;
-          movBatch.set(doc(db, 'stores', storeId, 'stockMovements', movId), {
-            ...movData,
-            createdAt: serverTimestamp(),
-          });
-          hasMovWrites = true;
-        }
-      }
-      if (hasMovWrites) {
-        await movBatch.commit();
-      }
-
-      if (!existingCtrlIds.has('ctrl_seed_01')) {
-        const seedDispensing: Omit<ControlledDispensing, 'id' | 'createdAt'> = {
-          productId: 'prod_anestesico_ctrl',
-          productName: 'Sedativo Veterinário Controlado Zoetril 50ml',
-          batchCode: 'ZT-7721',
-          quantity: 1,
-          restrictionType: 'controle_especial',
-          sipeagroNumber: 'SIPEAGRO-2026-004192',
-          recipeNumber: 'NRV-88412',
-          continuousUse: false,
-          recipeIssuedAt: addDaysIsoDate(today, -3),
-          recipeExpiresAt: addDaysIsoDate(today, 27),
-          professionalName: 'Dr. Carlos Henrique Mendes',
-          professionalRegistry: 'CRMV-SP 24891',
-          customerId: 'cust_joao_fazenda',
-          customerName: 'João Batista Ferreira',
-          customerDocument: '142.889.310-04',
-          actorUid,
-        };
-        await setDoc(doc(db, 'stores', storeId, 'controlledDispensing', 'ctrl_seed_01'), {
-          ...seedDispensing,
+    const movBatch = writeBatch(db);
+    let hasMovWrites = false;
+    for (const m of seedMovements) {
+      if (!existingMovIds.has(m.id)) {
+        const { id: movId, ...movData } = m;
+        movBatch.set(doc(db, 'stores', storeId, 'stockMovements', movId), {
+          ...movData,
           createdAt: serverTimestamp(),
         });
+        hasMovWrites = true;
       }
+    }
+    if (hasMovWrites) {
+      await movBatch.commit();
+    }
+
+    if (!existingCtrlIds.has('ctrl_seed_01')) {
+      const seedDispensing: Omit<ControlledDispensing, 'id' | 'createdAt'> = {
+        productId: 'prod_anestesico_ctrl',
+        productName: 'Sedativo Veterinário Controlado Zoetril 50ml',
+        batchCode: 'ZT-7721',
+        quantity: 1,
+        restrictionType: 'controle_especial',
+        sipeagroNumber: 'SIPEAGRO-2026-004192',
+        recipeNumber: 'NRV-88412',
+        continuousUse: false,
+        recipeIssuedAt: addDaysIsoDate(today, -3),
+        recipeExpiresAt: addDaysIsoDate(today, 27),
+        professionalName: 'Dr. Carlos Henrique Mendes',
+        professionalRegistry: 'CRMV-SP 24891',
+        customerId: 'cust_joao_fazenda',
+        customerName: 'João Batista Ferreira',
+        customerDocument: '142.889.310-04',
+        actorUid,
+      };
+      await setDoc(doc(db, 'stores', storeId, 'controlledDispensing', 'ctrl_seed_01'), {
+        ...seedDispensing,
+        createdAt: serverTimestamp(),
+      });
     }
 
     // 8. Pedidos on-line e assinaturas recorrentes ficticias para demonstracao (SaaS financeiro/fiscal/caixa é populado via servidor)
-    if (isDemo) {
-      await seedDemoOrdersAndSubscriptions(storeId);
-    }
+    await seedDemoOrdersAndSubscriptions(storeId);
 
     // 9. Registro de auditoria da carga inicial / restauracao
     if (safeActorEmail) {
       await setDoc(doc(db, 'stores', storeId, 'auditLogs', `audit_seed_${Date.now()}`), {
-        action: isDemo ? 'SEED_DEMO' : 'SEED_INICIAL',
+        action: 'SEED_DEMO',
         entityType: 'store',
         entityId: storeId,
-        summary: isDemo
-          ? `Dados fictícios da Loja Demonstração carregados/restaurados por ${safeActorName}.`
-          : `Carga inicial da unidade (6 categorias, produtos, lotes FEFO e clientes) executada por ${safeActorName}.`,
+        summary: `Dados fictícios da Loja Demonstração carregados/restaurados por ${safeActorName}.`,
         actorUid,
         actorEmail: safeActorEmail,
         actorRole: 'admin',
@@ -979,11 +842,11 @@ export async function seedStoreDatabase(
     }
     invalidateStoreCatalogCache(storeId);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/seedStoreDatabase`);
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/seedDemoDatabase`);
   }
 }
 
-export async function seedDemoOrdersAndSubscriptions(storeId: string): Promise<void> {
+async function seedDemoOrdersAndSubscriptions(storeId: string): Promise<void> {
   const today = todayIsoDate();
 
   const demoOrders: Omit<StoreOrder, 'createdAt' | 'updatedAt'>[] = [
@@ -1139,11 +1002,6 @@ export async function seedDemoOrdersAndSubscriptions(storeId: string): Promise<v
   }
 }
 
-export async function seedDemoSaasData(): Promise<void> {
-  // Registros SaaS (financialEntries, registerSessions, fiscalDocuments, stockTransfers)
-  // são populados com segurança pelo servidor via /api/demo/bootstrap-saas (adminDb).
-}
-
 export async function ensureAndSeedDemoStore(
   actorUid: string,
   actorEmail: string,
@@ -1208,13 +1066,12 @@ export async function ensureAndSeedDemoStore(
 
     const alreadySeeded = await isDatabaseSeeded(DEMO_STORE_ID);
     if (forceReset || !alreadySeeded) {
-      await seedStoreDatabase(
+      await seedDemoDatabase(
         DEMO_STORE_ID,
         demoStoreName,
         demoCityUf,
         actorUid,
         actorName || 'Apresentação CampoPet',
-        true,
         actorEmail,
       );
     } else {

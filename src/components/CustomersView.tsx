@@ -41,6 +41,7 @@ import type {
   RuralProperty,
   UserRole,
 } from '../types/domain.ts';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface CustomersViewProps {
   storeId: string;
@@ -106,6 +107,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | PersonType>('ALL');
+  const [shownCount, setShownCount] = useState(LIST_STEP);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [animals, setAnimals] = useState<CustomerAnimal[]>([]);
   const [properties, setProperties] = useState<RuralProperty[]>([]);
@@ -517,7 +519,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="light-only space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
@@ -547,7 +549,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setShownCount(LIST_STEP);
+            }}
             placeholder="Buscar por nome, CPF/CNPJ, WhatsApp ou cidade..."
             className="w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] py-2.5 pl-9 pr-3 text-sm text-[#2C3618] placeholder:text-[#687745] focus:border-[#3D4C20] focus:outline-none"
           />
@@ -563,7 +568,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
             <button
               key={tab.id}
               type="button"
-              onClick={() => setFilterType(tab.id as 'ALL' | PersonType)}
+              onClick={() => {
+                setFilterType(tab.id as 'ALL' | PersonType);
+                setShownCount(LIST_STEP);
+              }}
               className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 filterType === tab.id
                   ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs'
@@ -600,7 +608,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFD6BE]">
-                  {filteredCustomers.map((c) => {
+                  {filteredCustomers.slice(0, shownCount).map((c) => {
                     const isSelected = selectedCustomer?.id === c.id;
                     return (
                       <tr
@@ -657,6 +665,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   })}
                 </tbody>
               </table>
+              <ShowMore total={filteredCustomers.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>

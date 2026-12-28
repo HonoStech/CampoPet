@@ -20,11 +20,11 @@ function addressOf(storefrontId: string | null): string {
 
 /**
  * Botão Voltar do navegador: cada tela aberta vira um passo do histórico, e voltar mostra a anterior em vez de sair do
- * sistema. `onBack` recebe a tela a mostrar.
+ * sistema. `onBack` recebe a tela pedida e devolve a que mostrou: quem entrou depois pode não ter acesso à primeira.
  */
 export function useBrowserBack<Screen extends { storefrontId: string | null }>(
   screen: Screen,
-  onBack: (screen: Screen) => void,
+  onBack: (screen: Screen) => Screen,
 ): void {
   const key = JSON.stringify(screen);
   const shownKey = useRef('');
@@ -43,8 +43,7 @@ export function useBrowserBack<Screen extends { storefrontId: string | null }>(
       const saved = (event.state as { screen?: Screen } | null)?.screen;
       // Passo sem tela guardada: uma loja aberta pelo endereço ou um link para um trecho da mesma página.
       const target = saved ?? { ...latest.current.screen, storefrontId: storefrontInAddress() };
-      shownKey.current = JSON.stringify(target);
-      latest.current.onBack(target);
+      shownKey.current = JSON.stringify(latest.current.onBack(target));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);

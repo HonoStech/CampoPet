@@ -3,18 +3,18 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
   crtForRegime,
-  mergeTaxAreaRules,
   resolveStoreTaxRegime,
   resolveStoreUf,
 } from '../src/lib/fiscalAutomation.ts';
 import { normalizeCnpj } from '../src/lib/fiscalIdentifiers.ts';
+import { activeTaxSetup } from '../src/lib/itemTaxes.ts';
 import { maskCnpj } from '../src/lib/masking.ts';
 import type {
   FiscalAutomationSettings,
   FiscalEnvironment,
   SanitizedFiscalConfigDTO,
-  TaxAreaRule,
   TaxRegime,
+  TaxSetup,
 } from '../src/types/domain.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import type { FiscalGateway } from './fiscalTypes.ts';
@@ -86,7 +86,8 @@ export interface StoredFiscalSettings extends Partial<InboundQueue> {
   inboundSearchingUntilMs?: number;
   /** Fila que fez a reserva da busca em andamento. */
   inboundSearchingScope?: string;
-  taxAreaRules?: TaxAreaRule[];
+  /** Tabela de impostos confirmada pelo proprietário. */
+  taxSetup?: TaxSetup;
   inutilizedRanges?: StoredInutilizedRange[];
   updatedAtIso?: string;
 }
@@ -274,6 +275,10 @@ export async function loadFiscalContext(db: Firestore, storeId: string, sentIn?:
   };
 }
 
+/** A tabela de impostos que vale para a loja como ela está hoje. */
+export const storeTaxSetup = (ctx: FiscalContext) =>
+  activeTaxSetup(ctx.settings.taxSetup, { cnpj: ctx.issuer.cnpj, uf: ctx.uf, regime: ctx.taxRegime });
+
 function certificateStatus(ctx: FiscalContext): SanitizedFiscalConfigDTO['certificate']['status'] {
   if (ctx.certificateUnreadable) return 'unreadable';
   if (!ctx.certificate) return 'missing';
@@ -303,6 +308,7 @@ export function isInboundAutomatic(ctx: FiscalContext): boolean {
 }
 
 export function toFiscalConfigDTO(ctx: FiscalContext): SanitizedFiscalConfigDTO {
+  const taxTable = storeTaxSetup(ctx);
   const { settings, storeData, certificate, issuer, city } = ctx;
   const { issue, inbound } = settings.automation || {};
   return {
@@ -360,7 +366,8 @@ export function toFiscalConfigDTO(ctx: FiscalContext): SanitizedFiscalConfigDTO 
         acceptedAt: inbound?.acceptedAt || '',
       },
     },
-    taxAreaRules: mergeTaxAreaRules(settings.taxAreaRules),
+    taxSetup: taxTable.setup,
+    taxSetupProblem: taxTable.problem,
     isDemo: ctx.isDemo,
     updatedAt: settings.updatedAtIso,
   };

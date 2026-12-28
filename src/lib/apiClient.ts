@@ -37,21 +37,29 @@ import type {
   PaymentProviderId,
   PdvSalePayload,
   PlanId,
+  PurchaseAnswer,
+  PurchasePreview,
   RegisterSession,
   SanitizedFiscalConfigDTO,
   SanitizedPaymentConfigDTO,
   ServiceContract,
   ServiceInvoice,
+  StockEntryResult,
   StoreCheckoutOptionsDTO,
+  StoreNotification,
   StoreOrder,
   StoreTenant,
-  TaxAreaRule,
+  TaxChoice,
+  TaxChoiceScope,
   TaxRegime,
+  TaxSetupDraft,
+  TaxAudit,
+  TaxSetupPreview,
+  TaxSetupStatus,
   UnifiedCheckoutIntentResponse,
   UsageMeters,
 } from '../types/domain.ts';
 import { encodeSelection, type PlanPaymentMethod, type PlanQuote, type PlanSelection } from './contracting.ts';
-import type { InboundItemTaxOverrideInput } from './fiscalAutomation.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
 
 export class ApiEntitlementError extends AppOperationalError {
@@ -628,23 +636,8 @@ export function createStockTransferViaServer(payload: {
   });
 }
 
-export function fetchProTaxAuditViaServer(storeId: string): Promise<{
-  ok: boolean;
-  auditedProductsCount: number;
-  monofasicoCount: number;
-  findings: Array<{
-    productId: string;
-    productName: string;
-    ncm: string;
-    cfop: string;
-    severity: 'alerta' | 'info';
-    finding: string;
-    monofasicoEligible: boolean;
-  }>;
-}> {
-  return apiFetch(`/api/pro/tax-audit?storeId=${encodeURIComponent(storeId)}`, {
-    method: 'GET',
-  });
+export function fetchProTaxAuditViaServer(storeId: string): Promise<{ ok: boolean } & TaxAudit> {
+  return apiFetch(`/api/pro/tax-audit?storeId=${encodeURIComponent(storeId)}`, { method: 'GET' });
 }
 
 export interface PlatformContactLead {
@@ -794,6 +787,41 @@ export function setFiscalAutomationViaServer(
     | { enabled: true; triggers?: FiscalIssueTriggers; termHash: string; confirmations: boolean[]; declaredName: string },
 ): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/automation/${kind}`, { method: 'PUT', body: payload });
+}
+
+const taxSetupPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/fiscal/tax-setup`;
+
+export type TaxDraftRequest = {
+  draft: TaxSetupDraft;
+  /** Os produtos já cadastrados também passam a seguir a tabela. */
+  includeExisting: boolean;
+};
+
+export function fetchTaxSetupViaServer(storeId: string): Promise<{ ok: boolean; status: TaxSetupStatus }> {
+  return apiFetch(taxSetupPath(storeId), { method: 'GET' });
+}
+
+export function previewTaxSetupViaServer(storeId: string, request: TaxDraftRequest): Promise<{ ok: boolean; preview: TaxSetupPreview }> {
+  return apiFetch(`${taxSetupPath(storeId)}/preview`, { method: 'POST', body: request });
+}
+
+export function confirmTaxSetupViaServer(
+  storeId: string,
+  request: TaxDraftRequest & { termHash: string; confirmations: boolean[]; declaredName: string },
+): Promise<{ ok: boolean; joinedCount: number; resumedCount: number; config: SanitizedFiscalConfigDTO }> {
+  // Catálogo grande entra na tabela por partes.
+  return apiFetch(taxSetupPath(storeId), { method: 'PUT', timeoutMs: FISCAL_TIMEOUT_MS, body: request });
+}
+
+export function setProductTaxesViaServer(
+  storeId: string,
+  productId: string,
+  change: { scope: TaxChoiceScope; choice: TaxChoice; ncm?: string },
+): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/products/${encodeURIComponent(productId)}/taxes`, {
+    method: 'PUT',
+    body: change,
+  });
 }
 
 export function fetchFiscalAlertsViaServer(storeId: string): Promise<{ ok: boolean; alerts: FiscalAlerts }> {
@@ -1102,6 +1130,29 @@ export function confirmInboundNoticesViaServer(
   return apiFetch(`${noticesPath(storeId)}/confirm`, { method: 'POST', body: { kind, ids } });
 }
 
+const notificationsPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/notifications`;
+
+/** Compras que entraram no estoque e se a rotina que as lança sozinha está ligada. */
+export function fetchStoreNotificationsViaServer(
+  storeId: string,
+  limit: number,
+): Promise<{
+  ok: boolean;
+  notifications: StoreNotification[];
+  unreadCount: number;
+  automation: SanitizedFiscalConfigDTO['automation']['inbound'];
+}> {
+  return apiFetch(`${notificationsPath(storeId)}?limit=${limit}`, { method: 'GET' });
+}
+
+export function markStoreNotificationReadViaServer(storeId: string, notificationId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`${notificationsPath(storeId)}/${encodeURIComponent(notificationId)}/read`, { method: 'POST', body: {} });
+}
+
+export function markAllStoreNotificationsReadViaServer(storeId: string): Promise<{ ok: boolean; updatedCount: number }> {
+  return apiFetch(`${notificationsPath(storeId)}/read-all`, { method: 'POST', body: {} });
+}
+
 export function fetchPushStatusViaServer(storeId: string, device: string): Promise<{ ok: boolean; publicKey: string; isActive: boolean }> {
   return apiFetch(`${pushPath(storeId)}?device=${encodeURIComponent(device)}`, { method: 'GET' });
 }
@@ -1149,37 +1200,26 @@ export async function downloadMonthlyFiscalXmlZipBlob(
 
 export function autoIntegrateInboundDfeViaServer(
   storeId: string,
-  payload: {
-    targetAccessKey?: string;
-    reapplyTaxOnly?: boolean;
-    itemOverrides?: InboundItemTaxOverrideInput[];
-  } = {},
-): Promise<{
-  ok: boolean;
-  integratedNotesCount: number;
-  waitingManualCount?: number;
-  /** Compras de que a SEFAZ só mandou o resumo: o XML completo vem depois da ciência. */
-  waitingXmlCount?: number;
-  beingAnsweredCount?: number;
-  skippedAlreadyIntegratedCount: number;
-  updatedTaxNotesCount: number;
-  totalItemsIntegrated: number;
-  notes: InboundDfeDocument[];
-}> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/auto-integrate`,
-    { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: payload as unknown as Record<string, unknown> },
-  );
+): Promise<{ ok: boolean } & StockEntryResult> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/fiscal/inbound/auto-integrate`, { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: {} });
 }
 
-export function updateStoreTaxAreaRulesViaServer(
+/** A nota que chegou da SEFAZ, pela chave, ou o arquivo XML do fornecedor. */
+export type PurchaseSource = { accessKey: string } | { xml: string };
+
+const purchasesPath = (storeId: string) => `/api/stores/${encodeURIComponent(storeId)}/stock/purchases`;
+
+export function previewPurchaseViaServer(storeId: string, source: PurchaseSource): Promise<{ ok: boolean; purchase: PurchasePreview }> {
+  return apiFetch(`${purchasesPath(storeId)}/preview`, { method: 'POST', body: source });
+}
+
+export function enterPurchaseViaServer(
   storeId: string,
-  payload: { taxAreaRules?: Partial<TaxAreaRule>[] },
-): Promise<{ ok: boolean; config: SanitizedFiscalConfigDTO }> {
-  return apiFetch(
-    `/api/stores/${encodeURIComponent(storeId)}/fiscal/tax-areas`,
-    { method: 'PUT', body: payload as unknown as Record<string, unknown> },
-  );
+  source: PurchaseSource,
+  answers: PurchaseAnswer[],
+  confirmed: boolean,
+): Promise<{ ok: boolean; itemsCount: number; toCheck: string[] }> {
+  return apiFetch(purchasesPath(storeId), { method: 'POST', timeoutMs: FISCAL_TIMEOUT_MS, body: { ...source, answers, confirmed } });
 }
 
 // === FASE 2: API Multi-Provedor de Pagamentos da Loja (15 Agências) ===

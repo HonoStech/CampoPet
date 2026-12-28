@@ -76,9 +76,12 @@ import { logHttpRequest, logStructured, newCorrelationId } from './logger.ts';
 import { canWithdraw, withdrawalDeadline } from './planCancellation.ts';
 import { staffRole } from './pushNotifications.ts';
 import { createBoundedRateLimiter } from './rateLimiter.ts';
+import { readPublicCatalogLists } from './publicCatalogLists.ts';
 import { registerContractRoutes } from './routes/contractRoutes.ts';
 import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
+import { registerPurchaseRoutes } from './routes/purchaseRoutes.ts';
+import { registerTaxRoutes } from './routes/taxRoutes.ts';
 import { registerPushRoutes } from './routes/pushRoutes.ts';
 import type { CallerAccessResult, RouteContext } from './routes/routeContext.ts';
 import {
@@ -93,6 +96,8 @@ import { readDeliveryAddress } from './recipientAddress.ts';
 import { useProductionHeaders } from './securityHeaders.ts';
 import { makeServerId } from './serverIds.ts';
 import { isStaticFilePath, serveImages, setImageCache } from './staticImages.ts';
+import { transferStock } from './stockTransfer.ts';
+import { categoriesRef, toCategories, writeCategories } from './storeCategories.ts';
 
 function extractRequestOrigin(req: Request): string {
   const rawProto = String(req.header('x-forwarded-proto') || req.protocol || 'http')
@@ -653,6 +658,8 @@ export function createApiApp(): express.Express {
   };
   registerFiscalRoutes(app, routeContext);
   registerPushRoutes(app, routeContext);
+  registerPurchaseRoutes(app, routeContext);
+  registerTaxRoutes(app, routeContext);
   registerPaymentRoutes(app, routeContext);
   registerContractRoutes(app, routeContext);
 
@@ -2546,7 +2553,7 @@ export function createApiApp(): express.Express {
     },
   );
 
-  // 8. Recursos Pro: Multi-Loja/Multi-CNPJ, Transferencias, Auditoria Tributaria & API Keys
+  // 8. Plano Pro: filiais e transferência de estoque entre elas
   app.post('/api/pro/stores', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
@@ -2596,6 +2603,7 @@ export function createApiApp(): express.Express {
         createdByUid: decoded.uid,
       };
 
+      const categories = toCategories((await categoriesRef(adminDb, sourceStoreId).get()).docs);
       await adminDb.runTransaction(async (tx) => {
         tx.set(adminDb.doc(`stores/${newStoreId}`), {
           ...newStore,
@@ -2603,6 +2611,7 @@ export function createApiApp(): express.Express {
           updatedAt: FieldValue.serverTimestamp(),
         });
         tx.set(adminDb.doc(`stores/${newStoreId}/settings/fiscal`), { uf: city.uf, cityCode: city.code });
+        writeCategories(adminDb, tx, newStoreId, categories);
         tx.update(adminDb.doc(`organizations/${ent.organization.id}/usageMeters/current`), {
           activeStoresCount: FieldValue.increment(1),
           updatedAt: FieldValue.serverTimestamp(),
@@ -2635,9 +2644,9 @@ export function createApiApp(): express.Express {
         !VALID_ID_RE.test(targetStoreId) ||
         sourceStoreId === targetStoreId ||
         !VALID_ID_RE.test(variantId) ||
-        qty <= 0
+        !(qty > 0)
       ) {
-        res.status(400).json({ error: 'INVALID_TRANSFER_INPUT', correlationId });
+        res.status(400).json({ error: 'INVALID_TRANSFER_INPUT', message: 'Informe o produto, a loja de destino e a quantidade.', correlationId });
         return;
       }
 
@@ -2663,161 +2672,20 @@ export function createApiApp(): express.Express {
       }
       const targetStore = { id: targetSnap.id, ...(targetSnap.data() as Omit<StoreTenant, 'id'>) };
 
-      const transferId = makeServerId('trf');
-      await adminDb.runTransaction(async (tx) => {
-        const srcVarRef = adminDb.doc(`stores/${sourceStoreId}/productVariants/${variantId}`);
-        const dstVarRef = adminDb.doc(`stores/${targetStoreId}/productVariants/${variantId}`);
-        const [srcSnap, dstSnap] = await tx.getAll(srcVarRef, dstVarRef);
-        if (!srcSnap.exists) throw new Error('Item não encontrado na unidade de origem.');
-        const srcVar = srcSnap.data() as ProductVariant;
-        if (srcVar.stockQty < qty) throw new Error('Saldo insuficiente na origem para transferir.');
-
-        const srcNext = roundQty3(srcVar.stockQty - qty);
-        tx.update(srcVarRef, { stockQty: srcNext, updatedAt: FieldValue.serverTimestamp() });
-
-        const dstPrev = dstSnap.exists ? Number(dstSnap.data()?.stockQty || 0) : 0;
-        const dstNext = roundQty3(dstPrev + qty);
-        if (dstSnap.exists) {
-          tx.update(dstVarRef, { stockQty: dstNext, updatedAt: FieldValue.serverTimestamp() });
-        } else {
-          tx.set(dstVarRef, {
-            ...srcVar,
-            stockQty: dstNext,
-            reservedQty: 0,
-            createdAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
-
-        tx.set(adminDb.doc(`stores/${sourceStoreId}/stockMovements/${makeServerId('mov')}`), {
-          variantId,
-          productId: srcVar.productId,
-          productName: srcVar.productName,
-          variantLabel: srcVar.label,
-          batchId: '',
-          batchCode: '',
-          movementType: 'transferencia_saida',
-          quantityDelta: -qty,
-          previousQty: srcVar.stockQty,
-          newQty: srcNext,
-          reason: `Transferência para ${targetStore.name}`,
-          nfeKey: '',
-          actorUid: decoded.uid,
-          actorName: access.displayName,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.set(adminDb.doc(`stores/${targetStoreId}/stockMovements/${makeServerId('mov')}`), {
-          variantId,
-          productId: srcVar.productId,
-          productName: srcVar.productName,
-          variantLabel: srcVar.label,
-          batchId: '',
-          batchCode: '',
-          movementType: 'transferencia_entrada',
-          quantityDelta: qty,
-          previousQty: dstPrev,
-          newQty: dstNext,
-          reason: `Transferência recebida de ${access.store.name}`,
-          nfeKey: '',
-          actorUid: decoded.uid,
-          actorName: access.displayName,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.set(adminDb.doc(`organizations/${ent.organization.id}/stockTransfers/${transferId}`), {
-          id: transferId,
-          organizationId: ent.organization.id,
-          sourceStoreId,
-          sourceStoreName: access.store.name,
-          targetStoreId,
-          targetStoreName: targetStore.name,
-          variantId,
-          productName: srcVar.productName,
-          variantLabel: srcVar.label,
-          batchCode: '',
-          quantity: qty,
-          status: 'completed',
-          actorUid: decoded.uid,
-          actorName: access.displayName,
-          createdAtIso: new Date().toISOString(),
-        });
+      const transferId = await transferStock(adminDb, {
+        organizationId: ent.organization.id,
+        source: access.store,
+        target: targetStore,
+        variantId,
+        quantity: qty,
+        actor: { uid: decoded.uid, name: access.displayName },
       });
-
       publicCatalogCache.invalidate(sourceStoreId);
       publicCatalogCache.invalidate(targetStoreId);
 
       res.status(201).json({ ok: true, transferId, correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'TRANSFER_ERROR', 'Erro ao transferir estoque.', correlationId);
-    }
-  });
-
-  app.get('/api/pro/tax-audit', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const decoded = await verifyBearerToken(req.headers.authorization);
-      const storeId = String(req.query.storeId || '').trim();
-      if (!VALID_ID_RE.test(storeId)) {
-        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
-        return;
-      }
-      const access = await resolveCallerAccess(decoded, storeId);
-      await assertEntitlementForStore(
-        storeId,
-        { feature: 'tax_audit_intelligence' },
-        access.store,
-      );
-
-      const prodSnap = await adminDb.collection(`stores/${storeId}/products`).limit(120).get();
-      const issues: Array<{
-        productId: string;
-        productName: string;
-        ncm: string;
-        cfop: string;
-        severity: 'alerta' | 'info';
-        finding: string;
-        monofasicoEligible: boolean;
-      }> = [];
-
-      for (const docSnap of prodSnap.docs) {
-        const p = docSnap.data() as Product;
-        const cleanNcm = (p.ncm || '').replace(/\D/g, '');
-        const monofasicoEligible =
-          cleanNcm.startsWith('2309') || cleanNcm.startsWith('3004') || Boolean(p.monofasicoPisCofins);
-        if (cleanNcm.length !== 8) {
-          issues.push({
-            productId: docSnap.id,
-            productName: p.name,
-            ncm: p.ncm || '-',
-            cfop: p.cfop || '-',
-            severity: 'alerta',
-            finding: 'NCM ausente ou fora do padrão de 8 dígitos para NFC-e/NF-e.',
-            monofasicoEligible,
-          });
-        } else if (monofasicoEligible && !p.monofasicoPisCofins) {
-          issues.push({
-            productId: docSnap.id,
-            productName: p.name,
-            ncm: cleanNcm,
-            cfop: p.cfop || '5102',
-            severity: 'info',
-            finding:
-              'NCM elegível à segregação PIS/COFINS Monofásico (economia tributária no Simples Nacional).',
-            monofasicoEligible: true,
-          });
-        }
-      }
-
-      res.status(200).json({
-        ok: true,
-        auditedProductsCount: prodSnap.size,
-        monofasicoCount: issues.filter((i) => i.monofasicoEligible).length,
-        findings: issues,
-        correlationId,
-      });
-    } catch (err) {
-      sendErrorResponse(res, err, 'TAX_AUDIT_ERROR', 'Falha na auditoria tributária.', correlationId);
     }
   });
 
@@ -2855,14 +2723,7 @@ export function createApiApp(): express.Express {
       const { value: cachedResult, cacheStatus } = await publicCatalogCache.getOrLoad(
         storeId,
         async () => {
-          const [storeSnap, mainSnap, catSnap, prodSnap, varSnap] = await Promise.all([
-            adminDb.doc(`stores/${storeId}`).get(),
-            adminDb.doc(`stores/${storeId}/settings/main`).get(),
-            adminDb.collection(`stores/${storeId}/catalogCategories`).orderBy('sortOrder').limit(30).get(),
-            adminDb.collection(`stores/${storeId}/products`).orderBy('name').limit(100).get(),
-            adminDb.collection(`stores/${storeId}/productVariants`).orderBy('productName').limit(200).get(),
-          ]);
-
+          const storeSnap = await adminDb.doc(`stores/${storeId}`).get();
           if (!storeSnap.exists) {
             return { kind: 'not_found' as const };
           }
@@ -2871,18 +2732,17 @@ export function createApiApp(): express.Express {
           if (store.status === 'suspended') {
             return { kind: 'suspended' as const };
           }
+          const [mainSnap, catSnap, { products, variants }] = await Promise.all([
+            adminDb.doc(`stores/${storeId}/settings/main`).get(),
+            adminDb.collection(`stores/${storeId}/catalogCategories`).orderBy('sortOrder').get(),
+            readPublicCatalogLists(storeId),
+          ]);
 
           const mainSettings = mainSnap.exists
             ? (mainSnap.data() as Partial<StoreMainSettings>)
             : null;
           const categories = catSnap.docs.map(
             (d) => ({ id: d.id, ...(d.data() as Omit<CatalogCategory, 'id'>) }),
-          );
-          const products = prodSnap.docs.map(
-            (d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) }),
-          );
-          const variants = varSnap.docs.map(
-            (d) => ({ id: d.id, ...(d.data() as Omit<ProductVariant, 'id'>) }),
           );
 
           const payload = sanitizePublicStoreCatalog({

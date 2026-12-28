@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  classifyItemTaxArea,
-  computeInboundItemTaxAdjustment,
   filterFiscalEligibleItems,
   getMonthlyXmlAvailability,
   getPreviousClosedMonth,
   inferUfFromAccessKey,
-  mergeTaxAreaRules,
+  resolveIcmsSituationCode,
+  resolveOutboundSaleCfop,
 } from '../fiscalAutomation.ts';
 import { parseNfeSupplierXml } from '../nfeXmlParser.ts';
 import { buildZipBuffer, computeCrc32 } from '../../../server/zipBuilder.ts';
 
-describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML e Alíquotas por Área/Item', () => {
+describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML, CFOP e códigos do ICMS', () => {
   it('separa corretamente itens manuais marcados como excludeFromFiscal sem lançá-los na nota', () => {
     const split = filterFiscalEligibleItems(
       [
@@ -87,70 +86,28 @@ describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML e A
     assert.equal(computeCrc32(Buffer.from('123456789', 'utf8')), 0xcbf43926);
   });
 
-  it('classifica áreas fiscais por NCM/descrição e ajusta alíquotas interestaduais, monofásicas e por item', () => {
-    assert.equal(classifyItemTaxArea('23091000', 'Ração Premium Cães'), 'racao_nutricao');
-    assert.equal(classifyItemTaxArea('30049099', 'Antipulgas Mastigável'), 'farmacia_veterinaria');
-    assert.equal(classifyItemTaxArea('38089199', 'Inseticida Rural 1L'), 'agropecuaria_defensivos');
-    assert.equal(classifyItemTaxArea('31059090', 'Adubo NPK 10-10-10'), 'sementes_insumos');
-    assert.equal(classifyItemTaxArea('33051000', 'Shampoo Pet Neutro'), 'higiene_acessorios');
+  it('o CST ou CSOSN decide o CFOP da venda; o digitado fica quando não o contradiz', () => {
+    const cfop = (csosn: string, rawCfop: string, extra: Partial<Parameters<typeof resolveOutboundSaleCfop>[0]> = {}) =>
+      resolveOutboundSaleCfop({ csosn, rawCfop, model: '55', storeUf: 'SP', ...extra });
+    // Rejeições 382 e 386: imposto já pago por substituição pede 5405; o resto, 5102.
+    assert.deepEqual([cfop('500', '5102'), cfop('60', '5102'), cfop('102', '5405'), cfop('00', '5405')], ['5405', '5405', '5102', '5102']);
+    assert.deepEqual([cfop('102', '5101'), cfop('500', '5656'), cfop('102', '2102'), cfop('500', '1403')], ['5101', '5656', '5102', '5405']);
+    const outside = { customerUf: 'MG' };
+    assert.deepEqual([cfop('102', '5102', outside), cfop('500', '5405', outside), cfop('102', '6102')], ['6102', '6404', '5102']);
+    assert.deepEqual([cfop('60', '', { isReturn: true }), cfop('60', '', { isReturn: true, isEntry: true })], ['5411', '1411']);
+    // Sem CST, vale o que o cadastro diz.
+    assert.deepEqual([cfop('', '5405'), cfop('', '', { icmsSt: true }), cfop('', '')], ['5405', '5405', '5102']);
+  });
+
+  it('o MEI só usa os códigos que a SEFAZ aceita dele', () => {
+    assert.deepEqual(['102', '300', '500', '60', '101', '900', ''].map((code) => resolveIcmsSituationCode(code, 'mei')), ['102', '300', '102', '102', '102', '900', '102']);
+    assert.equal(resolveIcmsSituationCode('60', 'simples_nacional'), '500');
+    assert.equal(resolveIcmsSituationCode('500', 'regime_regular'), '60');
+  });
+
+  it('a chave de acesso diz o estado de quem emitiu', () => {
     assert.equal(inferUfFromAccessKey('31261212345678000195550010000001011000001019'), 'MG');
-
-    // Farmácia veterinária em operação interestadual MG -> SP: ICMS limitado a 12%, CFOP 2403, PIS/COFINS monofásico 0%
-    const vetInterstate = computeInboundItemTaxAdjustment({
-      itemNumber: 1,
-      productName: 'Antipulgas Bravecto 10-20kg',
-      ncm: '30049099',
-      storeUf: 'SP',
-      emitterUf: 'MG',
-      taxRegime: 'simples_nacional',
-      storeIbsPercent: 0.1,
-      storeCbsPercent: 0.9,
-    });
-    assert.equal(vetInterstate.taxArea, 'farmacia_veterinaria');
-    assert.equal(vetInterstate.interstate, true);
-    assert.equal(vetInterstate.cfop, '2403');
-    assert.equal(vetInterstate.csosn, '500');
-    assert.equal(vetInterstate.icmsPercent, 12);
-    assert.equal(vetInterstate.pisPercent, 0);
-    assert.equal(vetInterstate.cofinsPercent, 0);
-    assert.equal(vetInterstate.monofasicoPisCofins, true);
-
-    // Operação interestadual SP -> BA (Sul/Sudeste para Nordeste): teto ICMS 7%
-    const spToBa = computeInboundItemTaxAdjustment({
-      itemNumber: 2,
-      productName: 'Ração Adulto 15kg',
-      ncm: '23091000',
-      storeUf: 'BA',
-      emitterUf: 'SP',
-      taxRegime: 'simples_nacional',
-    });
-    assert.equal(spToBa.icmsPercent, 7);
-    assert.equal(spToBa.cfop, '2102');
-
-    // Override por área e por item individual
-    const customAreaRules = mergeTaxAreaRules([
-      { area: 'racao_nutricao', icmsPercent: 14, cfopEntradaInterna: '1102' },
-    ]);
-    const itemOverrideAdj = computeInboundItemTaxAdjustment({
-      itemNumber: 3,
-      productName: 'Ração Especial',
-      ncm: '23091000',
-      storeUf: 'SP',
-      emitterUf: 'SP',
-      areaRules: customAreaRules,
-      itemOverride: {
-        icmsPercent: 9.5,
-        cfop: '1403',
-        csosn: '500',
-        ibsPercent: 0.25,
-        cbsPercent: 1.15,
-      },
-    });
-    assert.equal(itemOverrideAdj.icmsPercent, 9.5);
-    assert.equal(itemOverrideAdj.cfop, '1403');
-    assert.equal(itemOverrideAdj.csosn, '500');
-    assert.equal(itemOverrideAdj.ibsPercent, 0.25);
-    assert.equal(itemOverrideAdj.cbsPercent, 1.15);
+    assert.equal(inferUfFromAccessKey(''), '');
   });
 
   it('extrai CNPJ destinatário e UF emitente no parser de NF-e de entrada', () => {
