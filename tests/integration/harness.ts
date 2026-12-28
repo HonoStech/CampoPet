@@ -3,12 +3,13 @@
  * - Firestore em memória estrito (rejeita qualquer valor `undefined`, suporta transações atômicas
  *   com detecção de conflito + injeção de falha para teste de rollback F18, paginação `startAfter`,
  *   `collectionGroup` e sentinels `FieldValue.serverTimestamp/delete/increment`).
- * - Servidor HTTP local real da Express (`createApiApp`) e servidor HTTP mock local da Notaas.
+ * - Servidor HTTP local real da Express (`createApiApp`) e órgãos fiscais simulados (`FakeGov`).
  * - Somente contas, tokens, CNPJs e documentos sintéticos de homologação/teste.
  */
-import crypto from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import zlib from 'node:zlib';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import type { DecodedIdToken } from 'firebase-admin/auth';
@@ -18,8 +19,12 @@ import {
   resetFirebaseAdminForTests,
   setFirebaseAdminForTests,
 } from '../../server/firebaseAdmin.ts';
-import { encryptSecret } from '../../server/secretVault.ts';
+import { saveCertificate } from '../../server/fiscalContext.ts';
+import { readA1Certificate } from '../../server/sefaz/certificate.ts';
+import { overrideGovConnection } from '../../server/sefaz/transport.ts';
 import { computeCnpjCheckDigits, computeNfeAccessKeyDv } from '../../src/lib/fiscalIdentifiers.ts';
+import { FakeGov } from '../support/fakeGov.ts';
+import { createTestPfx } from '../support/testCertificate.ts';
 
 process.env.NODE_ENV = 'test';
 process.env.CAMPOPET_ALLOW_TEST_HARNESS = '1';
@@ -57,8 +62,8 @@ function applyArrayTransform(val: unknown, existing: unknown): unknown[] | null 
   const elements = (val as { elements: unknown[] }).elements;
   const prev = Array.isArray(existing) ? existing : [];
   return name === 'ArrayUnionTransform'
-    ? [...prev, ...elements.filter((e) => !prev.includes(e))]
-    : prev.filter((e) => !elements.includes(e));
+    ? [...prev, ...elements.filter((e) => !prev.some((p) => isDeepStrictEqual(p, e)))]
+    : prev.filter((p) => !elements.some((e) => isDeepStrictEqual(p, e)));
 }
 
 function isSpecialFirestoreValue(val: unknown): boolean {
@@ -276,6 +281,10 @@ class FakeDocRef {
   readonly id: string;
   private readonly db: InMemoryFirestore;
 
+  get firestore(): InMemoryFirestore {
+    return this.db;
+  }
+
   constructor(db: InMemoryFirestore, rawPath: string) {
     this.db = db;
     this.path = rawPath.replace(/^\/+|\/+$/g, '');
@@ -393,6 +402,10 @@ class FakeQuery {
   }
 
   async get(): Promise<FakeQuerySnapshot> {
+    return this.run();
+  }
+
+  run(): FakeQuerySnapshot {
     const entries = this.db.listEntries(this.collectionPath, this.isGroup);
     let matched = entries.filter(({ data }) =>
       this.filters.every((f) => {
@@ -420,25 +433,22 @@ class FakeQuery {
       }),
     );
 
-    if (this.orders.length > 0) {
-      matched = [...matched].sort((a, b) => {
-        for (const ord of this.orders) {
-          const av = ord.field === '__name__' ? a.path : getFieldValue(a.data, ord.field);
-          const bv = ord.field === '__name__' ? b.path : getFieldValue(b.data, ord.field);
-          const cmp = compareValues(av, bv);
-          if (cmp !== 0) return ord.dir === 'desc' ? -cmp : cmp;
-        }
-        return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-      });
-    } else {
-      matched = [...matched].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    }
+    type Entry = { path: string; data: Record<string, unknown> };
+    const compare = (a: Entry, b: Entry) => {
+      for (const ord of this.orders) {
+        const av = ord.field === '__name__' ? a.path : getFieldValue(a.data, ord.field);
+        const bv = ord.field === '__name__' ? b.path : getFieldValue(b.data, ord.field);
+        const cmp = compareValues(av, bv);
+        if (cmp !== 0) return ord.dir === 'desc' ? -cmp : cmp;
+      }
+      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    };
+    matched = [...matched].sort(compare);
 
     if (this.startAfterSnap) {
-      const idx = matched.findIndex((e) => e.path === this.startAfterSnap!.ref.path);
-      if (idx >= 0) {
-        matched = matched.slice(idx + 1);
-      }
+      // Como no Firestore, vale a posição: o documento do cursor pode já ter sido apagado.
+      const cursor = { path: this.startAfterSnap.ref.path, data: this.startAfterSnap.data() || {} };
+      matched = matched.filter((e) => compare(e, cursor) > 0);
     }
 
     if (this.limitCount !== null) {
@@ -457,7 +467,7 @@ class FakeCollectionRef extends FakeQuery {
   }
 
   doc(id?: string): FakeDocRef {
-    const docId = id || `auto_${crypto.randomBytes(8).toString('hex')}`;
+    const docId = id || `auto_${randomBytes(8).toString('hex')}`;
     return new FakeDocRef(this.db, `${this.collectionPath}/${docId}`);
   }
 
@@ -500,6 +510,11 @@ class FakeWriteBatch {
     return this;
   }
 
+  create(ref: FakeDocRef, data: Record<string, unknown>): this {
+    if (this.db.getRaw(ref.path)) throw new Error(`6 ALREADY_EXISTS: Document already exists: ${ref.path}`);
+    return this.set(ref, data);
+  }
+
   async commit(): Promise<void> {
     this.db.applyAtomicOps(this.ops);
   }
@@ -516,9 +531,12 @@ function cloneValuePreserveSentinels<T>(value: T): T {
   return out as T;
 }
 
+const pathsOf = (snap: FakeQuerySnapshot) => snap.docs.map((d) => d.ref.path).join('|');
+
 class FakeTransaction {
   private readonly db: InMemoryFirestore;
   readonly readVersions = new Map<string, number>();
+  readonly readQueries: Array<{ query: FakeQuery; result: string }> = [];
   readonly ops: PendingOp[] = [];
 
   constructor(db: InMemoryFirestore) {
@@ -537,6 +555,7 @@ class FakeTransaction {
       return new FakeDocSnapshot(refOrQuery, rec?.data);
     }
     const snap = await refOrQuery.get();
+    this.readQueries.push({ query: refOrQuery, result: pathsOf(snap) });
     for (const d of snap.docs) {
       const rec = this.db.getRaw(d.ref.path);
       if (!this.readVersions.has(d.ref.path)) {
@@ -702,7 +721,8 @@ export class InMemoryFirestore {
       const result = await fn(tx);
 
       // Verifica conflito de concorrência otimista nas versões lidas
-      let conflict = false;
+      // Como no Firestore, um documento novo que entraria numa consulta feita aqui também é conflito.
+      let conflict = tx.readQueries.some(({ query, result }) => pathsOf(query.run()) !== result);
       for (const [path, expectedVersion] of tx.readVersions.entries()) {
         const curVersion = this.store.get(path)?.version || 0;
         if (curVersion !== expectedVersion) {
@@ -720,219 +740,6 @@ export class InMemoryFirestore {
     }
     throw new Error('ABORTED: Firestore transaction contention exceeded max retries');
   }
-}
-
-export interface RecordedNotaasRequest {
-  method: string;
-  url: string;
-  pathname: string;
-  headers: http.IncomingHttpHeaders;
-  rawBody: string;
-  body: Record<string, unknown> | null;
-}
-
-export type MockNotaasHandler = (
-  req: RecordedNotaasRequest,
-  res: http.ServerResponse,
-  defaultHandle: () => void,
-) => void | Promise<void>;
-
-export interface MockNotaasController {
-  baseUrl: string;
-  requests: RecordedNotaasRequest[];
-  documentsByRef: Map<string, Record<string, unknown>>;
-  setHandler(handler: MockNotaasHandler | null): void;
-  reset(): void;
-  close(): Promise<void>;
-}
-
-async function startMockNotaasServer(): Promise<MockNotaasController> {
-  const requests: RecordedNotaasRequest[] = [];
-  const documentsByRef = new Map<string, Record<string, unknown>>();
-  let customHandler: MockNotaasHandler | null = null;
-  let seq = 1;
-
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', () => {
-      const rawBody = Buffer.concat(chunks).toString('utf8');
-      let parsedBody: Record<string, unknown> | null = null;
-      if (rawBody.trim()) {
-        try {
-          parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
-        } catch {
-          parsedBody = null;
-        }
-      }
-      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
-      const recorded: RecordedNotaasRequest = {
-        method: req.method || 'GET',
-        url: req.url || '/',
-        pathname: parsedUrl.pathname,
-        headers: req.headers,
-        rawBody,
-        body: parsedBody,
-      };
-      requests.push(recorded);
-
-      const defaultHandle = () => {
-        const sendJson = (status: number, payload: unknown) => {
-          res.writeHead(status, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(payload));
-        };
-
-        if (recorded.method === 'POST' && recorded.pathname === '/v1/companies') {
-          sendJson(200, {
-            id: `notaas_comp_${seq++}`,
-            status: 'active',
-            cnpj: recorded.body?.cnpj,
-          });
-          return;
-        }
-
-        if (recorded.method === 'GET' && recorded.pathname === '/v1/sefaz/status') {
-          sendJson(200, { online: true, status: '107', message: 'Serviço em Operação (Homologação Mock)' });
-          return;
-        }
-
-        if (
-          recorded.method === 'POST' &&
-          (recorded.pathname === '/v1/nfce' || recorded.pathname === '/v1/nfe')
-        ) {
-          const body = recorded.body || {};
-          const model = recorded.pathname === '/v1/nfe' ? '55' : '65';
-          const num = Number(body.number || body.numero || seq++);
-          const serie = String(body.serie || '001').padStart(3, '0');
-          const ref = String(body.externalRef || `ref_${seq++}`);
-          const cnpjEmit = '11222333000181';
-          const base43 = `352610${cnpjEmit}${model}${serie}${String(num).padStart(9, '0')}1${String(num).padStart(8, '0')}`;
-          const accessKey = `${base43}${computeNfeAccessKeyDv(base43)}`;
-          const protocol = `1352600000${String(num).padStart(5, '0')}`;
-          const total = Number(body.valorTotal || 0).toFixed(2);
-          const xml = `<?xml version="1.0" encoding="UTF-8"?><nfeProc versao="4.00"><NFe><infNFe Id="NFe${accessKey}" versao="4.00"><ide><mod>${model}</mod><serie>${Number(serie)}</serie><nNF>${num}</nNF></ide><emit><CNPJ>${cnpjEmit}</CNPJ><xNome>CampoPet Teste Ltda</xNome></emit><total><ICMSTot><vNF>${total}</vNF></ICMSTot></total></infNFe></NFe><protNFe versao="4.00"><infProt><chNFe>${accessKey}</chNFe><nProt>${protocol}</nProt><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo></infProt></protNFe></nfeProc>`;
-
-          const docResp = {
-            id: `notaas_doc_${num}_${seq++}`,
-            externalRef: ref,
-            status: 'authorized',
-            cStat: '100',
-            xMotivo: 'Autorizado o uso da NF-e',
-            numero: num,
-            serie,
-            accessKey,
-            protocol,
-            xml,
-          };
-          documentsByRef.set(ref, docResp);
-          documentsByRef.set(docResp.id, docResp);
-          documentsByRef.set(accessKey, docResp);
-          sendJson(201, docResp);
-          return;
-        }
-
-        if (recorded.method === 'GET' && /^\/v1\/documents\/[^/]+$/.test(recorded.pathname)) {
-          const idOrKey = decodeURIComponent(recorded.pathname.replace('/v1/documents/', ''));
-          const found = documentsByRef.get(idOrKey);
-          if (!found) {
-            sendJson(404, { error: 'NOT_FOUND', message: 'Documento não encontrado no provedor.' });
-            return;
-          }
-          sendJson(200, found);
-          return;
-        }
-
-        if (recorded.method === 'GET' && /^\/v1\/documents\/[^/]+\/xml$/.test(recorded.pathname)) {
-          const idOrKey = decodeURIComponent(
-            recorded.pathname.replace('/v1/documents/', '').replace('/xml', ''),
-          );
-          const found = documentsByRef.get(idOrKey);
-          if (!found || typeof found.xml !== 'string') {
-            sendJson(404, { error: 'XML_NOT_FOUND', message: 'XML indisponível.' });
-            return;
-          }
-          res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8' });
-          res.end(found.xml);
-          return;
-        }
-
-        if (recorded.method === 'POST' && /^\/v1\/documents\/[^/]+\/cancel$/.test(recorded.pathname)) {
-          const idOrKey = decodeURIComponent(
-            recorded.pathname.replace('/v1/documents/', '').replace('/cancel', ''),
-          );
-          const found = documentsByRef.get(idOrKey);
-          if (found) {
-            found.status = 'canceled';
-          }
-          sendJson(200, {
-            ok: true,
-            approved: true,
-            status: 'canceled',
-            cStat: '135',
-            protocol: `1352699999${String(seq++).padStart(5, '0')}`,
-            message: 'Evento registrado e vinculado a NF-e',
-          });
-          return;
-        }
-
-        if (recorded.method === 'POST' && recorded.pathname === '/v1/documents/inutilize') {
-          sendJson(200, {
-            ok: true,
-            approved: true,
-            cStat: '102',
-            protocol: `1352688888${String(seq++).padStart(5, '0')}`,
-            message: 'Inutilização de número homologada',
-          });
-          return;
-        }
-
-        if (recorded.method === 'GET' && recorded.pathname === '/v1/dfe/inbound') {
-          sendJson(200, {
-            lastNsu: '000000000000001',
-            documents: [],
-          });
-          return;
-        }
-
-        sendJson(404, { error: 'MOCK_ROUTE_NOT_FOUND', pathname: recorded.pathname });
-      };
-
-      if (customHandler) {
-        Promise.resolve(customHandler(recorded, res, defaultHandle)).catch((err) => {
-          if (!res.headersSent) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: String(err) }));
-          }
-        });
-      } else {
-        defaultHandle();
-      }
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const addr = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-  return {
-    baseUrl,
-    requests,
-    documentsByRef,
-    setHandler(h) {
-      customHandler = h;
-    },
-    reset() {
-      requests.length = 0;
-      documentsByRef.clear();
-      customHandler = null;
-      seq = 1;
-    },
-    async close() {
-      await new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve())),
-      );
-    },
-  };
 }
 
 export interface ParsedZipEntry {
@@ -1038,14 +845,27 @@ export const SYNTHETIC_ORG_1 = 'org_alpha';
 export const SYNTHETIC_STORE_2 = 'store_beta';
 export const SYNTHETIC_ORG_2 = 'org_beta';
 export const SYNTHETIC_STORE_1_CNPJ = '11222333000181'; // CNPJ sintético válido (DV=81)
-export const SYNTHETIC_API_KEY = 'notaas_test_key_SYNTHETIC_99887766';
-export const SYNTHETIC_CSC_TOKEN = 'CSC_SYNTHETIC_SECRET_TOKEN_XYZ';
-export const SYNTHETIC_WEBHOOK_SECRET = 'whsec_synthetic_campopet_2026_test';
+export const SYNTHETIC_STORE_2_CNPJ = '45997418000153';
+export const SYNTHETIC_PFX_PASSWORD = 'senha-de-teste';
+/** Larga o bastante para os testes que mudam a data do sistema. */
+export const CERTIFICATE_VALIDITY = { validFrom: new Date('2025-01-01T00:00:00Z'), validUntil: new Date('2031-01-01T00:00:00Z') };
+
+/** Endereço completo de cliente, exigido na NF-e. */
+export const SYNTHETIC_ADDRESS = {
+  logradouro: 'Rua das Acácias',
+  numero: '45',
+  complemento: '',
+  bairro: 'Jardim Paulista',
+  cep: '14090000',
+  codigoMunicipio: '3543402',
+  cidade: 'Ribeirão Preto',
+  uf: 'SP',
+} as const;
 
 export interface FiscalIntegrationHarness {
   baseUrl: string;
   db: InMemoryFirestore;
-  mockNotaas: MockNotaasController;
+  gov: FakeGov;
   resetAndSeed(): Promise<void>;
   request(
     method: string,
@@ -1063,13 +883,18 @@ export interface FiscalIntegrationHarness {
     text: string;
     buffer: Buffer;
   }>;
-  signWebhookBody(rawBody: string, secret?: string): string;
+  /** Cria uma conta do Google que ainda não tem loja e devolve o token dela. */
+  addAccount(account: { uid: string; email: string; name?: string; email_verified?: boolean }): string;
   close(): Promise<void>;
 }
 
 export async function startFiscalIntegrationHarness(): Promise<FiscalIntegrationHarness> {
   const db = new InMemoryFirestore();
-  const mockNotaas = await startMockNotaasServer();
+  const gov = new FakeGov();
+  overrideGovConnection(gov.connect);
+  const certificates = [SYNTHETIC_STORE_1_CNPJ, SYNTHETIC_STORE_2_CNPJ].map((cnpj) =>
+    readA1Certificate(createTestPfx({ cnpj, ...CERTIFICATE_VALIDITY }), SYNTHETIC_PFX_PASSWORD),
+  );
 
   const tokenMap = new Map<string, DecodedIdToken>([
     [
@@ -1110,10 +935,6 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
     },
   };
 
-  process.env.NOTAAS_HOMOLOG_URL = mockNotaas.baseUrl;
-  process.env.NOTAAS_BASE_URL = mockNotaas.baseUrl;
-  process.env.NOTAAS_WEBHOOK_SECRET = SYNTHETIC_WEBHOOK_SECRET;
-  process.env.FISCAL_WEBHOOK_SECRET = SYNTHETIC_WEBHOOK_SECRET;
   process.env.APP_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
   setFirebaseAdminForTests({
@@ -1138,10 +959,11 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
       .slice(0, 7);
 
     // Organizações, assinaturas Pro e medidores de uso
-    for (const [orgId, storeId, storeName, cnpj] of [
-      [SYNTHETIC_ORG_1, SYNTHETIC_STORE_1, 'CampoPet Alpha Homologação', SYNTHETIC_STORE_1_CNPJ],
-      [SYNTHETIC_ORG_2, SYNTHETIC_STORE_2, 'CampoPet Beta Homologação', '45997418000153'],
-    ]) {
+    for (const [orgId, storeId, storeName, certificate] of [
+      [SYNTHETIC_ORG_1, SYNTHETIC_STORE_1, 'CampoPet Alpha Homologação', certificates[0]],
+      [SYNTHETIC_ORG_2, SYNTHETIC_STORE_2, 'CampoPet Beta Homologação', certificates[1]],
+    ] as const) {
+      const { cnpj } = certificate;
       await db.doc(`organizations/${orgId}`).set({
         id: orgId,
         name: storeName,
@@ -1200,31 +1022,24 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
       });
 
       await db.doc(`stores/${storeId}/settings/fiscal`).set({
-        provider: 'notaas',
         environment: 'homologacao',
-        companyId: `comp_${storeId}`,
         razaoSocial: storeName,
         nomeFantasia: storeName,
         stateRegistration: '123456789012',
+        municipalRegistration: '20031',
+        phone: '1636100000',
+        address: { logradouro: 'Avenida Independência', numero: '1200', complemento: '', bairro: 'Centro', cep: '14010000' },
         uf: 'SP',
+        cityCode: '3543402',
         taxRegime: 'simples_nacional',
         crt: '1',
         nfceSerie: '001',
         nfceNextNumber: 1,
         nfeSerie: '001',
         nfeNextNumber: 1,
-        cscId: '000001',
-        certificateInstalled: true,
-        certificateSubject: `CN=${storeName}`,
-        certificateValidUntil: '2027-12-31',
-        autoIntegrateInboundNfe: true,
         updatedAtIso: nowIso,
       });
-
-      await db.doc(`stores/${storeId}/private_secrets/fiscal`).set({
-        apiKeyEncrypted: encryptSecret(SYNTHETIC_API_KEY),
-        cscTokenEncrypted: encryptSecret(SYNTHETIC_CSC_TOKEN),
-      });
+      await saveCertificate(db as unknown as Firestore, storeId, certificate, 'uid_seed');
     }
 
     // Usuários sintéticos
@@ -1329,16 +1144,17 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
   return {
     baseUrl,
     db,
-    mockNotaas,
+    gov,
     async resetAndSeed() {
       db.clear();
-      mockNotaas.reset();
+      gov.reset();
       invalidateOrganizationEntitlementCache();
-      process.env.NOTAAS_HOMOLOG_URL = mockNotaas.baseUrl;
-      process.env.NOTAAS_BASE_URL = mockNotaas.baseUrl;
-      process.env.NOTAAS_WEBHOOK_SECRET = SYNTHETIC_WEBHOOK_SECRET;
-      process.env.FISCAL_WEBHOOK_SECRET = SYNTHETIC_WEBHOOK_SECRET;
       await seedBase();
+    },
+    addAccount(account) {
+      const token = `token_${account.uid}`;
+      tokenMap.set(token, { email_verified: true, ...account } as DecodedIdToken);
+      return token;
     },
     async request(method, reqPath, options = {}) {
       const headers: Record<string, string> = { ...(options.headers || {}) };
@@ -1358,13 +1174,19 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
         }
       }
 
-      const response = await fetch(`${baseUrl}${reqPath}`, {
-        method,
-        headers,
-        body: payloadBody,
+      if (payloadBody !== undefined) headers['Content-Length'] = String(Buffer.byteLength(payloadBody));
+
+      // O `fetch` do Node mede o tempo limite pelo relógio, que alguns testes adiantam em horas.
+      const { response, buffer } = await new Promise<{ response: http.IncomingMessage; buffer: Buffer }>((resolve, reject) => {
+        const outgoing = http.request(`${baseUrl}${reqPath}`, { method, headers, agent: false }, (incoming) => {
+          const chunks: Buffer[] = [];
+          incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
+          incoming.on('end', () => resolve({ response: incoming, buffer: Buffer.concat(chunks) }));
+          incoming.on('error', reject);
+        });
+        outgoing.on('error', reject);
+        outgoing.end(payloadBody);
       });
-      const arrayBuf = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuf);
       const text = buffer.toString('utf8');
       let json: Record<string, unknown> | null = null;
       try {
@@ -1373,22 +1195,18 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
         json = null;
       }
       return {
-        status: response.status,
-        headers: response.headers,
+        status: response.statusCode || 0,
+        headers: new Headers(Object.entries(response.headers).map(([name, value]): [string, string] => [name, String(value)])),
         json,
         text,
         buffer,
       };
     },
-    signWebhookBody(rawBody: string, secret = SYNTHETIC_WEBHOOK_SECRET): string {
-      const mac = crypto.createHmac('sha256', secret).update(Buffer.from(rawBody, 'utf8')).digest('hex');
-      return `sha256=${mac}`;
-    },
     async close() {
       await new Promise<void>((resolve, reject) =>
         httpServer.close((err) => (err ? reject(err) : resolve())),
       );
-      await mockNotaas.close();
+      overrideGovConnection(null);
       resetFirebaseAdminForTests();
     },
   };

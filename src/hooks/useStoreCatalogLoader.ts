@@ -646,6 +646,8 @@ export function useStoreCatalogLoader({
           );
         }
       } catch (err) {
+        // A loja suspensa não deixa ler os dados dela. O plano vem do servidor, para quem administra pagar e voltar a usar.
+        if (role === 'admin') await refreshOrgBilling(storeId);
         handleFirestoreError(err, OperationType.LIST, `stores/${storeId}`);
       } finally {
         setLoadingData(false);

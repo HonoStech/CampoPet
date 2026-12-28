@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   Building2,
   CheckCircle2,
+  CreditCard,
   Eye,
   EyeOff,
   Inbox,
@@ -34,6 +35,8 @@ import {
   updateSuperAdminLeadStatus,
   type PlatformContactLead,
 } from '../lib/apiClient.ts';
+import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
+import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
@@ -63,11 +66,11 @@ interface SuperAdminViewProps {
   openingDemo: boolean;
 }
 
-type SuperTab = 'stores' | 'access' | 'campopet';
+type SuperTab = 'stores' | 'access' | 'contracting' | 'campopet';
 
 const EMPTY_STORE_FORM = {
   name: '',
-  cityUf: '',
+  city: EMPTY_CITY,
   status: 'trial' as StoreStatus,
   plan: 'essential' as StorePlan,
   ownerName: '',
@@ -160,7 +163,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setEditingStore(store);
     setStoreForm({
       name: store.name,
-      cityUf: store.cityUf,
+      city: EMPTY_CITY,
       status: store.status,
       plan: store.plan,
       ownerName: store.ownerName,
@@ -179,14 +182,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setFeedback(null);
 
     const name = storeForm.name.trim().slice(0, 120);
-    const cityUf = storeForm.cityUf.trim().slice(0, 80);
+    // Depois de criada, quem troca o município é a própria loja: ele muda as regras da nota.
+    const cityUf = editingStore ? editingStore.cityUf : cityLabel(storeForm.city);
     const ownerName = storeForm.ownerName.trim().slice(0, 120);
     const ownerEmail = normalizeEmail(storeForm.ownerEmail).slice(0, 160);
     const contactPhone = storeForm.contactPhone.trim().slice(0, 30);
     const maxUsers = Math.min(500, Math.max(1, Number(storeForm.maxUsers) || 5));
 
     if (name.length < 2 || cityUf.length < 2) {
-      setErrorMsg('Informe o nome da loja e a cidade/UF.');
+      setErrorMsg('Informe o nome da loja e escolha o município.');
       return;
     }
     if (ownerName.length < 2 || !ownerEmail.includes('@')) {
@@ -199,7 +203,6 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       if (editingStore) {
         await updateDoc(doc(db, 'stores', editingStore.id), {
           name,
-          cityUf,
           status: storeForm.status,
           plan: storeForm.plan,
           ownerName,
@@ -470,7 +473,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
             Isolamento operacional e de assinaturas garantido
           </p>
           <p className="mt-0.5 text-[#4E5C2E]">
-            O perfil de Administrador Geral gerencia exclusivamente o cadastro e o status das lojas usuárias. Faturamento SaaS da plataforma, emissão fiscal Multi-CNPJ (Notaas), estoque, lotes FEFO, clientes e vendas permanecem isolados dentro de cada organização e unidade.
+            O perfil de Administrador Geral gerencia exclusivamente o cadastro e o status das lojas usuárias. Faturamento SaaS da plataforma, emissão fiscal por CNPJ, estoque, lotes FEFO, clientes e vendas permanecem isolados dentro de cada organização e unidade.
           </p>
         </div>
       </div>
@@ -597,6 +600,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         >
           <Users className="h-3.5 w-3.5" />
           Administradores &amp; Convites
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('contracting')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'contracting'
+              ? 'bg-[#3D4C20] text-[#FFFDF7]'
+              : 'text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#2C3618]'
+          }`}
+        >
+          <CreditCard className="h-3.5 w-3.5" />
+          Contratação e cobrança
         </button>
         <button
           type="button"
@@ -1006,6 +1021,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         </div>
       )}
 
+      {activeTab === 'contracting' && <ContractingAdminPanel />}
+
       {/* ABA 3: CampoPet (exclusiva da plataforma: contatos comerciais e reset de chaves de API) */}
       {activeTab === 'campopet' && (
         <div className="space-y-6">
@@ -1148,7 +1165,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                   e revoga todas as chaves de API ativas das organizações para que você informe novas chaves de acesso.
                 </p>
                 <p className="text-[11px] text-[#687745]">
-                  Importante: após o reset interno, rotacione também os segredos externos nos painéis AI Studio Secrets, Mercado Pago e Notaas.
+                  Importante: após o reset interno, rotacione também os segredos externos nos painéis AI Studio Secrets e Mercado Pago. O certificado A1 das lojas não é apagado.
                 </p>
               </div>
             </div>
@@ -1238,19 +1255,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Cidade / UF
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={storeForm.cityUf}
-                    onChange={(e) =>
-                      setStoreForm({ ...storeForm, cityUf: e.target.value })
-                    }
-                    placeholder="Ribeirão Preto / SP"
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-                  />
+                  {editingStore ? (
+                    <p className="text-xs text-[#4E5C2E]">
+                      <span className="block font-medium">Município</span>
+                      <span className="mt-2 block text-sm text-[#2C3618]">{editingStore.cityUf}</span>
+                      <span className="mt-1 block text-[11px]">A própria loja troca em Configurações.</span>
+                    </p>
+                  ) : (
+                    <CityPicker value={storeForm.city} onChange={(city) => setStoreForm({ ...storeForm, city })} required />
+                  )}
                 </div>
 
                 <div>

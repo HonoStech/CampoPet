@@ -17,17 +17,20 @@ import {
   Users,
 } from 'lucide-react';
 import { Eye, EyeOff } from 'lucide-react';
+import { fetchStoreFiscalConfig, updateStoreFiscalConfig } from '../lib/apiClient.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { maskCnpj } from '../lib/masking.ts';
+import { AppOperationalError, classifyError } from '../lib/errorHandling.ts';
 import { trackedGetDoc } from '../lib/queryMetrics.ts';
+import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
 import { PaymentGatewaySelectorPanel } from './PaymentGatewaySelectorPanel.tsx';
 import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
 import { makeSafeId, normalizeEmail } from '../lib/utils.ts';
 import {
   ROLE_LABELS,
   type AuditLog,
-  type IntegrationSettings,
+  type SanitizedFiscalConfigDTO,
   type StoreInvite,
   type StoreMainSettings,
   type StoreTenant,
@@ -52,7 +55,7 @@ interface SettingsAccessViewProps {
   onRefresh: () => Promise<void>;
 }
 
-type SettingsTab = 'store' | 'team' | 'integrations' | 'audit';
+type SettingsTab = 'store' | 'team' | 'payments' | 'audit';
 
 export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   storeId,
@@ -111,7 +114,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   >({
     storeName:
       mainSettings?.storeName || currentStore?.name || 'CampoPet — Agropecuária e Pet Shop',
-    cityUf: mainSettings?.cityUf || currentStore?.cityUf || 'Ribeirão Preto / SP',
+    cityUf: mainSettings?.cityUf || currentStore?.cityUf || '',
     cnpj: mainSettings?.cnpj || currentStore?.cnpj || '',
     stateRegistration: mainSettings?.stateRegistration || currentStore?.stateRegistration || '',
     taxRegime: mainSettings?.taxRegime || currentStore?.taxRegime || 'simples_nacional',
@@ -126,22 +129,12 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
     cbsRatePercent: mainSettings?.cbsRatePercent ?? 0.9,
   });
 
-  const [integForm, setIntegForm] = useState<
-    Omit<IntegrationSettings, 'updatedByUid' | 'createdAt' | 'updatedAt'>
-  >({
-    fiscalProvider: 'notaas',
-    fiscalEnvironment: 'simulator',
-    fiscalTokenHint: 'Provisionado no servidor da plataforma (Notaas SaaS)',
-    nfceSerie: '001',
-    nfceNextNumber: 1,
-    nfeSerie: '001',
-    nfeNextNumber: 1,
-    cscId: '000001',
-    whatsappEnvironment: 'simulator',
-    whatsappPhoneId: '',
-    whatsappWabaId: '',
-    whatsappMonthlyLimitBrl: 350,
-  });
+  const [city, setCity] = useState(EMPTY_CITY);
+  /** Cadastro fiscal como estava quando a tela abriu: só o que mudar aqui é enviado. */
+  const [openedFiscal, setOpenedFiscal] = useState<SanitizedFiscalConfigDTO | null>(null);
+  const isCityLoaded = openedFiscal !== null;
+  const [cityError, setCityError] = useState('');
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     if (mainSettings) {
@@ -164,48 +157,48 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
     }
   }, [mainSettings]);
 
+  /** A tela e a base de comparação mudam juntas: senão um valor antigo na tela pareceria uma alteração da pessoa. */
+  const showFiscal = (config: SanitizedFiscalConfigDTO) => {
+    setCity({ uf: config.uf, code: config.cityCode, name: config.cityName });
+    setStoreForm((form) => ({ ...form, taxRegime: config.taxRegime, stateRegistration: config.stateRegistration }));
+    setOpenedFiscal(config);
+  };
+
   useEffect(() => {
-    if (!isAdmin || !storeId) return;
-    let cancelled = false;
-    trackedGetDoc(doc(db, 'stores', storeId, 'settings', 'integrations'), {
-      module: 'SettingsAccessView',
-      logicalPath: 'stores/{storeId}/settings/integrations',
-    })
-      .then((snap) => {
-        if (cancelled) return;
-        if (snap.exists()) {
-          const d = snap.data() as IntegrationSettings;
-          setIntegForm({
-            fiscalProvider: d.fiscalProvider || 'notaas',
-            fiscalEnvironment: d.fiscalEnvironment || 'simulator',
-            fiscalTokenHint: d.fiscalTokenHint || '',
-            nfceSerie: d.nfceSerie || '001',
-            nfceNextNumber: d.nfceNextNumber ?? 1,
-            nfeSerie: d.nfeSerie || '001',
-            nfeNextNumber: d.nfeNextNumber ?? 1,
-            cscId: d.cscId || '000001',
-            whatsappEnvironment: d.whatsappEnvironment || 'simulator',
-            whatsappPhoneId: d.whatsappPhoneId || '',
-            whatsappWabaId: d.whatsappWabaId || '',
-            whatsappMonthlyLimitBrl: d.whatsappMonthlyLimitBrl ?? 350,
-          });
-        }
+    let isStale = false;
+    fetchStoreFiscalConfig(storeId)
+      .then(({ config }) => {
+        if (isStale) return;
+        showFiscal(config);
+        setCityError('');
       })
-      .catch(() => {
-        // Ignora quando em preview
+      .catch((err: unknown) => {
+        if (!isStale) setCityError(classifyError(err).userMessage);
       });
     return () => {
-      cancelled = true;
+      isStale = true;
     };
-  }, [isAdmin, storeId]);
+  }, [storeId, loadAttempt]);
 
   const handleSaveStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEditStore) return;
-    setSaving(true);
     setFeedback(null);
     setErrorBanner(null);
+    if (!city.code) {
+      setErrorBanner('Escolha o estado e o município da loja.');
+      return;
+    }
+    setSaving(true);
     try {
+      // CNPJ, inscrição, regime e município são gravados pelo servidor, que confere e usa os mesmos dados na nota.
+      const { config } = await updateStoreFiscalConfig(storeId, {
+        cnpj: storeForm.cnpj,
+        ...(city.code !== openedFiscal?.cityCode ? { uf: city.uf, cityCode: city.code } : {}),
+        ...(storeForm.stateRegistration !== openedFiscal?.stateRegistration ? { stateRegistration: storeForm.stateRegistration } : {}),
+        ...(storeForm.taxRegime !== openedFiscal?.taxRegime ? { taxRegime: storeForm.taxRegime } : {}),
+      });
+      showFiscal(config);
       const settingsRef = doc(db, 'stores', storeId, 'settings', 'main');
       const existing = await trackedGetDoc(settingsRef, {
         module: 'SettingsAccessView',
@@ -213,10 +206,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       });
       const payload = {
         storeName: storeForm.storeName,
-        cityUf: storeForm.cityUf,
-        cnpj: storeForm.cnpj,
-        stateRegistration: storeForm.stateRegistration,
-        taxRegime: storeForm.taxRegime,
         inactivityActiveDays: Number(storeForm.inactivityActiveDays),
         inactivityAttentionDays: Number(storeForm.inactivityAttentionDays),
         inactivityInactiveDays: Number(storeForm.inactivityInactiveDays),
@@ -237,6 +226,10 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       } else {
         await setDoc(settingsRef, {
           ...payload,
+          cityUf: config.cityUf,
+          cnpj: storeForm.cnpj,
+          stateRegistration: config.stateRegistration,
+          taxRegime: config.taxRegime,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -253,71 +246,16 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         createdAt: serverTimestamp(),
       });
       invalidateStoreCatalogCache(storeId);
-      setFeedback('Configurações da unidade salvas com sucesso.');
+      const { suspendedReason } = config.automation.issue;
+      setFeedback(
+        suspendedReason
+          ? `Configurações salvas. Atenção: a emissão automática de notas parou. ${suspendedReason}`
+          : 'Configurações da unidade salvas com sucesso.',
+      );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `stores/${storeId}/settings/main`);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSaveIntegrations = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isAdmin) return;
-    setSaving(true);
-    setFeedback(null);
-    setErrorBanner(null);
-    try {
-      const integRef = doc(db, 'stores', storeId, 'settings', 'integrations');
-      const existing = await trackedGetDoc(integRef, {
-        module: 'SettingsAccessView',
-        logicalPath: 'stores/{storeId}/settings/integrations',
-      });
-      const payload = {
-        fiscalProvider: integForm.fiscalProvider,
-        fiscalEnvironment: integForm.fiscalEnvironment,
-        fiscalTokenHint: integForm.fiscalTokenHint,
-        nfceSerie: integForm.nfceSerie,
-        nfceNextNumber: Number(integForm.nfceNextNumber),
-        nfeSerie: integForm.nfeSerie || '001',
-        nfeNextNumber: Number(integForm.nfeNextNumber || 1),
-        cscId: integForm.cscId || '000001',
-        whatsappEnvironment: integForm.whatsappEnvironment,
-        whatsappPhoneId: integForm.whatsappPhoneId,
-        whatsappWabaId: integForm.whatsappWabaId,
-        whatsappMonthlyLimitBrl: Number(integForm.whatsappMonthlyLimitBrl),
-        updatedByUid: actorUid,
-      };
-      if (existing.exists()) {
-        await updateDoc(integRef, {
-          ...payload,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(integRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await setDoc(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('audit')), {
-        action: 'UPDATE_INTEGRATIONS',
-        entityType: 'storeSettings',
-        entityId: 'integrations',
-        summary: `Parâmetros Notaas (${integForm.fiscalEnvironment}) e WhatsApp atualizados.`,
-        actorUid,
-        actorEmail,
-        actorRole: effectiveRole,
-        createdAt: serverTimestamp(),
-      });
-      setFeedback('Parâmetros fiscais e WhatsApp salvos.');
-    } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.WRITE,
-        `stores/${storeId}/settings/integrations`,
-      );
+      if (err instanceof AppOperationalError) setErrorBanner(err.userMessage);
+      else handleFirestoreError(err, OperationType.WRITE, `stores/${storeId}/settings/main`);
     } finally {
       setSaving(false);
     }
@@ -405,7 +343,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         createdAt: serverTimestamp(),
       });
       setTeamInviteEmail('');
-      setFeedback(`Convite criado para ${email}.`);
+      setFeedback(`Convite criado. O sistema não envia e-mail: peça para a pessoa abrir este site e entrar com a conta do Google ${email}.`);
       await onRefresh();
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'storeInvites');
@@ -438,7 +376,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             Configurações, Equipe &amp; Parâmetros
           </h1>
           <p className="mt-1 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
-            Dados da unidade, matriz de permissões RBAC e parâmetros Notaas / Pagamentos.
+            Dados da unidade, equipe e formas de pagamento.
           </p>
         </div>
 
@@ -450,7 +388,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-3.5 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F1EBDB] dark:hover:bg-[#272E20] cursor-pointer whitespace-nowrap"
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
-              Hub Fiscal Notaas
+              Hub Fiscal
             </button>
             <button
               type="button"
@@ -482,7 +420,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         {[
           { id: 'store', label: 'Dados da Loja & Tributação', icon: Store },
           { id: 'team', label: 'Equipe & RBAC', icon: Users },
-          { id: 'integrations', label: 'Parâmetros Notaas & Pagamentos', icon: FileSpreadsheet },
+          { id: 'payments', label: 'Pagamentos', icon: CreditCard },
           { id: 'audit', label: 'Auditoria (Admin)', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
@@ -516,7 +454,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             onSubmit={handleSaveStoreSettings}
             className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-6 space-y-5"
           >
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
                 Nome da loja
@@ -527,20 +465,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                 value={storeForm.storeName}
                 onChange={(e) =>
                   setStoreForm({ ...storeForm, storeName: e.target.value })
-                }
-                className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-sm text-[#2C3618] dark:text-[#F4F1E6] disabled:opacity-60"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Cidade / UF
-              </label>
-              <input
-                type="text"
-                disabled={!canEditStore}
-                value={storeForm.cityUf}
-                onChange={(e) =>
-                  setStoreForm({ ...storeForm, cityUf: e.target.value })
                 }
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-sm text-[#2C3618] dark:text-[#F4F1E6] disabled:opacity-60"
               />
@@ -581,6 +505,26 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             </div>
           </div>
 
+          <div className="border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
+            <CityPicker value={city} onChange={setCity} disabled={!canEditStore || !isCityLoaded} />
+            <p className="mt-1 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+              O estado define a SEFAZ e o ICMS das notas de produto. O município define o ISS e as regras da nota de serviço.
+            </p>
+            {cityError && (
+              <p role="alert" className="mt-1 text-xs font-medium text-[#964427] dark:text-[#F2A990]">
+                Não foi possível carregar o município da loja. {cityError}{' '}
+                <button type="button" onClick={() => setLoadAttempt((n) => n + 1)} className="font-semibold underline cursor-pointer">
+                  Tentar de novo
+                </button>
+              </p>
+            )}
+            {isCityLoaded && !city.code && (
+              <p role="alert" className="mt-1 text-xs font-medium text-[#964427] dark:text-[#F2A990]">
+                Escolha o município da loja. O cadastro atual{storeForm.cityUf ? ` ("${storeForm.cityUf}")` : ''} não aponta para um município da lista.
+              </p>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
             <div>
               <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
@@ -615,10 +559,11 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
               >
                 <option value="simples_nacional">Simples Nacional</option>
-                <option value="regime_regular">Regime Regular</option>
+                <option value="mei">MEI</option>
+                <option value="regime_regular">Regime regular (Lucro Presumido ou Real)</option>
               </select>
               <p className="mt-1 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Se o Hub Fiscal já foi configurado, as notas usam o regime definido lá.
+                É o mesmo dado do Hub Fiscal e precisa ser igual ao cadastro na Receita Federal.
               </p>
             </div>
           </div>
@@ -735,7 +680,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                   Equipe, Convites &amp; Perfis RBAC
                 </h2>
                 <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  O plano Essential e Pro liberam controle granular com 4 perfis operacionais (Proprietário, Gerente, Operador de Caixa e Estoquista).
+                  Quatro perfis, em todos os planos: Proprietário, Gerente, Operador de Caixa e Estoquista.
                 </p>
               </div>
               <span className="font-mono text-xs font-semibold text-[#3D4C20] dark:text-[#A9C27B] tabular-nums">
@@ -822,7 +767,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
                   >
                     <MailPlus className="h-3.5 w-3.5" />
-                    Enviar convite
+                    Criar convite
                   </button>
                 </div>
               </form>
@@ -921,8 +866,8 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         </div>
       )}
 
-      {/* ABA 3: Integracoes Notaas & Pagamentos */}
-      {activeTab === 'integrations' && (
+      {/* ABA 3: Pagamentos */}
+      {activeTab === 'payments' && (
         <div className="space-y-6">
           {!isAdmin ? (
             <div className="flex items-start gap-3 rounded-lg border border-[#B55835]/30 bg-[#F8E9DF] dark:bg-[#341E17] p-5 text-sm text-[#964427] dark:text-[#F2A990]">
@@ -935,94 +880,11 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               </div>
             </div>
           ) : (
-            <>
-              <PaymentGatewaySelectorPanel
-                storeId={storeId}
-                isAdmin={isAdmin}
-                onChanged={onRefresh}
-              />
-
-              <form
-                onSubmit={handleSaveIntegrations}
-                className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-6 space-y-5"
-              >
-              <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] p-4 space-y-3 max-w-xl">
-                <p className="flex items-center gap-2 text-sm font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                  <FileSpreadsheet className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" />
-                  Provedor Fiscal Multi-CNPJ (Notaas & NNotas)
-                </p>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <select
-                    value={integForm.fiscalProvider}
-                    onChange={(e) =>
-                      setIntegForm({
-                        ...integForm,
-                        fiscalProvider: e.target
-                          .value as IntegrationSettings['fiscalProvider'],
-                      })
-                    }
-                    className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  >
-                    <option value="notaas">Notaas</option>
-                    <option value="nnotas">NNotas</option>
-                    <option value="none">Desativado</option>
-                  </select>
-                  <select
-                    value={integForm.fiscalEnvironment}
-                    onChange={(e) =>
-                      setIntegForm({
-                        ...integForm,
-                        fiscalEnvironment: e.target
-                          .value as IntegrationSettings['fiscalEnvironment'],
-                      })
-                    }
-                    className="w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
-                  >
-                    <option value="simulator">Homologação Local (Sandbox)</option>
-                    <option value="homologation">SEFAZ Homologação</option>
-                    <option value="production">SEFAZ Produção</option>
-                  </select>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Série NFC-e</label>
-                    <input
-                      type="text"
-                      value={integForm.nfceSerie}
-                      onChange={(e) =>
-                        setIntegForm({ ...integForm, nfceSerie: e.target.value })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-1.5 text-xs font-mono text-[#2C3618] dark:text-[#F4F1E6]"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">Próx. nº NFC-e</label>
-                    <input
-                      type="number"
-                      value={integForm.nfceNextNumber}
-                      onChange={(e) =>
-                        setIntegForm({
-                          ...integForm,
-                          nfceNextNumber: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-1.5 text-xs font-mono text-[#2C3618] dark:text-[#F4F1E6] tabular-nums"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="rounded-lg bg-[#3D4C20] px-5 py-2.5 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-                >
-                  {saving ? 'Salvando...' : 'Salvar parâmetros de integração'}
-                </button>
-              </div>
-            </form>
-            </>
+            <PaymentGatewaySelectorPanel
+              storeId={storeId}
+              isAdmin={isAdmin}
+              onChanged={onRefresh}
+            />
           )}
         </div>
       )}

@@ -34,18 +34,20 @@ export interface EntitlementResult {
   usagePercent?: number;
 }
 
+const DAY_MS = 86_400_000;
+
+/** Fim do dia no horário de Brasília (UTC-3). */
+const endOfDayMs = (isoDate: string) => new Date(`${isoDate.slice(0, 10)}T23:59:59-03:00`).getTime();
+
 export function isTrialExpired(sub: OrganizationSubscription, nowMs = Date.now()): boolean {
-  if (sub.status !== 'trialing') return false;
-  if (!sub.trialEndsAt) return false;
-  const endsMs = new Date(`${sub.trialEndsAt.slice(0, 10)}T23:59:59Z`).getTime();
-  return Number.isFinite(endsMs) && nowMs > endsMs;
+  return sub.status === 'trialing' && Boolean(sub.trialEndsAt) && nowMs > endOfDayMs(sub.trialEndsAt);
 }
 
 export function getTrialDaysRemaining(sub: OrganizationSubscription, nowMs = Date.now()): number {
   if (sub.status !== 'trialing' || !sub.trialEndsAt) return 0;
-  const endsMs = new Date(`${sub.trialEndsAt.slice(0, 10)}T23:59:59Z`).getTime();
+  const endsMs = endOfDayMs(sub.trialEndsAt);
   if (!Number.isFinite(endsMs)) return 0;
-  return Math.max(0, Math.ceil((endsMs - nowMs) / 86_400_000));
+  return Math.max(0, Math.ceil((endsMs - nowMs) / DAY_MS));
 }
 
 /** Dias de uso liberados depois do vencimento, para a loja não parar por um atraso curto. */
@@ -53,12 +55,7 @@ export const SUBSCRIPTION_GRACE_DAYS = 5;
 
 export type SubscriptionPeriodState = 'current' | 'grace' | 'expired';
 
-const DAY_MS = 86_400_000;
-
-function endOfPeriodMs(sub: OrganizationSubscription): number {
-  // Fim do dia em São Paulo (UTC-3).
-  return new Date(`${String(sub.currentPeriodEnd || '').slice(0, 10)}T23:59:59-03:00`).getTime();
-}
+const endOfPeriodMs = (sub: OrganizationSubscription) => endOfDayMs(String(sub.currentPeriodEnd || ''));
 
 /** Situação do período pago. Teste grátis, demonstração e plano sem cobrança registrada seguem como 'current'. */
 export function getSubscriptionPeriodState(
@@ -77,14 +74,16 @@ export function getDaysUntilPeriodEnd(sub: OrganizationSubscription, nowMs = Dat
   return Number.isFinite(endsMs) ? Math.floor((endsMs - nowMs) / DAY_MS) : Number.POSITIVE_INFINITY;
 }
 
-export function resolveEffectivePlanId(sub: OrganizationSubscription): PlanId {
+type PlanOfSubscription = Pick<OrganizationSubscription, 'planId' | 'status' | 'addons'>;
+
+export function resolveEffectivePlanId(sub: PlanOfSubscription): PlanId {
   if (sub.status === 'trialing') {
     return TRIAL_UNLOCKED_PLAN;
   }
   return sub.planId;
 }
 
-export function computeEffectiveQuotas(sub: OrganizationSubscription): EffectiveQuotas {
+export function computeEffectiveQuotas(sub: PlanOfSubscription): EffectiveQuotas {
   const effectivePlanId = resolveEffectivePlanId(sub);
   const basePlan = PLAN_CATALOG[effectivePlanId];
 

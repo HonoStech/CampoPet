@@ -1,8 +1,10 @@
 /**
- * Alíquotas nacionais de IBS/CBS por ano e separação do preço de prateleira em produto + tributo.
+ * Alíquotas nacionais de IBS/CBS por vigência e separação do preço de prateleira em produto + tributo.
  *
  * Fontes: LC 214/2025, arts. 343, 344, 346 e 347; Resolução do Senado Federal nº 61/2026 (CBS de referência de 10,5%
  * em 2027, menos 0,1 ponto do art. 347); NT 2025.002-RTC, regras UB18-10 e UB56-20, que rejeitam alíquota diferente.
+ * Início da cobrança: comunicado conjunto RFB/CGIBS de 23/12/2026, sujeito a referendo do STF. Se a data ou uma
+ * alíquota mudar, é só aqui que se altera.
  */
 
 export interface IbsCbsRates {
@@ -12,26 +14,29 @@ export interface IbsCbsRates {
   cbs?: number;
 }
 
-const OFFICIAL_RATES: Record<number, IbsCbsRates> = {
-  2026: { ibsState: 0.1, ibsCity: 0, cbs: 0.9 },
-  2027: { ibsState: 0.05, ibsCity: 0.05, cbs: 10.4 },
-  2028: { ibsState: 0.05, ibsCity: 0.05 },
-};
+/** Da vigência mais nova para a mais antiga. */
+const RATE_PERIODS: { from: string; until: string; rates: IbsCbsRates }[] = [
+  { from: '2028-01-01', until: '2028-12-31', rates: { ibsState: 0.05, ibsCity: 0.05 } },
+  { from: '2027-01-01', until: '2027-12-31', rates: { ibsState: 0.05, ibsCity: 0.05, cbs: 10.4 } },
+  { from: '2026-01-01', until: '2026-12-31', rates: { ibsState: 0.1, ibsCity: 0, cbs: 0.9 } },
+];
 
-/** Primeiro ano em que IBS e CBS somam ao total da nota e o PIS/COFINS deixa de existir. */
-export const FIRST_FULL_CBS_YEAR = 2027;
+/** A partir daqui IBS e CBS somam ao total da nota, o PIS/COFINS deixa de existir e o Simples passa a informá-los. */
+export const TAX_COLLECTION_START = '2027-03-01';
 
-export function officialIbsCbsRates(year: number): IbsCbsRates | undefined {
-  return OFFICIAL_RATES[year];
+export const isTaxCollected = (date: string) => date >= TAX_COLLECTION_START;
+
+export function officialIbsCbsRates(date: string): IbsCbsRates | undefined {
+  return RATE_PERIODS.find((p) => date >= p.from && date <= p.until)?.rates;
 }
 
 /**
- * Ano da tributação de uma nota. A devolução desfaz a operação original, então segue o ano da nota devolvida
- * (posições 3 e 4 da chave de acesso).
+ * Data que define a tributação de uma nota. A devolução desfaz a operação original, então segue o mês da nota
+ * devolvida (posições 3 a 6 da chave de acesso).
  */
-export function resolveTaxYear(todayIso: string, returnedAccessKey?: string): number {
+export function resolveTaxDate(todayIso: string, returnedAccessKey?: string): string {
   const key = String(returnedAccessKey || '');
-  return key.length === 44 ? 2000 + Number(key.slice(2, 4)) : Number(todayIso.slice(0, 4));
+  return key.length === 44 ? `20${key.slice(2, 4)}-${key.slice(4, 6)}-01` : todayIso.slice(0, 10);
 }
 
 /** Redução de alíquota por classificação tributária; só as conferidas para o ramo. */
@@ -54,6 +59,8 @@ export interface TaxIncludedItem {
   /** ICMS destacado, que sai da base do IBS/CBS; 0 quando o item não destaca. */
   icmsPercent: number;
   reductionPercent: number;
+  /** As mesmas alíquotas do destaque do item: sem alíquota oficial no ano, cada produto pode ter a sua. */
+  rates: Required<IbsCbsRates>;
 }
 
 export interface TaxExclusiveItem {
@@ -67,18 +74,18 @@ export interface TaxExclusiveItem {
   totalCents: number;
 }
 
-const percentOf = (cents: number, percent: number) => Math.round((cents * Math.round(percent * 10_000)) / 1_000_000);
+export const percentOf = (cents: number, percent: number) => Math.round((cents * Math.round(percent * 10_000)) / 1_000_000);
 
 /**
  * O preço anunciado ao consumidor já inclui os tributos, mas a nota leva o produto sem IBS/CBS e soma os dois por fora.
  * Devolve os valores da nota cujo total é o que o cliente pagou, no máximo um centavo abaixo quando o arredondamento
  * não permite o valor exato; nunca acima, porque a SEFAZ rejeita pagamento menor que o total (rejeição 865).
  */
-export function splitTaxIncludedItems(items: TaxIncludedItem[], rates: Required<IbsCbsRates>): TaxExclusiveItem[] {
+export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveItem[] {
   const work = items.map((it) => {
     const target = it.grossCents - it.discountCents + it.freightCents + it.additionsCents;
     const keep = 1 - it.reductionPercent / 100;
-    const effective = [rates.ibsState, rates.ibsCity, rates.cbs].map((p) => p * keep);
+    const effective = [it.rates.ibsState, it.rates.ibsCity, it.rates.cbs].map((p) => p * keep);
     const totalFor = (base: number) => {
       const taxable = base - percentOf(base, it.icmsPercent);
       return base + effective.reduce((sum, p) => sum + percentOf(taxable, p), 0);

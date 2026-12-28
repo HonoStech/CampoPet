@@ -73,12 +73,20 @@ service cloud.firestore {
         : '';
     }
 
+    // A empresa de quem administra é a da loja em que a pessoa trabalha. O `organizationId` do cadastro dela não decide
+    // acesso: o cadastro é gravado pelo navegador, enquanto a loja só entra nele por convite ou pelo servidor.
+    function userOrgId() {
+      return userDoc().storeId != '' && userDoc().role in ['admin', 'manager']
+        ? storeOrgId(userDoc().storeId)
+        : '';
+    }
+
     function isSameOrganization(orgId) {
       return isVerifiedUser()
         && hasUserDoc()
         && userDoc().active == true
-        && userDoc().get('organizationId', '') == orgId
-        && orgId != '';
+        && orgId != ''
+        && userOrgId() == orgId;
     }
 
     function hasStoreAccess(storeId) {
@@ -88,7 +96,7 @@ service cloud.firestore {
         && storeExistsAndActive(storeId)
         && (
           userDoc().storeId == storeId ||
-          (userDoc().role in ['admin', 'manager'] && userDoc().get('organizationId', '') != '' && userDoc().get('organizationId', '') == storeOrgId(storeId))
+          (userDoc().role == 'admin' && userOrgId() != '' && userOrgId() == storeOrgId(storeId))
         );
     }
 
@@ -179,7 +187,7 @@ service cloud.firestore {
         && (d.maxUsers is int || d.maxUsers is float) && (d.maxUsers == -1 || (d.maxUsers >= 1 && d.maxUsers <= 1000))
         && (!('cnpj' in d) || strRange(d.cnpj, 0, 20))
         && (!('stateRegistration' in d) || strRange(d.stateRegistration, 0, 30))
-        && (!('taxRegime' in d) || d.taxRegime in ['simples_nacional', 'regime_regular'])
+        && (!('taxRegime' in d) || d.taxRegime in ['simples_nacional', 'mei', 'regime_regular'])
         && (!('hasA1Certificate' in d) || d.hasA1Certificate is bool)
         && (!('a1CertSubject' in d) || strRange(d.a1CertSubject, 0, 160))
         && (!('a1CertExpiresAt' in d) || strRange(d.a1CertExpiresAt, 0, 20))
@@ -248,7 +256,7 @@ service cloud.firestore {
         && strRange(d.cityUf, 2, 80)
         && strRange(d.cnpj, 0, 20)
         && strRange(d.stateRegistration, 0, 30)
-        && d.taxRegime in ['simples_nacional', 'regime_regular']
+        && d.taxRegime in ['simples_nacional', 'mei', 'regime_regular']
         && numNonNeg(d.inactivityActiveDays)
         && numNonNeg(d.inactivityAttentionDays)
         && numNonNeg(d.inactivityInactiveDays)
@@ -258,41 +266,6 @@ service cloud.firestore {
         && isValidOptionalIsoDate(d.ibsCbsSimplesStart)
         && numBounded(d.ibsRatePercent, 100)
         && numBounded(d.cbsRatePercent, 100)
-        && strRange(d.updatedByUid, 1, 128)
-        && d.createdAt is timestamp
-        && d.updatedAt is timestamp;
-    }
-
-    function isValidIntegrationSettings(d) {
-      return d.keys().hasAll([
-          'fiscalProvider', 'fiscalEnvironment', 'fiscalTokenHint',
-          'nfceSerie', 'nfceNextNumber', 'whatsappEnvironment',
-          'whatsappPhoneId', 'whatsappWabaId', 'whatsappMonthlyLimitBrl',
-          'updatedByUid', 'createdAt', 'updatedAt'
-        ])
-        && d.keys().hasOnly([
-          'fiscalProvider', 'fiscalEnvironment', 'fiscalTokenHint',
-          'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber', 'cscId',
-          'whatsappEnvironment', 'whatsappPhoneId', 'whatsappWabaId',
-          'whatsappMonthlyLimitBrl', 'mpConnected', 'mpEnvironment',
-          'mpPublicKey', 'mpMaskedAccessToken', 'updatedByUid', 'createdAt', 'updatedAt'
-        ])
-        && d.fiscalProvider in ['none', 'notaas', 'nnotas']
-        && d.fiscalEnvironment in ['simulator', 'homologation', 'production']
-        && strRange(d.fiscalTokenHint, 0, 40)
-        && strRange(d.nfceSerie, 0, 10)
-        && numNonNeg(d.nfceNextNumber)
-        && (!('nfeSerie' in d) || strRange(d.nfeSerie, 0, 10))
-        && (!('nfeNextNumber' in d) || numNonNeg(d.nfeNextNumber))
-        && (!('cscId' in d) || strRange(d.cscId, 0, 40))
-        && d.whatsappEnvironment in ['simulator', 'production']
-        && strRange(d.whatsappPhoneId, 0, 60)
-        && strRange(d.whatsappWabaId, 0, 60)
-        && numNonNeg(d.whatsappMonthlyLimitBrl)
-        && (!('mpConnected' in d) || d.mpConnected is bool)
-        && (!('mpEnvironment' in d) || d.mpEnvironment in ['sandbox', 'production'])
-        && (!('mpPublicKey' in d) || strRange(d.mpPublicKey, 0, 140))
-        && (!('mpMaskedAccessToken' in d) || strRange(d.mpMaskedAccessToken, 0, 80))
         && strRange(d.updatedByUid, 1, 128)
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -639,16 +612,6 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
-    function isValidStaffOrderTransition(ex, inc) {
-      return (ex.status == 'aguardando_pagamento' && inc.status in ['em_preparo', 'cancelado'])
-        || (ex.status == 'em_preparo' && (
-          (ex.fulfillmentType == 'retirada' && inc.status == 'pronto_retirada') ||
-          (ex.fulfillmentType == 'entrega' && inc.status == 'saiu_entrega') ||
-          inc.status == 'cancelado'
-        ))
-        || (ex.status in ['pronto_retirada', 'saiu_entrega'] && inc.status in ['entregue', 'cancelado']);
-    }
-
     function isValidCustomerOrderTransition(ex, inc) {
       return ex.status == 'aguardando_pagamento' && inc.status == 'cancelado';
     }
@@ -783,6 +746,7 @@ service cloud.firestore {
         (isVerifiedUser() && resource.data.storeId != '' && resource.data.role != 'super_admin' && isStoreManagerOrAdmin(resource.data.storeId));
       allow create: if isValidId(userId)
         && isValidUserProfile(incoming())
+        && incoming().get('organizationId', '') == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
@@ -792,6 +756,7 @@ service cloud.firestore {
         );
       allow update: if isValidId(userId)
         && isValidUserProfile(incoming())
+        && incoming().get('organizationId', '') in ['', existing().get('organizationId', '')]
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -812,7 +777,7 @@ service cloud.firestore {
         (isVerifiedUser() && storeId == 'demo_campopet' && resource.data.get('isDemo', false) == true) ||
         hasStoreAccess(storeId)
       );
-      allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().get('organizationId', '') != '' && resource.data.get('organizationId', '') == userDoc().get('organizationId', ''));
+      allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'admin' && userOrgId() != '' && resource.data.get('organizationId', '') == userOrgId());
       allow create: if isValidId(storeId)
         && isSuperAdmin()
         && isValidStoreTenant(incoming())
@@ -896,20 +861,28 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
       }
 
+      // Documento antigo, sem uso: so o servidor mexe nele.
       match /settings/integrations {
         allow get: if isValidId(storeId) && isStoreAdmin(storeId);
-        allow create: if isValidId(storeId)
-          && isStoreAdmin(storeId)
-          && isValidIntegrationSettings(incoming())
-          && incoming().updatedByUid == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isValidId(storeId)
-          && isStoreAdmin(storeId)
-          && isValidIntegrationSettings(incoming())
-          && incoming().updatedByUid == request.auth.uid
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time;
+        allow write: if false;
+      }
+
+      // Ciencia do proprietario, notas de servico, fila e travas de emissao passam sempre pelo servidor.
+      match /fiscalAutomationConsents/{consentId} {
+        allow read, write: if false;
+      }
+
+      match /serviceInvoices/{invoiceId} {
+        allow read, write: if false;
+      }
+
+      match /fiscalEmissionLocks/{lockId} {
+        allow read, write: if false;
+      }
+
+      // Enderecos dos aparelhos que recebem notificacoes: so o servidor le e grava.
+      match /pushDevices/{deviceId} {
+        allow read, write: if false;
       }
 
       match /catalogCategories/{categoryId} {
@@ -1124,16 +1097,12 @@ service cloud.firestore {
         allow update: if isValidId(storeId) && isValidId(orderId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           && incoming().updatedAt == request.time
-          && (
-            (isStoreStaff(storeId) && isValidStaffOrderTransition(existing(), incoming())) ||
-            (
-              isVerifiedUser()
-              && (isDemoStore(storeId) || hasStoreAccess(storeId))
-              && existing().customerUid == request.auth.uid
-              && existing().isDemoShowcase == false
-              && isValidCustomerOrderTransition(existing(), incoming())
-            )
-          );
+          // A equipe muda o status pelo servidor, que cuida do estoque, do pagamento e da nota do pedido.
+          && isVerifiedUser()
+          && (isDemoStore(storeId) || hasStoreAccess(storeId))
+          && existing().customerUid == request.auth.uid
+          && existing().isDemoShowcase == false
+          && isValidCustomerOrderTransition(existing(), incoming());
         allow delete: if false;
       }
 

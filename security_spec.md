@@ -25,8 +25,11 @@
    - `createdAt`/`updatedAt` timestamps must match `request.time`; IDs match `^[a-zA-Z0-9_\-]+$` (`<= 128` chars).
    - ISO dates match `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`.
    - Prices, quantities, rates, and order totals have explicit finite upper bounds (`numBounded`).
-9. **Secret Boundaries (Mercado Pago, Notaas & WhatsApp)**:
+9. **Secret Boundaries (Mercado Pago, certificado A1 & WhatsApp)**:
    - Private credentials live exclusively in server-side `process.env` or `stores/{storeId}/secrets/*` (never `VITE_*`).
+   - The A1 certificate and its password are stored encrypted (AES-256-GCM) in `stores/{storeId}/private_secrets/fiscalCertificate`, readable only by the server, and never returned to the browser.
+   - Certificates uploaded before the direct SEFAZ integration live in `private_secrets/fiscal`; the server moves them to `fiscalCertificate` on first use and clears the old fields.
+   - `fiscalJobs`, `fiscalAutomationConsents` and `serviceInvoices` are server-only. Consents are append-only: each acceptance or withdrawal is a new record.
    - Store and SaaS Mercado Pago webhooks verify `x-signature` HMAC-SHA256 when a webhook secret is configured.
 
 ## Dirty Dozen + Order/Cross-Tenant Adversarial Payloads (Expected: PERMISSION_DENIED)

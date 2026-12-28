@@ -48,14 +48,15 @@ export const googleAuthProvider = new GoogleAuthProvider();
 export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 export const logOut = () => signOut(auth);
 
-export enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
-}
+export const OperationType = {
+  CREATE: 'create',
+  UPDATE: 'update',
+  DELETE: 'delete',
+  LIST: 'list',
+  GET: 'get',
+  WRITE: 'write',
+} as const;
+export type OperationType = (typeof OperationType)[keyof typeof OperationType];
 
 export interface SafeErrorLogPayload {
   correlationId: string;

@@ -80,7 +80,7 @@ export function generatePixEmvBrCode(params: {
   const tlv = (id: string, value: string): string =>
     `${id}${String(value.length).padStart(2, '0')}${value}`;
   const name = cleanAscii(params.merchantName, 25, 'LOJA');
-  const city = cleanAscii(params.merchantCity, 15, 'SAO PAULO');
+  const city = cleanAscii(params.merchantCity, 15, 'BRASIL');
   const txid = params.txid.replace(/[^A-Za-z0-9]/g, '').slice(0, 25) || '***';
   const amount = (cents / 100).toFixed(2);
 

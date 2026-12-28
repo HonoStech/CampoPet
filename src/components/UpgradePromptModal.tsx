@@ -130,7 +130,7 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
               Plano {targetPlan.name} · {formatBRL(targetPlan.monthlyPriceBrl)}/mês
             </span>
             <span className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3] tabular-nums">
-              Anual: {formatBRL(targetPlan.annualMonthlyPriceBrl)}/mês
+              Anual: {formatBRL(targetPlan.annualTotalBrl)}
             </span>
           </div>
           <ul className="mt-2 space-y-1 text-xs text-[#2C3618] dark:text-[#F4F1E6]">

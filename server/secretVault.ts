@@ -30,6 +30,11 @@ function resolveEncryptionKey(): Buffer {
   return ephemeralDevKey;
 }
 
+/** Sem chave fixa, o que for cifrado agora não abre depois que o servidor reiniciar. */
+export function hasPersistentEncryptionKey(): boolean {
+  return Boolean((process.env.APP_ENCRYPTION_KEY || process.env.FISCAL_CERT_ENCRYPTION_KEY || '').trim());
+}
+
 export function encryptSecret(plaintext: string): string {
   const clean = String(plaintext ?? '');
   if (!clean) return '';

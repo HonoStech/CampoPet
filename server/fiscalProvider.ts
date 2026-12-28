@@ -1,10 +1,6 @@
 /**
- * Arquitetura Dual-Provider Fiscal CampoPet (Adapter Pattern):
- * - NotaasFiscalAdapter (`providerKey: 'notaas'`)
- * - NNotasFiscalAdapter (`providerKey: 'nnotas'`)
- *
- * Segredos (API Key, API Secret, CSC, .pfx + senha) ficam isolados em
- * `stores/{storeId}/private_secrets/fiscal` criptografados com AES-256-GCM.
+ * Serviço fiscal do CampoPet: numeração, emissão, eventos e notas recebidas.
+ * A conversa com os órgãos fica em `server/sefaz`; o cadastro da loja, em `fiscalContext.ts`.
  */
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -13,7 +9,6 @@ import type {
   FiscalDocumentItem,
   FiscalDocumentStatus,
   FiscalEnvironment,
-  FiscalProviderKey,
   FiscalReturnSource,
   InboundDfeDocument,
   InboundItemTaxAdjustment,
@@ -22,36 +17,33 @@ import type {
   ProductVariant,
   SanitizedFiscalConfigDTO,
   StoreMainSettings,
+  StoreOrder,
   TaxAreaRule,
   TaxRegime,
 } from '../src/types/domain.ts';
+import { TAX_REGIME_LABELS } from '../src/types/domain.ts';
 import {
   canTransitionFiscalStatus,
   computeInboundItemTaxAdjustment,
   computeRegularRegimeIbsCbs,
   crtForRegime,
   filterFiscalEligibleItems,
-  fromCents,
   getDateSaoPaulo,
   getMonthlyXmlAvailability,
   getYearMonthSaoPaulo,
   inferUfFromAccessKey,
-  mapPaymentMethodToSefazCode,
+  isUnansweredLegacyNote,
   apportionFiscalAdjustments,
   mergeTaxAreaRules,
   resolveIcmsSituationCode,
   resolveOutboundSaleCfop,
   resolveStoreTaxRegime,
-  resolveStoreUf,
   TAX_AREA_LABELS,
-  toCents,
   validateAndNormalizeFiscalTotals,
   type InboundItemTaxOverrideInput,
-  type RegularRegimeIbsCbsItem,
   getCalendarDateSaoPaulo,
 } from '../src/lib/fiscalAutomation.ts';
 import {
-  computeNfeAccessKeyDv,
   formatCnpj,
   isValidCnpj,
   isValidCpfOrCnpj,
@@ -60,71 +52,57 @@ import {
   normalizeCpfOrCnpj,
   normalizeNfeAccessKey,
 } from '../src/lib/fiscalIdentifiers.ts';
-import { maskApiKey, maskCnpj, maskDocument } from '../src/lib/masking.ts';
+import { resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
+import { maskDocument } from '../src/lib/masking.ts';
 import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
 import { NO_EXPIRY_DATE } from '../src/lib/utils.ts';
+import { assertEntitlementForStore, EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
-import { assertEntitlementForStore } from './entitlementGuard.ts';
+import {
+  automationScope,
+  isInboundAutomatic,
+  loadFiscalContext,
+  normalizeFiscalEnvironment,
+  removeCertificate,
+  saveCertificate,
+  toFiscalConfigDTO,
+  type FiscalContext,
+  type StoredFiscalSettings,
+  type StoredInutilizedRange,
+  type StoreFiscalAddress,
+  type InboundQueue,
+} from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
+import { cancelJobRef, closeJobOf, fiscalJobRef, queueNoteToCancel, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
+import type {
+  ContingencyType,
+  FiscalEmissionInput,
+  FiscalEmissionItem,
+  FiscalEventResult,
+  FiscalRecipientAddress,
+  InboundPage,
+  ManifestEvent,
+  PreparedNote,
+  RemoteNote,
+} from './fiscalTypes.ts';
+import { announceInbound, captureScope, listAwaitingAcknowledgement, listOpenInbound, remindUnanswered, scheduleCapture } from './inboundNotices.ts';
+import { openInboundQueue, saveInboundQueue } from './inboundQueue.ts';
 import { logStructured } from './logger.ts';
-import { FIRST_FULL_CBS_YEAR, resolveTaxYear } from '../src/lib/ibsCbsRates.ts';
-import {
-  buildNotaasEmissionBody,
-  MANIFEST_EVENT_CODES,
-  resolveNotaasTarget,
-  toNotaasInboundDocument,
-} from './notaasPlatformContract.ts';
-import {
-  decryptSecret,
-  encryptSecret,
-  preserveSecretIfMasked,
-  readPrivateSecrets,
-  writePrivateSecrets,
-} from './secretVault.ts';
+import { cityUfLabel, requireMunicipio } from './municipios.ts';
+import { listServiceInvoiceXmls } from './nfse.ts';
+import { assertCertificateBelongsToStore, assertCertificateInForce, readA1Certificate, type A1Certificate } from './sefaz/certificate.ts';
+import { renderDanfe } from './sefaz/danfe.ts';
+import { FINAL_ACKNOWLEDGE_CODES, mapSefazRejection, SefazRejection, SPENT_NUMBER_CODES } from './sefaz/rejections.ts';
+import { isOrdinaryPurchase } from './sefaz/inboundXml.ts';
+import { GovConnectionError } from './sefaz/transport.ts';
+import { stripUndefined } from './stripUndefined.ts';
 import { buildZipBuffer } from './zipBuilder.ts';
 
 /**
- * Remove profundamente propriedades com valor `undefined` antes de gravar no Firestore,
- * preservando `null`, `0`, `false`, `""`, `Date`, `Buffer` e sentinels do Firestore (`FieldValue`).
+ * Módulo fiscal no plano, exigido para configurar, emitir e buscar. Nota já emitida é da loja: ver, baixar, cancelar e
+ * concluir o envio valem mesmo com o plano vencido.
  */
-export function stripUndefined<T>(value: T): T {
-  if (value === null || value === undefined || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value
-      .filter((item) => item !== undefined)
-      .map((item) => stripUndefined(item)) as unknown as T;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    // Preserva Date, Buffer, FieldValue.serverTimestamp(), FieldValue.delete(), etc.
-    return value;
-  }
-  const clean: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (val !== undefined) {
-      clean[key] = stripUndefined(val);
-    }
-  }
-  return clean as T;
-}
-
-function isRecoverableProviderError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { recoverable?: boolean; statusCode?: number; name?: string; code?: string; message?: string };
-  if (e.recoverable === true) return true;
-  if (e.statusCode === 502 || e.statusCode === 503 || e.statusCode === 504) return true;
-  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true;
-  if (e.code === 'FISCAL_PROVIDER_TIMEOUT' || e.code === 'FISCAL_PROVIDER_UNAVAILABLE') return true;
-  const msg = String(e.message || '').toLowerCase();
-  if (msg.includes('timeout') || msg.includes('aborted') || msg.includes('econnrefused') || msg.includes('fetch failed')) {
-    return true;
-  }
-  return false;
-}
-
-async function assertStoreEntitlement(
+export async function assertStoreEntitlement(
   storeId: string,
   _scope: 'fiscal',
   options?: { checkQuota?: boolean },
@@ -136,214 +114,7 @@ async function assertStoreEntitlement(
   });
 }
 
-export interface EncryptedFiscalSecretPayload {
-  ivHex: string;
-  authTagHex: string;
-  cipherHex: string;
-  envelope: string;
-}
-
-// Exports retrocompativeis com testes existentes
-export function encryptSensitiveFiscalSecret(plaintext: string): EncryptedFiscalSecretPayload {
-  const envelope = encryptSecret(plaintext);
-  const raw = Buffer.from(envelope, 'base64');
-  const ivHex = raw.subarray(0, 12).toString('hex');
-  const authTagHex = raw.subarray(12, 28).toString('hex');
-  const cipherHex = raw.subarray(28).toString('hex');
-  return { ivHex, authTagHex, cipherHex, envelope };
-}
-
-export function decryptSensitiveFiscalSecret(
-  ciphertext: string | EncryptedFiscalSecretPayload,
-): string {
-  if (typeof ciphertext === 'string') {
-    return decryptSecret(ciphertext);
-  }
-  if (ciphertext.envelope) {
-    return decryptSecret(ciphertext.envelope);
-  }
-  const combined = Buffer.concat([
-    Buffer.from(ciphertext.ivHex, 'hex'),
-    Buffer.from(ciphertext.authTagHex, 'hex'),
-    Buffer.from(ciphertext.cipherHex, 'hex'),
-  ]).toString('base64');
-  return decryptSecret(combined);
-}
-
-export interface FiscalEndpointMap {
-  syncCompany: string;
-  uploadCertificate: string;
-  testConnection: string;
-  emitNfce: string;
-  emitNfe: string;
-  listDocuments: string;
-  getDocument: (idOrKey: string) => string;
-  downloadXml: (idOrKey: string) => string;
-  downloadPdf: (idOrKey: string) => string;
-  cancelDocument: (idOrKey: string) => string;
-  sendCce: (idOrKey: string) => string;
-  inutilize: string;
-  sefazStatus: (uf: string) => string;
-  inboundSearch: string;
-  inboundManifest: (chave: string) => string;
-}
-
-export const NOTAAS_ENDPOINTS: FiscalEndpointMap = {
-  syncCompany: '/v1/companies',
-  uploadCertificate: '/v1/companies/{companyId}/certificate',
-  testConnection: '/v1/sefaz/status',
-  emitNfce: '/v1/nfce',
-  emitNfe: '/v1/nfe',
-  listDocuments: '/v1/documents',
-  getDocument: (idOrKey) => `/v1/documents/${encodeURIComponent(idOrKey)}`,
-  downloadXml: (idOrKey) => `/v1/documents/${encodeURIComponent(idOrKey)}/xml`,
-  downloadPdf: (idOrKey) => `/v1/documents/${encodeURIComponent(idOrKey)}/pdf`,
-  cancelDocument: (idOrKey) => `/v1/documents/${encodeURIComponent(idOrKey)}/cancel`,
-  sendCce: (idOrKey) => `/v1/nfe/${encodeURIComponent(idOrKey)}/cce`,
-  inutilize: '/v1/documents/inutilize',
-  sefazStatus: (uf) => `/v1/sefaz/status?uf=${encodeURIComponent(uf)}`,
-  inboundSearch: '/v1/dfe/inbound',
-  inboundManifest: (chave) => `/v1/dfe/inbound/${encodeURIComponent(chave)}/manifest`,
-};
-
-export const NOTAAS_PLATFORM_ENDPOINTS: FiscalEndpointMap = {
-  ...NOTAAS_ENDPOINTS,
-  emitNfce: '/api/v1/nfe/emitir',
-  emitNfe: '/api/v1/nfe/emitir',
-  getDocument: (id) => `/api/v1/nfe/invoices/${encodeURIComponent(id)}/status`,
-  downloadXml: (id) => `/api/v1/nfe/invoices/${encodeURIComponent(id)}/xml`,
-  downloadPdf: (id) => `/api/v1/nfe/invoices/${encodeURIComponent(id)}/danfe`,
-  cancelDocument: () => '/api/v1/nfe/cancelar',
-  sendCce: (id) => `/api/v1/nfe/invoices/${encodeURIComponent(id)}/correcao`,
-  inutilize: '/api/v1/nfe/inutilizar',
-};
-
-export const NNOTAS_ENDPOINTS: FiscalEndpointMap = {
-  syncCompany: '/api/v2/empresas',
-  uploadCertificate: '/api/v2/empresas/{companyId}/certificado-a1',
-  testConnection: '/api/v2/sefaz/status',
-  emitNfce: '/api/v2/nfce/emitir',
-  emitNfe: '/api/v2/nfe/emitir',
-  listDocuments: '/api/v2/notas',
-  getDocument: (idOrKey) => `/api/v2/notas/${encodeURIComponent(idOrKey)}`,
-  downloadXml: (idOrKey) => `/api/v2/notas/${encodeURIComponent(idOrKey)}/xml`,
-  downloadPdf: (idOrKey) => `/api/v2/notas/${encodeURIComponent(idOrKey)}/danfe`,
-  cancelDocument: (idOrKey) => `/api/v2/notas/${encodeURIComponent(idOrKey)}/cancelar`,
-  sendCce: (idOrKey) => `/api/v2/nfe/${encodeURIComponent(idOrKey)}/carta-correcao`,
-  inutilize: '/api/v2/notas/inutilizar',
-  sefazStatus: (uf) => `/api/v2/sefaz/status/${encodeURIComponent(uf)}`,
-  inboundSearch: '/api/v2/distribuicao-dfe/notas',
-  inboundManifest: (chave) => `/api/v2/distribuicao-dfe/notas/${encodeURIComponent(chave)}/manifestar`,
-};
-
-export interface FiscalAdapterConfig {
-  storeId: string;
-  provider: FiscalProviderKey;
-  environment: FiscalEnvironment;
-  companyId?: string;
-  apiKey?: string;
-  apiSecret?: string;
-  uf?: string;
-  cnpj?: string;
-  isDemo: boolean;
-  correlationId?: string;
-}
-
-export interface CanonicalFiscalDocument {
-  id: string;
-  externalId: string;
-  externalRef: string;
-  provider: FiscalProviderKey;
-  environment: 'homologation' | 'production' | 'simulator';
-  model: '55' | '65';
-  serie: string;
-  number: number;
-  accessKey: string;
-  protocol: string;
-  status: FiscalDocumentStatus;
-  sefazCode?: string;
-  sefazMessage?: string;
-  friendlyError?: string;
-  xmlContent?: string;
-  danfeSummary?: string;
-  issuedAt: string;
-}
-
-export interface FiscalEmissionItem {
-  productId?: string;
-  variantId?: string;
-  productName?: string;
-  label?: string;
-  sku?: string;
-  name: string;
-  ncm: string;
-  cfop: string;
-  unit: string;
-  qty: number;
-  unitPrice: number;
-  discountBrl?: number;
-  itemTotalBrl?: number;
-  /** CSOSN (Simples) ou CST (regime regular), já convertido para o regime da loja. */
-  csosn?: string;
-  cest?: string;
-  icmsSt?: boolean;
-  icmsPercent?: number;
-  pisPercent?: number;
-  cofinsPercent?: number;
-  monofasicoPisCofins?: boolean;
-  ibsPercent?: number;
-  cbsPercent?: number;
-  ibsCbsClass?: string;
-  ibsCbs?: RegularRegimeIbsCbsItem;
-  excludeFromFiscal?: boolean;
-  /** Na devolução: posição do item na nota original. */
-  originalItemNumber?: number;
-}
-
-export interface FiscalRecipientAddress {
-  logradouro: string;
-  numero: string;
-  bairro: string;
-  /** Código IBGE de 7 dígitos. */
-  codigoMunicipio: string;
-  cidade: string;
-  uf: string;
-  cep: string;
-}
-
-export interface FiscalEmissionInput {
-  externalRef: string;
-  model: '55' | '65';
-  serie: string;
-  number: number;
-  customerName: string;
-  customerDocument: string;
-  customerStateRegistration?: string;
-  customerUf?: string;
-  customerAddress?: FiscalRecipientAddress;
-  paymentMethod: string;
-  subtotalBrl?: number;
-  discountBrl?: number;
-  freightBrl?: number;
-  additionsBrl?: number;
-  totalBrl: number;
-  taxRegime?: TaxRegime;
-  ibsCbsTotal?: { vBC: number; vIBS: number; vCBS: number };
-  operationNature?: string;
-  isReturn?: boolean;
-  /** Nota de entrada (tpNF 0): devolução de venda da própria loja. */
-  isEntry?: boolean;
-  referenceAccessKey?: string;
-  items: FiscalEmissionItem[];
-}
-
-export interface FiscalEmissionResult {
-  document: CanonicalFiscalDocument;
-  rawStatus?: string;
-}
-
 export interface FiscalSearchFilters {
-  provider?: FiscalProviderKey;
   model?: '55' | '65';
   status?: FiscalDocumentStatus;
   startDate?: string;
@@ -359,7 +130,6 @@ export interface FiscalSearchFilters {
 
 export interface FiscalSefazStatusResult {
   ok: boolean;
-  provider: FiscalProviderKey;
   environment: FiscalEnvironment;
   uf: string;
   sefazStatus: 'online' | 'unstable' | 'offline' | 'unconfigured';
@@ -376,1388 +146,219 @@ export interface FiscalBinaryPayload {
   buffer: Buffer;
 }
 
-export interface FiscalWebhookNormalizedEvent {
-  eventId: string;
-  provider: FiscalProviderKey;
-  storeId?: string;
-  externalId?: string;
-  externalRef?: string;
-  accessKey?: string;
-  status?: FiscalDocumentStatus;
-  protocol?: string;
-  sefazCode?: string;
-  sefazMessage?: string;
-  xmlContent?: string;
-}
-
-export interface FiscalCancelResult {
-  approved: boolean;
-  /** Pedido aceito pelo provedor, ainda sem resposta da SEFAZ. */
-  pending?: boolean;
-  protocol: string;
-  status: FiscalDocumentStatus;
-  sefazCode?: string;
-  sefazMessage?: string;
-  message: string;
-}
-
-export interface IFiscalProvider {
-  readonly providerKey: FiscalProviderKey;
-  readonly endpoints: FiscalEndpointMap;
-  /** O provedor localiza a nota pela referência da venda (permite recuperar um envio sem resposta). */
-  readonly supportsLookupByReference: boolean;
-  /** Falha antes de qualquer numeração quando faltam credenciais ou dados que o provedor exige. */
-  assertReady(input?: FiscalEmissionInput): void;
-  syncCompany(input: {
-    cnpj: string;
-    razaoSocial: string;
-    nomeFantasia: string;
-    stateRegistration: string;
-    uf: string;
-    taxRegime: TaxRegime;
-    crt: '1' | '3';
-    cscId?: string;
-    cscToken?: string;
-    nfceSerie: string;
-    nfeSerie: string;
-  }): Promise<{ companyId: string; status: 'synced' | 'demo'; message: string }>;
-  uploadCertificate(input: {
-    companyId: string;
-    pfxBase64: string;
-    password: string;
-    subject?: string;
-    validUntil?: string;
-  }): Promise<{
-    thumbprint: string;
-    subject: string;
-    validUntil: string;
-    status: 'valid' | 'expiring_soon' | 'expired';
-  }>;
-  testConnection(uf: string): Promise<FiscalSefazStatusResult>;
-  emitDocument(input: FiscalEmissionInput): Promise<FiscalEmissionResult>;
-  searchDocuments(filters: FiscalSearchFilters): Promise<CanonicalFiscalDocument[]>;
-  getDocumentStatus(idOrKey: string): Promise<Partial<CanonicalFiscalDocument> | null>;
-  downloadXml(idOrKey: string, fallbackXml?: string): Promise<FiscalBinaryPayload>;
-  downloadPdf(idOrKey: string, fallbackDoc?: FiscalDocument): Promise<FiscalBinaryPayload>;
-  cancelDocument(idOrKey: string, reason: string): Promise<FiscalCancelResult>;
-  sendCorrectionLetter(idOrKey: string, text: string, seq: number): Promise<{ protocol: string; message: string }>;
-  inutilizeRange(input: {
-    model: '55' | '65';
-    serie: string;
-    startNumber: number;
-    endNumber: number;
-    reason: string;
-  }): Promise<{ approved: boolean; protocol: string; sefazCode?: string; message: string }>;
-  searchInboundDfe(input: { lastNsu?: string; cnpj: string }): Promise<{
-    lastNsu: string;
-    maxNsu: string;
-    documents: InboundDfeDocument[];
-  }>;
-  /** Só nos contratos em que a lista de notas não traz o XML. */
-  downloadInboundXml?(accessKey: string): Promise<string>;
-  manifestInboundDfe(input: {
-    chave: string;
-    eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
-    justification?: string;
-  }): Promise<{ protocol: string; status: InboundDfeDocument['manifestStatus']; message: string }>;
-  parseWebhookEvent(payload: Record<string, unknown>, deliveryIdHeader?: string): FiscalWebhookNormalizedEvent;
-}
-
-/**
- * Mapeamento de rejeições SEFAZ (cStat + xMotivo) em mensagens legíveis para o operador do caixa.
- */
-const SEFAZ_REJECTION_MAP: Record<string, string> = {
-  '204': 'Numeração duplicada na SEFAZ. Avance o próximo número da série NFC-e/NF-e nas configurações fiscais.',
-  '217': 'Nota fiscal não encontrada na base da SEFAZ. Aguarde alguns segundos e consulte novamente.',
-  '225': 'Falha na estrutura do XML fiscal. Verifique NCM, CFOP e endereço cadastral da loja.',
-  '280': 'Certificado digital A1 expirado ou revogado. Envie um novo arquivo .pfx válido no Hub Fiscal.',
-  '283': 'Cadeia do certificado digital A1 inválida. Reenvie o arquivo .pfx com a senha correta.',
-  '301': 'Uso denegado pela SEFAZ: irregularidade fiscal do emitente (Inscrição Estadual).',
-  '302': 'Uso denegado pela SEFAZ: irregularidade fiscal do destinatário.',
-  '502': 'Erro na Chave de Acesso gerada. Confira CNPJ, série e número da nota.',
-  '539': 'Nota já autorizada anteriormente com mesma série/número. Verifique o histórico antes de reemitir.',
-  '563': 'NCM inválido ou inexistente na tabela vigente. Atualize o NCM do produto no catálogo.',
-  '590': 'CFOP incompatível com o regime tributário ou operação (interna vs interestadual).',
-  '600': 'CSOSN ou CST incompatível com o CRT configurado para a empresa.',
-  '610': 'Total da nota diverge da soma dos itens/descontos. Revise os valores antes de reenviar.',
-  '656': 'Consumo indevido na SEFAZ (DistDF-e). Aguarde 1 hora antes de consultar novas notas de entrada.',
-  '704': 'NFC-e com data/hora atrasada. Sincronize o relógio do caixa e tente novamente.',
-  '706': 'Código CSC (ID Token) da NFC-e inválido ou não cadastrado na SEFAZ da UF.',
-  '778': 'NCM inexistente na tabela da Receita Federal. Revise o cadastro fiscal dos itens.',
-  '999': 'Instabilidade momentânea na SEFAZ da UF. A venda pode operar em contingência offline.',
-};
-
-export function mapSefazRejection(cStat?: string | number | null, xMotivo?: string | null): string {
-  const code = String(cStat ?? '').trim();
-  const reason = String(xMotivo ?? '').trim();
-  if (code && SEFAZ_REJECTION_MAP[code]) {
-    return `SEFAZ [${code}]: ${SEFAZ_REJECTION_MAP[code]}${reason ? ` (${reason})` : ''}`;
-  }
-  if (code && reason) {
-    return `Rejeição SEFAZ [${code}]: ${reason}`;
-  }
-  if (reason) return reason;
-  return 'A SEFAZ não autorizou o documento. Revise os dados fiscais da empresa e dos itens.';
-}
-
-const STATUS_WORDS: Record<string, FiscalDocumentStatus> = {
-  authorized: 'authorized',
-  autorizado: 'authorized',
-  autorizada: 'authorized',
-  issued: 'authorized',
-  canceled: 'canceled',
-  cancelled: 'canceled',
-  cancelado: 'canceled',
-  cancelada: 'canceled',
-  rejected: 'rejected',
-  rejeitado: 'rejected',
-  rejeitada: 'rejected',
-  denied: 'rejected',
-  denegado: 'rejected',
-  denegada: 'rejected',
-  error: 'rejected',
-  inutilized: 'inutilized',
-  inutilizado: 'inutilized',
-  inutilizada: 'inutilized',
-  pending_contingency: 'pending_contingency',
-  contingencia: 'pending_contingency',
-  contingency: 'pending_contingency',
-};
-
-function statusFromSefazCode(code: string): FiscalDocumentStatus | undefined {
-  if (!/^\d{3}$/.test(code)) return undefined;
-  if (code === '100' || code === '150') return 'authorized';
-  if (['101', '151', '155'].includes(code)) return 'canceled';
-  // 135/136 = "evento registrado": vale para cancelamento, carta de correção e manifestação. Sozinho não diz a situação.
-  if (code === '135' || code === '136') return undefined;
-  if (code === '102') return 'inutilized';
-  if (code === '110') return 'rejected';
-  // 103/105: lote recebido/em processamento; 107/108/109: situação do serviço.
-  if (Number(code) < 200) return 'processing';
-  return 'rejected';
-}
-
-/** A palavra do provedor manda; sem ela (ou enquanto "processando"), vale o cStat da SEFAZ. */
-function resolveDocStatus(rawStatus: unknown, cStat?: unknown): FiscalDocumentStatus | undefined {
-  const word = String(rawStatus ?? '').trim().toLowerCase();
-  if (STATUS_WORDS[word]) return STATUS_WORDS[word];
-  const byCode = statusFromSefazCode(String(cStat ?? '').trim()) || statusFromSefazCode(word);
-  return byCode || (word ? 'processing' : undefined);
-}
-
-function firstText(...values: unknown[]): string {
-  for (const v of values) {
-    if ((typeof v === 'string' && v.trim()) || typeof v === 'number') return String(v).trim();
-  }
-  return '';
-}
-
-/** Lê uma nota nos formatos aceitos (Notaas oficial, gateway e NNotas). */
-function readRemoteDocument(data: Record<string, unknown>) {
-  const sefazCode = firstText(data.cStat, data.codigoStatus, data.sefazCode);
-  const number = Number(firstText(data.number, data.numero, data.nNf, data.nNF));
-  return {
-    externalId: firstText(data.invoiceId, data.id, data.externalId, data.nota_id),
-    externalRef: firstText(data.externalRef, data.referencia_externa),
-    accessKey: normalizeNfeAccessKey(firstText(data.accessKey, data.chaveAcesso, data.chave_acesso, data.chave)),
-    protocol: firstText(data.protocol, data.protocolo, data.nProt),
-    status: resolveDocStatus(data.status ?? data.situacao, sefazCode),
-    sefazCode,
-    sefazMessage: firstText(data.xMotivo, data.sefazMessage, data.message, data.errorMessage),
-    xmlContent: firstText(data.xml, data.xmlContent),
-    number: Number.isInteger(number) && number > 0 ? number : undefined,
-  };
-}
-
-/** Quem numera pode ser o provedor. A chave de acesso traz a série e o número com que a nota saiu de verdade. */
-function readIssuedNumbering(
-  remote: { accessKey?: string; number?: number },
-  local: { serie: string; number: number },
-): { serie: string; number: number } {
-  const key = remote.accessKey || '';
-  if (!isValidNfeAccessKey(key, { strictDv: true })) return { serie: local.serie, number: remote.number || local.number };
-  const serie = key.slice(22, 25);
-  return {
-    serie: normalizeSerieKey(serie) === normalizeSerieKey(local.serie) ? local.serie : serie,
-    number: Number(key.slice(25, 34)),
-  };
-}
-
-/** A nota em processamento guarda a numeração prevista; a definitiva chega junto com a chave. */
-function issuedNumberingPatch(
-  remote: { accessKey?: string; number?: number },
-  current: Pick<FiscalDocument, 'accessKey' | 'serie' | 'number'>,
-): Partial<Pick<FiscalDocument, 'serie' | 'number'>> {
-  return remote.accessKey && !current.accessKey ? readIssuedNumbering(remote, current) : {};
-}
-
-const REJECTED_EVENT_WORDS = new Set([
-  'rejected', 'rejeitado', 'rejeitada', 'denied', 'denegado', 'error', 'failed', 'falha',
-]);
-
-/** Resultado de evento da SEFAZ: HTTP 200 não basta, o cStat decide. */
-function readEventResult(data: Record<string, unknown>, approvedCodes: string[]) {
-  const sefazCode = firstText(data.cStat, data.codigoStatus, data.sefazCode, data.codigo);
-  const word = String(data.status ?? data.situacao ?? '').trim().toLowerCase();
-  const sefazMessage = firstText(data.xMotivo, data.sefazMessage, data.message, data.error);
-  const approvedByCode = approvedCodes.includes(sefazCode);
-  const rejected =
-    data.ok === false ||
-    data.approved === false ||
-    data.success === false ||
-    REJECTED_EVENT_WORDS.has(word) ||
-    (sefazCode !== '' && !approvedByCode);
-  return { rejected, approvedByCode, sefazCode, sefazMessage, word, protocol: firstText(data.protocol, data.protocolo, data.nProt) };
-}
-
-function assertEventAccepted(
-  data: Record<string, unknown>,
-  approvedCodes: string[],
-  code: string,
-  fallback: string,
-): ReturnType<typeof readEventResult> {
-  const result = readEventResult(data, approvedCodes);
-  if (result.rejected) {
-    throw new FiscalError(422, code, mapSefazRejection(result.sefazCode, result.sefazMessage || fallback), {
-      sefazCode: result.sefazCode || '999',
-      sefazMessage: result.sefazMessage,
-    });
-  }
-  return result;
-}
-
-function generateSyntheticAccessKey(
-  cnpj: string,
-  model: '55' | '65',
-  serie: string,
-  number: number,
-  fixed?: { aamm: string; code: string },
-): string {
-  const cleanCnpj = normalizeCnpj(cnpj || '00000000000191').padEnd(14, '0').slice(0, 14);
-  const now = new Date();
-  const aamm = fixed?.aamm || `${String(now.getUTCFullYear()).slice(-2)}${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
-  const paddedSerie = serie.replace(/\D/g, '').padStart(3, '0').slice(-3);
-  const paddedNum = String(number).padStart(9, '0').slice(-9);
-  const randomCode = fixed?.code || crypto.randomInt(10000000, 99999999).toString();
-  const base43 = `35${aamm}${cleanCnpj}${model}${paddedSerie}${paddedNum}1${randomCode}`.slice(0, 43);
-  const dv = computeNfeAccessKeyDv(base43);
-  return `${base43}${dv}`;
-}
-
-function buildMinimalXml(doc: {
-  provider: FiscalProviderKey;
-  model: '55' | '65';
-  serie: string;
-  number: number;
-  accessKey: string;
-  protocol: string;
-  environment: FiscalEnvironment;
-  issuerCnpj: string;
+export interface EmitDocumentInput {
+  storeId: string;
+  organizationId: string;
+  model: '65' | '55';
+  orderOrSaleId: string;
+  clientTransactionId?: string;
   customerName: string;
-  customerDocument: string;
-  totalBrl: number;
+  customerDocument?: string;
+  customerStateRegistration?: string;
+  customerUf?: string;
+  /** Mercadoria levada até a casa do cliente. */
+  isDelivery?: boolean;
+  paymentMethod: string;
+  discountBrl?: number;
+  freightBrl?: number;
+  additionsBrl?: number;
+  totalBrl?: number;
+  operationNature?: string;
+  isReturn?: boolean;
+  referenceAccessKey?: string;
+  customerAddress?: FiscalRecipientAddress;
+  /** O operador conferiu que o envio sem resposta do serviço antigo não gerou nota. */
+  confirmResend?: boolean;
   items: FiscalEmissionItem[];
-}): string {
-  const tpAmb = doc.environment === 'producao' ? '1' : '2';
-  const itemsXml = doc.items
-    .map(
-      (item, idx) =>
-        `<det nItem="${idx + 1}"><prod><xProd>${escapeXml(item.name)}</xProd><NCM>${escapeXml(
-          item.ncm.replace(/\D/g, '').padEnd(8, '0').slice(0, 8),
-        )}</NCM><CFOP>${escapeXml(item.cfop || '5102')}</CFOP><uCom>${escapeXml(
-          item.unit || 'UN',
-        )}</uCom><qCom>${item.qty.toFixed(4)}</qCom><vUnCom>${item.unitPrice.toFixed(
-          2,
-        )}</vUnCom><vProd>${(item.itemTotalBrl ?? item.qty * item.unitPrice).toFixed(2)}</vProd></prod></det>`,
-    )
-    .join('');
-
-  const cleanDestDoc = normalizeCpfOrCnpj(doc.customerDocument || '');
-  const destDocTag =
-    cleanDestDoc.length === 14
-      ? `<CNPJ>${cleanDestDoc}</CNPJ>`
-      : cleanDestDoc.length === 11
-        ? `<CPF>${cleanDestDoc}</CPF>`
-        : '';
-
-  const issuerCnpjClean = normalizeCnpj(doc.issuerCnpj || '00000000000191');
-
-  return `<?xml version="1.0" encoding="UTF-8"?><nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe"><NFe><infNFe Id="NFe${doc.accessKey}" versao="4.00"><ide><mod>${doc.model}</mod><serie>${Number(
-    doc.serie || 1,
-  )}</serie><nNF>${doc.number}</nNF><tpAmb>${tpAmb}</tpAmb></ide><emit><CNPJ>${issuerCnpjClean}</CNPJ></emit><dest>${destDocTag}<xNome>${escapeXml(doc.customerName || 'CONSUMIDOR FINAL')}</xNome></dest>${itemsXml}<total><ICMSTot><vNF>${doc.totalBrl.toFixed(
-    2,
-  )}</vNF></ICMSTot></total></infNFe></NFe><protNFe versao="4.00"><infProt><chNFe>${
-    doc.accessKey
-  }</chNFe><nProt>${doc.protocol}</nProt><cStat>100</cStat><xMotivo>Autorizado via ${doc.provider.toUpperCase()}</xMotivo></infProt></protNFe></nfeProc>`;
+  actorUid: string;
+  correlationId: string;
+  /** CNPJ, município e ambiente para os quais o envio foi liberado. Se a loja mudar no meio, nada novo sai. */
+  expectedScope?: string;
+  /** Ambiente da nota que já saiu para esta venda e continua sem resposta. */
+  sentIn?: FiscalEnvironment;
+  /** Vez da fila que pediu esta emissão. */
+  claimId?: string;
 }
 
-function escapeXml(str: string): string {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
+/** O que a nota gravada diz da venda, menos o que só a SEFAZ responde. */
+type BuiltEmission = Awaited<ReturnType<FiscalService['buildEmission']>>;
+type EmissionContent = BuiltEmission['content'];
+/** Nota enviada, com o conteúdo daquele momento: o cadastro ou os itens podem mudar antes da resposta. */
+type SentNote = PreparedNote & { content?: EmissionContent };
 
-/**
- * Gera um PDF mínimo com os dados da nota, exclusivamente para a loja de demonstração.
- */
-function buildDemoDanfePdf(doc: {
+/** Trava de emissão: uma por venda, modelo e ambiente. */
+interface StoredEmissionLock {
+  state: 'in_flight' | 'completed' | 'failed_recoverable';
+  externalRef: string;
+  /** Pedido da nota. A devolução não tem: ela não depende da situação do pedido. */
+  orderId?: string;
   model: '55' | '65';
+  environment?: FiscalEnvironment;
   serie: string;
-  number: number;
-  accessKey: string;
-  protocol: string;
-  provider: FiscalProviderKey;
-  customerName: string;
-  totalBrl: number;
-  issuedAt: string;
-}): Buffer {
-  const title = doc.model === '65' ? 'DANFE NFC-e - Documento Auxiliar' : 'DANFE NF-e - Documento Auxiliar';
-  const lines = [
-    title,
-    `Provedor Fiscal: ${doc.provider.toUpperCase()}`,
-    `Modelo: ${doc.model} | Serie: ${doc.serie} | Numero: ${doc.number}`,
-    `Chave de Acesso: ${doc.accessKey}`,
-    `Protocolo SEFAZ: ${doc.protocol || 'Pendente'}`,
-    `Destinatario: ${(doc.customerName || 'Consumidor Final').replace(/[()\\]/g, ' ')}`,
-    `Valor Total: R$ ${Number(doc.totalBrl || 0).toFixed(2)}`,
-    `Emissao: ${doc.issuedAt || new Date().toISOString()}`,
-  ];
-  const textCommands = lines
-    .map((line, idx) => `BT /F1 ${idx === 0 ? 14 : 10} Tf 48 ${760 - idx * 22} Td (${line.replace(/[^\x20-\x7E]/g, ' ')}) Tj ET`)
-    .join('\n');
-  const stream = `${textCommands}\n`;
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-    `<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}endstream`,
-  ];
-  let pdf = '%PDF-1.4\n';
-  const offsets = objects.map((body, idx) => {
-    const offset = Buffer.byteLength(pdf, 'utf8');
-    pdf += `${idx + 1} 0 obj\n${body}\nendobj\n`;
-    return offset;
-  });
-  const xrefAt = Buffer.byteLength(pdf, 'utf8');
-  pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
-  pdf += `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF`;
-  return Buffer.from(pdf, 'utf8');
+  allocatedNumber: number;
+  /** O número acima não serve para outra nota: já foi usado, é de outra série ou voltou para o contador. */
+  needsNumber?: boolean;
+  docId: string;
+  status?: FiscalDocumentStatus;
+  lastPayloadHash: string;
+  attemptCount: number;
+  startedAtMs: number;
+  lastError?: string;
+  /** Notas assinadas que saíram para a SEFAZ e ainda não têm resposta. Ausente nas travas do serviço antigo. */
+  sentNotes?: SentNote[];
+  /** Serviço antigo: nota transmitida que não pôde ser gravada. */
+  transmitted?: FiscalDocument;
 }
 
-function buildDemoInboundNotes(provider: FiscalProviderKey, issuerSeedCnpj: string): InboundDfeDocument[] {
-  // Chaves fixas: a mesma nota de exemplo não pode se multiplicar a cada consulta.
-  const key1 = generateSyntheticAccessKey('11222333000181', '55', '001', 48219, { aamm: '2601', code: '10048219' });
-  const key2 = generateSyntheticAccessKey('44555666000199', '55', '002', 9104, { aamm: '2601', code: '10009104' });
-  const xml1 = buildMinimalXml({
-    provider,
-    model: '55',
-    serie: '001',
-    number: 48219,
-    accessKey: key1,
-    protocol: `13526${crypto.randomInt(100000000, 999999999)}`,
-    environment: 'homologacao',
-    issuerCnpj: '11222333000181',
-    customerName: `Loja Destinataria ${maskCnpj(issuerSeedCnpj)}`,
-    customerDocument: issuerSeedCnpj,
-    totalBrl: 3420.5,
-    items: [
-      { name: 'Racao Golden Formula Caes Adultos 15kg', ncm: '23091000', cfop: '5102', unit: 'SC', qty: 18, unitPrice: 135.5 },
-      { name: 'Antipulgas NexGard 10 a 25kg cx c/ 3', ncm: '30049099', cfop: '5102', unit: 'CX', qty: 10, unitPrice: 98.15 },
-    ],
-  });
-  const cleanDestCnpj = normalizeCnpj(issuerSeedCnpj).padEnd(14, '0').slice(0, 14);
-  return [
-    {
-      id: `dfe_${key1.slice(-12)}`,
-      accessKey: key1,
-      nsu: '000000000000142',
-      issuerName: 'Distribuidora AgroPet Brasil Ltda',
-      issuerCnpjMasked: maskCnpj('11222333000181'),
-      destinationCnpj: cleanDestCnpj,
-      number: '48219',
-      serie: '001',
-      issuedAt: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10),
-      totalBrl: 3420.5,
-      manifestStatus: 'pendente',
-      xmlAvailable: true,
-      xmlContent: xml1,
-      importedToStock: false,
-      provider,
-    },
-    {
-      id: `dfe_${key2.slice(-12)}`,
-      accessKey: key2,
-      nsu: '000000000000143',
-      issuerName: 'Nutricao Rural & Sementes S/A',
-      issuerCnpjMasked: maskCnpj('44555666000199'),
-      destinationCnpj: cleanDestCnpj,
-      number: '9104',
-      serie: '002',
-      issuedAt: new Date(Date.now() - 172_800_000).toISOString().slice(0, 10),
-      totalBrl: 1890.0,
-      manifestStatus: 'ciencia',
-      xmlAvailable: true,
-      xmlContent: buildMinimalXml({
-        provider,
-        model: '55',
-        serie: '002',
-        number: 9104,
-        accessKey: key2,
-        protocol: `13526${crypto.randomInt(100000000, 999999999)}`,
-        environment: 'homologacao',
-        issuerCnpj: '44555666000199',
-        customerName: `Loja Destinataria ${maskCnpj(issuerSeedCnpj)}`,
-        customerDocument: issuerSeedCnpj,
-        totalBrl: 1890.0,
-        items: [
-          { name: 'Sal Mineral Bovino 30kg', ncm: '23099090', cfop: '5102', unit: 'SC', qty: 30, unitPrice: 63.0 },
-        ],
-      }),
-      importedToStock: false,
-      provider,
-    },
-  ];
+/** Nota sem mais nada a responder: sai das consultas de prazo. */
+const NO_DEADLINES = { acknowledgeBy: FieldValue.delete(), answerBy: FieldValue.delete() };
+const MAX_INBOUND_PAGES = 10;
+/** A SEFAZ aceita até 20 consultas por hora de um documento só. */
+const MAX_MISSED_PER_SEARCH = 15;
+/** Depois de uma consulta que pode ter sido contada pela SEFAZ e não foi aproveitada. */
+const INBOUND_RETRY_MS = 15 * 60_000;
+/** Passado esse tempo, a nota que a SEFAZ não conhece pode dar lugar a outra. */
+const LOST_NOTE_MS = 5 * 60_000;
+/** Sem outra para pôr no lugar, ela segue sendo conferida por mais tempo antes de ser dada como não recebida. */
+const GIVE_UP_MS = 24 * 3_600_000;
+/** Se o servidor cair durante o envio de uma manifestação, a nota fica livre depois disso. */
+const MANIFEST_HOLD_MS = 2 * 60_000;
+
+const isReplaceable = (note: SentNote) => Date.now() - Date.parse(note.issuedAt) >= LOST_NOTE_MS;
+
+/** Há um envio em andamento ou uma nota que saiu e não teve resposta. */
+function isOpenEmission(lock: StoredEmissionLock | undefined): boolean {
+  if (!lock) return false;
+  if (lock.sentNotes?.length || (lock.transmitted && lock.state !== 'completed')) return true;
+  return lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) < IN_FLIGHT_MS;
 }
 
-abstract class BaseHttpFiscalAdapter implements IFiscalProvider {
-  abstract readonly providerKey: FiscalProviderKey;
-  abstract readonly endpoints: FiscalEndpointMap;
-  protected readonly config: FiscalAdapterConfig;
+/** Envio do serviço antigo que ficou no meio do caminho. */
+const isOldEmission = (lock: StoredEmissionLock | undefined) => Boolean(lock && lock.state !== 'completed' && !lock.sentNotes);
 
-  constructor(config: FiscalAdapterConfig) {
-    this.config = config;
+/** A venda tem nota a caminho em algum modelo ou ambiente, mesmo que ela não tenha sido gravada. `isReal`: só em produção. */
+export async function hasOpenNote(
+  tx: FirebaseFirestore.Transaction | null,
+  storeId: string,
+  orderId: string,
+  { isReal = false } = {},
+): Promise<boolean> {
+  const query = adminDb.collection(`stores/${storeId}/fiscalEmissionLocks`).where('orderId', '==', orderId);
+  const { docs } = await (tx ? tx.get(query) : query.get());
+  return docs.some((d) => {
+    const lock = d.data() as StoredEmissionLock;
+    return isOpenEmission(lock) && !(isReal && lock.environment === 'homologacao');
+  });
+}
+
+/** Ambiente da nota que saiu para esta venda e ficou sem resposta: ela precisa ser concluída lá, seja qual for a configuração de agora. */
+export async function findSentEnvironment(
+  storeId: string,
+  sale: { orderId: string; isReturn?: boolean; fiscalDocId?: string },
+): Promise<FiscalEnvironment | undefined> {
+  const locks = adminDb.collection(`stores/${storeId}/fiscalEmissionLocks`);
+  let found: FirebaseFirestore.DocumentSnapshot[] = [];
+  if (!sale.isReturn) {
+    found = (await locks.where('orderId', '==', sale.orderId).get()).docs;
+  } else if (sale.fiscalDocId) {
+    // A trava da devolução não leva o pedido: quem a indica é a própria nota.
+    const note = (await adminDb.doc(`stores/${storeId}/fiscalDocuments/${sale.fiscalDocId}`).get()).data() as FiscalDocument | undefined;
+    if (note?.emissionLockId) found = [await locks.doc(note.emissionLockId).get()];
   }
+  // A tentativa seguinte pode já ter sido recusada: o envio anterior continua sem resposta.
+  const sent = found.map((d) => d.data() as StoredEmissionLock | undefined).filter((lock) => lock?.sentNotes?.length);
+  // Havendo nas duas, a de produção é a que vale para o Fisco.
+  return sent.some((lock) => lock?.environment === 'producao') ? 'producao' : sent[0]?.environment;
+}
 
-  protected abstract resolveBaseUrl(): string;
-  protected abstract resolveAuthHeaders(): Record<string, string>;
+type EmissionDecision =
+  | { action: 'return_existing'; document: FiscalDocument }
+  | { action: 'wait' }
+  | {
+      action: 'run';
+      docId: string;
+      serie: string;
+      number: number;
+      attempt: number;
+      isNewNumber: boolean;
+      /** O número é o do envio anterior: se outra nota for mesmo sair, ela precisa de um novo. */
+      needsNumber: boolean;
+      sentNotes: SentNote[];
+      previousDoc?: FiscalDocument;
+    };
 
-  get supportsLookupByReference(): boolean {
-    return true;
+/** Por que a venda não pode ter outra nota enquanto a primeira está sem resposta. */
+const REFUSAL_REASONS: Record<string, string> = {
+  FISCAL_ORDER_CANCELED: 'O pedido foi cancelado',
+  FISCAL_STORE_SUSPENDED: 'A loja está suspensa',
+  FISCAL_STORE_CHANGED: 'A loja mudou depois do envio',
+  FISCAL_EMISSION_PAUSED: 'A emissão de notas está pausada',
+};
+
+const unansweredError = (reason: string) =>
+  new FiscalError(503, 'FISCAL_NOTE_UNANSWERED', `${reason}. O sistema confere de novo sozinho.`, { recoverable: true });
+
+/** Quem perdeu a vez para outra tentativa da mesma venda não envia. */
+function assertOwnAttempt(lock: StoredEmissionLock | undefined, attempt: number): asserts lock is StoredEmissionLock {
+  if (lock?.attemptCount !== attempt) {
+    throw new FiscalError(409, 'FISCAL_EMISSION_IN_PROGRESS', 'Outra tentativa desta venda já está em andamento.');
   }
+}
 
-  /** Contrato lido na documentação oficial: separa preço e IBS/CBS (2027) e emite nota de entrada. */
-  protected readonly hasConfirmedContract: boolean = false;
+const numberFields = (model: '55' | '65') =>
+  model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
 
-  assertReady(input?: FiscalEmissionInput): void {
-    if (this.config.isDemo) return;
-    this.assertLiveConfigured();
-    if (input?.isEntry && !this.hasConfirmedContract) {
-      throw new FiscalError(
-        422,
-        'FISCAL_RETURN_ENTRY_NOT_SUPPORTED',
-        `A nota de entrada por devolução de cliente só está disponível pela API oficial da Notaas; o contrato da ${this.providerKey.toUpperCase()} não foi confirmado.`,
-      );
-    }
-    if (
-      input?.taxRegime === 'regime_regular' &&
-      !this.hasConfirmedContract &&
-      resolveTaxYear(getCalendarDateSaoPaulo(), input.isReturn ? input.referenceAccessKey : undefined) >=
-        FIRST_FULL_CBS_YEAR
-    ) {
-      throw new FiscalError(
-        422,
-        'FISCAL_REGULAR_2027_NOT_SUPPORTED',
-        `A partir de ${FIRST_FULL_CBS_YEAR}, a nota do regime regular soma IBS e CBS ao total, e o contrato da ${this.providerKey.toUpperCase()} para isso não foi confirmado. Use a API oficial da Notaas no Hub Fiscal.`,
-      );
-    }
-  }
+const noteLabel = (doc: Pick<FiscalDocument, 'model' | 'number' | 'serie'>) =>
+  `${doc.model === '65' ? 'NFC-e' : 'NF-e'} #${doc.number} Série ${doc.serie}`;
 
-  /** Chave recusada é problema de configuração da loja, nunca rejeição da SEFAZ. */
-  protected authError(status: number): FiscalError {
-    return new FiscalError(
-      503,
-      'FISCAL_PROVIDER_AUTH',
-      `A ${this.providerKey.toUpperCase()} recusou a chave de API (HTTP ${status}). Confira a credencial e o ambiente no Hub Fiscal e reenvie.`,
-      { recoverable: true },
-    );
-  }
+/** Depois disso, a emissão parada é retomada por quem pedir. */
+const IN_FLIGHT_MS = 60_000;
+const STATUS_CACHE_MS = 3 * 60_000;
+const statusCache = new Map<string, { at: number; result: FiscalSefazStatusResult }>();
 
-  protected assertLiveConfigured(): { baseUrl: string; headers: Record<string, string> } {
-    const baseUrl = this.resolveBaseUrl().replace(/\/+$/, '');
-    const headers = this.resolveAuthHeaders();
-    if (!baseUrl) {
-      throw new FiscalError(
-        400,
-        'FISCAL_PROVIDER_URL_INVALID',
-        `URL base do provedor ${this.providerKey.toUpperCase()} não configurada para o ambiente ${this.config.environment}.`,
-      );
-    }
-    if (!headers.Authorization && !headers['x-api-key']) {
-      throw new FiscalError(
-        400,
-        'FISCAL_CREDENTIALS_MISSING',
-        `Credencial (API Key / Token) do provedor ${this.providerKey.toUpperCase()} não configurada. Informe a chave no Hub Fiscal ou nas variáveis de ambiente.`,
-      );
-    }
-    return { baseUrl, headers };
-  }
+const newDocumentId = () => `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
 
-  protected async requestJson<T>(
-    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
-    path: string,
-    body?: Record<string, unknown>,
-    idempotencyKey?: string,
-  ): Promise<T> {
-    const { baseUrl, headers } = this.assertLiveConfigured();
-    const url = `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
-    const timeoutMs = Math.max(250, Number(process.env.FISCAL_HTTP_TIMEOUT_MS || 20_000));
+function attemptEntry(attempt: number, doc: FiscalDocument) {
+  return stripUndefined({
+    attempt,
+    number: doc.number,
+    status: doc.status,
+    sefazCode: doc.sefazCode,
+    sefazMessage: doc.sefazMessage,
+    at: doc.issuedAt,
+  });
+}
 
-    let res: globalThis.Response;
-    try {
-      res = await fetch(url, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          ...headers,
-          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey, 'X-Idempotency-Key': idempotencyKey } : {}),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (fetchErr) {
-      const err = new Error(
-        `Instabilidade ou timeout ao comunicar com ${this.providerKey.toUpperCase()}: ${
-          fetchErr instanceof Error ? fetchErr.message : 'falha de rede'
-        }`,
-      );
-      (err as Error & { statusCode?: number; code?: string; recoverable?: boolean; sefazCode?: string }).statusCode = 503;
-      (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_TIMEOUT';
-      (err as Error & { recoverable?: boolean }).recoverable = true;
-      (err as Error & { sefazCode?: string }).sefazCode = '999';
-      throw err;
-    }
+/** A nota não terminou, mas nada se perdeu: a próxima tentativa continua de onde parou. */
+function pendingError(message: string, document?: FiscalDocument, cause?: unknown): FiscalError {
+  const { code, sefazCode } = cause instanceof FiscalError ? cause : { code: 'FISCAL_SEFAZ_UNAVAILABLE', sefazCode: undefined };
+  const err = new FiscalError(503, code, message, { recoverable: true, sefazCode });
+  return document ? Object.assign(err, { document }) : err;
+}
 
-    const rawText = await res.text();
-    let parsed: Record<string, unknown> = {};
-    try {
-      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
-    } catch {
-      parsed = { rawMessage: rawText.slice(0, 240) };
-    }
-
-    if (res.status === 401 || res.status === 403) throw this.authError(res.status);
-
-    if (!res.ok) {
-      const cStat = parsed.cStat ?? parsed.codigoStatus ?? parsed.sefazCode ?? parsed.code;
-      const xMotivo = parsed.xMotivo ?? parsed.message ?? parsed.error ?? parsed.rawMessage ?? rawText.slice(0, 180);
-      const isServerError = res.status >= 500 || res.status === 408 || res.status === 429;
-      const err = new Error(
-        mapSefazRejection(
-          typeof cStat === 'string' || typeof cStat === 'number' ? cStat : String(res.status),
-          typeof xMotivo === 'string' ? xMotivo : `Erro HTTP ${res.status}`,
-        ),
-      );
-      (err as Error & {
-        statusCode?: number;
-        sefazCode?: string;
-        sefazMessage?: string;
-        recoverable?: boolean;
-        code?: string;
-      }).statusCode = isServerError ? 503 : res.status === 404 ? 404 : 422;
-      (err as Error & { sefazCode?: string }).sefazCode = String(cStat || res.status);
-      (err as Error & { sefazMessage?: string }).sefazMessage = typeof xMotivo === 'string' ? xMotivo : `Erro HTTP ${res.status}`;
-      if (isServerError) {
-        (err as Error & { recoverable?: boolean }).recoverable = true;
-        (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_UNAVAILABLE';
-        // Nestes a falha pode ter vindo depois de a nota ser aceita; 408, 429 e 503 recusam antes de processar.
-        (err as Error & { ambiguous?: boolean }).ambiguous = ![408, 429, 503].includes(res.status);
-      } else if (res.status === 404) {
-        (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_NOT_FOUND';
-      }
-      throw err;
-    }
-
-    return parsed as T;
-  }
-
-  protected async requestBinary(path: string, accept: string): Promise<{ buffer: Buffer; contentType: string }> {
-    const { baseUrl, headers } = this.assertLiveConfigured();
-    const url = `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
-    let res: globalThis.Response;
-    try {
-      res = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: accept, ...headers },
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch {
-      throw new FiscalError(502, 'FISCAL_PROVIDER_TIMEOUT', `A ${this.providerKey.toUpperCase()} não respondeu ao pedido do arquivo fiscal.`);
-    }
-    if (res.status === 401 || res.status === 403) throw this.authError(res.status);
-    if (!res.ok) {
-      throw new FiscalError(
-        res.status >= 500 ? 502 : 404,
-        'FISCAL_FILE_UNAVAILABLE',
-        `Não foi possível baixar o arquivo fiscal (${this.providerKey.toUpperCase()} HTTP ${res.status}).`,
-      );
-    }
-    const arr = await res.arrayBuffer();
+/** Junta a resposta da SEFAZ ao conteúdo da nota. Sem resposta, é a NFC-e emitida sem conexão. */
+function applyRemote(base: FiscalDocument, note: PreparedNote, remote: RemoteNote | null): FiscalDocument {
+  if (!remote) {
     return {
-      buffer: Buffer.from(arr),
-      contentType: res.headers.get('content-type') || accept,
+      ...base,
+      accessKey: note.accessKey,
+      xmlContent: note.signedXml,
+      status: 'pending_contingency',
+      danfeSummary: `${noteLabel(base)} · Emitida sem conexão; falta transmitir`,
     };
   }
-
-  async syncCompany(input: {
-    cnpj: string;
-    razaoSocial: string;
-    nomeFantasia: string;
-    stateRegistration: string;
-    uf: string;
-    taxRegime: TaxRegime;
-    crt: '1' | '3';
-    cscId?: string;
-    cscToken?: string;
-    nfceSerie: string;
-    nfeSerie: string;
-  }): Promise<{ companyId: string; status: 'synced' | 'demo'; message: string }> {
-    if (this.config.isDemo) {
-      return {
-        companyId: `${this.providerKey}_demo_${this.config.storeId}`,
-        status: 'demo',
-        message: `Empresa sincronizada em modo demonstração (${this.providerKey.toUpperCase()}).`,
-      };
-    }
-
-    const normalizedCnpj = normalizeCnpj(input.cnpj);
-    const payload =
-      this.providerKey === 'nnotas'
-        ? {
-            cnpj: normalizedCnpj,
-            razao_social: input.razaoSocial,
-            nome_fantasia: input.nomeFantasia || input.razaoSocial,
-            inscricao_estadual: input.stateRegistration,
-            uf: input.uf,
-            crt: input.crt,
-            ...(input.cscId ? { csc_id: input.cscId } : {}),
-            ...(input.cscToken ? { csc_token: input.cscToken } : {}),
-            serie_nfce: input.nfceSerie,
-            serie_nfe: input.nfeSerie,
-            ambiente: this.config.environment,
-          }
-        : {
-            cnpj: normalizedCnpj,
-            legalName: input.razaoSocial,
-            tradeName: input.nomeFantasia || input.razaoSocial,
-            stateRegistration: input.stateRegistration,
-            uf: input.uf,
-            taxRegime: input.taxRegime,
-            crt: input.crt,
-            ...(input.cscId ? { cscId: input.cscId } : {}),
-            ...(input.cscToken ? { cscToken: input.cscToken } : {}),
-            nfceSerie: input.nfceSerie,
-            nfeSerie: input.nfeSerie,
-            environment: this.config.environment === 'producao' ? 'production' : 'homologation',
-          };
-
-    const data = await this.requestJson<Record<string, unknown>>('POST', this.endpoints.syncCompany, payload);
-    const companyId = String(data.id || data.companyId || data.empresa_id || this.config.companyId || `${this.providerKey}_${this.config.storeId}`);
-    return {
-      companyId,
-      status: 'synced',
-      message: `Empresa sincronizada com ${this.providerKey.toUpperCase()} (${this.config.environment}).`,
-    };
-  }
-
-  async uploadCertificate(input: {
-    companyId: string;
-    pfxBase64: string;
-    password: string;
-    subject?: string;
-    validUntil?: string;
-  }): Promise<{
-    thumbprint: string;
-    subject: string;
-    validUntil: string;
-    status: 'valid' | 'expiring_soon' | 'expired';
-  }> {
-    const cleanB64 = input.pfxBase64.replace(/^data:[^;]+;base64,/, '').trim();
-    const rawBuf = Buffer.from(cleanB64, 'base64');
-    const thumbprint = crypto.createHash('sha1').update(rawBuf).digest('hex').toUpperCase();
-    const subject = input.subject || `Certificado A1 (${this.providerKey.toUpperCase()})`;
-    const statusFor = (validUntil: string): 'valid' | 'expiring_soon' | 'expired' => {
-      const status = computeCertificateStatus(validUntil, true);
-      return status === 'missing' ? 'valid' : status;
-    };
-
-    if (this.config.isDemo) {
-      const validUntil = input.validUntil || '';
-      return { thumbprint, subject, validUntil, status: statusFor(validUntil) };
-    }
-
-    const endpoint = this.endpoints.uploadCertificate.replace('{companyId}', encodeURIComponent(input.companyId || this.config.storeId));
-    const payload =
-      this.providerKey === 'nnotas'
-        ? { arquivo_pfx_base64: cleanB64, senha: input.password }
-        : { pfxBase64: cleanB64, password: input.password };
-
-    const resp = await this.requestJson<Record<string, unknown>>('POST', endpoint, payload);
-    // A validade lida do certificado pelo provedor prevalece sobre a digitada; sem nenhuma, fica em branco.
-    const validUntil = firstText(resp.validUntil, resp.valido_ate, input.validUntil).slice(0, 10);
-    return {
-      thumbprint: String(resp.thumbprint || resp.sha1 || thumbprint),
-      subject: String(resp.subject || resp.titular || subject),
-      validUntil,
-      status: statusFor(validUntil),
-    };
-  }
-
-  async testConnection(uf: string): Promise<FiscalSefazStatusResult> {
-    const started = Date.now();
-    const safeUf = (uf || this.config.uf || 'SP').toUpperCase().slice(0, 2);
-    if (this.config.isDemo) {
-      return {
-        ok: true,
-        provider: this.providerKey,
-        environment: this.config.environment,
-        uf: safeUf,
-        sefazStatus: 'online',
-        cStat: '107',
-        message: `Serviço SEFAZ/${safeUf} operacional (Modo Demonstração ${this.providerKey.toUpperCase()}).`,
-        latencyMs: Date.now() - started + 18,
-        checkedAt: new Date().toISOString(),
-        mode: 'demo',
-      };
-    }
-
-    try {
-      const data = await this.requestJson<Record<string, unknown>>('GET', this.endpoints.sefazStatus(safeUf));
-      const reported = firstText(data.cStat, data.status_code, data.status);
-      const online = reported === '107' || (reported === '' && data.online === true);
-      const cStat = /^\d{3}$/.test(reported) ? reported : '';
-      const xMotivo = firstText(data.xMotivo, data.message) || (online ? 'Serviço em Operação' : 'O provedor não informou a situação da SEFAZ.');
-      return {
-        ok: online,
-        provider: this.providerKey,
-        environment: this.config.environment,
-        uf: safeUf,
-        sefazStatus: online ? 'online' : 'unstable',
-        cStat,
-        message: xMotivo,
-        latencyMs: Date.now() - started,
-        checkedAt: new Date().toISOString(),
-        mode: 'live',
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        provider: this.providerKey,
-        environment: this.config.environment,
-        uf: safeUf,
-        sefazStatus: (err as { code?: string })?.code === 'FISCAL_CREDENTIALS_MISSING' ? 'unconfigured' : 'offline',
-        cStat: '',
-        message: err instanceof Error ? err.message : 'Falha ao consultar SEFAZ.',
-        latencyMs: Date.now() - started,
-        checkedAt: new Date().toISOString(),
-        mode: 'live',
-      };
-    }
-  }
-
-  async emitDocument(input: FiscalEmissionInput): Promise<FiscalEmissionResult> {
-    const envLabel = this.config.isDemo
-      ? 'simulator'
-      : this.config.environment === 'producao'
-        ? 'production'
-        : 'homologation';
-
-    if (this.config.isDemo) {
-      const accessKey = generateSyntheticAccessKey(
-        this.config.cnpj || '00000000000191',
-        input.model,
-        input.serie,
-        input.number,
-      );
-      const protocol = `13526${crypto.randomInt(100000000, 999999999)}`;
-      const xmlContent = buildMinimalXml({
-        provider: this.providerKey,
-        model: input.model,
-        serie: input.serie,
-        number: input.number,
-        accessKey,
-        protocol,
-        environment: this.config.environment,
-        issuerCnpj: this.config.cnpj || '00000000000191',
-        customerName: input.customerName,
-        customerDocument: input.customerDocument,
-        totalBrl: input.totalBrl,
-        items: input.items,
-      });
-      return {
-        document: {
-          id: `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-          externalId: `${this.providerKey}_demo_${input.externalRef.slice(0, 18)}`,
-          externalRef: input.externalRef,
-          provider: this.providerKey,
-          environment: envLabel,
-          model: input.model,
-          serie: input.serie,
-          number: input.number,
-          accessKey,
-          protocol,
-          status: 'authorized',
-          sefazCode: '100',
-          sefazMessage: `Autorizado uso da ${input.model === '65' ? 'NFC-e' : 'NF-e'} (Demonstração ${this.providerKey.toUpperCase()})`,
-          xmlContent,
-          danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${input.number} Série ${input.serie} · Chave ${accessKey}`,
-          issuedAt: new Date().toISOString(),
-        },
-      };
-    }
-
-    const endpoint = input.model === '65' ? this.endpoints.emitNfce : this.endpoints.emitNfe;
-    const naturezaOperacao =
-      input.operationNature || (input.isReturn ? 'DEVOLUCAO DE MERCADORIA' : 'VENDA DE MERCADORIA');
-    const recipientDocNormalized = normalizeCpfOrCnpj(input.customerDocument || '');
-    const finalidade = input.isReturn ? 4 : 1;
-    // Devolução não tem pagamento: tPag 90 com valor zero.
-    const pagamento = input.isReturn
-      ? { forma: '90', descricao: 'Sem pagamento', valor: 0 }
-      : { forma: mapPaymentMethodToSefazCode(input.paymentMethod), descricao: input.paymentMethod, valor: input.totalBrl };
-    const subtotalBrl = input.subtotalBrl ?? input.totalBrl;
-    const discountBrl = input.discountBrl ?? 0;
-    const freightBrl = input.freightBrl ?? 0;
-    const additionsBrl = input.additionsBrl ?? 0;
-    const isRegularRegime = input.taxRegime === 'regime_regular';
-
-    const payload =
-      this.providerKey === 'nnotas'
-        ? stripUndefined({
-            referencia_externa: input.externalRef,
-            empresa_id: this.config.companyId,
-            modelo: input.model,
-            serie: input.serie,
-            numero: input.number,
-            ambiente: this.config.environment,
-            natureza_operacao: naturezaOperacao,
-            finalidade,
-            chave_referenciada: input.referenceAccessKey || undefined,
-            destinatario: {
-              nome: input.customerName || 'CONSUMIDOR FINAL',
-              documento: recipientDocNormalized,
-              ie: input.customerStateRegistration || undefined,
-              uf: input.customerUf || undefined,
-              endereco: input.customerAddress,
-            },
-            pagamentos: [pagamento],
-            valor_produtos: subtotalBrl,
-            valor_desconto: discountBrl,
-            valor_frete: freightBrl,
-            valor_outros: additionsBrl,
-            valor_total: input.totalBrl,
-            ...(input.ibsCbsTotal ? { totais_ibs_cbs: input.ibsCbsTotal } : {}),
-            itens: input.items.map((it, idx) =>
-              stripUndefined({
-                codigo: it.sku || it.productId || `ITEM-${idx + 1}`,
-                descricao: it.name,
-                ncm: it.ncm,
-                cfop: it.cfop,
-                unidade: it.unit,
-                quantidade: it.qty,
-                valor_unitario: it.unitPrice,
-                valor_total: it.itemTotalBrl ?? fromCents(Math.round(it.qty * it.unitPrice * 100)),
-                valor_desconto: it.discountBrl || 0,
-                ...(isRegularRegime
-                  ? { cst: it.csosn || '00', aliquota_icms: it.icmsPercent }
-                  : { csosn: it.csosn || '102' }),
-                cest: it.cest || undefined,
-                ...(it.ibsCbs ? { impostos: { ibsCbs: it.ibsCbs } } : {}),
-              }),
-            ),
-          })
-        : stripUndefined({
-            externalRef: input.externalRef,
-            companyId: this.config.companyId,
-            model: input.model,
-            serie: input.serie,
-            number: input.number,
-            environment: this.config.environment === 'producao' ? 'production' : 'homologation',
-            naturezaOperacao,
-            finalidade,
-            chaveReferenciada: input.referenceAccessKey || undefined,
-            destinatario: {
-              nome: input.customerName || 'CONSUMIDOR FINAL',
-              documento: recipientDocNormalized,
-              ie: input.customerStateRegistration || undefined,
-              uf: input.customerUf || undefined,
-              endereco: input.customerAddress,
-            },
-            pagamentos: [pagamento],
-            valorSubtotal: subtotalBrl,
-            valorDesconto: discountBrl,
-            valorFrete: freightBrl,
-            valorOutros: additionsBrl,
-            valorTotal: input.totalBrl,
-            totais: stripUndefined({
-              valorProdutos: subtotalBrl,
-              valorDesconto: discountBrl,
-              valorFrete: freightBrl,
-              valorOutros: additionsBrl,
-              valorTotal: input.totalBrl,
-              ...(input.ibsCbsTotal ? { ibsCbs: input.ibsCbsTotal } : {}),
-            }),
-            itens: input.items.map((it, idx) =>
-              stripUndefined({
-                codigo: it.sku || it.productId || `ITEM-${idx + 1}`,
-                descricao: it.name,
-                ncm: it.ncm,
-                cfop: it.cfop,
-                unidade: it.unit,
-                quantidade: it.qty,
-                valorUnitario: it.unitPrice,
-                valorTotal: it.itemTotalBrl ?? fromCents(Math.round(it.qty * it.unitPrice * 100)),
-                valorDesconto: it.discountBrl || 0,
-                ...(isRegularRegime
-                  ? { cst: it.csosn || '00', aliquotaIcms: it.icmsPercent }
-                  : { csosn: it.csosn || '102' }),
-                cest: it.cest || undefined,
-                ...(it.ibsCbs ? { impostos: { ibsCbs: it.ibsCbs } } : {}),
-              }),
-            ),
-          });
-
-    // A chave muda a cada numeração: um reenvio corrigido não pode receber de volta a resposta da nota rejeitada.
-    const idempotencyKey = `${input.externalRef}:${input.model}:${input.serie}:${input.number}`;
-    const data = await this.requestJson<Record<string, unknown>>('POST', endpoint, payload, idempotencyKey);
-    return { document: this.toCanonicalDocument(input, data), rawStatus: firstText(data.status, data.situacao) };
-  }
-
-  protected toCanonicalDocument(input: FiscalEmissionInput, data: Record<string, unknown>): CanonicalFiscalDocument {
-    const remote = readRemoteDocument(data);
-    const status = remote.status || 'processing';
-    const { serie, number } = readIssuedNumbering(remote, input);
-    return {
-      id: `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-      externalId: remote.externalId || input.externalRef,
-      externalRef: input.externalRef,
-      provider: this.providerKey,
-      environment: this.config.environment === 'producao' ? 'production' : 'homologation',
-      model: input.model,
-      serie,
-      number,
-      accessKey: remote.accessKey,
-      protocol: remote.protocol,
-      status,
-      sefazCode: remote.sefazCode || (status === 'authorized' ? '100' : ''),
-      sefazMessage: remote.sefazMessage,
-      ...(status === 'rejected' ? { friendlyError: mapSefazRejection(remote.sefazCode, remote.sefazMessage) } : {}),
-      xmlContent: remote.xmlContent,
-      danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${number} Série ${serie} · ${remote.accessKey || 'Processando'}`,
-      issuedAt: firstText(data.issuedAt, data.data_emissao) || new Date().toISOString(),
-    };
-  }
-
-  async searchDocuments(filters: FiscalSearchFilters): Promise<CanonicalFiscalDocument[]> {
-    if (this.config.isDemo) return [];
-    const params = new URLSearchParams();
-    if (filters.model) params.set('model', filters.model);
-    if (filters.status) params.set('status', filters.status);
-    if (filters.startDate) params.set('startDate', filters.startDate);
-    if (filters.endDate) params.set('endDate', filters.endDate);
-    if (filters.number) params.set('number', filters.number);
-    if (filters.chaveAcesso) params.set('accessKey', filters.chaveAcesso);
-    if (filters.page) params.set('page', String(filters.page));
-    if (filters.pageSize) params.set('pageSize', String(filters.pageSize));
-    const qs = params.toString();
-    const data = await this.requestJson<Record<string, unknown>>(
-      'GET',
-      `${this.endpoints.listDocuments}${qs ? `?${qs}` : ''}`,
-    );
-    const list = Array.isArray(data.items)
-      ? data.items
-      : Array.isArray(data.data)
-        ? data.data
-        : Array.isArray(data.notas)
-          ? data.notas
-          : [];
-    return list.map((item) => {
-      const r = item as Record<string, unknown>;
-      const remote = readRemoteDocument(r);
-      return {
-        id: remote.externalId || crypto.randomUUID(),
-        externalId: remote.externalId,
-        externalRef: remote.externalRef,
-        provider: this.providerKey,
-        environment: this.config.environment === 'producao' ? 'production' : 'homologation',
-        model: String(r.model || r.modelo || '65') === '55' ? '55' : '65',
-        serie: String(r.serie || '001'),
-        number: remote.number || 0,
-        accessKey: remote.accessKey,
-        protocol: remote.protocol,
-        // Sem situação informada a nota não pode ser dada como autorizada.
-        status: remote.status || 'processing',
-        sefazCode: remote.sefazCode,
-        sefazMessage: remote.sefazMessage,
-        issuedAt: String(r.issuedAt || r.data_emissao || new Date().toISOString()),
-      };
-    });
-  }
-
-  async getDocumentStatus(idOrKey: string): Promise<Partial<CanonicalFiscalDocument> | null> {
-    if (this.config.isDemo) return null;
-    try {
-      const data = await this.requestJson<Record<string, unknown>>('GET', this.endpoints.getDocument(idOrKey));
-      const remote = readRemoteDocument(data);
-      const result: Partial<CanonicalFiscalDocument> = {
-        externalId: remote.externalId || idOrKey,
-        accessKey: remote.accessKey,
-        protocol: remote.protocol,
-        status: remote.status || 'processing',
-        sefazCode: remote.sefazCode,
-        sefazMessage: remote.sefazMessage,
-      };
-      if (result.status === 'rejected') {
-        result.friendlyError = mapSefazRejection(remote.sefazCode, remote.sefazMessage);
-      }
-      if (remote.xmlContent) result.xmlContent = remote.xmlContent;
-      if (remote.number) result.number = remote.number;
-      return result;
-    } catch (err) {
-      if (err && typeof err === 'object' && (err as { statusCode?: number }).statusCode === 404) {
-        return null;
-      }
-      throw err;
-    }
-  }
-
-  async downloadXml(idOrKey: string, fallbackXml?: string): Promise<FiscalBinaryPayload> {
-    if (fallbackXml && fallbackXml.trim()) {
-      return {
-        contentType: 'application/xml; charset=utf-8',
-        filename: `nota_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.xml`,
-        buffer: Buffer.from(fallbackXml, 'utf8'),
-      };
-    }
-    if (this.config.isDemo) {
-      const xml = `<?xml version="1.0" encoding="UTF-8"?><nota id="${escapeXml(idOrKey)}" />`;
-      return {
-        contentType: 'application/xml; charset=utf-8',
-        filename: `nota_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.xml`,
-        buffer: Buffer.from(xml, 'utf8'),
-      };
-    }
-    const { buffer, contentType } = await this.requestBinary(this.endpoints.downloadXml(idOrKey), 'application/xml');
-    if (!buffer || buffer.length === 0) {
-      const err = new Error('XML autorizado não disponível no provedor fiscal.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 404;
-      (err as Error & { code?: string }).code = 'FISCAL_XML_UNAVAILABLE';
-      throw err;
-    }
-    return {
-      contentType,
-      filename: `nota_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.xml`,
-      buffer,
-    };
-  }
-
-  async downloadPdf(idOrKey: string, fallbackDoc?: FiscalDocument): Promise<FiscalBinaryPayload> {
-    if (this.config.isDemo) {
-      const pdfBuf = buildDemoDanfePdf({
-        model: fallbackDoc?.model || '65',
-        serie: fallbackDoc?.serie || '001',
-        number: fallbackDoc?.number || 1,
-        accessKey: fallbackDoc?.accessKey || idOrKey,
-        protocol: fallbackDoc?.protocol || 'DEMO',
-        provider: this.providerKey,
-        customerName: fallbackDoc?.customerName || 'Consumidor Final',
-        totalBrl: fallbackDoc?.totalBrl || 0,
-        issuedAt: fallbackDoc?.issuedAt || new Date().toISOString(),
-      });
-      return {
-        contentType: 'application/pdf',
-        filename: `danfe_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`,
-        buffer: pdfBuf,
-      };
-    }
-    const { buffer, contentType } = await this.requestBinary(this.endpoints.downloadPdf(idOrKey), 'application/pdf');
-    return {
-      contentType,
-      filename: `danfe_${idOrKey.replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`,
-      buffer,
-    };
-  }
-
-  async cancelDocument(idOrKey: string, reason: string): Promise<FiscalCancelResult> {
-    if (this.config.isDemo) {
-      return {
-        approved: true,
-        protocol: `13526CANC${crypto.randomInt(100000, 999999)}`,
-        status: 'canceled',
-        sefazCode: '135',
-        sefazMessage: 'Evento registrado e vinculado a NF-e',
-        message: `Cancelamento homologado em modo demonstração (${this.providerKey.toUpperCase()}).`,
-      };
-    }
-    const payload = this.providerKey === 'nnotas' ? { justificativa: reason } : { reason };
-    const data = await this.requestJson<Record<string, unknown>>('POST', this.endpoints.cancelDocument(idOrKey), payload);
-    return this.toCancelResult(data);
-  }
-
-  protected toCancelResult(data: Record<string, unknown>): FiscalCancelResult {
-    const event = readEventResult(data, ['101', '135', '151', '155']);
-    const approvedWords = new Set(['canceled', 'cancelled', 'cancelado', 'cancelada', 'authorized', 'autorizado', 'ok', 'success']);
-    const approved =
-      !event.rejected &&
-      (event.approvedByCode ||
-        approvedWords.has(event.word) ||
-        data.ok === true ||
-        data.approved === true ||
-        data.success === true);
-    if (!approved) {
-      const sefazMessage = event.sefazMessage || 'Cancelamento não autorizado pela SEFAZ.';
-      return {
-        approved: false,
-        protocol: event.protocol,
-        status: 'rejected',
-        sefazCode: event.sefazCode || '999',
-        sefazMessage,
-        message: mapSefazRejection(event.sefazCode, sefazMessage),
-      };
-    }
-    return {
-      approved: true,
-      protocol: event.protocol,
-      status: 'canceled',
-      sefazCode: event.sefazCode || '135',
-      sefazMessage: event.sefazMessage || 'Evento de cancelamento homologado na SEFAZ.',
-      message: event.sefazMessage || 'Nota fiscal cancelada na SEFAZ.',
-    };
-  }
-
-  async sendCorrectionLetter(
-    idOrKey: string,
-    text: string,
-    seq: number,
-  ): Promise<{ protocol: string; message: string }> {
-    if (this.config.isDemo) {
-      return {
-        protocol: `13526CCE${seq}${crypto.randomInt(10000, 99999)}`,
-        message: `Carta de Correção #${seq} registrada em modo demonstração (${this.providerKey.toUpperCase()}).`,
-      };
-    }
-    const payload =
-      this.providerKey === 'nnotas'
-        ? { correcao: text, sequencia: seq }
-        : { text, sequence: seq };
-    const data = await this.requestJson<Record<string, unknown>>('POST', this.endpoints.sendCce(idOrKey), payload);
-    return this.toCorrectionResult(data, seq);
-  }
-
-  protected toCorrectionResult(data: Record<string, unknown>, seq: number): { protocol: string; message: string } {
-    const event = assertEventAccepted(data, ['135', '136'], 'FISCAL_CCE_REJECTED', 'Carta de Correção rejeitada pela SEFAZ.');
-    return {
-      protocol: event.protocol,
-      message: event.sefazMessage || `Carta de Correção #${seq} averbada na SEFAZ.`,
-    };
-  }
-
-  async inutilizeRange(input: {
-    model: '55' | '65';
-    serie: string;
-    startNumber: number;
-    endNumber: number;
-    reason: string;
-  }): Promise<{ approved: boolean; protocol: string; sefazCode?: string; message: string }> {
-    if (this.config.isDemo) {
-      return {
-        approved: true,
-        protocol: `13526INUT${crypto.randomInt(100000, 999999)}`,
-        sefazCode: '102',
-        message: `Faixa ${input.startNumber}–${input.endNumber} (Mod ${input.model}, Série ${input.serie}) inutilizada em modo demonstração.`,
-      };
-    }
-    const payload =
-      this.providerKey === 'nnotas'
-        ? {
-            modelo: input.model,
-            serie: input.serie,
-            numero_inicial: input.startNumber,
-            numero_final: input.endNumber,
-            justificativa: input.reason,
-          }
-        : {
-            model: input.model,
-            serie: input.serie,
-            startNumber: input.startNumber,
-            endNumber: input.endNumber,
-            reason: input.reason,
-          };
-    const data = await this.requestJson<Record<string, unknown>>('POST', this.endpoints.inutilize, payload);
-    return this.toInutilizeResult(data);
-  }
-
-  protected toInutilizeResult(data: Record<string, unknown>) {
-    // 563: a SEFAZ já tinha esta mesma faixa inutilizada.
-    const event = assertEventAccepted(data, ['102', '563'], 'FISCAL_INUTILIZE_REJECTED', 'Inutilização rejeitada pela SEFAZ.');
-    return {
-      approved: true,
-      protocol: event.protocol,
-      sefazCode: event.sefazCode || '102',
-      message: event.sefazMessage || 'Numeração inutilizada na SEFAZ.',
-    };
-  }
-
-  async searchInboundDfe(input: { lastNsu?: string; cnpj: string }): Promise<{
-    lastNsu: string;
-    maxNsu: string;
-    documents: InboundDfeDocument[];
-  }> {
-    if (this.config.isDemo) {
-      const docs = buildDemoInboundNotes(this.providerKey, input.cnpj);
-      return {
-        lastNsu: '000000000000143',
-        maxNsu: '000000000000143',
-        documents: docs,
-      };
-    }
-    const params = new URLSearchParams();
-    if (input.lastNsu) params.set('lastNsu', input.lastNsu);
-    const cleanCnpj = normalizeCnpj(input.cnpj || '');
-    if (cleanCnpj) params.set('cnpj', cleanCnpj);
-    const data = await this.requestJson<Record<string, unknown>>(
-      'GET',
-      `${this.endpoints.inboundSearch}?${params.toString()}`,
-    );
-    // 137 = nenhum documento; 138 = documentos localizados. Qualquer outro cStat é recusa da SEFAZ (ex.: 656).
-    assertEventAccepted(data, ['137', '138'], 'FISCAL_INBOUND_REJECTED', 'A SEFAZ recusou a consulta de notas de entrada.');
-    const rawList = Array.isArray(data.documents)
-      ? data.documents
-      : Array.isArray(data.notas)
-        ? data.notas
-        : [];
-    const documents: InboundDfeDocument[] = rawList.map((entry) => {
-      const r = entry as Record<string, unknown>;
-      const accessKey = normalizeNfeAccessKey(String(r.accessKey || r.chave_acesso || r.chave || ''));
-      const rawXml =
-        typeof r.xml === 'string' && r.xml.trim()
-          ? r.xml
-          : typeof r.xmlContent === 'string' && r.xmlContent.trim()
-            ? r.xmlContent
-            : '';
-      const destCnpj = normalizeCnpj(String(r.destinationCnpj || r.destinatario_cnpj || cleanCnpj || ''));
-      const doc: InboundDfeDocument = {
-        id: `dfe_${accessKey.slice(-12) || crypto.randomUUID().slice(0, 10)}`,
-        accessKey,
-        nsu: String(r.nsu || '0'),
-        issuerName: String(r.issuerName || r.emitente_nome || 'Fornecedor'),
-        issuerCnpjMasked: maskCnpj(String(r.issuerCnpj || r.emitente_cnpj || '')),
-        ...(destCnpj ? { destinationCnpj: destCnpj } : {}),
-        number: String(r.number || r.numero || accessKey.slice(25, 34)),
-        serie: String(r.serie || accessKey.slice(22, 25) || '001'),
-        issuedAt: String(r.issuedAt || r.data_emissao || new Date().toISOString().slice(0, 10)).slice(0, 10),
-        totalBrl: Number(r.totalBrl || r.valor_total || 0),
-        manifestStatus: (String(r.manifestStatus || r.manifestacao || 'pendente') as InboundDfeDocument['manifestStatus']),
-        xmlAvailable: Boolean(rawXml || r.xmlAvailable === true),
-        ...(rawXml ? { xmlContent: rawXml } : {}),
-        importedToStock: false,
-        provider: this.providerKey,
-      };
-      return doc;
-    });
-    return {
-      lastNsu: String(data.lastNsu || data.ultNSU || input.lastNsu || '0'),
-      maxNsu: String(data.maxNsu || data.maxNSU || data.lastNsu || '0'),
-      documents,
-    };
-  }
-
-  async manifestInboundDfe(input: {
-    chave: string;
-    eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
-    justification?: string;
-  }): Promise<{ protocol: string; status: InboundDfeDocument['manifestStatus']; message: string }> {
-    if (this.config.isDemo) {
-      return {
-        protocol: `13526MANIF${crypto.randomInt(100000, 999999)}`,
-        status: input.eventType,
-        message: `Manifestação "${input.eventType}" registrada em modo demonstração (${this.providerKey.toUpperCase()}).`,
-      };
-    }
-    const payload =
-      this.providerKey === 'nnotas'
-        ? stripUndefined({ tipo_evento: input.eventType, justificativa: input.justification })
-        : stripUndefined({ eventType: input.eventType, justification: input.justification });
-    const data = await this.requestJson<Record<string, unknown>>(
-      'POST',
-      this.endpoints.inboundManifest(input.chave),
-      payload,
-    );
-    // 573: o mesmo evento já estava registrado para esta nota.
-    const event = assertEventAccepted(data, ['135', '136', '573'], 'FISCAL_MANIFEST_REJECTED', 'Manifestação rejeitada pela SEFAZ.');
-    return {
-      protocol: event.protocol,
-      status: input.eventType,
-      message: event.sefazMessage || 'Manifestação registrada na SEFAZ.',
-    };
-  }
-
-  parseWebhookEvent(payload: Record<string, unknown>, deliveryIdHeader?: string): FiscalWebhookNormalizedEvent {
-    const data =
-      payload.data && typeof payload.data === 'object'
-        ? (payload.data as Record<string, unknown>)
-        : payload;
-    const rawStatus = data.status ?? data.situacao ?? payload.status;
-    const eventType = String(payload.event ?? payload.eventType ?? payload.type ?? rawStatus ?? 'update').trim();
-    const remote = readRemoteDocument(data);
-    const externalId = remote.externalId || undefined;
-    const externalRef = remote.externalRef || undefined;
-    const accessKey = remote.accessKey || undefined;
-    const protocol = remote.protocol || undefined;
-    const sefazCode = remote.sefazCode || undefined;
-    // Sem situação no corpo, vale o nome do evento ("nfe.issued", "nfce.cancelled").
-    const eventWord = eventType.toLowerCase().split('.').pop() || '';
-    const status = resolveDocStatus(rawStatus ?? (STATUS_WORDS[eventWord] ? eventWord : undefined), sefazCode);
-    const timestamp = String(payload.timestamp ?? payload.createdAt ?? data.updatedAt ?? '');
-
-    // F16: prioriza ID único de entrega/evento; nunca usa apenas o ID do documento como chave de deduplicação
-    const explicitEventId = String(
-      deliveryIdHeader ||
-        payload.deliveryId ||
-        payload.delivery_id ||
-        payload.eventId ||
-        payload.event_id ||
-        payload.webhookId ||
-        payload.webhook_id ||
-        '',
-    ).trim();
-
-    const fallbackFingerprint = crypto
-      .createHash('sha256')
-      .update(
-        [
-          this.providerKey,
-          eventType,
-          externalId || '',
-          externalRef || '',
-          accessKey || '',
-          String(rawStatus || ''),
-          protocol || '',
-          sefazCode || '',
-          timestamp,
-        ].join('|'),
-      )
-      .digest('hex')
-      .slice(0, 32);
-
-    return {
-      eventId: explicitEventId || `${this.providerKey}_evt_${fallbackFingerprint}`,
-      provider: this.providerKey,
-      storeId: typeof (payload.storeId ?? data.storeId) === 'string' ? String(payload.storeId ?? data.storeId) : undefined,
-      externalId,
-      externalRef,
-      accessKey,
-      status,
-      protocol,
-      sefazCode,
-      sefazMessage: remote.sefazMessage || undefined,
-      xmlContent: remote.xmlContent || undefined,
-    };
-  }
+  return {
+    ...base,
+    accessKey: note.accessKey,
+    protocol: remote.protocol,
+    status: remote.status,
+    sefazCode: remote.sefazCode,
+    sefazMessage: remote.sefazMessage,
+    // Em processamento, o XML assinado fica guardado: sem ele não há como montar a nota autorizada depois.
+    xmlContent: remote.xmlContent || (remote.status === 'processing' ? note.signedXml : ''),
+    danfeSummary: `${noteLabel(base)} · ${remote.status === 'authorized' ? note.accessKey : remote.sefazMessage}`,
+    ...(remote.status === 'rejected' ? { friendlyError: mapSefazRejection(remote.sefazCode, remote.sefazMessage) } : {}),
+  };
 }
 
 const REFUSED_MANIFEST = new Set<InboundDfeDocument['manifestStatus']>(['desconhecimento', 'nao_realizada']);
@@ -1812,326 +413,6 @@ function nextReissueRef(ref: string): string {
   return match ? `${match[1]}-r${Number(match[2]) + 1}` : `${ref}-r2`;
 }
 
-export class NotaasFiscalAdapter extends BaseHttpFiscalAdapter {
-  readonly providerKey: FiscalProviderKey = 'notaas';
-  readonly endpoints: FiscalEndpointMap = NOTAAS_ENDPOINTS;
-
-  protected resolveBaseUrl(): string {
-    return resolveNotaasTarget(notaasConfiguredUrl(this.config.environment)).baseUrl;
-  }
-
-  protected resolveAuthHeaders(): Record<string, string> {
-    const apiKey = (this.config.apiKey || process.env.NOTAAS_ORG_API_KEY || '').trim();
-    if (!apiKey) return {};
-    return {
-      Authorization: `Bearer ${apiKey}`,
-      'x-api-key': apiKey,
-    };
-  }
-}
-
-function notaasConfiguredUrl(environment: FiscalEnvironment): string | undefined {
-  return environment === 'producao'
-    ? process.env.NOTAAS_BASE_URL || process.env.NOTAAS_API_BASE_URL
-    : process.env.NOTAAS_HOMOLOG_URL || process.env.NOTAAS_API_BASE_URL;
-}
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** API pública da Notaas. Empresa, certificado, CSC, série e ambiente pertencem ao projeto dono da chave. */
-export class NotaasPlatformAdapter extends NotaasFiscalAdapter {
-  readonly endpoints: FiscalEndpointMap = NOTAAS_PLATFORM_ENDPOINTS;
-  protected readonly hasConfirmedContract = true;
-
-  protected resolveAuthHeaders(): Record<string, string> {
-    const apiKey = (this.config.apiKey || process.env.NOTAAS_ORG_API_KEY || '').trim();
-    return apiKey ? { 'x-api-key': apiKey } : {};
-  }
-
-  /** A API não documenta busca por referência nem chave de idempotência. */
-  get supportsLookupByReference(): boolean {
-    return false;
-  }
-
-  assertReady(input?: FiscalEmissionInput): void {
-    super.assertReady(input);
-    if (input) buildNotaasEmissionBody(input);
-  }
-
-  private unsupported(what: string): FiscalError {
-    return new FiscalError(
-      422,
-      'FISCAL_OPERATION_NOT_SUPPORTED',
-      `${what} pela API da Notaas não está disponível com a chave do projeto. Faça isso no painel da Notaas.`,
-    );
-  }
-
-  private invoicePath(id: string, suffix: string): string {
-    return `/api/v1/nfe/invoices/${encodeURIComponent(id)}/${suffix}`;
-  }
-
-  async syncCompany(): Promise<never> {
-    throw this.unsupported('O cadastro da empresa (CNPJ, IE, CSC, série e ambiente)');
-  }
-
-  async uploadCertificate(): Promise<never> {
-    throw this.unsupported('O envio do certificado A1');
-  }
-
-  /**
-   * `GET /recebidas` pagina por cursor opaco, guardado com prefixo para não se confundir com um NSU de outro contrato.
-   * Cada consulta avança até 3 páginas; a seguinte continua do ponto em que esta parou.
-   */
-  async searchInboundDfe(input: { lastNsu?: string; cnpj: string }) {
-    const PREFIX = 'cursor:';
-    const PAGE_SIZE = 50;
-    let cursor = input.lastNsu?.startsWith(PREFIX) ? input.lastNsu.slice(PREFIX.length) : '';
-    const documents: InboundDfeDocument[] = [];
-    for (let page = 0; page < 3; page += 1) {
-      const params = new URLSearchParams({ tipo: 'nfe', limite: String(PAGE_SIZE), ...(cursor ? { cursor } : {}) });
-      const data = await this.requestJson<Record<string, unknown>>('GET', `/api/v1/recebidas?${params.toString()}`);
-      const entries = Array.isArray(data.items) ? data.items : [];
-      for (const entry of entries) {
-        const parsed = toNotaasInboundDocument(entry);
-        if (!parsed) continue;
-        const { issuerDocument, ...doc } = parsed;
-        documents.push({ ...doc, issuerCnpjMasked: maskCnpj(issuerDocument) });
-      }
-      const next = typeof data.nextCursor === 'string' ? data.nextCursor : '';
-      if (!next || next === cursor) break;
-      cursor = next;
-      if (entries.length < PAGE_SIZE) break;
-    }
-    const position = cursor ? `${PREFIX}${cursor}` : '0';
-    return { lastNsu: position, maxNsu: position, documents };
-  }
-
-  async downloadInboundXml(accessKey: string): Promise<string> {
-    const { buffer } = await this.requestBinary(`/api/v1/recebidas/nfe/${encodeURIComponent(accessKey)}/xml`, 'application/xml');
-    return buffer.toString('utf8');
-  }
-
-  async manifestInboundDfe(input: {
-    chave: string;
-    eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
-    justification?: string;
-  }) {
-    const data = await this.requestJson<Record<string, unknown>>(
-      'POST',
-      `/api/v1/recebidas/nfe/${encodeURIComponent(input.chave)}/eventos`,
-      {
-        tpEvento: MANIFEST_EVENT_CODES[input.eventType],
-        detEvento: input.eventType === 'nao_realizada' ? { xJust: input.justification } : {},
-      },
-    );
-    // 573: o mesmo evento já estava registrado para esta nota.
-    const event = assertEventAccepted(data, ['135', '136', '573'], 'FISCAL_MANIFEST_REJECTED', 'Manifestação rejeitada pela SEFAZ.');
-    if (!event.approvedByCode) {
-      return {
-        protocol: '',
-        status: 'pendente' as const,
-        message: 'Manifestação enviada. A SEFAZ ainda não respondeu: consulte as notas de novo em alguns minutos.',
-      };
-    }
-    return {
-      protocol: event.protocol,
-      status: input.eventType,
-      message: event.sefazCode === '573' ? 'Esta manifestação já estava registrada na SEFAZ.' : event.sefazMessage || 'Manifestação registrada na SEFAZ.',
-    };
-  }
-
-  async searchDocuments(): Promise<CanonicalFiscalDocument[]> {
-    return [];
-  }
-
-  async testConnection(uf: string): Promise<FiscalSefazStatusResult> {
-    const started = Date.now();
-    const base = {
-      provider: this.providerKey,
-      environment: this.config.environment,
-      uf: (uf || this.config.uf || '').toUpperCase().slice(0, 2),
-      cStat: '',
-      checkedAt: new Date().toISOString(),
-      mode: 'live' as const,
-    };
-    try {
-      await this.requestJson('GET', '/api/v1/webhooks/endpoints');
-      return {
-        ...base,
-        ok: true,
-        sefazStatus: 'online',
-        message: 'Chave aceita pela Notaas. A situação da SEFAZ só aparece na resposta de cada emissão.',
-        latencyMs: Date.now() - started,
-      };
-    } catch (err) {
-      return {
-        ...base,
-        ok: false,
-        sefazStatus: (err as { code?: string })?.code === 'FISCAL_CREDENTIALS_MISSING' ? 'unconfigured' : 'offline',
-        message: err instanceof Error ? err.message : 'Falha ao consultar a Notaas.',
-        latencyMs: Date.now() - started,
-      };
-    }
-  }
-
-  async emitDocument(input: FiscalEmissionInput): Promise<FiscalEmissionResult> {
-    const accepted = await this.requestJson<Record<string, unknown>>('POST', '/api/v1/nfe/emitir', buildNotaasEmissionBody(input));
-    let document = this.toCanonicalDocument(input, accepted);
-    const invoiceId = readRemoteDocument(accepted).externalId;
-    if (!invoiceId) {
-      throw new FiscalError(503, 'FISCAL_PROVIDER_TIMEOUT', 'A Notaas aceitou o envio sem devolver o identificador da nota.', { recoverable: true });
-    }
-    // A SEFAZ costuma responder em poucos segundos; depois disso a nota segue "processando" até o webhook ou a consulta.
-    const interval = Math.max(1, Number(process.env.FISCAL_EMIT_POLL_INTERVAL_MS || 1_000));
-    for (let attempt = 0; attempt < 5 && document.status === 'processing'; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, interval));
-      try {
-        const current = await this.requestJson<Record<string, unknown>>('GET', this.invoicePath(invoiceId, 'status'));
-        document = this.toCanonicalDocument(input, { ...current, invoiceId });
-      } catch {
-        // O envio já foi aceito: falha na consulta não desfaz a emissão.
-        break;
-      }
-    }
-    return { document, rawStatus: document.status };
-  }
-
-  async getDocumentStatus(idOrKey: string): Promise<Partial<CanonicalFiscalDocument> | null> {
-    if (!UUID_RE.test(idOrKey)) return null;
-    return super.getDocumentStatus(idOrKey);
-  }
-
-  async cancelDocument(idOrKey: string, reason: string): Promise<FiscalCancelResult> {
-    const data = await this.requestJson<Record<string, unknown>>('POST', '/api/v1/nfe/cancelar', {
-      invoiceId: idOrKey,
-      motivo: reason.slice(0, 255),
-    });
-    const event = readEventResult(data, ['101', '135', '151', '155']);
-    if (event.rejected || event.approvedByCode || STATUS_WORDS[event.word] === 'canceled') return this.toCancelResult(data);
-    return {
-      approved: false,
-      pending: true,
-      protocol: '',
-      status: 'authorized',
-      message: 'Cancelamento enviado. A nota muda para cancelada quando a SEFAZ confirmar.',
-    };
-  }
-
-  async sendCorrectionLetter(idOrKey: string, text: string, seq: number): Promise<{ protocol: string; message: string }> {
-    const data = await this.requestJson<Record<string, unknown>>('POST', this.invoicePath(idOrKey, 'correcao'), { correcao: text });
-    return this.toCorrectionResult(data, seq);
-  }
-
-  async inutilizeRange(input: { model: '55' | '65'; serie: string; startNumber: number; endNumber: number; reason: string }) {
-    const data = await this.requestJson<Record<string, unknown>>('POST', '/api/v1/nfe/inutilizar', {
-      modelo: Number(input.model),
-      serie: Number(normalizeSerieKey(input.serie)),
-      nNFIni: input.startNumber,
-      nNFFin: input.endNumber,
-      justificativa: input.reason,
-    });
-    return this.toInutilizeResult(data);
-  }
-}
-
-export class NNotasFiscalAdapter extends BaseHttpFiscalAdapter {
-  readonly providerKey: FiscalProviderKey = 'nnotas';
-  readonly endpoints: FiscalEndpointMap = NNOTAS_ENDPOINTS;
-
-  protected resolveBaseUrl(): string {
-    if (this.config.environment === 'producao') {
-      return (process.env.NNOTAS_BASE_URL || 'https://api.nnotas.com.br').trim();
-    }
-    return (process.env.NNOTAS_HOMOLOG_URL || 'https://homolog.api.nnotas.com.br').trim();
-  }
-
-  protected resolveAuthHeaders(): Record<string, string> {
-    const apiKey = (this.config.apiKey || process.env.NNOTAS_API_KEY || '').trim();
-    if (!apiKey) return {};
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${apiKey}`,
-      'x-api-key': apiKey,
-    };
-    if (this.config.apiSecret) {
-      headers['x-api-secret'] = this.config.apiSecret;
-    }
-    return headers;
-  }
-}
-
-export function createFiscalProvider(
-  providerKey: FiscalProviderKey,
-  config: Omit<FiscalAdapterConfig, 'provider'>,
-): IFiscalProvider {
-  if (providerKey === 'nnotas') {
-    return new NNotasFiscalAdapter({ ...config, provider: 'nnotas' });
-  }
-  // A loja de demonstração simula tudo localmente e não depende do contrato.
-  const platform =
-    !config.isDemo && resolveNotaasTarget(notaasConfiguredUrl(config.environment)).contract === 'platform';
-  return platform
-    ? new NotaasPlatformAdapter({ ...config, provider: 'notaas' })
-    : new NotaasFiscalAdapter({ ...config, provider: 'notaas' });
-}
-
-interface StoredInutilizedRange {
-  model: '55' | '65';
-  serie: string;
-  startNumber: number;
-  endNumber: number;
-  protocol: string;
-  reason: string;
-  createdAt: string;
-  /** Homologação e produção têm numerações independentes. Ausente em faixas antigas: vale para os dois. */
-  environment?: FiscalEnvironment;
-}
-
-interface StoredFiscalSettingsDoc {
-  provider?: FiscalProviderKey;
-  environment?: FiscalEnvironment;
-  companyId?: string;
-  razaoSocial?: string;
-  nomeFantasia?: string;
-  stateRegistration?: string;
-  uf?: string;
-  taxRegime?: TaxRegime;
-  crt?: '1' | '3';
-  nfceSerie?: string;
-  nfceNextNumber?: number;
-  nfeSerie?: string;
-  nfeNextNumber?: number;
-  cscId?: string;
-  certificateSubject?: string;
-  certificateValidUntil?: string;
-  certificateThumbprint?: string;
-  certificateInstalled?: boolean;
-  lastInboundNsu?: string;
-  /** Primeiro dia em que as notas recebidas passaram a ser capturadas; as anteriores não entram sozinhas no estoque. */
-  inboundStartDate?: string;
-  autoIntegrateInboundNfe?: boolean;
-  taxAreaRules?: TaxAreaRule[];
-  inutilizedRanges?: StoredInutilizedRange[];
-  updatedAtIso?: string;
-}
-
-interface StoredEmissionLockDoc {
-  state: 'in_flight' | 'completed' | 'failed_recoverable';
-  externalRef: string;
-  model: '55' | '65';
-  serie: string;
-  allocatedNumber: number;
-  docId: string;
-  status?: FiscalDocumentStatus;
-  lastPayloadHash: string;
-  attemptCount: number;
-  startedAtMs: number;
-  lastError?: string;
-  /** O envio ficou sem resposta: a nota pode ou não existir no provedor. */
-  unconfirmed?: boolean;
-  /** Nota já transmitida que não pôde ser gravada: a repetição grava esta mesma, sem enviar outra. */
-  transmitted?: FiscalDocument;
-}
-
 function normalizeSerieKey(serie: string | number | undefined): string {
   const digits = String(serie ?? '1').replace(/\D/g, '');
   return String(Number(digits || '1'));
@@ -2181,223 +462,18 @@ function nextAvailableFiscalNumber(
   return num;
 }
 
-function computeEmissionPayloadHash(params: {
-  model: '55' | '65';
-  customerName: string;
-  customerDocument: string;
-  customerUf?: string;
-  paymentMethod: string;
-  subtotalCents: number;
-  discountCents: number;
-  freightCents: number;
-  additionsCents: number;
-  totalCents: number;
-  operationNature?: string;
-  isReturn?: boolean;
-  referenceAccessKey?: string;
-  customerStateRegistration?: string;
-  customerAddress?: FiscalRecipientAddress;
-  taxRegime: TaxRegime;
-  items: Array<Partial<FiscalEmissionItem>>;
-}): string {
-  return crypto
-    .createHash('sha256')
-    .update(JSON.stringify(params))
-    .digest('hex');
-}
-
-function verifyWebhookAuth(params: {
-  provider: FiscalProviderKey;
-  signatureHeader?: string;
-  secretHeader?: string;
-  rawBody?: Buffer;
-  payload: Record<string, unknown>;
-}): void {
-  const providerEnvKey =
-    params.provider === 'nnotas' ? process.env.NNOTAS_WEBHOOK_SECRET : process.env.NOTAAS_WEBHOOK_SECRET;
-  const expectedSecret = String(providerEnvKey || process.env.FISCAL_WEBHOOK_SECRET || '').trim();
-
-  // F14: jamais aceitar webhooks anônimos quando o segredo não estiver configurado
-  if (!expectedSecret) {
-    const err = new Error('Segredo de webhook fiscal não configurado no servidor.');
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
-    (err as Error & { code?: string }).code = 'WEBHOOK_SECRET_NOT_CONFIGURED';
-    throw err;
-  }
-
-  // F15: valida HMAC-SHA256 sobre o corpo bruto com comparação em tempo constante
-  const sigHeader = String(params.signatureHeader || '').trim();
-  if (sigHeader) {
-    const rawBuf =
-      params.rawBody && Buffer.isBuffer(params.rawBody)
-        ? params.rawBody
-        : Buffer.from(JSON.stringify(params.payload || {}), 'utf8');
-
-    let providedHex = sigHeader;
-    let timestampPrefix = '';
-    if (sigHeader.toLowerCase().startsWith('sha256=')) {
-      providedHex = sigHeader.slice(7).trim();
-    } else if (sigHeader.includes('v1=')) {
-      const parts = sigHeader.split(',').map((p) => p.trim());
-      const tPart = parts.find((p) => p.startsWith('t='));
-      const v1Part = parts.find((p) => p.startsWith('v1='));
-      timestampPrefix = tPart ? tPart.slice(2).trim() : '';
-      providedHex = v1Part ? v1Part.slice(3).trim() : '';
-    }
-
-    if (!/^[0-9a-f]{64}$/i.test(providedHex)) {
-      const err = new Error('Assinatura HMAC-SHA256 do webhook fiscal malformada.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
-      (err as Error & { code?: string }).code = 'INVALID_WEBHOOK_SIGNATURE';
-      throw err;
-    }
-
-    const providedBuf = Buffer.from(providedHex.toLowerCase(), 'hex');
-    const directDigest = crypto.createHmac('sha256', expectedSecret).update(rawBuf).digest();
-    let valid =
-      directDigest.length === providedBuf.length && crypto.timingSafeEqual(directDigest, providedBuf);
-
-    if (!valid && timestampPrefix) {
-      const signedPayload = Buffer.concat([Buffer.from(`${timestampPrefix}.`, 'utf8'), rawBuf]);
-      const tsDigest = crypto.createHmac('sha256', expectedSecret).update(signedPayload).digest();
-      valid = tsDigest.length === providedBuf.length && crypto.timingSafeEqual(tsDigest, providedBuf);
-    }
-
-    if (!valid) {
-      const err = new Error('Assinatura HMAC-SHA256 do webhook fiscal inválida.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
-      (err as Error & { code?: string }).code = 'INVALID_WEBHOOK_SIGNATURE';
-      throw err;
-    }
-    return;
-  }
-
-  // Fallback autenticado via header dedicado de segredo compartilhado (tempo constante)
-  const providedSecret = String(params.secretHeader || '').trim();
-  if (!providedSecret) {
-    const err = new Error('Cabeçalho de autenticação/assinatura do webhook fiscal ausente.');
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
-    (err as Error & { code?: string }).code = 'MISSING_WEBHOOK_AUTH';
-    throw err;
-  }
-  const expectedBuf = Buffer.from(expectedSecret, 'utf8');
-  const providedBuf = Buffer.from(providedSecret, 'utf8');
-  const valid =
-    expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
-  if (!valid) {
-    const err = new Error('Segredo de webhook fiscal inválido.');
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 401;
-    (err as Error & { code?: string }).code = 'INVALID_WEBHOOK_SECRET';
-    throw err;
-  }
-}
-
-function defaultProviderFromEnv(): FiscalProviderKey {
-  const raw = String(process.env.FISCAL_PROVIDER || 'notaas').trim().toLowerCase();
-  return raw === 'nnotas' ? 'nnotas' : 'notaas';
-}
-
-function normalizeFiscalEnvironment(env?: string | null): FiscalEnvironment {
-  const clean = String(env || '').trim().toLowerCase();
-  if (clean === 'producao' || clean === 'production') return 'producao';
-  return 'homologacao';
-}
-
-function computeCertificateStatus(validUntil: string, installed: boolean): SanitizedFiscalConfigDTO['certificate']['status'] {
-  if (!installed) return 'missing';
-  if (!validUntil) return 'valid';
-  const daysLeft = Math.floor((new Date(validUntil).getTime() - Date.now()) / 86_400_000);
-  if (Number.isNaN(daysLeft)) return 'valid';
-  if (daysLeft < 0) return 'expired';
-  if (daysLeft <= 30) return 'expiring_soon';
-  return 'valid';
-}
-
-export function buildSanitizedFiscalConfigDTO(params: {
-  storeId: string;
-  storeData: Record<string, unknown>;
-  fiscalDoc: StoredFiscalSettingsDoc;
-  secrets: Record<string, unknown>;
-  origin: string;
-}): SanitizedFiscalConfigDTO {
-  const { storeId, storeData, fiscalDoc, secrets, origin } = params;
-  const provider: FiscalProviderKey =
-    fiscalDoc.provider === 'nnotas' || fiscalDoc.provider === 'notaas'
-      ? fiscalDoc.provider
-      : defaultProviderFromEnv();
-  const environment = normalizeFiscalEnvironment(fiscalDoc.environment);
-  const rawCnpj = String(storeData.cnpj || '');
-  const normalizedCnpj = normalizeCnpj(rawCnpj);
-  const uf = resolveStoreUf(fiscalDoc, storeData);
-  const taxRegime = resolveStoreTaxRegime(fiscalDoc, storeData);
-  const crt = crtForRegime(taxRegime);
-
-  const cscEncrypted = String(secrets.cscTokenEncrypted || '');
-  const apiKeyEncrypted = String(secrets.apiKeyEncrypted || '');
-  const apiSecretEncrypted = String(secrets.apiSecretEncrypted || '');
-
-  let cscPlain = '';
-  let apiKeyPlain = '';
-  let apiSecretPlain = '';
-  try {
-    cscPlain = cscEncrypted ? decryptSecret(cscEncrypted) : '';
-  } catch {
-    cscPlain = '';
-  }
-  try {
-    apiKeyPlain = apiKeyEncrypted ? decryptSecret(apiKeyEncrypted) : '';
-  } catch {
-    apiKeyPlain = '';
-  }
-  try {
-    apiSecretPlain = apiSecretEncrypted ? decryptSecret(apiSecretEncrypted) : '';
-  } catch {
-    apiSecretPlain = '';
-  }
-
-  const certInstalled = Boolean(fiscalDoc.certificateInstalled || storeData.hasA1Certificate || secrets.pfxEncrypted);
-  const certValidUntil = String(fiscalDoc.certificateValidUntil || storeData.a1CertExpiresAt || '');
-  const certSubject = String(fiscalDoc.certificateSubject || storeData.a1CertSubject || '');
-  const certThumbprint = String(fiscalDoc.certificateThumbprint || secrets.certificateThumbprint || '');
-
-  const isDemo = Boolean(storeData.isDemo === true && storeId === 'demo_campopet');
-
+/** Pedido on-line com entrega: a nota leva o CPF e o endereço que o cliente informou na compra. */
+function withOrderRecipient(request: EmitDocumentInput, order: Record<string, unknown> | null): EmitDocumentInput {
+  if (order?.fulfillmentType !== 'entrega') return request;
+  const { customerDocument, deliveryFiscalAddress } = order as Partial<StoreOrder>;
+  const customerAddress = request.customerAddress || deliveryFiscalAddress;
   return {
-    storeId,
-    provider,
-    environment,
-    companyId: String(fiscalDoc.companyId || storeData.notaasCompanyId || ''),
-    cnpjMasked: rawCnpj ? maskCnpj(rawCnpj) : '',
-    hasCnpj: Boolean(normalizedCnpj.length === 14),
-    razaoSocial: String(fiscalDoc.razaoSocial || storeData.name || ''),
-    nomeFantasia: String(fiscalDoc.nomeFantasia || storeData.name || ''),
-    stateRegistration: String(fiscalDoc.stateRegistration || storeData.stateRegistration || ''),
-    uf,
-    taxRegime,
-    crt,
-    nfceSerie: String(fiscalDoc.nfceSerie || storeData.nfceSerie || '001'),
-    nfceNextNumber: Number(fiscalDoc.nfceNextNumber || storeData.nfceNextNumber || 1),
-    nfeSerie: String(fiscalDoc.nfeSerie || storeData.nfeSerie || '001'),
-    nfeNextNumber: Number(fiscalDoc.nfeNextNumber || storeData.nfeNextNumber || 1),
-    cscId: String(fiscalDoc.cscId || ''),
-    hasCscToken: Boolean(cscEncrypted),
-    cscTokenMasked: cscEncrypted ? maskApiKey(cscPlain || 'configurado') : '',
-    hasApiKey: Boolean(apiKeyEncrypted),
-    apiKeyMasked: apiKeyEncrypted ? maskApiKey(apiKeyPlain || 'configurado') : '',
-    hasApiSecret: Boolean(apiSecretEncrypted),
-    apiSecretMasked: apiSecretEncrypted ? maskApiKey(apiSecretPlain || 'configurado') : '',
-    certificate: {
-      installed: certInstalled,
-      subject: certSubject,
-      validUntil: certValidUntil,
-      thumbprint: certThumbprint,
-      status: computeCertificateStatus(certValidUntil, certInstalled),
-    },
-    autoIntegrateInboundNfe: fiscalDoc.autoIntegrateInboundNfe !== false,
-    taxAreaRules: mergeTaxAreaRules(fiscalDoc.taxAreaRules),
-    isDemo,
-    webhookUrl: `${origin.replace(/\/+$/, '')}/api/webhooks/fiscal/${provider}`,
-    updatedAt: fiscalDoc.updatedAtIso,
+    ...request,
+    isDelivery: true,
+    customerDocument: request.customerDocument || customerDocument || '',
+    customerAddress,
+    // Mercadoria entregue em outro estado é operação interestadual, mesmo para consumidor final.
+    customerUf: customerAddress?.uf || request.customerUf,
   };
 }
 
@@ -2465,253 +541,173 @@ export class FiscalService {
     });
   }
 
-  async loadStoreFiscalContext(storeId: string, correlationId?: string): Promise<{
-    storeData: Record<string, unknown>;
-    fiscalDoc: StoredFiscalSettingsDoc;
-    secrets: Record<string, unknown>;
-    adapter: IFiscalProvider;
-    provider: FiscalProviderKey;
-    environment: FiscalEnvironment;
-    isDemo: boolean;
-    uf: string;
-    taxRegime: TaxRegime;
-  }> {
-    const [storeSnap, fiscalSnap, secrets] = await Promise.all([
-      adminDb.doc(`stores/${storeId}`).get(),
-      adminDb.doc(`stores/${storeId}/settings/fiscal`).get(),
-      readPrivateSecrets(adminDb, storeId, 'fiscal', 'fiscal'),
-    ]);
-    if (!storeSnap.exists) {
-      const err = new Error('Loja não encontrada.');
-      (err as Error & { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-    const storeData = (storeSnap.data() as Record<string, unknown>) || {};
-    const fiscalDoc = (fiscalSnap.exists ? (fiscalSnap.data() as StoredFiscalSettingsDoc) : {}) || {};
-    const provider: FiscalProviderKey =
-      fiscalDoc.provider === 'nnotas' || fiscalDoc.provider === 'notaas'
-        ? fiscalDoc.provider
-        : defaultProviderFromEnv();
-    const environment = normalizeFiscalEnvironment(fiscalDoc.environment);
-    const isDemo = Boolean(storeData.isDemo === true && storeId === 'demo_campopet');
-
-    let apiKey = '';
-    let apiSecret = '';
-    try {
-      apiKey = secrets.apiKeyEncrypted ? decryptSecret(String(secrets.apiKeyEncrypted)) : '';
-    } catch {
-      apiKey = '';
-    }
-    try {
-      apiSecret = secrets.apiSecretEncrypted ? decryptSecret(String(secrets.apiSecretEncrypted)) : '';
-    } catch {
-      apiSecret = '';
-    }
-
-    const uf = resolveStoreUf(fiscalDoc, storeData);
-    const taxRegime = resolveStoreTaxRegime(fiscalDoc, storeData);
-
-    const adapter = createFiscalProvider(provider, {
-      storeId,
-      environment,
-      companyId: String(fiscalDoc.companyId || storeData.notaasCompanyId || ''),
-      apiKey,
-      apiSecret,
-      uf,
-      cnpj: String(storeData.cnpj || ''),
-      isDemo,
-      correlationId,
-    });
-
-    return { storeData, fiscalDoc, secrets, adapter, provider, environment, isDemo, uf, taxRegime };
+  /** Nota de teste não gasta a cota do mês. */
+  async countInQuota(organizationId: string, note: Pick<FiscalDocument, 'id' | 'environment' | 'issuedAt'>): Promise<void> {
+    if (note.environment === 'production') await this.recordFiscalQuotaOnce(organizationId, note.id, note.issuedAt);
   }
 
-  async getSanitizedConfig(storeId: string, origin: string): Promise<SanitizedFiscalConfigDTO> {
-    const { storeData, fiscalDoc, secrets } = await this.loadStoreFiscalContext(storeId);
-    return buildSanitizedFiscalConfigDTO({ storeId, storeData, fiscalDoc, secrets, origin });
+  loadStoreFiscalContext(storeId: string): Promise<FiscalContext> {
+    return loadFiscalContext(adminDb, storeId);
+  }
+
+  async getSanitizedConfig(storeId: string): Promise<SanitizedFiscalConfigDTO> {
+    return toFiscalConfigDTO(await this.loadStoreFiscalContext(storeId));
   }
 
   async updateConfig(input: {
     storeId: string;
-    provider?: FiscalProviderKey;
-    environment?: FiscalEnvironment | 'homologation' | 'production' | 'simulator';
+    environment?: string;
     cnpj?: string;
     razaoSocial?: string;
     nomeFantasia?: string;
     stateRegistration?: string;
+    municipalRegistration?: string;
+    phone?: string;
+    address?: StoreFiscalAddress;
     uf?: string;
+    cityCode?: string;
     taxRegime?: TaxRegime;
-    crt?: '1' | '3';
+    simplesRates?: { ibs: number; cbs: number };
     nfceSerie?: string;
     nfceNextNumber?: number;
     nfeSerie?: string;
     nfeNextNumber?: number;
-    cscId?: string;
-    cscToken?: string;
-    apiKey?: string;
-    apiSecret?: string;
+    emissionPaused?: boolean;
     actorUid: string;
-    origin: string;
+    /** Proprietário da loja; só ele põe a loja em produção. */
+    isOwner?: boolean;
     correlationId: string;
   }): Promise<SanitizedFiscalConfigDTO> {
-    await assertStoreEntitlement(input.storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
-    const provider: FiscalProviderKey =
-      input.provider === 'nnotas' || input.provider === 'notaas' ? input.provider : ctx.provider;
+    // Município e dados da empresa valem para qualquer plano: também saem no recibo, na vitrine e no Pix.
+    const ctx = await this.loadStoreFiscalContext(input.storeId);
+    const { settings: loaded, storeData } = ctx;
     const environment = normalizeFiscalEnvironment(input.environment || ctx.environment);
+    if (environment === 'producao' && ctx.environment !== 'producao' && !input.isOwner) {
+      throw new FiscalError(403, 'FISCAL_PRODUCTION_OWNER_ONLY', 'Só o proprietário da loja pode passar para produção: a partir daí as notas têm valor fiscal.');
+    }
     const taxRegime = resolveStoreTaxRegime({ taxRegime: input.taxRegime }, { taxRegime: ctx.taxRegime });
-    const crt = crtForRegime(taxRegime);
+    if (input.uf && !input.cityCode && input.uf.trim().toUpperCase() !== ctx.city?.uf) {
+      throw new FiscalError(422, 'INVALID_CITY', 'Escolha também o município da loja.');
+    }
+    const city = input.cityCode ? requireMunicipio(input.cityCode, input.uf) : ctx.city;
 
-    // F26: valida e normaliza CNPJ numérico e alfanumérico (IN RFB nº 2.229/2024) sem converter letras em números
-    let formattedIncomingCnpj: string | undefined;
-    if (input.cnpj !== undefined && input.cnpj.trim() !== '') {
-      const normalized = normalizeCnpj(input.cnpj);
-      if (!ctx.isDemo && !isValidCnpj(input.cnpj)) {
-        const err = new Error(
-          'CNPJ inválido. Informe um CNPJ numérico ou alfanumérico válido de 14 caracteres conforme regra da Receita Federal.',
-        );
-        (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-        (err as Error & { code?: string }).code = 'INVALID_CNPJ';
-        throw err;
-      }
-      if (normalized.length === 14) {
-        formattedIncomingCnpj = formatCnpj(normalized);
-      }
+    // F26: valida CNPJ numérico e alfanumérico (IN RFB nº 2.229/2024)
+    const cnpj = normalizeCnpj(input.cnpj || '');
+    if (cnpj && !ctx.isDemo && !isValidCnpj(cnpj)) {
+      throw new FiscalError(400, 'INVALID_CNPJ', 'CNPJ inválido. Confira os 14 caracteres.');
     }
 
-    const nextCscEncrypted = preserveSecretIfMasked(
-      input.cscToken,
-      typeof ctx.secrets.cscTokenEncrypted === 'string' ? ctx.secrets.cscTokenEncrypted : '',
-    );
-    // Cada provedor guarda a própria credencial: ao trocar, a chave de um nunca é enviada ao outro.
-    const providerChanged = provider !== ctx.provider;
-    const text = (value: unknown) => (typeof value === 'string' ? value : '');
-    const archived = (field: string) => text(ctx.secrets[`${provider}_${field}`]);
-    const currentApiKey = providerChanged ? archived('apiKeyEncrypted') : text(ctx.secrets.apiKeyEncrypted);
-    const currentApiSecret = providerChanged ? archived('apiSecretEncrypted') : text(ctx.secrets.apiSecretEncrypted);
-    const nextApiKeyEncrypted = preserveSecretIfMasked(input.apiKey, currentApiKey) || '';
-    const nextApiSecretEncrypted = preserveSecretIfMasked(input.apiSecret, currentApiSecret) || '';
-
-    const secretPatch: Record<string, unknown> = stripUndefined({
-      provider,
-      cscId: input.cscId !== undefined ? input.cscId.trim() : ctx.fiscalDoc.cscId || '',
-      cscTokenEncrypted: nextCscEncrypted,
-      apiKeyEncrypted: nextApiKeyEncrypted,
-      apiSecretEncrypted: nextApiSecretEncrypted,
-      ...(providerChanged
-        ? {
-            [`${ctx.provider}_apiKeyEncrypted`]: text(ctx.secrets.apiKeyEncrypted),
-            [`${ctx.provider}_apiSecretEncrypted`]: text(ctx.secrets.apiSecretEncrypted),
-          }
-        : {}),
-      updatedByUid: input.actorUid,
-    });
-    await writePrivateSecrets(adminDb, input.storeId, 'fiscal', secretPatch);
-
     const environmentLabel = documentEnvironmentLabel(environment, ctx.isDemo);
-    const nfceSerie = (input.nfceSerie || ctx.fiscalDoc.nfceSerie || String(ctx.storeData.nfceSerie || '001')).trim();
-    const nfeSerie = (input.nfeSerie || ctx.fiscalDoc.nfeSerie || String(ctx.storeData.nfeSerie || '001')).trim();
+    const nfceSerie = (input.nfceSerie || loaded.nfceSerie || String(storeData.nfceSerie || '001')).trim();
+    const nfeSerie = (input.nfeSerie || loaded.nfeSerie || String(storeData.nfeSerie || '001')).trim();
+    for (const serie of [nfceSerie, nfeSerie]) {
+      if (!/^\d{1,3}$/.test(serie)) throw new FiscalError(400, 'FISCAL_SERIE_INVALID', 'A série vai de 0 a 999, só com números.');
+    }
     // Só há risco de repetir número quando muda a série ou o ambiente, ou quando o operador volta a contagem.
-    const needsHistory = (serie: string, loadedSerie: string | undefined, asked: number | undefined, loaded: number | undefined) =>
+    const needsHistory = (serie: string, loadedSerie: string | undefined, asked: number | undefined, current: number | undefined) =>
       environment !== ctx.environment ||
       normalizeSerieKey(serie) !== normalizeSerieKey(loadedSerie || '001') ||
-      (asked !== undefined && asked < Number(loaded || 1));
+      (asked !== undefined && asked < Number(current || 1));
     const [highestNfce, highestNfe] = await Promise.all([
-      needsHistory(nfceSerie, ctx.fiscalDoc.nfceSerie, input.nfceNextNumber, ctx.fiscalDoc.nfceNextNumber)
+      needsHistory(nfceSerie, loaded.nfceSerie, input.nfceNextNumber, loaded.nfceNextNumber)
         ? this.highestIssuedNumber(input.storeId, '65', nfceSerie, environmentLabel)
         : 0,
-      needsHistory(nfeSerie, ctx.fiscalDoc.nfeSerie, input.nfeNextNumber, ctx.fiscalDoc.nfeNextNumber)
+      needsHistory(nfeSerie, loaded.nfeSerie, input.nfeNextNumber, loaded.nfeNextNumber)
         ? this.highestIssuedNumber(input.storeId, '55', nfeSerie, environmentLabel)
         : 0,
     ]);
+    // Cada ambiente e cada CNPJ têm a própria fila de notas recebidas: a busca começa já na nova.
+    const switchesInbound = environment !== ctx.environment || Boolean(cnpj && cnpj !== ctx.issuer.cnpj);
 
     const settingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
-    const updatedAtIso = new Date().toISOString();
-
     await adminDb.runTransaction(async (tx) => {
       // Relê dentro da transação: uma venda pode ter avançado a numeração enquanto o formulário estava aberto.
-      const freshSnap = await tx.get(settingsRef);
-      const fresh = (freshSnap.exists ? (freshSnap.data() as StoredFiscalSettingsDoc) : {}) || {};
+      const mainRef = adminDb.doc(`stores/${input.storeId}/settings/main`);
+      const paymentsRef = adminDb.doc(`stores/${input.storeId}/settings/payments`);
+      const [freshSnap, mainSnap, paymentsSnap] = await tx.getAll(settingsRef, mainRef, paymentsRef);
+      const fresh = (freshSnap.data() || {}) as StoredFiscalSettings;
+      // O que não veio no pedido é completado com o que foi lido antes: se mudou no meio, a gravação desfaria a outra.
+      const completed = ['environment', 'cityCode', 'taxRegime', 'nfceSerie', 'nfeSerie'] as const;
+      if (completed.some((field) => input[field] === undefined && fresh[field] !== loaded[field])) {
+        throw new FiscalError(409, 'FISCAL_CONFIG_CHANGED', 'O cadastro fiscal foi alterado por outra pessoa agora há pouco. Confira os dados e salve de novo.');
+      }
       const nextNumber = (
         requested: number | undefined,
-        loaded: number | undefined,
+        shown: number | undefined,
         current: number | undefined,
         storeFallback: unknown,
         highest: number,
       ) => {
         const live = Math.max(1, Number(current || storeFallback || 1));
         const asked = Math.floor(Number(requested));
-        const wanted = Number.isFinite(asked) && asked >= 1 && asked !== Number(loaded || 0) ? asked : live;
+        const wanted = Number.isFinite(asked) && asked >= 1 && asked !== Number(shown || 0) ? asked : live;
         return Math.max(wanted, highest + 1);
       };
+      const text = (value: string | undefined, fallback: unknown) => (value !== undefined ? value.trim() : String(fallback || ''));
 
-      const fiscalSettingsUpdate = {
-        provider,
+      const settings: StoredFiscalSettings = {
         environment,
-        ...(providerChanged ? { companyId: '' } : {}),
-        razaoSocial: input.razaoSocial !== undefined ? input.razaoSocial.trim() : fresh.razaoSocial || String(ctx.storeData.name || ''),
-        nomeFantasia: input.nomeFantasia !== undefined ? input.nomeFantasia.trim() : fresh.nomeFantasia || String(ctx.storeData.name || ''),
-        stateRegistration: input.stateRegistration !== undefined ? input.stateRegistration.trim() : fresh.stateRegistration || String(ctx.storeData.stateRegistration || ''),
-        uf: (input.uf || ctx.uf).trim().toUpperCase().slice(0, 2),
+        razaoSocial: text(input.razaoSocial, fresh.razaoSocial || storeData.name),
+        nomeFantasia: text(input.nomeFantasia, fresh.nomeFantasia || storeData.name),
+        stateRegistration: text(input.stateRegistration, fresh.stateRegistration || storeData.stateRegistration),
+        municipalRegistration: text(input.municipalRegistration, fresh.municipalRegistration),
+        phone: text(input.phone, fresh.phone),
+        address: { ...fresh.address, ...stripUndefined(input.address || {}) },
+        uf: city?.uf || (input.uf || ctx.uf).trim().toUpperCase().slice(0, 2),
+        cityCode: city?.code || '',
         taxRegime,
-        crt,
+        crt: crtForRegime(taxRegime),
+        ...(input.simplesRates ? { simplesRates: input.simplesRates } : {}),
         nfceSerie,
-        nfceNextNumber: nextNumber(input.nfceNextNumber, ctx.fiscalDoc.nfceNextNumber, fresh.nfceNextNumber, ctx.storeData.nfceNextNumber, highestNfce),
+        nfceNextNumber: nextNumber(input.nfceNextNumber, loaded.nfceNextNumber, fresh.nfceNextNumber, storeData.nfceNextNumber, highestNfce),
         nfeSerie,
-        nfeNextNumber: nextNumber(input.nfeNextNumber, ctx.fiscalDoc.nfeNextNumber, fresh.nfeNextNumber, ctx.storeData.nfeNextNumber, highestNfe),
-        cscId: input.cscId !== undefined ? input.cscId.trim() : fresh.cscId || '',
-        updatedAtIso,
+        nfeNextNumber: nextNumber(input.nfeNextNumber, loaded.nfeNextNumber, fresh.nfeNextNumber, storeData.nfeNextNumber, highestNfe),
+        emissionPaused: input.emissionPaused ?? fresh.emissionPaused ?? false,
+        updatedAtIso: new Date().toISOString(),
       };
-      const storePatch: Record<string, unknown> = stripUndefined({
-        stateRegistration: fiscalSettingsUpdate.stateRegistration,
+      const storePatch = {
+        stateRegistration: settings.stateRegistration,
         taxRegime,
-        nfceSerie,
-        nfceNextNumber: fiscalSettingsUpdate.nfceNextNumber,
-        nfeSerie,
-        nfeNextNumber: fiscalSettingsUpdate.nfeNextNumber,
-        ...(providerChanged ? { notaasCompanyId: '' } : {}),
-        ...(formattedIncomingCnpj ? { cnpj: formattedIncomingCnpj } : {}),
+        ...(city ? { cityUf: cityUfLabel(city) } : {}),
+        ...(cnpj ? { cnpj: formatCnpj(cnpj) } : {}),
         updatedAt: FieldValue.serverTimestamp(),
-      });
-
+      };
+      tx.set(settingsRef, { ...settings, updatedByUid: input.actorUid, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       tx.set(
-        settingsRef,
-        { ...fiscalSettingsUpdate, updatedByUid: input.actorUid, updatedAt: FieldValue.serverTimestamp() },
-        { merge: true },
-      );
-      tx.set(adminDb.doc(`stores/${input.storeId}`), storePatch, { merge: true });
-      tx.set(adminDb.doc(`stores/${input.storeId}/settings/main`), storePatch, { merge: true });
-      tx.set(
-        adminDb.doc(`stores/${input.storeId}/settings/integrations`),
+        adminDb.doc(`stores/${input.storeId}`),
         {
-          fiscalProvider: provider,
-          fiscalEnvironment: ctx.isDemo ? 'simulator' : environment === 'producao' ? 'production' : 'homologation',
-          fiscalTokenHint: nextApiKeyEncrypted ? `${provider.toUpperCase()} configurado` : `${provider.toUpperCase()} via env`,
+          ...storePatch,
           nfceSerie,
-          nfceNextNumber: fiscalSettingsUpdate.nfceNextNumber,
+          nfceNextNumber: settings.nfceNextNumber,
           nfeSerie,
-          nfeNextNumber: fiscalSettingsUpdate.nfeNextNumber,
-          cscId: fiscalSettingsUpdate.cscId,
-          updatedByUid: input.actorUid,
-          updatedAt: FieldValue.serverTimestamp(),
+          nfeNextNumber: settings.nfeNextNumber,
+          notaasCompanyId: FieldValue.delete(), // Cadastro do serviço antigo.
         },
         { merge: true },
       );
+      // A cidade do Pix acompanha a da loja, a menos que alguém tenha escrito outra na tela de pagamentos.
+      const pixCity = paymentsSnap.data()?.pixCity;
+      if (city && ctx.city && city.code !== ctx.city.code && String(pixCity || '').trim() === ctx.city.name.slice(0, 15).trim()) {
+        tx.update(paymentsRef, { pixCity: city.name.slice(0, 15).trim() });
+      }
+      // Sem os demais campos o documento ficaria incompleto; quem o cria é a tela de Configurações.
+      if (mainSnap.exists) {
+        // A numeração gravada aqui pela versão anterior impedia o navegador de salvar os dados da loja.
+        const numbering = ['nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber'];
+        tx.update(mainRef, { ...storePatch, ...Object.fromEntries(numbering.map((field) => [field, FieldValue.delete()])) });
+      }
     });
+
+    if (switchesInbound && ctx.certificate) await scheduleCapture(input.storeId);
 
     await this.writeAudit(input.storeId, input.actorUid, {
       action: 'fiscal.config.update',
       entityType: 'fiscalSettings',
       entityId: 'fiscal',
-      summary: `Configuração fiscal salva: ${provider.toUpperCase()}, ${environment}, ${taxRegime === 'regime_regular' ? 'regime regular' : 'Simples Nacional'}.`,
+      summary: `Configuração fiscal salva: ${environment}, ${city ? cityUfLabel(city) : 'município não escolhido'}, ${TAX_REGIME_LABELS[taxRegime]}.`,
     });
-    logStructured('info', 'fiscal.config.updated', input.correlationId, {
-      storeId: input.storeId,
-      provider,
-      environment,
-    });
-
-    return this.getSanitizedConfig(input.storeId, input.origin);
+    logStructured('info', 'fiscal.config.updated', input.correlationId, { storeId: input.storeId, environment });
+    return this.getSanitizedConfig(input.storeId);
   }
 
   /** Maior número já comprometido na série, no ambiente informado. */
@@ -2732,7 +728,7 @@ export class FiscalService {
       .reduce((max, d) => Math.max(max, Number(d.number) || 0), 0);
   }
 
-  private async writeAudit(
+  async writeAudit(
     storeId: string,
     actorUid: string,
     entry: { action: string; entityType: string; entityId: string; summary: string },
@@ -2747,147 +743,106 @@ export class FiscalService {
     });
   }
 
-  async syncCompany(storeId: string, actorUid: string, correlationId: string) {
-    await assertStoreEntitlement(storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-    const rawCnpj = String(ctx.storeData.cnpj || '');
-    const normalizedCnpj = normalizeCnpj(rawCnpj);
-    if (!ctx.isDemo && !isValidCnpj(rawCnpj)) {
-      const err = new Error(
-        'Informe um CNPJ válido (14 caracteres numéricos ou alfanuméricos com DV válido) antes de sincronizar a empresa no provedor fiscal.',
-      );
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-      (err as Error & { code?: string }).code = 'INVALID_CNPJ';
-      throw err;
-    }
-    let cscToken = '';
-    try {
-      cscToken = ctx.secrets.cscTokenEncrypted ? decryptSecret(String(ctx.secrets.cscTokenEncrypted)) : '';
-    } catch {
-      cscToken = '';
-    }
-    const effectiveCnpj = normalizedCnpj || '00000000000191';
-    const result = await ctx.adapter.syncCompany({
-      cnpj: effectiveCnpj,
-      razaoSocial: ctx.fiscalDoc.razaoSocial || String(ctx.storeData.name || 'Loja CampoPet'),
-      nomeFantasia: ctx.fiscalDoc.nomeFantasia || String(ctx.storeData.name || 'Loja CampoPet'),
-      stateRegistration: ctx.fiscalDoc.stateRegistration || String(ctx.storeData.stateRegistration || 'ISENTO'),
-      uf: ctx.uf,
-      taxRegime: ctx.taxRegime,
-      crt: crtForRegime(ctx.taxRegime),
-      cscId: ctx.fiscalDoc.cscId,
-      cscToken: cscToken || undefined,
-      nfceSerie: ctx.fiscalDoc.nfceSerie || '001',
-      nfeSerie: ctx.fiscalDoc.nfeSerie || '001',
-    });
-
-    const formattedCnpj = formatCnpj(effectiveCnpj);
-    await Promise.all([
-      adminDb.doc(`stores/${storeId}/settings/fiscal`).set(
-        stripUndefined({ companyId: result.companyId, updatedByUid: actorUid, updatedAt: FieldValue.serverTimestamp() }),
-        { merge: true },
-      ),
-      adminDb.doc(`stores/${storeId}`).set(
-        stripUndefined({
-          notaasCompanyId: result.companyId,
-          ...(normalizedCnpj.length === 14 ? { cnpj: formattedCnpj } : {}),
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-        { merge: true },
-      ),
-    ]);
-
-    logStructured('info', 'fiscal.company.synced', correlationId, {
-      storeId,
-      provider: ctx.provider,
-      companyId: result.companyId,
-    });
-    return {
-      ...result,
-      provider: ctx.provider,
-      cnpjNormalized: effectiveCnpj,
-      cnpjFormatted: formattedCnpj,
-    };
-  }
-
+  /** Titular e validade são lidos do próprio arquivo; a senha é usada só para abri-lo. */
   async uploadCertificate(input: {
     storeId: string;
     pfxBase64: string;
     password: string;
-    subject?: string;
-    validUntil?: string;
     actorUid: string;
     correlationId: string;
-  }) {
+  }): Promise<SanitizedFiscalConfigDTO['certificate']> {
     await assertStoreEntitlement(input.storeId, 'fiscal');
     if (!input.pfxBase64 || !input.password) {
-      const err = new Error('Envie o arquivo .pfx em base64 e a senha do certificado A1.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
-      throw err;
+      throw new FiscalError(400, 'FISCAL_CERTIFICATE_REQUIRED', 'Envie o arquivo do certificado A1 (.pfx ou .p12) e a senha.');
     }
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
-    const meta = await ctx.adapter.uploadCertificate({
-      companyId: ctx.fiscalDoc.companyId || String(ctx.storeData.notaasCompanyId || input.storeId),
-      pfxBase64: input.pfxBase64,
-      password: input.password,
-      subject: input.subject,
-      validUntil: input.validUntil,
+    const ctx = await this.loadStoreFiscalContext(input.storeId);
+    if (ctx.isDemo) {
+      throw new FiscalError(400, 'FISCAL_DEMO_CERTIFICATE', 'A loja de demonstração não usa certificado. Instale o seu na loja real.');
+    }
+    if (!isValidCnpj(ctx.issuer.cnpj)) {
+      throw new FiscalError(400, 'INVALID_CNPJ', 'Preencha o CNPJ da loja antes de instalar o certificado.');
+    }
+    const certificate = readA1Certificate(Buffer.from(input.pfxBase64, 'base64'), input.password);
+    assertCertificateBelongsToStore(certificate, ctx.issuer.cnpj);
+    assertCertificateInForce(certificate);
+    await saveCertificate(adminDb, input.storeId, certificate, input.actorUid);
+    await this.flagCertificate(input.storeId, certificate);
+    await scheduleCapture(input.storeId);
+    await this.writeAudit(input.storeId, input.actorUid, {
+      action: 'fiscal.certificate.install',
+      entityType: 'fiscalSettings',
+      entityId: 'certificate',
+      summary: `Certificado A1 instalado: ${certificate.holderName}, válido até ${certificate.validUntil.toISOString().slice(0, 10)}.`,
     });
-
-    await writePrivateSecrets(adminDb, input.storeId, 'fiscal', {
-      pfxEncrypted: encryptSecret(input.pfxBase64),
-      pfxPasswordEncrypted: encryptSecret(input.password),
-      certificateThumbprint: meta.thumbprint,
-      updatedByUid: input.actorUid,
-    });
-
-    await Promise.all([
-      adminDb.doc(`stores/${input.storeId}/settings/fiscal`).set(
-        stripUndefined({
-          certificateInstalled: true,
-          certificateSubject: meta.subject,
-          certificateValidUntil: meta.validUntil,
-          certificateThumbprint: meta.thumbprint,
-          updatedByUid: input.actorUid,
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-        { merge: true },
-      ),
-      adminDb.doc(`stores/${input.storeId}`).set(
-        stripUndefined({
-          hasA1Certificate: true,
-          a1CertSubject: meta.subject,
-          a1CertExpiresAt: meta.validUntil,
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-        { merge: true },
-      ),
-    ]);
-
     logStructured('info', 'fiscal.certificate.uploaded', input.correlationId, {
       storeId: input.storeId,
-      provider: ctx.provider,
-      thumbprint: meta.thumbprint,
-      validUntil: meta.validUntil,
+      thumbprint: certificate.thumbprint,
+      validUntil: certificate.validUntil.toISOString(),
     });
-
-    return {
-      installed: true,
-      ...meta,
-      provider: ctx.provider,
-    };
+    return (await this.getSanitizedConfig(input.storeId)).certificate;
   }
 
+  async removeCertificate(storeId: string, actorUid: string): Promise<void> {
+    await removeCertificate(adminDb, storeId);
+    await this.flagCertificate(storeId, null);
+    await this.writeAudit(storeId, actorUid, {
+      action: 'fiscal.certificate.remove',
+      entityType: 'fiscalSettings',
+      entityId: 'certificate',
+      summary: 'Certificado A1 removido. A loja não emite notas até instalar outro.',
+    });
+  }
+
+  /** Resumo que a tela de lojas mostra; o certificado em si nunca sai de private_secrets. */
+  private async flagCertificate(storeId: string, certificate: A1Certificate | null): Promise<void> {
+    await adminDb.doc(`stores/${storeId}`).set(
+      {
+        hasA1Certificate: Boolean(certificate),
+        a1CertSubject: certificate?.holderName.slice(0, 160) || '',
+        a1CertExpiresAt: certificate?.validUntil.toISOString().slice(0, 10) || '',
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+
+  /** Pergunta à SEFAZ se o serviço está no ar. O resultado vale por 3 minutos: consultas repetidas são bloqueadas. */
   async testConnection(storeId: string, correlationId: string): Promise<FiscalSefazStatusResult> {
     await assertStoreEntitlement(storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-    const result = await ctx.adapter.testConnection(ctx.uf);
-    logStructured('info', 'fiscal.connection.tested', correlationId, {
-      storeId,
-      provider: ctx.provider,
-      ok: result.ok,
-      sefazStatus: result.sefazStatus,
-    });
+    const ctx = await this.loadStoreFiscalContext(storeId);
+    const cacheKey = `${storeId}|${ctx.environment}|${ctx.uf}|${ctx.certificate?.thumbprint || ''}`;
+    const cached = statusCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < STATUS_CACHE_MS) return cached.result;
+
+    const startedAt = Date.now();
+    const base = { environment: ctx.environment, uf: ctx.uf, mode: ctx.isDemo ? ('demo' as const) : ('live' as const) };
+    let result: FiscalSefazStatusResult;
+    try {
+      ctx.gateway.assertReady();
+      const status = await ctx.gateway.serviceStatus('65');
+      result = {
+        ...base,
+        ok: status.online,
+        sefazStatus: status.online ? 'online' : 'unstable',
+        cStat: status.code,
+        message: status.message,
+        latencyMs: Date.now() - startedAt,
+        checkedAt: new Date().toISOString(),
+      };
+      statusCache.set(cacheKey, { at: Date.now(), result });
+    } catch (err) {
+      if (!(err instanceof FiscalError)) throw err;
+      result = {
+        ...base,
+        ok: false,
+        sefazStatus: err instanceof GovConnectionError ? 'offline' : err.statusCode === 400 ? 'unconfigured' : 'unstable',
+        cStat: err.sefazCode || '',
+        message: err.message,
+        latencyMs: Date.now() - startedAt,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    logStructured('info', 'fiscal.connection.tested', correlationId, { storeId, ok: result.ok, sefazStatus: result.sefazStatus });
     return result;
   }
 
@@ -2923,54 +878,65 @@ export class FiscalService {
     return { items: filterFiscalEligibleItems(allItems).fiscalItems, ...adjustments };
   }
 
-  /**
-   * Quando é o provedor que numera, a série e o contador da loja acompanham o que ele usou. Sem isso, a busca por
-   * número e a inutilização olhariam outra série. Devolve `null` quando a configuração não deve mudar.
-   */
-  private async storeNumberingPatch(
-    settings: StoredFiscalSettingsDoc,
-    expected: { serie: string; number: number },
-    issued: Pick<FiscalDocument, 'storeId' | 'model' | 'serie' | 'number' | 'environment' | 'provider'>,
-  ): Promise<Partial<StoredFiscalSettingsDoc> | null> {
-    const issuedSerie = normalizeSerieKey(issued.serie);
-    const expectedSerie = normalizeSerieKey(expected.serie);
-    if (issuedSerie === expectedSerie && issued.number <= expected.number) return null;
-    // Homologação e produção têm numerações separadas: a nota atrasada de um ambiente não vale para o outro.
-    if (documentEnvironmentLabel(normalizeFiscalEnvironment(settings.environment), false) !== issued.environment) return null;
-
-    const [serieField, numberField] =
-      issued.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
-    const configuredSerie = normalizeSerieKey(settings[serieField] || expected.serie);
-    if (configuredSerie === issuedSerie) {
-      return Number(settings[numberField] || 0) <= issued.number ? { [numberField]: issued.number + 1 } : null;
+  /** Lê o pedido e devolve como gravar nele qual é a nota dele, qualquer que seja a tela de onde ela foi emitida. */
+  private async prepareOrderLink(
+    tx: FirebaseFirestore.Transaction,
+    orderRef: FirebaseFirestore.DocumentReference | null,
+    note: Pick<FiscalDocument, 'id' | 'storeId' | 'environment'>,
+    recipient: Pick<EmitDocumentInput, 'customerDocument' | 'customerAddress'> = {},
+  ): Promise<(doc: FiscalDocument) => void> {
+    if (!orderRef) return () => undefined;
+    const order = (await tx.get(orderRef)).data() as StoreOrder | undefined;
+    // Uma nota de teste que chega atrasada não toma o lugar da de verdade.
+    if (note.environment === 'homologation' && order?.fiscalDocId && order.fiscalDocId !== note.id) {
+      const linked = (await tx.get(adminDb.doc(`stores/${note.storeId}/fiscalDocuments/${order.fiscalDocId}`))).data() as FiscalDocument | undefined;
+      if (linked?.environment === 'production') return () => undefined;
     }
-    // A série só é trocada se a loja ainda usa a que valia no envio; depois disso, vale a escolha do operador.
-    const unchanged = configuredSerie === expectedSerie && (!settings.provider || settings.provider === issued.provider);
-    if (!unchanged) return null;
-    // A loja pode já ter usado essa série: o contador não volta para um número gasto.
-    const highest = await this.highestIssuedNumber(issued.storeId, issued.model, issued.serie, issued.environment);
-    return { [serieField]: issued.serie, [numberField]: Math.max(issued.number, highest) + 1 };
+    const { customerDocument, customerAddress } = recipient;
+    return (doc) => {
+      tx.set(
+        orderRef,
+        {
+          fiscalDocId: doc.id,
+          fiscalDocStatus: doc.status,
+          fiscalDocModel: doc.model,
+          // O que o operador completou fica no pedido: uma nova tentativa não pede de novo.
+          ...(customerDocument ? { customerDocument: normalizeCpfOrCnpj(customerDocument) } : {}),
+          ...(customerAddress && order?.fulfillmentType === 'entrega' ? { deliveryFiscalAddress: stripUndefined(customerAddress) } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      this.warnCanceledOrder(tx, order, doc);
+    };
   }
 
-  /** Grava a nota e a numeração da loja juntas: se uma falhar, nenhuma muda, e a repetição conclui as duas. */
-  private async saveIssuedDocument(
-    ref: FirebaseFirestore.DocumentReference,
-    data: Record<string, unknown>,
-    expected: { serie: string; number: number },
-    issued: FiscalDocument,
-  ): Promise<void> {
-    const settingsRef = adminDb.doc(`stores/${issued.storeId}/settings/fiscal`);
-    await adminDb.runTransaction(async (tx) => {
-      const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
-      const numbering = await this.storeNumberingPatch(settings, expected, issued);
-      tx.set(ref, data, { merge: true });
-      if (numbering) tx.set(settingsRef, numbering, { merge: true });
+  private async linkOrderToDocument(orderRef: FirebaseFirestore.DocumentReference | null, doc: FiscalDocument): Promise<void> {
+    await adminDb.runTransaction(async (tx) => (await this.prepareOrderLink(tx, orderRef, doc))(doc));
+  }
+
+  /** O pedido foi cancelado enquanto a nota estava a caminho: ela vale, e a loja precisa decidir o que fazer. */
+  private warnCanceledOrder(tx: FirebaseFirestore.Transaction, order: Partial<StoreOrder> | undefined, doc: FiscalDocument): void {
+    if (order?.status !== 'cancelado' || doc.status !== 'authorized') return;
+    queueNoteToCancel(adminDb, tx, {
+      storeId: doc.storeId,
+      orderId: doc.orderOrSaleId,
+      orderNumber: order.orderNumber || '',
+      fiscalDocId: doc.id,
     });
   }
 
-  /** Grava no pedido qual é a nota dele, qualquer que seja a tela de onde ela foi emitida. */
-  private async linkOrderToDocument(orderRef: FirebaseFirestore.DocumentReference | null, docId: string): Promise<void> {
-    if (orderRef) await orderRef.set({ fiscalDocId: docId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  /** Consulta ou cancelamento mudou a nota: a lista de pedidos mostra a mesma situação. */
+  private async syncOrderNoteStatus(storeId: string, doc: FiscalDocument): Promise<void> {
+    if (doc.isReturn || !doc.orderOrSaleId || doc.orderOrSaleId.includes('/')) return;
+    const orderRef = adminDb.doc(`stores/${storeId}/orders/${doc.orderOrSaleId}`);
+    await adminDb.runTransaction(async (tx) => {
+      const order = (await tx.get(orderRef)).data() as StoreOrder | undefined;
+      if (order?.fiscalDocId === doc.id && order.fiscalDocStatus !== doc.status) {
+        tx.update(orderRef, { fiscalDocStatus: doc.status, updatedAt: FieldValue.serverTimestamp() });
+        this.warnCanceledOrder(tx, order, doc);
+      }
+    });
   }
 
   /**
@@ -3089,6 +1055,8 @@ export class FiscalService {
         cfop: outboundCfop,
         csosn,
         cest: raw.cest || product?.cest || undefined,
+        origin: raw.origin || product?.origin,
+        gtin: raw.gtin || variant?.barcode,
         unit,
         qty: Number(raw.qty),
         unitPrice: Number(raw.unitPrice),
@@ -3173,7 +1141,7 @@ export class FiscalService {
     const snap = await adminDb.doc(`stores/${storeId}/orders/${doc.orderOrSaleId}`).get();
     if (!snap.exists) return [];
     const order = this.readOrderForEmission(snap.data() as Record<string, unknown>);
-    const ctx = await this.loadStoreFiscalContext(storeId, `return_${doc.id}`);
+    const ctx = await this.loadStoreFiscalContext(storeId);
     const items = await this.resolveAndValidateEmissionItems({
       storeId,
       rawItems: order.items,
@@ -3234,226 +1202,77 @@ export class FiscalService {
     }
   }
 
-  async emitDocument(input: {
-    storeId: string;
-    organizationId: string;
-    model: '65' | '55';
-    orderOrSaleId: string;
-    clientTransactionId?: string;
-    customerName: string;
-    customerDocument?: string;
-    customerStateRegistration?: string;
-    customerUf?: string;
-    paymentMethod: string;
-    discountBrl?: number;
-    freightBrl?: number;
-    additionsBrl?: number;
-    totalBrl?: number;
-    operationNature?: string;
-    isReturn?: boolean;
-    referenceAccessKey?: string;
-    customerAddress?: FiscalRecipientAddress;
-    /** O operador conferiu no provedor que o envio sem resposta não gerou nota. */
-    confirmResend?: boolean;
-    items: FiscalEmissionItem[];
-    actorUid: string;
-    correlationId: string;
-  }): Promise<FiscalDocument> {
-    await assertStoreEntitlement(input.storeId, 'fiscal');
+  /** Pedido, nota já ligada a ele e referência única da venda. */
+  private async resolveSale(input: EmitDocumentInput, ctx: FiscalContext) {
     // O caixa e a tela de Pedidos precisam chegar à mesma referência: a do pedido. Devolução é outra nota.
     const orderRef =
       !input.isReturn && input.orderOrSaleId && !input.orderOrSaleId.includes('/')
         ? adminDb.doc(`stores/${input.storeId}/orders/${input.orderOrSaleId}`)
         : null;
     const orderSnap = orderRef ? await orderRef.get() : null;
-    const orderData = orderSnap?.exists ? (orderSnap.data() as Record<string, unknown>) : null;
-    const linkedDoc =
-      typeof orderData?.fiscalDocId === 'string' && orderData.fiscalDocId
-        ? await this.findDocumentRef(input.storeId, orderData.fiscalDocId)
+    const order = orderSnap?.exists ? (orderSnap.data() as Record<string, unknown>) : null;
+    const found =
+      typeof order?.fiscalDocId === 'string' && order.fiscalDocId
+        ? await this.findDocumentRef(input.storeId, order.fiscalDocId)
         : null;
-    const linkedOrderRef = orderData ? orderRef : null;
+    // Nota de teste não vale como a nota da venda quando a loja passa para produção.
+    const linked = found && !(ctx.environment === 'producao' && found.doc.environment === 'homologation') ? found.doc : null;
     // Nota cancelada ou número inutilizado são definitivos: a nova emissão do pedido usa outra referência e outro número.
-    const isLinkedDocVoid = linkedDoc?.doc.status === 'canceled' || linkedDoc?.doc.status === 'inutilized';
-    const linkedRef = linkedDoc?.doc.externalRef || input.orderOrSaleId;
+    const isVoid = linked?.status === 'canceled' || linked?.status === 'inutilized';
     const externalRef = (
-      (isLinkedDocVoid ? nextReissueRef(linkedRef) : linkedDoc?.doc.externalRef) ||
-      (orderData ? input.orderOrSaleId : input.clientTransactionId || input.orderOrSaleId) ||
+      (isVoid ? nextReissueRef(linked.externalRef || input.orderOrSaleId) : linked?.externalRef) ||
+      (order ? input.orderOrSaleId : input.clientTransactionId || input.orderOrSaleId) ||
       `ref_${crypto.randomUUID()}`
     ).trim();
-    const lockKey = crypto
-      .createHash('sha256')
-      .update(`${input.storeId}::${input.model}::${externalRef}`)
-      .digest('hex')
-      .slice(0, 32);
-    const lockRef = adminDb.doc(`stores/${input.storeId}/fiscalEmissionLocks/${lockKey}`);
-    const fiscalSettingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
+    return { orderRef: order ? orderRef : null, order, linked: isVoid ? null : linked, externalRef };
+  }
 
-    // Grava juntas a nota, a numeração da loja e a conclusão da venda. Se falhar, a nota transmitida fica guardada na trava.
-    const saveTransmitted = async (
-      document: FiscalDocument,
-      sent: { serie: string; number: number; attempt: number },
-    ): Promise<FiscalDocument> => {
-      const isCurrentAttempt = (lock?: StoredEmissionLockDoc) => (lock?.attemptCount || 1) === sent.attempt;
-      const docRef = adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${document.id}`);
-      let saved: FiscalDocument;
-      try {
-        saved = await adminDb.runTransaction(async (tx) => {
-          const [lockSnap, existingSnap, settingsSnap] = await Promise.all([
-            tx.get(lockRef),
-            tx.get(docRef),
-            tx.get(fiscalSettingsRef),
-          ]);
-          const existing = existingSnap.data() as (FiscalDocument & { createdAt?: unknown }) | undefined;
-          // Se a venda já está em outra tentativa, a trava é dela: esta só pode acrescentar uma autorização.
-          const isCurrent = isCurrentAttempt(lockSnap.data() as StoredEmissionLockDoc | undefined);
-          if (isCurrent) {
-            tx.set(
-              lockRef,
-              {
-                state: 'completed',
-                docId: document.id,
-                allocatedNumber: document.number,
-                status: document.status,
-                transmitted: FieldValue.delete(),
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-          }
-          // Nota já autorizada ou cancelada não volta atrás, e a que está processando não perde a chave que já chegou.
-          const isSettled = existing && !['rejected', 'pending_contingency', 'processing'].includes(existing.status);
-          const isMoreComplete =
-            existing?.status === 'processing' && document.status === 'processing' && existing.accessKey && !document.accessKey;
-          if (existing && (isSettled || isMoreComplete || (!isCurrent && document.status !== 'authorized'))) {
-            return { ...existing, id: document.id };
-          }
-          // Substitui o documento inteiro: o erro de uma tentativa rejeitada some junto.
-          tx.set(docRef, {
-            ...document,
-            createdAt: existing?.createdAt || FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-          const settings = (settingsSnap.data() || {}) as StoredFiscalSettingsDoc;
-          const numbering = await this.storeNumberingPatch(settings, sent, document);
-          if (numbering) tx.set(fiscalSettingsRef, numbering, { merge: true });
-          return document;
-        });
-      } catch (err) {
-        const outcome = await adminDb
-          .runTransaction(async (tx) => {
-            const [lockSnap, docSnap] = await Promise.all([tx.get(lockRef), tx.get(docRef)]);
-            const lock = lockSnap.data() as StoredEmissionLockDoc | undefined;
-            if (!isCurrentAttempt(lock)) return { kept: false };
-            // O banco pode ter gravado e respondido com erro: aí a venda segue como gravada.
-            if (lock?.state === 'completed' && docSnap.exists) {
-              return { kept: true, stored: { ...(docSnap.data() as FiscalDocument), id: document.id } };
-            }
-            tx.set(
-              lockRef,
-              {
-                state: 'failed_recoverable',
-                transmitted: document,
-                // Se o servidor voltar para uma versão que não lê `transmitted`, ela pede confirmação antes de reenviar.
-                unconfirmed: true,
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-            return { kept: true };
-          })
-          .catch((): { kept: boolean; stored?: FiscalDocument } => ({ kept: false }));
-        logStructured('error', 'fiscal.document.save_failed', input.correlationId, {
-          storeId: input.storeId,
-          docId: document.id,
-          number: document.number,
-          status: document.status,
-          kept: outcome.kept,
-          alreadyStored: Boolean(outcome.stored),
-          error: err instanceof Error ? err.message : String(err),
-        });
-        if (!outcome.stored) {
-          throw new FiscalError(
-            503,
-            'FISCAL_SAVE_FAILED',
-            outcome.kept
-              ? 'A nota foi enviada, mas não pôde ser gravada agora. Tente de novo: a mesma nota será gravada, sem emitir outra.'
-              : 'A nota foi enviada, mas não pôde ser gravada. Confira no painel do provedor antes de emitir outra.',
-            { recoverable: true },
-          );
-        }
-        saved = outcome.stored;
+  private emissionLockRef(storeId: string, model: '55' | '65', environment: FiscalEnvironment, externalRef: string) {
+    const suffix = environment === 'producao' ? '' : '::homologacao';
+    const key = crypto.createHash('sha256').update(`${storeId}::${model}::${externalRef}${suffix}`).digest('hex').slice(0, 32);
+    return adminDb.doc(`stores/${storeId}/fiscalEmissionLocks/${key}`);
+  }
+
+  /**
+   * Envio da mesma venda no outro modelo que ainda não teve resposta: é ele que precisa ser concluído. Quando a tentativa
+   * seguinte já foi recusada, só a consulta diz se o primeiro envio existe. `canReplace`: a venda pode ter outra nota agora.
+   */
+  private async hasOpenEmission(ctx: FiscalContext, lockRef: FirebaseFirestore.DocumentReference, canReplace: boolean): Promise<boolean> {
+    const lock = (await lockRef.get()).data() as StoredEmissionLock | undefined;
+    if (!isOpenEmission(lock) || lock?.state !== 'completed' || !canReplace) return isOpenEmission(lock);
+    for (const note of lock.sentNotes || []) {
+      if (await ctx.gateway.query(note.accessKey, note.signedXml)) return true;
+      if (!isReplaceable(note)) {
+        const label = lock.model === '65' ? 'NFC-e' : 'NF-e';
+        throw new FiscalError(
+          409,
+          'FISCAL_EMISSION_IN_PROGRESS',
+          `Uma ${label} desta venda foi enviada há pouco, sem resposta, e ainda pode ser autorizada. Espere ${LOST_NOTE_MS / 60_000} minutos antes de trocar o tipo da nota, para não sair em dobro.`,
+        );
       }
-
-      await adminDb.doc(`stores/${input.storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set(
-        stripUndefined({
-          action: input.model === '65' ? 'fiscal.nfce.emit' : 'fiscal.nfe.emit',
-          entityType: 'fiscalDocument',
-          entityId: saved.id,
-          summary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${saved.number} (${saved.provider.toUpperCase()}) · ${saved.status}`,
-          actorUid: input.actorUid,
-          actorEmail: '',
-          actorRole: 'staff',
-          createdAt: FieldValue.serverTimestamp(),
-        }),
-      );
-
-      await this.linkOrderToDocument(linkedOrderRef, saved.id);
-
-      // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
-      if (saved.status === 'authorized') {
-        await this.recordFiscalQuotaOnce(input.organizationId, saved.id, saved.issuedAt);
-      }
-
-      const replayed = await this.linkExternalDocument(saved.provider, input.storeId, saved, input.correlationId);
-
-      logStructured('info', 'fiscal.document.emitted', input.correlationId, {
-        storeId: input.storeId,
-        provider: saved.provider,
-        model: input.model,
-        number: saved.number,
-        status: (replayed || saved).status,
-      });
-
-      return replayed || saved;
-    };
-
-    // Nota já transmitida só precisa ser gravada: cota, pedido, provedor e cadastro valem para emissão nova.
-    const pendingLock = (await lockRef.get()).data() as StoredEmissionLockDoc | undefined;
-    if (pendingLock?.transmitted) {
-      return saveTransmitted(pendingLock.transmitted, {
-        serie: pendingLock.serie,
-        number: pendingLock.allocatedNumber,
-        attempt: pendingLock.attemptCount || 1,
-      });
     }
+    return false;
+  }
 
-    await assertStoreEntitlement(input.storeId, 'fiscal', { checkQuota: true });
-    if (orderData?.status === 'cancelado') {
-      throw new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
+  /** Confere tudo o que dá para conferir sem a SEFAZ e monta o conteúdo da nota. */
+  private async buildEmission(
+    input: EmitDocumentInput,
+    ctx: FiscalContext,
+    sale: { order: Record<string, unknown> | null; externalRef: string },
+  ) {
+    if (!ctx.uf) {
+      throw new FiscalError(400, 'FISCAL_UF_NOT_CONFIGURED', 'Escolha o estado e o município da loja no Hub Fiscal antes de emitir notas.');
     }
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
-    const storeUf = ctx.uf;
-    const taxRegime = ctx.taxRegime;
-    if (!storeUf) {
-      throw new FiscalError(400, 'FISCAL_UF_NOT_CONFIGURED', 'Informe a UF da loja no Hub Fiscal antes de emitir notas.');
-    }
-    ctx.adapter.assertReady();
-    const rawRecipientDoc = String(input.customerDocument || '').trim();
+    const { taxRegime } = ctx;
+    const recipientDocument = String(input.customerDocument || '').trim();
 
     // F10: NF-e (Modelo 55) exige CPF/CNPJ válido do destinatário; NFC-e (65) permite consumidor não identificado, mas rejeita documento inválido
     if (!ctx.isDemo) {
-      if (input.model === '55') {
-        if (!rawRecipientDoc || !isValidCpfOrCnpj(rawRecipientDoc)) {
-          const err = new Error('NF-e (Modelo 55) exige CPF ou CNPJ válido do destinatário antes da transmissão.');
-          (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-          (err as Error & { code?: string }).code = 'INVALID_RECIPIENT_DOCUMENT';
-          throw err;
-        }
-      } else if (rawRecipientDoc && !isValidCpfOrCnpj(rawRecipientDoc)) {
-        const err = new Error('CPF ou CNPJ do destinatário informado na NFC-e é inválido.');
-        (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-        (err as Error & { code?: string }).code = 'INVALID_RECIPIENT_DOCUMENT';
-        throw err;
+      if (input.model === '55' && !isValidCpfOrCnpj(recipientDocument)) {
+        throw new FiscalError(400, 'INVALID_RECIPIENT_DOCUMENT', 'NF-e (Modelo 55) exige CPF ou CNPJ válido do destinatário antes da transmissão.');
+      }
+      if (recipientDocument && !isValidCpfOrCnpj(recipientDocument)) {
+        throw new FiscalError(400, 'INVALID_RECIPIENT_DOCUMENT', 'CPF ou CNPJ do destinatário informado na NFC-e é inválido.');
       }
     }
 
@@ -3469,22 +1288,19 @@ export class FiscalService {
     }
 
     // Posições 7 a 20 da chave: quem emitiu a nota original. Se foi a loja, a mercadoria está voltando para ela.
-    const isEntry =
-      Boolean(input.isReturn) &&
-      normalizeCnpj(referenceAccessKey?.slice(6, 20) || '') === normalizeCnpj(String(ctx.storeData.cnpj || ''));
+    const isEntry = Boolean(input.isReturn) && normalizeCnpj(referenceAccessKey?.slice(6, 20) || '') === ctx.issuer.cnpj;
     const requestedItems = Array.isArray(input.items) ? input.items : [];
     if (input.isReturn && referenceAccessKey) {
-      await this.assertReturnWithinBalance(input.storeId, referenceAccessKey, externalRef, requestedItems);
+      await this.assertReturnWithinBalance(input.storeId, referenceAccessKey, sale.externalRef, requestedItems);
     }
-    const order = requestedItems.length === 0 && orderData ? this.readOrderForEmission(orderData) : null;
-    const discountBrl = input.discountBrl ?? order?.discountBrl;
+    const order = requestedItems.length === 0 && sale.order ? this.readOrderForEmission(sale.order) : null;
 
     // F04 + F05: resolve itens completos (descrição, NCM, CFOP de saída)
     const resolvedItems = await this.resolveAndValidateEmissionItems({
       storeId: input.storeId,
       rawItems: order?.items ?? requestedItems,
       model: input.model,
-      storeUf,
+      storeUf: ctx.uf,
       customerUf: input.customerUf,
       taxRegime,
       isReturn: input.isReturn,
@@ -3493,99 +1309,43 @@ export class FiscalService {
 
     // F03: validação contábil rigorosa em centavos inteiros
     const accounting = validateAndNormalizeFiscalTotals({
-      items: resolvedItems.map((it) => ({
-        name: it.name,
-        qty: it.qty,
-        unitPrice: it.unitPrice,
-        discountBrl: it.discountBrl,
-      })),
+      items: resolvedItems.map(({ name, qty, unitPrice, discountBrl }) => ({ name, qty, unitPrice, discountBrl })),
       declaredTotalBrl: input.totalBrl,
-      discountBrl,
+      discountBrl: input.discountBrl ?? order?.discountBrl,
       freightBrl: input.freightBrl,
       additionsBrl: input.additionsBrl,
     });
 
-    // F11: IBS/CBS exclusivamente no Regime Regular, com a alíquota oficial do ano (sem inventar alíquotas)
-    const taxYear = resolveTaxYear(getCalendarDateSaoPaulo(), input.isReturn ? referenceAccessKey : undefined);
-    let storeIbsPercent: number | undefined;
-    let storeCbsPercent: number | undefined;
+    // F11: IBS/CBS exclusivamente no Regime Regular, com a alíquota oficial da vigência (sem inventar alíquotas)
+    const taxDate = resolveTaxDate(getCalendarDateSaoPaulo(), input.isReturn ? referenceAccessKey : undefined);
+    let storeRates: Partial<StoreMainSettings> = {};
     if (taxRegime === 'regime_regular') {
-      const mainSnap = await adminDb.doc(`stores/${input.storeId}/settings/main`).get();
-      if (mainSnap.exists) {
-        const mainData = mainSnap.data() as Partial<StoreMainSettings>;
-        if (typeof mainData.ibsRatePercent === 'number') storeIbsPercent = mainData.ibsRatePercent;
-        if (typeof mainData.cbsRatePercent === 'number') storeCbsPercent = mainData.cbsRatePercent;
-      }
+      storeRates = ((await adminDb.doc(`stores/${input.storeId}/settings/main`).get()).data() || {}) as Partial<StoreMainSettings>;
     }
-
-    let sumIbsBcCents = 0;
-    let sumIbsCents = 0;
-    let sumCbsCents = 0;
-    const enrichedItems: FiscalEmissionItem[] = resolvedItems.map((it, idx) => {
+    const items: FiscalEmissionItem[] = resolvedItems.map((it, idx) => {
       const norm = accounting.items[idx];
       const ibsCbs = computeRegularRegimeIbsCbs({
         taxRegime,
         itemNetCents: norm.itemNetCents,
         itemIbsPercent: it.ibsPercent,
         itemCbsPercent: it.cbsPercent,
-        storeIbsPercent,
-        storeCbsPercent,
+        storeIbsPercent: typeof storeRates.ibsRatePercent === 'number' ? storeRates.ibsRatePercent : undefined,
+        storeCbsPercent: typeof storeRates.cbsRatePercent === 'number' ? storeRates.cbsRatePercent : undefined,
         ibsCbsClass: it.ibsCbsClass,
-        taxYear,
+        taxDate,
       });
-      if (ibsCbs) {
-        sumIbsBcCents += toCents(ibsCbs.vBC);
-        sumIbsCents += toCents(ibsCbs.vIBS);
-        sumCbsCents += toCents(ibsCbs.vCBS);
-      }
-      return {
-        ...it,
-        itemTotalBrl: norm.itemTotalBrl,
-        discountBrl: norm.itemDiscountBrl,
-        ...(ibsCbs ? { ibsCbs } : {}),
-      };
+      return { ...it, itemTotalBrl: norm.itemTotalBrl, discountBrl: norm.itemDiscountBrl, ...(ibsCbs ? { ibsCbs } : {}) };
     });
 
-    const ibsCbsTotal =
-      taxRegime === 'regime_regular'
-        ? {
-            vBC: fromCents(sumIbsBcCents),
-            vIBS: fromCents(sumIbsCents),
-            vCBS: fromCents(sumCbsCents),
-          }
-        : undefined;
-
-    const payloadHash = computeEmissionPayloadHash({
+    const emission: Omit<FiscalEmissionInput, 'serie' | 'number'> = {
+      externalRef: sale.externalRef,
       model: input.model,
       customerName: input.customerName || 'CONSUMIDOR FINAL',
-      customerDocument: normalizeCpfOrCnpj(rawRecipientDoc),
-      customerUf: input.customerUf,
-      paymentMethod: input.paymentMethod,
-      subtotalCents: accounting.subtotalCents,
-      discountCents: accounting.discountCents,
-      freightCents: accounting.freightCents,
-      additionsCents: accounting.additionsCents,
-      totalCents: accounting.totalCents,
-      operationNature: input.operationNature,
-      isReturn: Boolean(input.isReturn),
-      referenceAccessKey,
-      customerStateRegistration: input.customerStateRegistration,
-      customerAddress: input.customerAddress,
-      taxRegime,
-      // Todo dado fiscal do item conta como correção: ajustar só o tributo já permite reenviar uma nota rejeitada.
-      items: enrichedItems,
-    });
-
-    const buildEmissionInput = (serie: string, number: number): FiscalEmissionInput => ({
-      externalRef,
-      model: input.model,
-      serie,
-      number,
-      customerName: input.customerName || 'CONSUMIDOR FINAL',
-      customerDocument: rawRecipientDoc,
+      customerDocument: recipientDocument,
       customerStateRegistration: input.customerStateRegistration,
       customerUf: input.customerUf,
       customerAddress: input.customerAddress,
+      isDelivery: input.isDelivery,
       paymentMethod: input.paymentMethod,
       subtotalBrl: accounting.subtotalBrl,
       discountBrl: accounting.discountBrl,
@@ -3593,549 +1353,664 @@ export class FiscalService {
       additionsBrl: accounting.additionsBrl,
       totalBrl: accounting.totalBrl,
       taxRegime,
-      ibsCbsTotal,
+      simplesRates: ctx.settings.simplesRates,
       operationNature: input.operationNature,
       isReturn: input.isReturn,
       isEntry,
       referenceAccessKey,
-      items: enrichedItems,
-    });
-    const noteContent = stripUndefined({
-      isReturn: input.isReturn || undefined,
-      referenceAccessKey,
-      items: enrichedItems.map((it, idx) =>
-        stripUndefined({
-          itemNumber: idx + 1,
-          originalItemNumber: it.originalItemNumber,
-          productId: it.productId,
-          variantId: it.variantId,
-          name: it.name,
-          ncm: it.ncm,
-          unit: it.unit,
-          qty: it.qty,
-          unitPrice: it.unitPrice,
-          discountBrl: it.discountBrl,
-          csosn: it.csosn,
-          icmsPercent: it.icmsPercent,
-          pisPercent: it.pisPercent,
-          cofinsPercent: it.cofinsPercent,
-          monofasicoPisCofins: it.monofasicoPisCofins,
-          ibsPercent: it.ibsPercent,
-          cbsPercent: it.cbsPercent,
-          ibsCbsClass: it.ibsCbsClass,
-        }),
-      ),
-    });
-    // Tudo que dá para recusar sem o provedor é recusado aqui, antes de consumir numeração.
-    ctx.adapter.assertReady(buildEmissionInput('1', 0));
-
-    // F01b + F06 + F07 + F08 + F13: lock atômico no banco + alocação transacional pulando faixas inutilizadas
-    const [serieField, numberField] =
-      input.model === '65' ? (['nfceSerie', 'nfceNextNumber'] as const) : (['nfeSerie', 'nfeNextNumber'] as const);
-    const fallbackNextNumber = Number(ctx.storeData[numberField] || 1);
-
-    type LockDecision =
-      | { action: 'return_existing'; existingDoc: FiscalDocument }
-      | { action: 'wait_in_flight' }
-      | { action: 'save_transmitted'; document: FiscalDocument; serie: string; allocatedNumber: number; attemptNumber: number }
-      | {
-          action: 'emit' | 'recover_or_emit';
-          docId: string;
-          serie: string;
-          allocatedNumber: number;
-          attemptNumber: number;
-          previousDoc?: FiscalDocument;
-        };
-
-    const decision: LockDecision = await adminDb.runTransaction(async (tx) => {
-      const [lockSnap, settingsSnap] = await Promise.all([tx.get(lockRef), tx.get(fiscalSettingsRef)]);
-      const settingsData = (settingsSnap.exists ? (settingsSnap.data() as StoredFiscalSettingsDoc) : {}) || {};
-      const ranges = settingsData.inutilizedRanges;
-      // Série e contador vêm da mesma leitura: a troca de série no meio da emissão não pode misturar os dois.
-      const serie = String(settingsData[serieField] || ctx.storeData[serieField] || '001');
-
-      if (lockSnap.exists) {
-        const lock = lockSnap.data() as StoredEmissionLockDoc;
-
-        if (lock.transmitted) {
-          return {
-            action: 'save_transmitted',
-            document: lock.transmitted,
-            serie: lock.serie,
-            allocatedNumber: lock.allocatedNumber,
-            attemptNumber: lock.attemptCount || 1,
-          };
-        }
-
-        if (lock.state === 'completed' && lock.docId) {
-          const docSnap = await tx.get(adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${lock.docId}`));
-          if (docSnap.exists) {
-            const existingDoc = { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
-            if (existingDoc.status !== 'rejected') {
-              return { action: 'return_existing', existingDoc };
-            }
-            // F07: após rejeição, exige correção antes de nova tentativa
-            if (lock.lastPayloadHash === payloadHash) {
-              const err = new Error(
-                'A tentativa anterior foi rejeitada pela SEFAZ. Corrija os dados fiscais antes de reenviar esta venda.',
-              );
-              (err as Error & { statusCode?: number; code?: string; document?: FiscalDocument }).statusCode = 409;
-              (err as Error & { code?: string }).code = 'FISCAL_CORRECTION_REQUIRED';
-              (err as Error & { document?: FiscalDocument }).document = existingDoc;
-              throw err;
-            }
-            const nextRaw = Math.max(1, Number(settingsData[numberField] || fallbackNextNumber || 1));
-            const allocatedNumber = nextAvailableFiscalNumber(nextRaw, input.model, serie, ranges, ctx.environment);
-            const attemptNumber = (lock.attemptCount || 1) + 1;
-
-            tx.set(
-              fiscalSettingsRef,
-              { [numberField]: allocatedNumber + 1, updatedAt: FieldValue.serverTimestamp() },
-              { merge: true },
-            );
-            tx.set(
-              lockRef,
-              stripUndefined({
-                state: 'in_flight',
-                externalRef,
-                model: input.model,
-                serie,
-                allocatedNumber,
-                docId: existingDoc.id,
-                lastPayloadHash: payloadHash,
-                attemptCount: attemptNumber,
-                startedAtMs: Date.now(),
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-              { merge: true },
-            );
-            return {
-              action: 'emit',
-              docId: existingDoc.id,
-              serie,
-              allocatedNumber,
-              attemptNumber,
-              previousDoc: existingDoc,
-            };
-          }
-        }
-
-        // Sem consulta por referência, reenviar uma nota sem resposta pode duplicá-la: quem confere é o operador.
-        const abandoned = lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) >= 60_000;
-        if (
-          !ctx.isDemo &&
-          !ctx.adapter.supportsLookupByReference &&
-          !input.confirmResend &&
-          (abandoned || (lock.state === 'failed_recoverable' && lock.unconfirmed))
-        ) {
-          throw new FiscalError(
-            409,
-            'FISCAL_RESEND_CONFIRMATION_REQUIRED',
-            'O envio anterior ficou sem resposta e a nota pode ter sido emitida. Confira no painel do provedor; se ela não existir, confirme o reenvio.',
-          );
-        }
-
-        if (lock.state === 'failed_recoverable') {
-          // F08: preserva numeração já alocada e consulta o provedor antes de reenviar
-          const attemptNumber = (lock.attemptCount || 1) + 1;
-          tx.set(
-            lockRef,
-            stripUndefined({
-              state: 'in_flight',
-              lastPayloadHash: payloadHash,
-              attemptCount: attemptNumber,
-              startedAtMs: Date.now(),
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          );
-          return {
-            action: 'recover_or_emit',
-            docId: lock.docId || `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-            // O número foi reservado na série daquela tentativa, mesmo que a loja tenha trocado de série depois.
-            serie: lock.serie || serie,
-            allocatedNumber: lock.allocatedNumber,
-            attemptNumber,
-          };
-        }
-
-        if (lock.state === 'in_flight') {
-          const ageMs = Date.now() - Number(lock.startedAtMs || 0);
-          if (ageMs < 60_000) {
-            return { action: 'wait_in_flight' };
-          }
-          // Lock expirado (>60s): recupera consultando o provedor antes de reenviar com a mesma numeração
-          const attemptNumber = (lock.attemptCount || 1) + 1;
-          tx.set(
-            lockRef,
-            stripUndefined({
-              state: 'in_flight',
-              attemptCount: attemptNumber,
-              startedAtMs: Date.now(),
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          );
-          return {
-            action: 'recover_or_emit',
-            docId: lock.docId || `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
-            // O número foi reservado na série daquela tentativa, mesmo que a loja tenha trocado de série depois.
-            serie: lock.serie || serie,
-            allocatedNumber: lock.allocatedNumber,
-            attemptNumber,
-          };
-        }
-      }
-
-      // Primeira tentativa: aloca numeração pulando faixas inutilizadas (F13) e adquire lock
-      const nextRaw = Math.max(1, Number(settingsData[numberField] || fallbackNextNumber || 1));
-      const allocatedNumber = nextAvailableFiscalNumber(nextRaw, input.model, serie, ranges, ctx.environment);
-      const docId = `fdoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
-
-      tx.set(
-        fiscalSettingsRef,
-        { [numberField]: allocatedNumber + 1, updatedAt: FieldValue.serverTimestamp() },
-        { merge: true },
-      );
-      tx.set(
-        lockRef,
-        stripUndefined({
-          state: 'in_flight',
-          externalRef,
-          model: input.model,
-          serie,
-          allocatedNumber,
-          docId,
-          lastPayloadHash: payloadHash,
-          attemptCount: 1,
-          startedAtMs: Date.now(),
-          createdAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-      );
-
-      return {
-        action: 'emit',
-        docId,
-        serie,
-        allocatedNumber,
-        attemptNumber: 1,
-      };
-    });
-
-    if (decision.action === 'return_existing') {
-      return decision.existingDoc;
-    }
-
-    if (decision.action === 'wait_in_flight') {
-      // F06: segunda requisição concorrente aguarda a conclusão da emissão em andamento e retorna o mesmo documento
-      for (let attempt = 0; attempt < 160; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        const latestLockSnap = await lockRef.get();
-        if (!latestLockSnap.exists) break;
-        const latestLock = latestLockSnap.data() as StoredEmissionLockDoc;
-        if (latestLock.state === 'completed' && latestLock.docId) {
-          const docSnap = await adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${latestLock.docId}`).get();
-          if (docSnap.exists) {
-            return { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
-          }
-        }
-        if (latestLock.state === 'failed_recoverable') {
-          const docSnap = latestLock.docId
-            ? await adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${latestLock.docId}`).get()
-            : null;
-          const pendingDoc =
-            docSnap && docSnap.exists
-              ? ({ id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) } as FiscalDocument)
-              : undefined;
-          const err = new Error(
-            latestLock.lastError || 'Emissão fiscal temporariamente indisponível. Reprocesse para concluir.',
-          );
-          (err as Error & { statusCode?: number; code?: string; recoverable?: boolean; document?: FiscalDocument }).statusCode = 503;
-          (err as Error & { code?: string }).code = 'FISCAL_PROVIDER_UNAVAILABLE';
-          (err as Error & { recoverable?: boolean }).recoverable = true;
-          if (pendingDoc) (err as Error & { document?: FiscalDocument }).document = pendingDoc;
-          throw err;
-        }
-      }
-      const err = new Error('Emissão fiscal desta venda já está em andamento. Aguarde alguns segundos e consulte o status.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
-      (err as Error & { code?: string }).code = 'FISCAL_EMISSION_IN_PROGRESS';
-      throw err;
-    }
-
-    if (decision.action === 'save_transmitted') {
-      return saveTransmitted(decision.document, {
-        serie: decision.serie,
-        number: decision.allocatedNumber,
-        attempt: decision.attemptNumber,
-      });
-    }
-
-    const { docId, serie, allocatedNumber, attemptNumber, previousDoc } = decision;
-    const priorHistory = Array.isArray(previousDoc?.attemptsHistory) ? [...previousDoc.attemptsHistory] : [];
-    if (previousDoc && previousDoc.status === 'rejected') {
-      priorHistory.push({
-        attempt: Math.max(1, attemptNumber - 1),
-        number: previousDoc.number,
-        status: previousDoc.status,
-        sefazCode: previousDoc.sefazCode,
-        sefazMessage: previousDoc.sefazMessage,
-        at: previousDoc.issuedAt || new Date().toISOString(),
-      });
-    }
-
-    const envLabel = documentEnvironmentLabel(ctx.environment, ctx.isDemo);
-
-    let emissionDoc: CanonicalFiscalDocument | null = null;
-
-    try {
-      // F08: em reprocessamento após timeout/5xx, consulta primeiro o provedor para resolver resultado ambíguo sem duplicar emissão
-      if (decision.action === 'recover_or_emit' && !ctx.isDemo) {
-        const remote = await ctx.adapter.getDocumentStatus(externalRef);
-        // A rejeição de uma numeração anterior desta mesma venda não responde pelo envio atual.
-        const isOldRejection =
-          remote?.status === 'rejected' && remote.number !== undefined && remote.number !== allocatedNumber;
-        if (remote && remote.status && !isOldRejection) {
-          const issued = readIssuedNumbering(remote, { serie, number: allocatedNumber });
-          emissionDoc = {
-            id: docId,
-            externalId: remote.externalId || externalRef,
-            externalRef,
-            provider: ctx.provider,
-            environment: envLabel,
-            model: input.model,
-            ...issued,
-            accessKey: remote.accessKey || '',
-            protocol: remote.protocol || '',
-            status: remote.status,
-            sefazCode: remote.sefazCode || '',
-            sefazMessage: remote.sefazMessage || '',
-            ...(remote.status === 'rejected' && remote.friendlyError ? { friendlyError: remote.friendlyError } : {}),
-            xmlContent: remote.xmlContent || '',
-            danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${issued.number} Série ${issued.serie} · ${remote.accessKey || 'Processando'}`,
-            issuedAt: new Date().toISOString(),
-          };
-        }
-      }
-
-      if (!emissionDoc) {
-        const result = await ctx.adapter.emitDocument(buildEmissionInput(serie, allocatedNumber));
-        emissionDoc = result.document;
-      }
-    } catch (providerErr) {
-      if (isRecoverableProviderError(providerErr)) {
-        // F08: persiste documento pendente com numeração preservada e permite reprocessamento seguro
-        const errMsg =
-          providerErr instanceof Error ? providerErr.message : 'Indisponibilidade temporária do provedor fiscal.';
-        const errCode = String((providerErr as { code?: string }).code || 'FISCAL_PROVIDER_UNAVAILABLE');
-        const pendingDoc: FiscalDocument = stripUndefined({
-          id: docId,
-          organizationId: input.organizationId,
-          storeId: input.storeId,
-          model: input.model,
-          serie,
-          number: allocatedNumber,
-          accessKey: '',
-          protocol: '',
-          status: 'pending_contingency',
-          environment: envLabel,
-          provider: ctx.provider,
-          externalId: externalRef,
-          externalRef,
-          orderOrSaleId: input.orderOrSaleId,
-          customerName: input.customerName || 'CONSUMIDOR FINAL',
-          customerDocument: rawRecipientDoc ? maskDocument(rawRecipientDoc) : '',
-          discountBrl: accounting.discountBrl,
-          freightBrl: accounting.freightBrl,
-          additionsBrl: accounting.additionsBrl,
-          totalBrl: accounting.totalBrl,
-          ...noteContent,
-          xmlContent: '',
-          danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${allocatedNumber} Série ${serie} · Pendente de contingência`,
-          sefazCode: '',
-          sefazMessage: '',
-          friendlyError: errMsg,
-          cceHistory: [],
-          ...(priorHistory.length > 0 ? { attemptsHistory: priorHistory } : {}),
-          issuedAt: new Date().toISOString(),
-        });
-
-        await Promise.all([
-          adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set(
-            stripUndefined({
-              ...pendingDoc,
-              createdAt: FieldValue.serverTimestamp(),
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          ),
-          lockRef.set(
-            stripUndefined({
-              state: 'failed_recoverable',
-              docId,
-              allocatedNumber,
-              status: 'pending_contingency',
-              lastPayloadHash: payloadHash,
-              lastError: errMsg,
-              unconfirmed:
-                errCode === 'FISCAL_PROVIDER_TIMEOUT' || Boolean((providerErr as { ambiguous?: boolean }).ambiguous),
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          ),
-        ]);
-
-        await this.linkOrderToDocument(linkedOrderRef, docId);
-        const outErr = new Error(errMsg);
-        (outErr as Error & { statusCode?: number; code?: string; recoverable?: boolean; document?: FiscalDocument }).statusCode = 503;
-        (outErr as Error & { code?: string }).code =
-          errCode === 'FISCAL_PROVIDER_AUTH' ? errCode : 'FISCAL_PROVIDER_UNAVAILABLE';
-        (outErr as Error & { recoverable?: boolean }).recoverable = true;
-        (outErr as Error & { document?: FiscalDocument }).document = pendingDoc;
-        throw outErr;
-      }
-
-      // Rejeição SEFAZ retornada via HTTP 422 pelo provedor: persiste documento rejeitado com código e mensagem amigável
-      const statusCode =
-        providerErr && typeof providerErr === 'object' ? Number((providerErr as { statusCode?: number }).statusCode || 0) : 0;
-      if (statusCode === 422) {
-        const sefazCode = String((providerErr as { sefazCode?: string }).sefazCode || '999');
-        const sefazMessage = String(
-          (providerErr as { sefazMessage?: string }).sefazMessage ||
-            (providerErr instanceof Error ? providerErr.message : 'Rejeição SEFAZ'),
-        );
-        const friendlyError =
-          providerErr instanceof Error ? providerErr.message : mapSefazRejection(sefazCode, sefazMessage);
-
-        const rejectedDoc: FiscalDocument = stripUndefined({
-          id: docId,
-          organizationId: input.organizationId,
-          storeId: input.storeId,
-          model: input.model,
-          serie,
-          number: allocatedNumber,
-          accessKey: '',
-          protocol: '',
-          status: 'rejected',
-          environment: envLabel,
-          provider: ctx.provider,
-          externalId: externalRef,
-          externalRef,
-          orderOrSaleId: input.orderOrSaleId,
-          customerName: input.customerName || 'CONSUMIDOR FINAL',
-          customerDocument: rawRecipientDoc ? maskDocument(rawRecipientDoc) : '',
-          discountBrl: accounting.discountBrl,
-          freightBrl: accounting.freightBrl,
-          additionsBrl: accounting.additionsBrl,
-          totalBrl: accounting.totalBrl,
-          ...noteContent,
-          xmlContent: '',
-          danfeSummary: `${input.model === '65' ? 'NFC-e' : 'NF-e'} #${allocatedNumber} Série ${serie} · Rejeitada`,
-          sefazCode,
-          sefazMessage,
-          friendlyError,
-          cceHistory: [],
-          ...(priorHistory.length > 0 ? { attemptsHistory: priorHistory } : {}),
-          issuedAt: new Date().toISOString(),
-        });
-
-        await Promise.all([
-          adminDb.doc(`stores/${input.storeId}/fiscalDocuments/${docId}`).set(
-            stripUndefined({
-              ...rejectedDoc,
-              createdAt: FieldValue.serverTimestamp(),
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          ),
-          lockRef.set(
-            stripUndefined({
-              state: 'completed',
-              docId,
-              allocatedNumber,
-              status: 'rejected',
-              lastPayloadHash: payloadHash,
-              updatedAt: FieldValue.serverTimestamp(),
-            }),
-            { merge: true },
-          ),
-        ]);
-
-        await this.linkOrderToDocument(linkedOrderRef, docId);
-        (providerErr as Error & { document?: FiscalDocument }).document = rejectedDoc;
-        throw providerErr;
-      }
-
-      // Nada foi enviado: devolve o número e libera a venda para uma nova tentativa.
-      await adminDb.runTransaction(async (tx) => {
-        const settingsSnap = await tx.get(fiscalSettingsRef);
-        const settings = (settingsSnap.data() || {}) as StoredFiscalSettingsDoc;
-        const isSameSerie = normalizeSerieKey(settings[serieField] || serie) === normalizeSerieKey(serie);
-        if (decision.action === 'emit' && isSameSerie && Number(settings[numberField] || 0) === allocatedNumber + 1) {
-          tx.set(fiscalSettingsRef, { [numberField]: allocatedNumber }, { merge: true });
-        }
-        if (previousDoc) {
-          tx.set(lockRef, { state: 'completed', lastPayloadHash: '' }, { merge: true });
-        } else if (decision.action === 'recover_or_emit') {
-          tx.set(lockRef, { state: 'failed_recoverable' }, { merge: true });
-        } else {
-          tx.delete(lockRef);
-        }
-      });
-      throw providerErr;
-    }
-
-    const finalAttemptsHistory =
-      priorHistory.length > 0
-        ? [
-            ...priorHistory,
-            stripUndefined({
-              attempt: attemptNumber,
-              number: emissionDoc.number || allocatedNumber,
-              status: emissionDoc.status,
-              sefazCode: emissionDoc.sefazCode,
-              sefazMessage: emissionDoc.sefazMessage,
-              at: emissionDoc.issuedAt || new Date().toISOString(),
-            }),
-          ]
-        : [];
-
-    const savedDoc: FiscalDocument = stripUndefined({
-      id: docId,
+      items,
+    };
+    // Todo dado fiscal conta como correção: ajustar só o tributo ou o cadastro da loja já permite reenviar uma nota rejeitada.
+    const payloadHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ emission, issuer: ctx.issuer }))
+      .digest('hex');
+    const content = stripUndefined({
       organizationId: input.organizationId,
       storeId: input.storeId,
       model: input.model,
-      serie: emissionDoc.serie || serie,
-      number: emissionDoc.number || allocatedNumber,
-      accessKey: emissionDoc.accessKey || '',
-      protocol: emissionDoc.protocol || '',
-      status: emissionDoc.status,
-      environment: emissionDoc.environment,
-      provider: ctx.provider,
-      externalId: emissionDoc.externalId || externalRef,
-      externalRef,
+      environment: documentEnvironmentLabel(ctx.environment, ctx.isDemo),
+      provider: 'sefaz' as const,
+      externalId: sale.externalRef,
+      externalRef: sale.externalRef,
       orderOrSaleId: input.orderOrSaleId,
-      customerName: input.customerName || 'CONSUMIDOR FINAL',
-      customerDocument: rawRecipientDoc ? maskDocument(rawRecipientDoc) : '',
+      customerName: emission.customerName,
+      customerDocument: recipientDocument ? maskDocument(recipientDocument) : '',
       discountBrl: accounting.discountBrl,
       freightBrl: accounting.freightBrl,
       additionsBrl: accounting.additionsBrl,
       totalBrl: accounting.totalBrl,
-      ...noteContent,
-      xmlContent: emissionDoc.xmlContent || '',
-      danfeSummary: emissionDoc.danfeSummary || '',
-      ...(emissionDoc.sefazCode !== undefined ? { sefazCode: emissionDoc.sefazCode } : {}),
-      ...(emissionDoc.sefazMessage !== undefined ? { sefazMessage: emissionDoc.sefazMessage } : {}),
-      ...(emissionDoc.status === 'rejected' && emissionDoc.friendlyError
-        ? { friendlyError: emissionDoc.friendlyError }
-        : {}),
-      cceHistory: previousDoc?.cceHistory || [],
-      ...(finalAttemptsHistory.length > 0 ? { attemptsHistory: finalAttemptsHistory } : {}),
-      issuedAt: emissionDoc.issuedAt || new Date().toISOString(),
+      isReturn: input.isReturn || undefined,
+      referenceAccessKey,
+      items: items.map((it, idx) => ({
+        itemNumber: idx + 1,
+        originalItemNumber: it.originalItemNumber,
+        productId: it.productId,
+        variantId: it.variantId,
+        name: it.name,
+        ncm: it.ncm,
+        unit: it.unit,
+        qty: it.qty,
+        unitPrice: it.unitPrice,
+        discountBrl: it.discountBrl,
+        csosn: it.csosn,
+        icmsPercent: it.icmsPercent,
+        pisPercent: it.pisPercent,
+        cofinsPercent: it.cofinsPercent,
+        monofasicoPisCofins: it.monofasicoPisCofins,
+        ibsPercent: it.ibsPercent,
+        cbsPercent: it.cbsPercent,
+        ibsCbsClass: it.ibsCbsClass,
+      })),
     });
+    return { emission, payloadHash, content };
+  }
 
-    return saveTransmitted(savedDoc, { serie, number: allocatedNumber, attempt: attemptNumber });
+  /** Tira o próximo número. Série e contador vêm da mesma leitura: a troca de série no meio da emissão não pode misturar os dois. */
+  private takeNumber(
+    tx: FirebaseFirestore.Transaction,
+    ctx: FiscalContext,
+    settingsSnap: FirebaseFirestore.DocumentSnapshot,
+    model: '55' | '65',
+  ): { serie: string; number: number } {
+    const settings = (settingsSnap.data() || {}) as StoredFiscalSettings;
+    const [serieField, numberField] = numberFields(model);
+    const serie = String(settings[serieField] || ctx.storeData[serieField] || '001');
+    const counter = Number(settings[numberField] || ctx.storeData[numberField] || 1);
+    const number = nextAvailableFiscalNumber(counter, model, serie, settings.inutilizedRanges, ctx.environment);
+    tx.set(settingsSnap.ref, { [numberField]: number + 1, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { serie, number };
+  }
+
+  /** Número da nota que substitui um envio sem resposta. Só sai do contador quando ela vai ser enviada, para não deixar buraco. */
+  private async renewNumber(
+    ctx: FiscalContext,
+    lockRef: FirebaseFirestore.DocumentReference,
+    run: Extract<EmissionDecision, { action: 'run' }>,
+  ): Promise<void> {
+    const taken = await adminDb.runTransaction(async (tx) => {
+      const [lockSnap, settingsSnap] = await Promise.all([tx.get(lockRef), tx.get(adminDb.doc(`stores/${ctx.storeId}/settings/fiscal`))]);
+      const lock = lockSnap.data() as StoredEmissionLock | undefined;
+      assertOwnAttempt(lock, run.attempt);
+      const next = this.takeNumber(tx, ctx, settingsSnap, lock.model);
+      tx.update(lockRef, { serie: next.serie, allocatedNumber: next.number, needsNumber: false });
+      return next;
+    });
+    Object.assign(run, taken, { isNewNumber: true, needsNumber: false });
+  }
+
+  /** Reserva a venda e o número na mesma transação: duas emissões da mesma venda nunca saem juntas. */
+  private acquireEmission(
+    ctx: FiscalContext,
+    lockRef: FirebaseFirestore.DocumentReference,
+    params: {
+      model: '55' | '65';
+      externalRef: string;
+      orderId?: string;
+      payloadHash: string;
+      otherLockRef: FirebaseFirestore.DocumentReference;
+    },
+  ): Promise<EmissionDecision> {
+    const { model, externalRef, orderId, payloadHash, otherLockRef } = params;
+    const settingsRef = adminDb.doc(`stores/${ctx.storeId}/settings/fiscal`);
+
+    return adminDb.runTransaction(async (tx) => {
+      const [lockSnap, settingsSnap, otherSnap] = await Promise.all([tx.get(lockRef), tx.get(settingsRef), tx.get(otherLockRef)]);
+      const other = otherSnap.data() as StoredEmissionLock | undefined;
+      // A do outro modelo que a SEFAZ não conhece, conferida em `hasOpenEmission`, dá lugar a esta.
+      const isOtherReplaceable = other?.state === 'completed' && (other.sentNotes || []).every(isReplaceable);
+      if (isOpenEmission(other) && !isOtherReplaceable) {
+        throw new FiscalError(409, 'FISCAL_EMISSION_IN_PROGRESS', 'A nota desta venda já está sendo emitida em outro modelo. Aguarde alguns segundos e consulte a situação.');
+      }
+      const otherDocSnap = other?.docId ? await tx.get(adminDb.doc(`stores/${ctx.storeId}/fiscalDocuments/${other.docId}`)) : null;
+      if (otherDocSnap?.data()?.status === 'authorized') {
+        return { action: 'return_existing' as const, document: { ...(otherDocSnap.data() as Omit<FiscalDocument, 'id'>), id: otherDocSnap.id } };
+      }
+      const settings = (settingsSnap.data() || {}) as StoredFiscalSettings;
+      const stored = lockSnap.data() as StoredEmissionLock | undefined;
+      const docSnap = stored?.docId ? await tx.get(adminDb.doc(`stores/${ctx.storeId}/fiscalDocuments/${stored.docId}`)) : null;
+      const doc = docSnap?.exists ? { ...(docSnap.data() as Omit<FiscalDocument, 'id'>), id: docSnap.id } : undefined;
+      // Travas antigas não separavam os ambientes: a de um teste não vale para a venda real.
+      const isTestLock = ctx.environment === 'producao' && !stored?.environment && doc?.environment === 'homologation';
+      const lock = isTestLock ? undefined : stored;
+
+      const reserve = (canReuse: boolean, docId: string, attempt: number, previousDoc?: FiscalDocument) => {
+        // Com um envio ainda sem resposta, o número dele fica até se saber se outra nota vai mesmo sair.
+        const isKept = lock && (canReuse || Boolean(lock.sentNotes?.length));
+        const { serie, number } = isKept ? { serie: lock.serie, number: lock.allocatedNumber } : this.takeNumber(tx, ctx, settingsSnap, model);
+        const needsNumber = Boolean(isKept && !canReuse);
+        if (other?.sentNotes?.length) tx.update(otherLockRef, { sentNotes: [] });
+        const next: StoredEmissionLock = {
+          state: 'in_flight',
+          externalRef,
+          ...(orderId ? { orderId } : {}),
+          model,
+          environment: ctx.environment,
+          serie,
+          allocatedNumber: number,
+          needsNumber,
+          docId,
+          lastPayloadHash: payloadHash,
+          attemptCount: attempt,
+          startedAtMs: Date.now(),
+          sentNotes: lock?.sentNotes || [],
+        };
+        tx.set(lockRef, { ...next, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+        return {
+          action: 'run' as const,
+          docId,
+          serie,
+          number,
+          attempt,
+          isNewNumber: !isKept,
+          needsNumber,
+          sentNotes: next.sentNotes || [],
+          ...(previousDoc ? { previousDoc } : {}),
+        };
+      };
+
+      if (!lock) return reserve(false, newDocumentId(), 1);
+      const attempt = (lock.attemptCount || 1) + 1;
+
+      if (lock.state === 'completed' && doc) {
+        if (doc.status !== 'rejected') return { action: 'return_existing' as const, document: doc };
+        // F07: após rejeição, exige correção antes de nova tentativa
+        if (lock.lastPayloadHash === payloadHash && !lock.sentNotes?.length) {
+          const err = new FiscalError(
+            409,
+            'FISCAL_CORRECTION_REQUIRED',
+            'A tentativa anterior foi rejeitada pela SEFAZ. Corrija os dados fiscais antes de reenviar esta venda.',
+          );
+          throw Object.assign(err, { document: doc });
+        }
+        // Rejeição comum não gasta o número; pular um a cada erro deixaria buracos na numeração.
+        const [serieField] = numberFields(model);
+        const currentSerie = String(settings[serieField] || ctx.storeData[serieField] || '001');
+        const canReuse =
+          !lock.needsNumber &&
+          doc.provider === 'sefaz' &&
+          !SPENT_NUMBER_CODES.has(doc.sefazCode || '') &&
+          normalizeSerieKey(lock.serie) === normalizeSerieKey(currentSerie) &&
+          nextAvailableFiscalNumber(lock.allocatedNumber, model, lock.serie, settings.inutilizedRanges, ctx.environment) ===
+            lock.allocatedNumber;
+        return reserve(canReuse, doc.id, attempt, doc);
+      }
+
+      if (lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) < IN_FLIGHT_MS) return { action: 'wait' as const };
+      // O número foi reservado na série daquela tentativa, mesmo que a loja tenha trocado de série depois.
+      return reserve(!lock.needsNumber, lock.docId || newDocumentId(), attempt);
+    });
+  }
+
+  /** F06: a segunda requisição aguarda a emissão em andamento e devolve o mesmo documento. */
+  private async waitForEmission(storeId: string, lockRef: FirebaseFirestore.DocumentReference): Promise<FiscalDocument> {
+    for (let attempt = 0; attempt < 160; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const lock = (await lockRef.get()).data() as StoredEmissionLock | undefined;
+      if (!lock) break;
+      if (lock.state === 'in_flight') continue;
+      const docSnap = await adminDb.doc(`stores/${storeId}/fiscalDocuments/${lock.docId}`).get();
+      const document = docSnap.exists ? { ...(docSnap.data() as Omit<FiscalDocument, 'id'>), id: docSnap.id } : undefined;
+      if (document && (lock.state === 'completed' || document.status === 'processing')) return document;
+      throw pendingError(lock.lastError || 'A nota ainda não foi concluída. Tente de novo em instantes.', document);
+    }
+    throw new FiscalError(
+      409,
+      'FISCAL_EMISSION_IN_PROGRESS',
+      'A nota desta venda já está sendo emitida. Aguarde alguns segundos e consulte a situação.',
+    );
+  }
+
+  /** Guarda a nota assinada antes do envio. */
+  private rememberNote(lockRef: FirebaseFirestore.DocumentReference, attempt: number, notes: SentNote[]): Promise<void> {
+    return adminDb.runTransaction(async (tx) => {
+      assertOwnAttempt((await tx.get(lockRef)).data() as StoredEmissionLock | undefined, attempt);
+      tx.set(lockRef, { sentNotes: notes.map((n) => stripUndefined(n)), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    });
+  }
+
+  /**
+   * Conversa com a SEFAZ até haver uma resposta. `pending` guarda as notas que saíram e continuam sem resposta:
+   * enquanto uma delas existir, só a consulta pela chave diz se a venda já tem nota.
+   */
+  private async transmit(
+    ctx: FiscalContext,
+    lockRef: FirebaseFirestore.DocumentReference,
+    run: { attempt: number; sentNotes: SentNote[] },
+    build: () => Promise<{ emission: FiscalEmissionInput; content: EmissionContent }>,
+    pending: SentNote[],
+  ): Promise<{ note: SentNote; remote: RemoteNote | null }> {
+    const { gateway } = ctx;
+    pending.push(...run.sentNotes);
+    const settle = (note: SentNote, remote: RemoteNote) => {
+      if (remote.status !== 'processing' && pending.includes(note)) pending.splice(pending.indexOf(note), 1);
+      return { note, remote };
+    };
+    for (const note of [...run.sentNotes].reverse()) {
+      const known = await gateway.query(note.accessKey, note.signedXml);
+      if (known) return settle(note, known);
+      // A nota emitida sem conexão já está com o cliente: é ela que precisa ser transmitida, sem mudar nada.
+      if (note.contingency === 9) return settle(note, await gateway.send(note));
+    }
+
+    // Só a nota nova depende do cadastro de agora.
+    const { emission, content } = await build();
+    // Com outra saindo no lugar, a que a SEFAZ não conhece deixa de contar.
+    for (const note of run.sentNotes.filter(isReplaceable)) pending.splice(pending.indexOf(note), 1);
+    const attemptSend = async (contingency?: { type: ContingencyType; reason: string }) => {
+      const note: SentNote = { ...(await gateway.prepare(emission, contingency)), content };
+      pending.push(note);
+      await this.rememberNote(lockRef, run.attempt, pending);
+      if (contingency?.type === 9) return { note, remote: null };
+      const remote = await gateway.send(note);
+      // 539: o número já foi usado. Se foi por esta mesma venda, a nota que vale é a que chegou primeiro.
+      const usedKey = remote.sefazCode === '539' ? remote.sefazMessage.match(/[0-9A-Z]{44}/)?.[0] : undefined;
+      const earlier = [...run.sentNotes, ...pending].find((n) => n.accessKey === usedKey && n !== note);
+      if (!earlier) return settle(note, remote);
+      pending.splice(0, pending.length, earlier);
+      const adopted = await gateway.query(earlier.accessKey, earlier.signedXml).catch(() => null);
+      if (!adopted) throw unansweredError('A SEFAZ já tem uma nota desta venda, mas a consulta ainda não a mostra');
+      return settle(earlier, adopted);
+    };
+
+    try {
+      return await attemptSend();
+    } catch (err) {
+      if (!(err instanceof GovConnectionError) || err.sent) throw err;
+      // Nada chegou à SEFAZ: a nota que não saiu não deixa dúvida e pode dar lugar à de contingência.
+      pending.pop();
+      const type = pending.length === 0 ? await gateway.contingencyFor(emission.model) : null;
+      if (!type) throw err;
+      return attemptSend({ type, reason: 'Sem comunicação com a SEFAZ no momento da emissão' });
+    }
+  }
+
+  /** Grava a nota e conclui a venda juntas, sem desfazer o que outra tentativa já confirmou. */
+  private async storeOutcome(params: {
+    lockRef: FirebaseFirestore.DocumentReference;
+    attempt: number;
+    document: FiscalDocument;
+    pending: SentNote[];
+    payloadHash: string;
+    lastError?: string;
+    orderRef: FirebaseFirestore.DocumentReference | null;
+    recipient?: Pick<EmitDocumentInput, 'customerDocument' | 'customerAddress'>;
+  }): Promise<FiscalDocument> {
+    const { lockRef, attempt, document, pending } = params;
+    const docRef = adminDb.doc(`stores/${document.storeId}/fiscalDocuments/${document.id}`);
+    return adminDb.runTransaction(async (tx) => {
+      const [lockSnap, existingSnap, linkOrder] = await Promise.all([
+        tx.get(lockRef),
+        tx.get(docRef),
+        this.prepareOrderLink(tx, params.orderRef, document, params.recipient),
+      ]);
+      const existing = existingSnap.data() as (FiscalDocument & { createdAt?: unknown }) | undefined;
+      // Se a venda já está em outra tentativa, a trava é dela: esta só pode acrescentar uma autorização.
+      const isCurrent = (lockSnap.data() as StoredEmissionLock | undefined)?.attemptCount === attempt;
+      // Em processamento, a próxima tentativa ainda precisa perguntar à SEFAZ pela mesma nota.
+      const isDone = document.status !== 'pending_contingency' && document.status !== 'processing';
+      if (isCurrent) {
+        tx.set(
+          lockRef,
+          {
+            state: isDone ? 'completed' : 'failed_recoverable',
+            serie: document.serie,
+            allocatedNumber: document.number,
+            docId: document.id,
+            status: document.status,
+            lastPayloadHash: params.payloadHash,
+            lastError: params.lastError || '',
+            sentNotes: isDone && document.status !== 'rejected' ? [] : pending.map((n) => stripUndefined(n)),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+      // Nota já autorizada ou cancelada não volta atrás.
+      const isSettled = existing && !['rejected', 'pending_contingency', 'processing'].includes(existing.status);
+      const isLate = !isCurrent && document.status !== 'authorized';
+      if (existing && (isSettled || isLate)) {
+        const kept = { ...existing, id: document.id };
+        linkOrder(kept);
+        return kept;
+      }
+      if (isLate) return document;
+      // Substitui o documento inteiro: o erro de uma tentativa rejeitada some junto.
+      tx.set(docRef, {
+        ...stripUndefined(document),
+        createdAt: existing?.createdAt || FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      linkOrder(document);
+      return document;
+    });
+  }
+
+  async emitDocument(request: EmitDocumentInput): Promise<FiscalDocument> {
+    const ctx = await loadFiscalContext(adminDb, request.storeId, request.sentIn);
+    const scope = request.expectedScope || automationScope(ctx);
+    const isSameStore = scope === automationScope(ctx) && ctx.environment === normalizeFiscalEnvironment(ctx.settings.environment);
+    const changedError = isSameStore
+      ? undefined
+      : new FiscalError(409, 'FISCAL_STORE_CHANGED', 'O cadastro fiscal da loja mudou durante o envio. Nada foi emitido; tente de novo.', { recoverable: true });
+    const sale = await this.resolveSale(request, ctx);
+    const { linked, order, orderRef, externalRef } = sale;
+    if (linked) {
+      // Uma venda tem uma nota só, qualquer que seja a tela ou o modelo pedido agora.
+      if (linked.status === 'authorized') {
+        // A consulta pode ter gravado a nota e parado antes de avisar o pedido.
+        if (order?.fiscalDocStatus !== linked.status) await this.syncOrderNoteStatus(request.storeId, linked);
+        await closeJobOf(adminDb, request, linked, request.claimId);
+        return linked;
+      }
+      if (ctx.environment !== 'producao' && linked.environment === 'production') return linked;
+    }
+    // Vale também para a nota que substituiria um envio perdido.
+    const refusal = await this.findEmissionRefusal(ctx, order, changedError);
+    const otherModel = request.model === '55' ? '65' : '55';
+    const isOtherModelOpen =
+      linked?.status === 'processing' || linked?.status === 'pending_contingency'
+        ? linked.model === otherModel
+        : await this.hasOpenEmission(ctx, this.emissionLockRef(request.storeId, otherModel, ctx.environment, externalRef), !refusal);
+    // O pedido da nota guarda o CPF e o endereço que a tela de agora pode não ter.
+    const job = order
+      ? ((await fiscalJobRef(adminDb, request.storeId, request.orderOrSaleId, request.isReturn).get()).data() as FiscalJob | undefined)
+      : undefined;
+    if (job && !request.expectedScope && job.scope !== automationScope(ctx)) {
+      throw new FiscalError(
+        409,
+        'FISCAL_JOB_SCOPE_CHANGED',
+        'O ambiente, o município ou o CNPJ da loja mudou depois desta venda. Emita pelo Hub Fiscal, em Pendências: lá aparece para onde a nota vai.',
+      );
+    }
+    const queued = job?.request;
+    const input: EmitDocumentInput = {
+      ...withOrderRecipient(
+        {
+          ...request,
+          customerDocument: request.customerDocument || queued?.customerDocument,
+          customerAddress: request.customerAddress || queued?.customerAddress,
+        },
+        order,
+      ),
+      ...(isOtherModelOpen ? { model: otherModel } : {}),
+    };
+    const lockRef = this.emissionLockRef(input.storeId, input.model, ctx.environment, externalRef);
+    const otherLockRef = this.emissionLockRef(input.storeId, input.model === '55' ? '65' : '55', ctx.environment, externalRef);
+    const lock = (await lockRef.get()).data() as StoredEmissionLock | undefined;
+    // Nota que já saiu só precisa ser concluída, mesmo que a tentativa seguinte tenha sido recusada: plano, cota, pausa,
+    // pedido, cadastro e mudança da loja valem para nota nova.
+    const isResuming = Boolean(lock?.sentNotes?.length);
+    if (!isResuming && changedError) throw changedError;
+    const legacy = await this.settleLegacyEmission(input, linked, lock, lockRef);
+    if (legacy) {
+      await this.linkOrderToDocument(orderRef, legacy);
+      return legacy;
+    }
+
+    if (!isResuming && refusal) throw refusal;
+    ctx.gateway.assertReady();
+    let built: BuiltEmission | undefined;
+    let buildError: unknown;
+    try {
+      built = await this.buildEmission(input, ctx, { order, externalRef });
+    } catch (err) {
+      // O cadastro pode ter mudado depois do envio: isso não impede de buscar o resultado da nota que já saiu.
+      if (!isResuming || !lock?.sentNotes?.every((n) => n.content)) throw err;
+      buildError = err;
+    }
+    const payloadHash = built?.payloadHash ?? lock?.lastPayloadHash ?? '';
+
+    const decision = await this.acquireEmission(ctx, lockRef, {
+      model: input.model,
+      externalRef,
+      orderId: input.isReturn ? undefined : input.orderOrSaleId,
+      payloadHash,
+      otherLockRef,
+    });
+    if (decision.action === 'return_existing') {
+      // O servidor pode ter caído entre gravar a nota e ligá-la ao pedido.
+      if (order?.fiscalDocId !== decision.document.id) await this.linkOrderToDocument(orderRef, decision.document);
+      return decision.document;
+    }
+    if (decision.action === 'wait') return this.waitForEmission(input.storeId, lockRef);
+
+    const { docId, attempt, previousDoc } = decision;
+    const history = [...(previousDoc?.attemptsHistory || [])];
+    if (previousDoc && history[history.length - 1]?.attempt !== attempt - 1) {
+      history.push(attemptEntry(attempt - 1, previousDoc));
+    }
+    const describe = (note?: SentNote): FiscalDocument => {
+      // A nota recuperada vale pelo número dela, que pode não ser o reservado agora.
+      const own = note && { serie: note.accessKey.slice(22, 25), number: Number(note.accessKey.slice(25, 34)) };
+      const isReserved = !own || (own.number === decision.number && normalizeSerieKey(own.serie) === normalizeSerieKey(decision.serie));
+      const { serie, number } = isReserved ? decision : own;
+      return {
+        ...(note?.content ?? (built as BuiltEmission).content),
+        id: docId,
+        serie,
+        number,
+        accessKey: note?.accessKey || '',
+        protocol: '',
+        status: 'pending_contingency',
+        xmlContent: '',
+        danfeSummary: `${noteLabel({ model: input.model, serie, number })} · Pendente`,
+        sefazCode: '',
+        sefazMessage: '',
+        cceHistory: previousDoc?.cceHistory || [],
+        emissionLockId: lockRef.id,
+        ...(history.length > 0 ? { attemptsHistory: history } : {}),
+        issuedAt: note?.issuedAt || new Date().toISOString(),
+      };
+    };
+    const pending: SentNote[] = [];
+    const haveWaited = (ms: number) => decision.sentNotes.every((note) => Date.now() - Date.parse(note.issuedAt) >= ms);
+    /** Monta a nota nova. Só é chamada depois de a SEFAZ dizer que não conhece nenhuma das enviadas antes. */
+    const build = async () => {
+      // A loja que mudou já pode confirmar o novo destino. Nos outros casos, a nota enviada continua sendo conferida.
+      const isRefusalFinal = haveWaited(refusal === changedError ? LOST_NOTE_MS : GIVE_UP_MS);
+      if (refusal && !isRefusalFinal) {
+        const reason = REFUSAL_REASONS[refusal.code] || 'O plano da loja não permite outra nota agora';
+        throw unansweredError(`${reason}, e a SEFAZ ainda não reconhece a nota que já foi enviada`);
+      }
+      if (refusal || !built) throw refusal || buildError;
+      if (decision.needsNumber) {
+        // Com o mesmo número, a SEFAZ recusa a segunda nota da venda. Com outro, ela aceitaria as duas.
+        if (!haveWaited(LOST_NOTE_MS)) throw unansweredError('O número desta nota já foi usado, e a SEFAZ ainda não reconhece a que foi enviada antes');
+        await this.renewNumber(ctx, lockRef, decision);
+      }
+      return { emission: { ...built.emission, serie: decision.serie, number: decision.number }, content: built.content };
+    };
+
+    let document: FiscalDocument;
+    let failure: FiscalError | null = null;
+    try {
+      const { note, remote } = await this.transmit(ctx, lockRef, decision, build, pending);
+      document = applyRemote({ ...describe(note), contingency: note.contingency }, note, remote);
+      if (history.length > 0) document.attemptsHistory = [...history, attemptEntry(attempt, document)];
+    } catch (err) {
+      const isRecoverable = err instanceof FiscalError && err !== refusal && (err.recoverable || err instanceof GovConnectionError);
+      if (!isRecoverable && (pending.length === 0 || err === buildError || err === refusal)) {
+        await this.releaseEmission(ctx, lockRef, decision, decision.sentNotes.length > 0 && haveWaited(GIVE_UP_MS));
+        throw err;
+      }
+      // F08: a nota fica pendente com o número reservado; a próxima tentativa começa perguntando à SEFAZ.
+      failure = pendingError(err instanceof Error ? err.message : 'A SEFAZ não respondeu.', undefined, err);
+      document = { ...describe(pending[pending.length - 1]), friendlyError: failure.message };
+    }
+
+    let saved: FiscalDocument;
+    try {
+      saved = await this.storeOutcome({
+        lockRef,
+        attempt,
+        document,
+        pending,
+        payloadHash,
+        lastError: failure?.message,
+        orderRef,
+        recipient: request,
+      });
+    } catch (err) {
+      saved = await this.recoverStoreFailure(lockRef, attempt, document, input.correlationId, err);
+    }
+
+    await this.writeAudit(input.storeId, input.actorUid, {
+      action: input.model === '65' ? 'fiscal.nfce.emit' : 'fiscal.nfe.emit',
+      entityType: 'fiscalDocument',
+      entityId: saved.id,
+      summary: `${noteLabel(saved)} · ${saved.status}${saved.sefazCode ? ` (SEFAZ ${saved.sefazCode})` : ''}`,
+    });
+    const { correlationId: _correlationId, expectedScope: _expectedScope, sentIn: _sentIn, claimId, ...jobRequest } = request;
+    // A pendência guarda o que foi mesmo enviado, com o modelo e o destinatário completos.
+    const { model, customerDocument, customerAddress } = input;
+    await syncJobWithDocument(adminDb, request, scope, saved, {
+      request: { ...jobRequest, model, customerDocument, customerAddress },
+      claimId,
+      problem: failure || undefined,
+    });
+    // F09: contabiliza cota mensal atomicamente apenas para documentos efetivamente autorizados
+    if (saved.status === 'authorized') await this.countInQuota(input.organizationId, saved);
+    logStructured('info', 'fiscal.document.emitted', input.correlationId, {
+      storeId: input.storeId,
+      model: input.model,
+      number: saved.number,
+      status: saved.status,
+      sefazCode: saved.sefazCode,
+    });
+    if (failure && saved.status === 'pending_contingency') throw Object.assign(failure, { document: saved });
+    return saved;
+  }
+
+  /** O que impede uma nota nova para esta venda. */
+  private async findEmissionRefusal(
+    ctx: FiscalContext,
+    order: Record<string, unknown> | null,
+    changedError: FiscalError | undefined,
+  ): Promise<FiscalError | EntitlementError | undefined> {
+    if (order?.status === 'cancelado') {
+      return new FiscalError(409, 'FISCAL_ORDER_CANCELED', 'Este pedido está cancelado. Reabra ou refaça a venda antes de emitir a nota.');
+    }
+    if (ctx.isSuspended) return new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A nota sai quando ela for reativada.');
+    if (changedError) return changedError;
+    if (ctx.settings.emissionPaused) return new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
+    try {
+      await assertStoreEntitlement(ctx.storeId, 'fiscal', { checkQuota: true });
+    } catch (err) {
+      if (err instanceof EntitlementError) return err;
+      throw err;
+    }
+    return undefined;
+  }
+
+  /** Envio feito pelo serviço antigo que ficou no meio do caminho: só a chave ou o lojista sabem se há nota. */
+  private async settleLegacyEmission(
+    input: EmitDocumentInput,
+    linked: FiscalDocument | null,
+    lock: StoredEmissionLock | undefined,
+    lockRef: FirebaseFirestore.DocumentReference,
+  ): Promise<FiscalDocument | null> {
+    if (lock?.transmitted && lock.state !== 'completed') {
+      return this.storeOutcome({
+        lockRef,
+        attempt: lock.attemptCount || 1,
+        document: lock.transmitted,
+        pending: [],
+        payloadHash: lock.lastPayloadHash,
+        orderRef: null,
+      });
+    }
+    const isOldNote = linked && isUnansweredLegacyNote(linked);
+    if ((!isOldNote && !isOldEmission(lock)) || input.confirmResend) return null;
+    if (isOldNote && linked.accessKey) {
+      const known = await this.getDocumentDetail(input.storeId, linked.id, true, input.correlationId);
+      if (known.status !== linked.status) return known;
+    }
+    throw new FiscalError(
+      409,
+      'FISCAL_RESEND_CONFIRMATION_REQUIRED',
+      'O envio desta nota pelo serviço antigo ficou sem resposta, e ela pode ter sido emitida. Confira no painel dele. Se ela existir, informe a chave na lista de notas do Hub Fiscal; se não existir, confirme o reenvio.',
+    );
+  }
+
+  /** Nada novo foi enviado: libera a venda para outra tentativa. `isGivenUp`: a nota enviada antes não chegou à SEFAZ. */
+  private async releaseEmission(
+    ctx: FiscalContext,
+    lockRef: FirebaseFirestore.DocumentReference,
+    run: Extract<EmissionDecision, { action: 'run' }>,
+    isGivenUp: boolean,
+  ): Promise<void> {
+    const settingsRef = adminDb.doc(`stores/${ctx.storeId}/settings/fiscal`);
+    const docRef = adminDb.doc(`stores/${ctx.storeId}/fiscalDocuments/${run.docId}`);
+    const lost = await adminDb.runTransaction(async (tx) => {
+      const [settingsSnap, lockSnap, docSnap] = await Promise.all([tx.get(settingsRef), tx.get(lockRef), tx.get(docRef)]);
+      const settings = (settingsSnap.data() || {}) as StoredFiscalSettings;
+      const lock = lockSnap.data() as StoredEmissionLock | undefined;
+      if (!lock || lock.attemptCount !== run.attempt) return null;
+      if (isGivenUp) {
+        // O número continua reservado para esta venda: ele não foi usado.
+        tx.set(lockRef, { state: 'completed', status: 'rejected', lastPayloadHash: '', sentNotes: [] }, { merge: true });
+        const doc = docSnap.data() as FiscalDocument | undefined;
+        if (!doc || !['processing', 'pending_contingency'].includes(doc.status)) return null;
+        const outcome = {
+          status: 'rejected' as const,
+          friendlyError: 'A SEFAZ não recebeu esta nota. Ela não vale e pode ser emitida de novo.',
+          // Se ela ainda aparecer, a consulta pela chave monta a nota autorizada a partir do que foi assinado.
+          xmlContent: lock.sentNotes?.find((note) => note.accessKey === doc.accessKey)?.signedXml || '',
+        };
+        tx.update(docRef, { ...outcome, updatedAt: FieldValue.serverTimestamp() });
+        return { ...doc, id: run.docId, ...outcome };
+      }
+      const [serieField, numberField] = numberFields(lock.model);
+      const isSameSerie = normalizeSerieKey(settings[serieField] || run.serie) === normalizeSerieKey(run.serie);
+      const returned = run.isNewNumber && isSameSerie && Number(settings[numberField] || 0) === run.number + 1;
+      if (returned) tx.set(settingsRef, { [numberField]: run.number }, { merge: true });
+      if (returned && !run.previousDoc && !lock.sentNotes?.length) {
+        tx.delete(lockRef);
+        return null;
+      }
+      const state = run.previousDoc ? { state: 'completed', lastPayloadHash: '' } : { state: 'failed_recoverable' };
+      // O número devolvido pode sair em outra venda.
+      tx.set(lockRef, { ...state, ...(returned ? { needsNumber: true } : {}) }, { merge: true });
+      return null;
+    });
+    if (lost) await this.syncOrderNoteStatus(ctx.storeId, lost);
+  }
+
+  /** A SEFAZ respondeu e o banco falhou. A nota assinada continua na trava: a repetição a encontra pela chave. */
+  private async recoverStoreFailure(
+    lockRef: FirebaseFirestore.DocumentReference,
+    attempt: number,
+    document: FiscalDocument,
+    correlationId: string,
+    cause: unknown,
+  ): Promise<FiscalDocument> {
+    const docRef = adminDb.doc(`stores/${document.storeId}/fiscalDocuments/${document.id}`);
+    const stored = await adminDb
+      .runTransaction(async (tx) => {
+        const [lockSnap, docSnap] = await Promise.all([tx.get(lockRef), tx.get(docRef)]);
+        const lock = lockSnap.data() as StoredEmissionLock | undefined;
+        // O banco pode ter gravado e respondido com erro: aí a venda segue como gravada.
+        if (lock?.state === 'completed' && docSnap.exists) return { ...(docSnap.data() as FiscalDocument), id: document.id };
+        if (lock?.attemptCount === attempt) tx.set(lockRef, { state: 'failed_recoverable' }, { merge: true });
+        return null;
+      })
+      .catch(() => null);
+    logStructured('error', 'fiscal.document.save_failed', correlationId, {
+      storeId: document.storeId,
+      docId: document.id,
+      number: document.number,
+      status: document.status,
+      alreadyStored: Boolean(stored),
+      error: cause instanceof Error ? cause.message : String(cause),
+    });
+    if (stored) return stored;
+    throw new FiscalError(
+      503,
+      'FISCAL_SAVE_FAILED',
+      'A SEFAZ recebeu a nota, mas ela não pôde ser gravada agora. Tente de novo: a mesma nota será gravada, sem emitir outra.',
+      { recoverable: true },
+    );
   }
 
   async listDocuments(storeId: string, filters: FiscalSearchFilters, correlationId: string): Promise<{
@@ -4144,57 +2019,15 @@ export class FiscalService {
     page: number;
     pageSize: number;
   }> {
-    await assertStoreEntitlement(storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
     const collection = adminDb.collection(`stores/${storeId}/fiscalDocuments`);
 
-    if (filters.refresh && !ctx.isDemo) {
+    if (filters.refresh) {
       try {
-        const pending = await collection.where('status', '==', 'processing').limit(10).get();
+        const pending = await collection.where('status', 'in', ['processing', 'pending_contingency']).limit(10).get();
         for (const d of pending.docs) await this.getDocumentDetail(storeId, d.id, true, correlationId);
-
-        const remote = await ctx.adapter.searchDocuments(filters);
-        for (const r of remote.slice(0, 25)) {
-          if (!r.accessKey && !r.externalId) continue;
-          const matchSnap = await (r.externalId
-            ? collection.where('externalId', '==', r.externalId)
-            : collection.where('accessKey', '==', r.accessKey)
-          )
-            .limit(1)
-            .get();
-          if (!matchSnap.empty) {
-            const existing = matchSnap.docs[0].data() as FiscalDocument;
-            if (existing.provider && existing.provider !== ctx.provider) continue;
-            const allowStatus = canTransitionFiscalStatus(existing.status, r.status);
-            const nextStatus = allowStatus ? r.status : existing.status;
-            const numbering = issuedNumberingPatch(r, existing);
-            await this.saveIssuedDocument(
-              matchSnap.docs[0].ref,
-              stripUndefined({
-                status: nextStatus,
-                ...numbering,
-                protocol: r.protocol || existing.protocol || '',
-                accessKey: r.accessKey || existing.accessKey || '',
-                sefazCode: r.sefazCode || existing.sefazCode || '',
-                sefazMessage: r.sefazMessage || existing.sefazMessage || '',
-                updatedAt: FieldValue.serverTimestamp(),
-              }),
-              existing,
-              { ...existing, storeId, ...numbering },
-            );
-            if (existing.status !== 'authorized' && nextStatus === 'authorized') {
-              await this.recordFiscalQuotaOnce(
-                existing.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`),
-                matchSnap.docs[0].id,
-                existing.issuedAt,
-              );
-            }
-          }
-        }
       } catch (err) {
         logStructured('warn', 'fiscal.documents.refresh_failed', correlationId, {
           storeId,
-          provider: ctx.provider,
           message: err instanceof Error ? err.message : 'refresh error',
         });
       }
@@ -4202,7 +2035,7 @@ export class FiscalService {
 
     // Com filtro, a busca percorre o histórico; sem filtro, bastam as notas mais recentes.
     const hasFilter = [
-      filters.provider, filters.model, filters.status, filters.startDate, filters.endDate,
+      filters.model, filters.status, filters.startDate, filters.endDate,
       filters.number, filters.chaveAcesso, filters.recipientDoc, filters.query,
     ].some(Boolean);
     const PAGE = 300;
@@ -4222,7 +2055,6 @@ export class FiscalService {
       if (filters.startDate && getDateSaoPaulo(String(cursor.data().issuedAt || '')) < filters.startDate) break;
     }
 
-    if (filters.provider) items = items.filter((d) => d.provider === filters.provider);
     if (filters.model) items = items.filter((d) => d.model === filters.model);
     if (filters.status) items = items.filter((d) => d.status === filters.status);
     if (filters.startDate) items = items.filter((d) => getDateSaoPaulo(d.issuedAt) >= filters.startDate!);
@@ -4302,92 +2134,240 @@ export class FiscalService {
   }
 
   async getDocumentDetail(storeId: string, idOrKey: string, refresh: boolean, correlationId: string): Promise<FiscalDocument> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     const found = await this.findDocumentRef(storeId, idOrKey);
-    if (!found) {
-      const err = new Error('Documento fiscal não encontrado.');
-      (err as Error & { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-    let current = found.doc;
-    if (refresh) {
-      const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-      // O provedor atual não responde por nota emitida em outro: vale o que está gravado.
-      const isOwnNote = !current.provider || current.provider === ctx.provider;
-      const remote = isOwnNote
-        ? await ctx.adapter.getDocumentStatus(current.externalId || current.accessKey || current.id)
-        : null;
-      if (remote) {
-        const allowStatus = canTransitionFiscalStatus(current.status, remote.status);
-        const nextStatus = allowStatus && remote.status ? remote.status : current.status;
-        const patchForState: Partial<FiscalDocument> = {
-          status: nextStatus,
-          ...issuedNumberingPatch(remote, current),
-          // O protocolo de autorização não é trocado pelo do cancelamento.
-          protocol: nextStatus === 'canceled' && current.protocol ? current.protocol : remote.protocol || current.protocol,
-          accessKey: remote.accessKey || current.accessKey,
-          ...(remote.sefazCode || current.sefazCode ? { sefazCode: remote.sefazCode || current.sefazCode } : {}),
-          ...(remote.sefazMessage || current.sefazMessage
-            ? { sefazMessage: remote.sefazMessage || current.sefazMessage }
-            : {}),
-          ...(remote.xmlContent || current.xmlContent ? { xmlContent: remote.xmlContent || current.xmlContent } : {}),
-          ...(nextStatus === 'rejected' && remote.friendlyError ? { friendlyError: remote.friendlyError } : {}),
+    if (!found) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Documento fiscal não encontrado.');
+    const document = refresh ? await this.refreshFromSefaz(storeId, found, correlationId) : found.doc;
+    return { ...document, customerDocument: document.customerDocument ? maskDocument(document.customerDocument) : '' };
+  }
+
+  /**
+   * Encerra uma nota que o serviço antigo recebeu e não respondeu. Com a chave copiada do painel dele, a SEFAZ diz a
+   * situação; se ela não existe lá, a venda volta a poder ser emitida.
+   */
+  async settleLegacyNote(input: {
+    storeId: string;
+    idOrKey: string;
+    accessKey: string;
+    isNotIssued: boolean;
+    actorUid: string;
+    correlationId: string;
+  }): Promise<FiscalDocument> {
+    const { storeId, correlationId } = input;
+    await assertStoreEntitlement(storeId, 'fiscal');
+    const found = await this.findDocumentRef(storeId, input.idOrKey);
+    if (!found) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Documento fiscal não encontrado.');
+    const { ref } = found;
+    const assertUnanswered = (doc: FiscalDocument) => {
+      if (!isUnansweredLegacyNote(doc)) {
+        throw new FiscalError(409, 'FISCAL_LEGACY_SETTLED', 'Esta nota não está mais sem resposta. Atualize a lista.');
+      }
+    };
+    assertUnanswered(found.doc);
+
+    let document: FiscalDocument;
+    if (input.isNotIssued) {
+      document = await adminDb.runTransaction(async (tx) => {
+        const [snap, locks] = await Promise.all([
+          tx.get(ref),
+          tx.get(adminDb.collection(`stores/${storeId}/fiscalEmissionLocks`).where('docId', '==', ref.id)),
+        ]);
+        const current = { ...snap.data(), id: ref.id } as FiscalDocument;
+        assertUnanswered(current);
+        // A trava do serviço antigo pediria de novo a confirmação que a loja acabou de dar.
+        for (const lock of locks.docs) {
+          if (isOldEmission(lock.data() as StoredEmissionLock)) tx.update(lock.ref, { state: 'failed_recoverable', sentNotes: [] });
+        }
+        const outcome = {
+          status: 'rejected' as const,
+          friendlyError: 'A loja conferiu no painel do serviço antigo que esta nota não foi emitida. A venda pode ser emitida de novo.',
         };
-
-        // F01c: nunca escreve friendlyError: undefined no Firestore; usa FieldValue.delete() se limpando erro antigo
-        const writePayload: Record<string, unknown> = stripUndefined({
-          ...patchForState,
-          ...(nextStatus !== 'rejected' && current.friendlyError ? { friendlyError: FieldValue.delete() } : {}),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-        const previousStatus = current.status;
-        const updated: FiscalDocument = stripUndefined({ ...current, storeId, ...patchForState });
-        await this.saveIssuedDocument(found.ref, writePayload, current, updated);
-        current = updated;
-        if (nextStatus !== 'rejected') {
-          delete current.friendlyError;
-        }
-
-        // F09: contabiliza cota atomicamente quando um documento em processamento transita para autorizado
-        if (previousStatus !== 'authorized' && nextStatus === 'authorized') {
-          await this.recordFiscalQuotaOnce(
-            current.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`),
-            current.id,
-            current.issuedAt,
-          );
-        }
+        tx.update(ref, { ...outcome, updatedAt: FieldValue.serverTimestamp() });
+        return { ...current, ...outcome };
+      });
+      await this.syncOrderNoteStatus(storeId, document);
+    } else {
+      const accessKey = await this.checkLegacyKey(storeId, found.doc, input.accessKey);
+      // O serviço recebeu a nota: ela deixou de ser uma pendência local, e a SEFAZ pode responder até que foi cancelada.
+      if (found.doc.status === 'pending_contingency') await ref.update({ status: 'processing' });
+      document = await this.refreshFromSefaz(
+        storeId,
+        {
+          ref,
+          doc: { ...found.doc, status: 'processing', accessKey, serie: accessKey.slice(22, 25), number: Number(accessKey.slice(25, 34)) },
+        },
+        correlationId,
+      );
+      if (document.status === 'processing') {
+        throw new FiscalError(409, 'FISCAL_LEGACY_NOT_FOUND', 'A SEFAZ não encontrou uma nota com esta chave. Confira a chave no painel do serviço antigo.');
       }
     }
+    await this.writeAudit(storeId, input.actorUid, {
+      action: 'fiscal.document.legacy_settled',
+      entityType: 'fiscalDocument',
+      entityId: ref.id,
+      summary: input.isNotIssued
+        ? 'Nota do serviço antigo sem resposta: a loja informou que ela não foi emitida.'
+        : `Nota do serviço antigo encerrada pela chave ${document.accessKey}: ${document.status}.`,
+    });
+    return { ...document, customerDocument: document.customerDocument ? maskDocument(document.customerDocument) : '' };
+  }
+
+  /** A chave digitada precisa ser desta loja, do mesmo modelo e de uma nota que ainda não está no sistema. */
+  private async checkLegacyKey(storeId: string, doc: FiscalDocument, typed: string): Promise<string> {
+    const key = normalizeNfeAccessKey(typed);
+    if (!isValidNfeAccessKey(key, { strictDv: true })) {
+      throw new FiscalError(422, 'FISCAL_ACCESS_KEY_INVALID', 'Chave de acesso inválida. Copie os 44 números do painel do serviço antigo.');
+    }
+    const ctx = await this.loadStoreFiscalContext(storeId);
+    if (key.slice(6, 20) !== ctx.issuer.cnpj) {
+      throw new FiscalError(422, 'FISCAL_ACCESS_KEY_OTHER_COMPANY', 'Esta chave é de uma nota emitida por outro CNPJ.');
+    }
+    if (key.slice(20, 22) !== doc.model) {
+      throw new FiscalError(422, 'FISCAL_ACCESS_KEY_OTHER_MODEL', `Esta chave é de uma ${doc.model === '65' ? 'NF-e, e a nota pendente é uma NFC-e' : 'NFC-e, e a nota pendente é uma NF-e'}.`);
+    }
+    if (documentEnvironmentLabel(ctx.environment, false) !== doc.environment) {
+      const label = doc.environment === 'production' ? 'produção' : 'homologação';
+      throw new FiscalError(409, 'FISCAL_ENVIRONMENT_MISMATCH', `Esta nota é de ${label}. Troque o ambiente da loja para ${label} e confira de novo.`);
+    }
+    // A SEFAZ não diz de qual venda é a nota. O que dá para conferir aqui é a data: a nota não sai antes da venda.
+    // Um dia de folga: na virada do mês, o fuso da loja pode dar outra data.
+    const sentAt = Date.parse(doc.issuedAt) - 24 * 60 * 60_000;
+    const saleMonth = Number.isFinite(sentAt) ? getCalendarDateSaoPaulo(new Date(sentAt)).slice(0, 7) : '';
+    const noteMonth = `20${key.slice(2, 4)}-${key.slice(4, 6)}`;
+    if (noteMonth < saleMonth) {
+      const show = (month: string) => month.split('-').reverse().join('/');
+      throw new FiscalError(422, 'FISCAL_ACCESS_KEY_OTHER_SALE', `Esta chave é de uma nota de ${show(noteMonth)}, e a venda é de ${show(saleMonth)}. Procure a nota desta venda no painel.`);
+    }
+    await this.assertKeyIsFree(null, storeId, doc.id, key);
+    return key;
+  }
+
+  /** Uma chave é de uma nota só. */
+  private async assertKeyIsFree(tx: FirebaseFirestore.Transaction | null, storeId: string, docId: string, accessKey: string): Promise<void> {
+    const query = adminDb.collection(`stores/${storeId}/fiscalDocuments`).where('accessKey', '==', accessKey).limit(2);
+    const { docs } = await (tx ? tx.get(query) : query.get());
+    if (docs.some((other) => other.id !== docId)) {
+      throw new FiscalError(409, 'FISCAL_ACCESS_KEY_IN_USE', 'Esta chave já é de outra nota da loja.');
+    }
+  }
+
+  /** Pergunta à SEFAZ, pela chave, qual é a situação da nota. Serve também para as notas do serviço antigo. */
+  private async refreshFromSefaz(
+    storeId: string,
+    found: { ref: FirebaseFirestore.DocumentReference; doc: FiscalDocument },
+    correlationId: string,
+  ): Promise<FiscalDocument> {
+    const { ref, doc } = found;
+    if (!isValidNfeAccessKey(doc.accessKey) || doc.status === 'inutilized') return doc;
+    const ctx = await this.loadStoreFiscalContext(storeId);
+    if (ctx.isDemo || documentEnvironmentLabel(ctx.environment, false) !== doc.environment) return doc;
+
+    const lockRef = doc.emissionLockId ? adminDb.doc(`stores/${storeId}/fiscalEmissionLocks/${doc.emissionLockId}`) : null;
+    const lock = lockRef ? ((await lockRef.get()).data() as StoredEmissionLock | undefined) : undefined;
+    const note = lock?.sentNotes?.find((n) => n.accessKey === doc.accessKey);
+    const signedXml = note?.signedXml || (doc.xmlContent?.includes('<protNFe') ? undefined : doc.xmlContent || undefined);
+    const remote = await ctx.gateway.query(doc.accessKey, signedXml);
+    // A nota dada como não recebida que aparece autorizada vale: quem responde pela chave é a própria SEFAZ.
+    const canChange = (status: string) =>
+      canTransitionFiscalStatus(status, remote?.status, { allowRetryFromRejected: remote?.status === 'authorized' });
+    if (!remote || !canChange(doc.status)) return doc;
+
+    const settled: FiscalDocument = {
+      ...doc,
+      status: remote.status,
+      // O protocolo de autorização não é trocado pelo do cancelamento.
+      protocol: (remote.status === 'canceled' && doc.protocol) || remote.protocol || doc.protocol,
+      sefazCode: remote.sefazCode || doc.sefazCode,
+      sefazMessage: remote.sefazMessage || doc.sefazMessage,
+      xmlContent: remote.xmlContent || doc.xmlContent,
+    };
+    if (remote.status === 'rejected') settled.friendlyError = mapSefazRejection(remote.sefazCode, remote.sefazMessage);
+    else delete settled.friendlyError;
+    const { id, ...stored } = settled;
+    // Outra resposta pode ter chegado durante a consulta: pedido, fila e tela seguem o que ficou gravado.
+    const saved = await adminDb.runTransaction(async (tx) => {
+      const current = (await tx.get(ref)).data() as FiscalDocument | undefined;
+      if (!current) return null;
+      if (!canChange(current.status)) return { ...current, id };
+      // Chave informada agora pela loja: outra venda pode ter recebido a mesma durante a consulta.
+      if (current.accessKey !== doc.accessKey) await this.assertKeyIsFree(tx, storeId, id, doc.accessKey);
+      tx.set(
+        ref,
+        {
+          ...stripUndefined(stored),
+          ...(settled.friendlyError ? {} : { friendlyError: FieldValue.delete() }),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      if (lockRef && lock?.state !== 'completed') {
+        tx.set(lockRef, { state: 'completed', status: settled.status, sentNotes: [], updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      }
+      return settled;
+    });
+    if (!saved) return doc;
+    // F09: contabiliza cota atomicamente quando um documento em processamento transita para autorizado
+    if (doc.status !== 'authorized' && saved.status === 'authorized') {
+      await this.countInQuota(doc.organizationId || String(ctx.storeData.organizationId || `org_${storeId}`), saved);
+    }
+    await this.syncOrderNoteStatus(storeId, saved);
+    await closeJobOf(adminDb, { ...doc, storeId }, saved);
+    logStructured('info', 'fiscal.document.refreshed', correlationId, { storeId, docId: id, status: saved.status });
+    return saved;
+  }
+
+  async downloadXml(storeId: string, idOrKey: string): Promise<FiscalBinaryPayload> {
+    const doc = (await this.findDocumentRef(storeId, idOrKey))?.doc;
+    if (!doc || !['authorized', 'canceled'].includes(doc.status)) {
+      throw new FiscalError(404, 'FISCAL_XML_UNAVAILABLE', 'XML autorizado disponível apenas para documentos fiscais autorizados ou cancelados.');
+    }
+    if (!doc.xmlContent) {
+      throw new FiscalError(
+        404,
+        'FISCAL_XML_UNAVAILABLE',
+        doc.provider === 'sefaz'
+          ? 'O XML desta nota não está gravado no sistema.'
+          : 'Esta nota foi emitida pelo serviço antigo e o XML não foi gravado aqui. Baixe-o no painel daquele serviço.',
+      );
+    }
     return {
-      ...current,
-      customerDocument: current.customerDocument ? maskDocument(current.customerDocument) : '',
+      contentType: 'application/xml; charset=utf-8',
+      filename: `${doc.accessKey || doc.id}.xml`,
+      buffer: Buffer.from(doc.xmlContent, 'utf8'),
     };
   }
 
-  async downloadXml(storeId: string, idOrKey: string, correlationId: string): Promise<FiscalBinaryPayload> {
-    await assertStoreEntitlement(storeId, 'fiscal');
-    const found = await this.findDocumentRef(storeId, idOrKey);
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-    if (found && !ctx.isDemo && !['authorized', 'canceled'].includes(found.doc.status)) {
-      const err = new Error('XML autorizado disponível apenas para documentos fiscais autorizados ou cancelados.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 404;
-      (err as Error & { code?: string }).code = 'FISCAL_XML_UNAVAILABLE';
-      throw err;
+  async downloadPdf(storeId: string, idOrKey: string): Promise<FiscalBinaryPayload> {
+    const doc = (await this.findDocumentRef(storeId, idOrKey))?.doc;
+    // A NFC-e emitida sem conexão é entregue ao cliente antes da autorização.
+    const isPrintable = doc && (['authorized', 'canceled'].includes(doc.status) || doc.contingency === 9);
+    if (!isPrintable) throw new FiscalError(404, 'FISCAL_PDF_UNAVAILABLE', 'O DANFE só existe para notas autorizadas ou canceladas.');
+    if (!doc.xmlContent?.includes('<infNFe')) {
+      throw new FiscalError(
+        404,
+        'FISCAL_PDF_UNAVAILABLE',
+        'O XML desta nota não está gravado no sistema, e o DANFE é feito a partir dele. Consulte a nota no portal da SEFAZ pela chave de acesso.',
+      );
     }
-    return ctx.adapter.downloadXml(
-      found?.doc.externalId || found?.doc.accessKey || idOrKey,
-      found?.doc.xmlContent || undefined,
-    );
+    return {
+      contentType: 'application/pdf',
+      filename: `danfe_${doc.accessKey || doc.id}.pdf`,
+      buffer: await renderDanfe(doc.xmlContent, doc.status === 'canceled'),
+    };
   }
 
-  async downloadPdf(storeId: string, idOrKey: string, correlationId: string): Promise<FiscalBinaryPayload> {
-    await assertStoreEntitlement(storeId, 'fiscal');
+  private async requireAuthorizedDocument(storeId: string, idOrKey: string, purpose: string) {
     const found = await this.findDocumentRef(storeId, idOrKey);
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-    if (!ctx.isDemo && !['authorized', 'canceled'].includes(found?.doc.status || '')) {
-      throw new FiscalError(404, 'FISCAL_PDF_UNAVAILABLE', 'O DANFE só existe para notas autorizadas ou canceladas.');
+    if (!found) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Documento fiscal não encontrado.');
+    const ctx = await this.loadStoreFiscalContext(storeId);
+    if (found.doc.environment !== documentEnvironmentLabel(ctx.environment, ctx.isDemo)) {
+      throw new FiscalError(
+        409,
+        'FISCAL_ENVIRONMENT_MISMATCH',
+        `Esta nota é de ${found.doc.environment === 'production' ? 'produção' : 'teste'}, e a loja está no outro ambiente. ${purpose} só é possível no ambiente da nota.`,
+      );
     }
-    return ctx.adapter.downloadPdf(found?.doc.externalId || found?.doc.accessKey || idOrKey, found?.doc);
+    return { ...found, ctx };
   }
 
   async cancelDocument(input: {
@@ -4397,114 +2377,76 @@ export class FiscalService {
     actorUid: string;
     correlationId: string;
   }) {
-    await assertStoreEntitlement(input.storeId, 'fiscal');
     const reason = input.reason.trim();
     if (reason.length < 15) {
-      const err = new Error('A justificativa de cancelamento SEFAZ exige no mínimo 15 caracteres.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-      (err as Error & { code?: string }).code = 'FISCAL_CANCEL_REASON_TOO_SHORT';
-      throw err;
+      throw new FiscalError(400, 'FISCAL_CANCEL_REASON_TOO_SHORT', 'A justificativa de cancelamento SEFAZ exige no mínimo 15 caracteres.');
     }
-    const found = await this.findDocumentRef(input.storeId, input.idOrKey);
-    if (!found) {
-      const err = new Error('Documento fiscal não encontrado.');
-      (err as Error & { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-    if (found.doc.status === 'canceled') {
-      const err = new Error('Este documento fiscal já se encontra cancelado.');
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-      (err as Error & { code?: string }).code = 'FISCAL_ALREADY_CANCELED';
-      throw err;
-    }
-    if (found.doc.status !== 'authorized') {
-      const err = new Error(
-        `Somente documentos fiscais autorizados podem ser cancelados na SEFAZ (status atual: ${found.doc.status}).`,
-      );
-      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
-      (err as Error & { code?: string }).code = 'FISCAL_INVALID_STATE_FOR_CANCEL';
-      throw err;
-    }
-
     if (reason.length > 255) {
       throw new FiscalError(400, 'FISCAL_CANCEL_REASON_TOO_LONG', 'A justificativa de cancelamento aceita no máximo 255 caracteres.');
     }
-    const requestedAt = Date.parse(found.doc.cancellationRequestedAt || '');
-    if (Date.now() - requestedAt < 10 * 60_000) {
-      throw new FiscalError(409, 'FISCAL_CANCEL_IN_PROGRESS', 'O cancelamento já foi enviado e aguarda a resposta da SEFAZ. Atualize a situação da nota.');
+    const { ref, doc, ctx } = await this.requireAuthorizedDocument(input.storeId, input.idOrKey, 'O cancelamento');
+    if (doc.status === 'canceled') {
+      throw new FiscalError(400, 'FISCAL_ALREADY_CANCELED', 'Este documento fiscal já se encontra cancelado.');
+    }
+    if (doc.status !== 'authorized') {
+      throw new FiscalError(
+        400,
+        'FISCAL_INVALID_STATE_FOR_CANCEL',
+        `Somente documentos fiscais autorizados podem ser cancelados na SEFAZ (status atual: ${doc.status}).`,
+      );
     }
 
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
-    const res = await ctx.adapter.cancelDocument(found.doc.externalId || found.doc.accessKey || found.doc.id, reason);
-
-    if (res.pending) {
-      await found.ref.set(
-        {
-          cancellationRequestedAt: new Date().toISOString(),
-          cancellationReason: reason,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      );
-      await this.writeAudit(input.storeId, input.actorUid, {
-        action: 'fiscal.cancel.request',
-        entityType: 'fiscalDocument',
-        entityId: found.doc.id,
-        summary: `Cancelamento da nota #${found.doc.number} enviado; aguardando a SEFAZ. Motivo: ${reason}`,
-      });
-      return { docId: found.doc.id, ...res };
-    }
-
-    // F12: resposta HTTP 200 do provedor não implica cancelamento autorizado; só atualiza quando confirmado
-    if (!res.approved) {
-      const rejectionMsg = res.message || mapSefazRejection(res.sefazCode, res.sefazMessage);
-      await found.ref.set(
-        stripUndefined({
-          lastCancellationError: rejectionMsg,
-          lastCancellationCode: res.sefazCode || '999',
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-        { merge: true },
-      );
-
-      logStructured('warn', 'fiscal.document.cancel_rejected', input.correlationId, {
-        storeId: input.storeId,
-        docId: found.doc.id,
-        provider: ctx.provider,
-        sefazCode: res.sefazCode || '999',
-      });
-
-      const err = new Error(rejectionMsg);
-      (err as Error & { statusCode?: number; code?: string; sefazCode?: string }).statusCode = 422;
-      (err as Error & { code?: string }).code = 'FISCAL_CANCEL_REJECTED';
-      (err as Error & { sefazCode?: string }).sefazCode = res.sefazCode || '999';
+    let result: FiscalEventResult;
+    try {
+      const protocol = doc.protocol || (await ctx.gateway.query(doc.accessKey))?.protocol || '';
+      result = await ctx.gateway.cancel({ accessKey: doc.accessKey, protocol }, reason);
+    } catch (err) {
+      if (err instanceof SefazRejection) {
+        await ref.set(
+          { lastCancellationError: err.message, lastCancellationCode: err.sefazCode || '', updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
+        logStructured('warn', 'fiscal.document.cancel_rejected', input.correlationId, {
+          storeId: input.storeId,
+          docId: doc.id,
+          sefazCode: err.sefazCode,
+        });
+        throw new FiscalError(422, 'FISCAL_CANCEL_REJECTED', err.message, { sefazCode: err.sefazCode, sefazMessage: err.sefazMessage });
+      }
       throw err;
     }
 
-    await found.ref.set(
-      stripUndefined({
+    await ref.set(
+      {
         status: 'canceled',
         cancellationReason: reason,
-        cancellationProtocol: res.protocol,
-        ...(res.sefazCode ? { sefazCode: res.sefazCode } : {}),
-        ...(res.sefazMessage ? { sefazMessage: res.sefazMessage } : {}),
+        cancellationProtocol: result.protocol,
+        sefazCode: result.sefazCode,
+        sefazMessage: result.message,
+        ...(result.xml ? { cancellationXml: result.xml } : {}),
+        lastCancellationError: FieldValue.delete(),
+        lastCancellationCode: FieldValue.delete(),
         updatedAt: FieldValue.serverTimestamp(),
-      }),
+      },
       { merge: true },
     );
-
     await this.writeAudit(input.storeId, input.actorUid, {
       action: 'fiscal.cancel',
       entityType: 'fiscalDocument',
-      entityId: found.doc.id,
-      summary: `Nota #${found.doc.number} cancelada na SEFAZ. Motivo: ${reason}`,
+      entityId: doc.id,
+      summary: `Nota #${doc.number} cancelada na SEFAZ. Motivo: ${reason}`,
     });
-    logStructured('info', 'fiscal.document.canceled', input.correlationId, {
-      storeId: input.storeId,
-      docId: found.doc.id,
-      provider: ctx.provider,
-    });
-    return { docId: found.doc.id, ...res };
+    await this.syncOrderNoteStatus(input.storeId, { ...doc, status: 'canceled' });
+    await cancelJobRef(adminDb, input.storeId, doc.orderOrSaleId).delete();
+    logStructured('info', 'fiscal.document.canceled', input.correlationId, { storeId: input.storeId, docId: doc.id });
+    return {
+      docId: doc.id,
+      approved: true,
+      status: 'canceled' as const,
+      protocol: result.protocol,
+      sefazCode: result.sefazCode,
+      message: `Nota #${doc.number} cancelada na SEFAZ.`,
+    };
   }
 
   async sendCorrectionLetter(input: {
@@ -4517,45 +2459,64 @@ export class FiscalService {
     await assertStoreEntitlement(input.storeId, 'fiscal');
     const text = input.text.trim();
     if (text.length < 15) {
-      const err = new Error('O texto da Carta de Correção (CC-e) exige no mínimo 15 caracteres.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
-      throw err;
+      throw new FiscalError(400, 'FISCAL_CCE_TOO_SHORT', 'O texto da Carta de Correção (CC-e) exige no mínimo 15 caracteres.');
     }
     if (text.length > 1000) {
       throw new FiscalError(400, 'FISCAL_CCE_TOO_LONG', 'O texto da Carta de Correção (CC-e) aceita no máximo 1000 caracteres.');
     }
-    const found = await this.findDocumentRef(input.storeId, input.idOrKey);
-    if (!found) {
-      const err = new Error('NF-e não encontrada.');
-      (err as Error & { statusCode?: number }).statusCode = 404;
-      throw err;
+    const { ref, doc, ctx } = await this.requireAuthorizedDocument(input.storeId, input.idOrKey, 'A carta de correção');
+    if (doc.model !== '55') {
+      throw new FiscalError(400, 'FISCAL_CCE_ONLY_NFE', 'Carta de Correção (CC-e) só é permitida pela SEFAZ para NF-e (Modelo 55).');
     }
-    if (found.doc.model !== '55') {
-      const err = new Error('Carta de Correção (CC-e) só é permitida pela SEFAZ para NF-e (Modelo 55).');
-      (err as Error & { statusCode?: number }).statusCode = 400;
-      throw err;
+    if (doc.status !== 'authorized') {
+      throw new FiscalError(400, 'FISCAL_CCE_NOT_AUTHORIZED', 'Carta de Correção (CC-e) só pode ser emitida para NF-e autorizada.');
     }
-    if (found.doc.status !== 'authorized') {
-      const err = new Error('Carta de Correção (CC-e) só pode ser emitida para NF-e autorizada.');
-      (err as Error & { statusCode?: number }).statusCode = 400;
-      throw err;
+
+    // A sequência é reservada antes do envio: se a resposta se perder, a repetição usa a mesma e não cria outra carta.
+    const { seq, isRetry } = await adminDb.runTransaction(async (tx) => {
+      const current = (await tx.get(ref)).data() as FiscalDocument;
+      const waiting = current.pendingCorrections || [];
+      const same = waiting.find((c) => c.text === text);
+      if (same) return { seq: same.seq, isRetry: true };
+      // Uma carta sem resposta pode ter sido registrada: a sequência dela não é usada de novo.
+      const next = Math.max(0, ...[...(current.cceHistory || []), ...waiting].map((c) => c.seq)) + 1;
+      if (next > 20) throw new FiscalError(409, 'FISCAL_CCE_LIMIT', 'A SEFAZ aceita no máximo 20 cartas de correção por nota.');
+      tx.set(ref, { pendingCorrections: FieldValue.arrayUnion({ seq: next, text }) }, { merge: true });
+      return { seq: next, isRetry: false };
+    });
+    const answered = { pendingCorrections: FieldValue.arrayRemove({ seq, text }) };
+    let result: FiscalEventResult;
+    try {
+      result = await ctx.gateway.correct(doc.accessKey, text, seq);
+    } catch (err) {
+      if (!(err instanceof SefazRejection)) throw err;
+      if (!isRetry || err.sefazCode !== '573') {
+        await ref.set(answered, { merge: true });
+        throw new FiscalError(422, 'FISCAL_CCE_REJECTED', err.message, { sefazCode: err.sefazCode, sefazMessage: err.sefazMessage });
+      }
+      result = { protocol: '', sefazCode: '573', message: 'Carta já registrada na SEFAZ.', xml: '' };
     }
-    const history = Array.isArray(found.doc.cceHistory) ? [...found.doc.cceHistory] : [];
-    const seq = history.length + 1;
-    if (seq > 20) {
-      throw new FiscalError(409, 'FISCAL_CCE_LIMIT', 'A SEFAZ aceita no máximo 20 cartas de correção por nota.');
-    }
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
-    const res = await ctx.adapter.sendCorrectionLetter(found.doc.externalId || found.doc.accessKey || found.doc.id, text, seq);
-    history.push({ seq, text, protocol: res.protocol, createdAt: new Date().toISOString() });
-    await found.ref.set(stripUndefined({ cceHistory: history, updatedAt: FieldValue.serverTimestamp() }), { merge: true });
+    await ref.set(
+      {
+        cceHistory: FieldValue.arrayUnion({
+          seq,
+          text,
+          protocol: result.protocol,
+          createdAt: new Date().toISOString(),
+          ...(result.xml ? { xml: result.xml } : {}),
+        }),
+        ...answered,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
     await this.writeAudit(input.storeId, input.actorUid, {
       action: 'fiscal.cce',
       entityType: 'fiscalDocument',
-      entityId: found.doc.id,
-      summary: `Carta de Correção #${seq} da NF-e #${found.doc.number}: ${text}`,
+      entityId: doc.id,
+      summary: `Carta de Correção #${seq} da NF-e #${doc.number}: ${text}`,
     });
-    return { docId: found.doc.id, seq, ...res };
+    return { docId: doc.id, seq, protocol: result.protocol, message: `Carta de Correção #${seq} registrada na SEFAZ.` };
   }
 
   async inutilizeRange(input: {
@@ -4590,11 +2551,11 @@ export class FiscalService {
       throw err;
     }
 
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const ctx = await this.loadStoreFiscalContext(input.storeId);
     const serieKey = normalizeSerieKey(input.serie);
 
     // F13: verifica sobreposição com faixas já inutilizadas ou documentos emitidos na mesma série/modelo
-    const existingRanges = Array.isArray(ctx.fiscalDoc.inutilizedRanges) ? ctx.fiscalDoc.inutilizedRanges : [];
+    const existingRanges = Array.isArray(ctx.settings.inutilizedRanges) ? ctx.settings.inutilizedRanges : [];
     const overlappingRange = existingRanges.find(
       (r) =>
         r.model === input.model &&
@@ -4635,7 +2596,16 @@ export class FiscalService {
       throw err;
     }
 
-    const res = await ctx.adapter.inutilizeRange({
+    const reserved = await this.findReservedNumber(input.storeId, ctx, input);
+    if (reserved) {
+      throw new FiscalError(
+        409,
+        'FISCAL_NUMBER_RANGE_OVERLAP',
+        `O número ${reserved} está reservado para uma venda com nota pendente. Conclua essa nota antes de inutilizar a faixa.`,
+      );
+    }
+
+    const res = await ctx.gateway.inutilize({
       model: input.model,
       serie: input.serie,
       startNumber: input.startNumber,
@@ -4660,7 +2630,7 @@ export class FiscalService {
     await adminDb.runTransaction(async (tx) => {
       const settingsRef = adminDb.doc(`stores/${input.storeId}/settings/fiscal`);
       const settingsSnap = await tx.get(settingsRef);
-      const settingsData = (settingsSnap.exists ? (settingsSnap.data() as StoredFiscalSettingsDoc) : {}) || {};
+      const settingsData = (settingsSnap.exists ? (settingsSnap.data() as StoredFiscalSettings) : {}) || {};
       const currentRanges = Array.isArray(settingsData.inutilizedRanges) ? [...settingsData.inutilizedRanges] : [];
       const concurrentOverlap = currentRanges.find(
         (r) =>
@@ -4699,14 +2669,6 @@ export class FiscalService {
         { merge: true },
       );
       tx.set(
-        adminDb.doc(`stores/${input.storeId}/settings/main`),
-        stripUndefined({
-          [numberField]: updatedNext,
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-        { merge: true },
-      );
-      tx.set(
         adminDb.doc(`stores/${input.storeId}`),
         stripUndefined({
           [numberField]: updatedNext,
@@ -4728,14 +2690,14 @@ export class FiscalService {
           protocol: res.protocol,
           status: 'inutilized',
           environment: environmentLabel,
-          provider: ctx.provider,
+          provider: 'sefaz',
           externalId: docId,
           externalRef: docId,
           orderOrSaleId: `inutilizacao_${input.startNumber}_${input.endNumber}`,
           customerName: 'INUTILIZAÇÃO DE NUMERAÇÃO',
           customerDocument: '',
           totalBrl: 0,
-          xmlContent: '',
+          xmlContent: res.xml,
           danfeSummary: `Faixa ${input.startNumber}–${input.endNumber} inutilizada · ${reason}`,
           cancellationReason: reason,
           sefazCode: res.sefazCode || '102',
@@ -4752,110 +2714,213 @@ export class FiscalService {
       entityId: docId,
       summary: `Faixa ${input.startNumber}–${input.endNumber} (modelo ${input.model}, série ${input.serie}) inutilizada. Motivo: ${reason}`,
     });
-    return { docId, ...res };
+    return { docId, protocol: res.protocol, sefazCode: res.sefazCode, message: res.message };
   }
 
-  async searchInboundDfe(storeId: string, lastNsu: string | undefined, correlationId: string) {
-    await assertStoreEntitlement(storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
-    const cnpj = String(ctx.storeData.cnpj || '00000000000191');
-    const res = await ctx.adapter.searchInboundDfe({
-      // "0" é o valor inicial da tela, não um pedido para reler tudo (a SEFAZ bloqueia consultas repetidas: 656).
-      lastNsu: (lastNsu !== '0' && lastNsu) || ctx.fiscalDoc.lastInboundNsu || '0',
-      cnpj,
-    });
+  /** Número da faixa preso a uma venda cuja nota ainda não terminou. */
+  private async findReservedNumber(
+    storeId: string,
+    ctx: FiscalContext,
+    range: { model: '55' | '65'; serie: string; startNumber: number; endNumber: number },
+  ): Promise<number | null> {
+    const open = await adminDb
+      .collection(`stores/${storeId}/fiscalEmissionLocks`)
+      .where('state', 'in', ['in_flight', 'failed_recoverable'])
+      .get();
+    const lock = open.docs
+      .map((d) => d.data() as StoredEmissionLock)
+      .find(
+        (l) =>
+          l.model === range.model &&
+          (l.environment || ctx.environment) === ctx.environment &&
+          normalizeSerieKey(l.serie) === normalizeSerieKey(range.serie) &&
+          l.allocatedNumber >= range.startNumber &&
+          l.allocatedNumber <= range.endNumber,
+      );
+    return lock?.allocatedNumber ?? null;
+  }
 
-    const refs = res.documents.map((doc) => adminDb.doc(`stores/${storeId}/fiscalInbound/${doc.id}`));
-    const known = await Promise.all(refs.map((ref) => ref.get()));
+  /**
+   * Notas emitidas contra o CNPJ da loja, direto do Ambiente Nacional. A SEFAZ bloqueia quem pergunta de novo em
+   * menos de uma hora sem haver novidade; dentro desse prazo, vale o que já está guardado.
+   */
+  async searchInboundDfe(storeId: string, correlationId: string) {
+    await assertStoreEntitlement(storeId, 'fiscal');
+    const ctx = await this.loadStoreFiscalContext(storeId);
+    const { nextSearchAtMs } = await this.captureInbound(ctx, correlationId);
+    return {
+      nextSearchAt: nextSearchAtMs ? new Date(nextSearchAtMs).toISOString() : '',
+      documents: await this.listStoredInbound(ctx),
+    };
+  }
+
+  /** Busca o que houver de novo, dá a ciência ou avisa a loja, e marca a próxima busca. */
+  private async captureInbound(ctx: FiscalContext, correlationId: string): Promise<{ nextSearchAtMs: number; startDate: string }> {
+    const { queue, canSearch, waitUntilMs } = await openInboundQueue(ctx);
+    const { arrived, nextSearchAtMs } = canSearch
+      ? await this.readInboundQueue(ctx, queue, correlationId)
+      : { arrived: [], nextSearchAtMs: waitUntilMs };
+
+    let hasMoreToAcknowledge = false;
+    if (isInboundAutomatic(ctx)) hasMoreToAcknowledge = await this.acknowledgeInbound(ctx, correlationId);
+    else {
+      const awaiting = new Set((arrived.length > 0 ? await listAwaitingAcknowledgement(ctx) : []).map((n) => n.id));
+      announceInbound(ctx, 'awaiting', arrived.filter((n) => awaiting.has(n.id)), correlationId);
+    }
+    if (canSearch) await remindUnanswered(ctx, correlationId);
+    const soonest = Date.now() + 60_000;
+    if (!ctx.isDemo) await scheduleCapture(ctx.storeId, hasMoreToAcknowledge ? soonest : Math.max(nextSearchAtMs, soonest));
+    return { nextSearchAtMs, startDate: queue.inboundStartDate };
+  }
+
+  /** Lê a fila da SEFAZ página a página. O que já foi gravado fica, mesmo que a página seguinte falhe. */
+  private async readInboundQueue(ctx: FiscalContext, queue: InboundQueue, correlationId: string) {
+    const arrived = new Map<string, InboundDfeDocument>();
+    const store = async (page: InboundPage) => (await this.storeInboundPage(ctx, page)).forEach((doc) => arrived.set(doc.id, doc));
+    let cursor = queue.lastInboundNsu;
+    let missed = queue.inboundMissed;
+    let nextSearchAtMs = 0;
+    let isBlocked = false;
+    let hasPage = false;
+    try {
+      for (let count = 0; count < MAX_INBOUND_PAGES; count += 1) {
+        const page = await ctx.gateway.searchInbound(cursor);
+        await store(page);
+        const patch: Partial<InboundQueue> = { lastInboundNsu: page.lastNsu, inboundNextAllowedAtMs: page.nextAllowedAtMs, inboundBlockedNsu: '' };
+        isBlocked = page.blockedNsu !== '';
+        if (isBlocked) {
+          patch.inboundBlockedNsu = cursor;
+          // Outro sistema (o do contador, por exemplo) consultou o mesmo CNPJ e foi mais longe. Se nem depois de uma
+          // hora a SEFAZ aceita a posição da loja, segue da dela e busca o trecho que ficou para trás nota a nota.
+          if (queue.inboundBlockedNsu === cursor && BigInt(page.blockedNsu) > BigInt(cursor)) {
+            missed = { from: missed?.from ?? String(BigInt(cursor) + 1n), to: page.blockedNsu };
+            Object.assign(patch, { lastInboundNsu: page.blockedNsu, inboundBlockedNsu: '', inboundMissed: missed });
+          }
+        }
+        await saveInboundQueue(ctx, patch, page.hasMore);
+        logStructured(isBlocked ? 'warn' : 'info', 'fiscal.inbound.searched', correlationId, {
+          storeId: ctx.storeId,
+          received: page.documents.length,
+          canceled: page.canceledKeys.length,
+          lastNsu: page.lastNsu,
+          isBlocked,
+        });
+        hasPage = true;
+        cursor = page.lastNsu;
+        nextSearchAtMs = page.nextAllowedAtMs;
+        if (!page.hasMore) break;
+      }
+      for (let count = 0; missed && !isBlocked && nextSearchAtMs > 0 && count < MAX_MISSED_PER_SEARCH; count += 1) {
+        const page = await ctx.gateway.fetchInbound(missed.from);
+        if (page.blockedNsu) break;
+        await store(page);
+        const next = BigInt(missed.from) + 1n;
+        missed = next > BigInt(missed.to) ? null : { ...missed, from: String(next) };
+        await saveInboundQueue(ctx, { inboundMissed: missed }, false);
+      }
+    } catch (err) {
+      // Sem resposta ou sem conseguir gravar, a SEFAZ pode ter contado a consulta: repetir em seguida viraria bloqueio.
+      const mayHaveCounted = err instanceof GovConnectionError ? err.sent : !(err instanceof FiscalError);
+      if (nextSearchAtMs === 0) {
+        nextSearchAtMs = Date.now() + INBOUND_RETRY_MS;
+        await saveInboundQueue(ctx, mayHaveCounted ? { inboundNextAllowedAtMs: nextSearchAtMs } : {}, false);
+      }
+      if (!hasPage) throw err;
+      logStructured('warn', 'fiscal.inbound.search_interrupted', correlationId, {
+        storeId: ctx.storeId,
+        message: err instanceof Error ? err.message : 'erro',
+      });
+    }
+    return { arrived: [...arrived.values()], nextSearchAtMs };
+  }
+
+  /** Grava as notas recebidas e devolve as que a loja ainda não tinha. */
+  private async storeInboundPage(ctx: FiscalContext, page: InboundPage): Promise<InboundDfeDocument[]> {
+    const collection = adminDb.collection(`stores/${ctx.storeId}/fiscalInbound`);
+    // As primeiras versões usavam só o fim da chave no endereço, e duas notas podiam cair no mesmo.
+    const locate = async ({ id, accessKey }: InboundDfeDocument) => {
+      const old = await collection.doc(`dfe_${accessKey.slice(-12)}`).get();
+      return old.data()?.accessKey === accessKey ? old : collection.doc(id).get();
+    };
+    const known = await Promise.all(page.documents.map(locate));
     const batch = adminDb.batch();
-    res.documents.forEach((doc, idx) => {
-      const { importedToStock, manifestStatus, xmlAvailable, ...fromProvider } = doc;
-      const previous = known[idx].exists ? (known[idx].data() as Partial<InboundDfeDocument>) : {};
+    page.documents.forEach((doc, idx) => {
+      const { importedToStock, xmlAvailable, acknowledgeBy, answerBy, ...received } = doc;
+      const previous = (known[idx].data() || {}) as Partial<InboundDfeDocument>;
+      const manifestStatus = previous.manifestStatus || doc.manifestStatus;
+      const isOpen = !previous.canceledBySupplier;
       // F19 + Regra 5: remove quaisquer propriedades undefined (ex.: documento-resumo sem xmlContent)
       batch.set(
-        refs[idx],
+        known[idx].ref,
         stripUndefined({
-          ...fromProvider,
-          // O que a loja já fez com a nota (importar, manifestar) não é desfeito por uma nova consulta.
-          importedToStock: previous.importedToStock ?? importedToStock,
-          manifestStatus:
-            manifestStatus === 'pendente' && previous.manifestStatus ? previous.manifestStatus : manifestStatus,
+          ...received,
+          id: known[idx].id,
+          // O que a loja já fez com a nota (importar, manifestar) não é desfeito por uma nova consulta, nem se
+          // acontecer durante ela: o que já está gravado não é reescrito.
+          importedToStock: previous.importedToStock === undefined ? importedToStock : undefined,
+          manifestStatus: previous.manifestStatus ? undefined : manifestStatus,
+          acknowledgeBy: isOpen && manifestStatus === 'pendente' && !previous.acknowledgeProblem ? acknowledgeBy : undefined,
+          answerBy: isOpen && ['pendente', 'ciencia'].includes(manifestStatus) ? answerBy : undefined,
           xmlAvailable: Boolean(xmlAvailable || previous.xmlContent),
+          stockQueued: xmlAvailable && !previous.importedToStock && previous.stockQueued === undefined ? true : undefined,
+          captureScope: captureScope(ctx),
           updatedAt: FieldValue.serverTimestamp(),
         }),
         { merge: true },
       );
     });
-    batch.set(
-      adminDb.doc(`stores/${storeId}/settings/fiscal`),
-      stripUndefined({
-        lastInboundNsu: res.lastNsu,
-        inboundStartDate: ctx.fiscalDoc.inboundStartDate || (ctx.adapter.downloadInboundXml ? getCalendarDateSaoPaulo() : undefined),
-        updatedAt: FieldValue.serverTimestamp(),
-      }),
-      { merge: true },
-    );
     await batch.commit();
-
-    let persisted = await this.listStoredInbound(storeId);
-    if (await this.fillInboundXml(storeId, ctx.adapter, [...res.documents, ...persisted])) {
-      persisted = await this.listStoredInbound(storeId);
+    for (const accessKey of page.canceledKeys) {
+      const match = await collection.where('accessKey', '==', accessKey).limit(1).get();
+      if (!match.empty) await match.docs[0].ref.update({ canceledBySupplier: true, ...NO_DEADLINES, updatedAt: FieldValue.serverTimestamp() });
     }
-
-    return {
-      lastNsu: res.lastNsu,
-      maxNsu: res.maxNsu,
-      provider: ctx.provider,
-      documents: persisted.length > 0 ? persisted : res.documents,
-    };
+    // O resumo e o XML da mesma nota podem vir juntos.
+    return [...new Map(page.documents.filter((_, i) => !known[i].exists).map((doc) => [doc.id, doc])).values()];
   }
 
-  /** O XML só é liberado depois da ciência; quem ainda não tem é tentado de novo a cada consulta. */
-  private async fillInboundXml(storeId: string, adapter: IFiscalProvider, notes: InboundDfeDocument[]): Promise<number> {
-    if (!adapter.downloadInboundXml) return 0;
-    const stored = new Set(notes.filter((n) => n.xmlContent).map((n) => n.id));
-    const pending = [...new Map(notes.map((n) => [n.id, n])).values()].filter(
-      (n) => !stored.has(n.id) && !REFUSED_MANIFEST.has(n.manifestStatus),
-    );
-    let filled = 0;
-    for (let i = 0; i < pending.length; i += 5) {
-      await Promise.all(
-        pending.slice(i, i + 5).map(async (note) => {
-          try {
-            const xmlContent = await adapter.downloadInboundXml!(note.accessKey);
-            if (!xmlContent.includes('<infNFe')) return;
-            await adminDb
-              .doc(`stores/${storeId}/fiscalInbound/${note.id}`)
-              .set({ xmlContent, xmlAvailable: true, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-            filled += 1;
-          } catch {
-            // Nota ainda em resumo (HTTP 409) ou falha pontual: a próxima consulta tenta outra vez.
-          }
-        }),
-      );
-    }
-    return filled;
+  /**
+   * As mais recentes e todas as que pedem algo da loja, mesmo antigas. Fora as que chegaram em outro ambiente ou para
+   * outro CNPJ.
+   */
+  private async listStoredInbound(ctx: FiscalContext): Promise<InboundDfeDocument[]> {
+    const [recent, open] = await Promise.all([
+      adminDb.collection(`stores/${ctx.storeId}/fiscalInbound`).orderBy('issuedAt', 'desc').limit(150).get(),
+      listOpenInbound(ctx),
+    ]);
+    const notes = recent.docs
+      .map((d) => ({ ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id }))
+      .filter((n) => !n.captureScope || n.captureScope === captureScope(ctx))
+      .slice(0, 50);
+    const listed = new Set(notes.map((n) => n.id));
+    return [...notes, ...open.filter((n) => !listed.has(n.id))].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
   }
 
-  private async listStoredInbound(storeId: string): Promise<InboundDfeDocument[]> {
-    const snap = await adminDb
-      .collection(`stores/${storeId}/fiscalInbound`)
-      .orderBy('issuedAt', 'desc')
-      .limit(50)
-      .get();
-    return snap.docs.map((d) => ({ ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id }));
+  /** A nota pedida ou, sem pedido, as recentes e todas cujo XML chegou e ainda não foi tratado. */
+  private async listStockCandidates(ctx: FiscalContext, accessKey: string): Promise<InboundDfeDocument[]> {
+    const collection = adminDb.collection(`stores/${ctx.storeId}/fiscalInbound`);
+    const snap = await (accessKey ? collection.where('accessKey', '==', accessKey).limit(1) : collection.where('stockQueued', '==', true).limit(100)).get();
+    const found = snap.docs
+      .map((d) => ({ ...(d.data() as Omit<InboundDfeDocument, 'id'>), id: d.id }))
+      .filter((n) => !n.captureScope || n.captureScope === captureScope(ctx));
+    if (accessKey) return found;
+    return [...new Map([...(await this.listStoredInbound(ctx)), ...found].map((n) => [n.id, n])).values()];
   }
 
   async manifestInboundDfe(input: {
     storeId: string;
     chave: string;
-    eventType: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
+    eventType: ManifestEvent;
     justification?: string;
     actorUid: string;
     correlationId: string;
   }) {
     await assertStoreEntitlement(input.storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const ctx = await this.loadStoreFiscalContext(input.storeId);
+    // A loja pode ter sido suspensa, ou a rotina desligada, enquanto a SEFAZ respondia à busca.
+    if (ctx.isSuspended) throw new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A resposta à nota volta a sair quando ela for reativada.');
+    if (input.actorUid === 'system' && !isInboundAutomatic(ctx)) {
+      throw new FiscalError(409, 'FISCAL_CONSENT_REQUIRED', 'A ciência automática está desligada nesta loja.');
+    }
     const justification = String(input.justification || '').trim();
     if (input.eventType === 'nao_realizada' && (justification.length < 15 || justification.length > 255)) {
       throw new FiscalError(
@@ -4865,59 +2930,133 @@ export class FiscalService {
       );
     }
     const normalizedChave = normalizeNfeAccessKey(input.chave) || input.chave;
-    const res = await ctx.adapter.manifestInboundDfe({
-      chave: normalizedChave,
-      eventType: input.eventType,
-      justification: justification || undefined,
-    });
-
     const snap = await adminDb
       .collection(`stores/${input.storeId}/fiscalInbound`)
       .where('accessKey', '==', normalizedChave)
       .limit(1)
       .get();
-    if (!snap.empty && res.status !== 'pendente') {
-      await snap.docs[0].ref.set(
-        stripUndefined({
-          manifestStatus: res.status,
-          manifestProtocol: res.protocol,
-          manifestedByUid: input.actorUid,
-          updatedAt: FieldValue.serverTimestamp(),
-        }),
-        { merge: true },
-      );
+    const note = snap.docs[0]?.data() as InboundDfeDocument | undefined;
+    if (note?.captureScope && note.captureScope !== captureScope(ctx)) {
+      throw new FiscalError(409, 'FISCAL_ENVIRONMENT_MISMATCH', 'Esta nota chegou em outro ambiente ou para outro CNPJ. Volte a loja para ele antes de manifestar.');
     }
+    const ref = snap.docs[0]?.ref;
+    const isAcknowledge = input.eventType === 'ciencia';
+    // Hub, janela e relógio podem agir juntos: só um envia cada resposta. A ciência em andamento não segura a recusa.
+    const holdField = isAcknowledge ? 'acknowledgingUntilMs' : 'answeringUntilMs';
+    if (ref) {
+      const answered = await adminDb.runTransaction(async (tx) => {
+        const fresh = (await tx.get(ref)).data() as InboundDfeDocument;
+        // Ciência depois de outra resposta não acrescenta nada e apagaria a que vale.
+        if (isAcknowledge && fresh.manifestStatus !== 'pendente') return fresh.manifestStatus;
+        if (Number(fresh[holdField] || 0) > Date.now()) {
+          throw new FiscalError(409, 'FISCAL_MANIFEST_IN_PROGRESS', 'A resposta desta nota já está sendo registrada. Aguarde alguns segundos.');
+        }
+        tx.update(ref, { [holdField]: Date.now() + MANIFEST_HOLD_MS });
+        return null;
+      });
+      if (answered) return { status: answered, protocol: '', message: 'Esta nota já tinha resposta registrada.', isNew: false };
+    }
+    const release = { [holdField]: FieldValue.delete() };
+    let res;
+    try {
+      res = await ctx.gateway.manifest(normalizedChave, input.eventType, justification || undefined);
+      // A SEFAZ guarda uma resposta de cada tipo: repetir a antiga não desfaz a atual.
+      if (res.sefazCode === '573' && note && !isAcknowledge && !['pendente', 'ciencia', input.eventType].includes(note.manifestStatus)) {
+        throw new FiscalError(409, 'FISCAL_MANIFEST_ALREADY_CHANGED', 'A SEFAZ já tinha recebido esta resposta antes da atual e não muda de novo por aqui. Fale com o seu contador.');
+      }
+    } catch (err) {
+      const code = err instanceof SefazRejection ? err.sefazCode || '' : '';
+      const isFinal = isAcknowledge && FINAL_ACKNOWLEDGE_CODES.has(code);
+      await ref?.update({
+        ...release,
+        ...(isFinal
+          ? {
+              acknowledgeProblem: (err as Error).message.slice(0, 300),
+              ...(code === '650' ? { canceledBySupplier: true } : {}),
+              // Só o prazo da ciência acabou (596): a compra ainda pode ser confirmada ou recusada.
+              ...(code === '596' ? { acknowledgeBy: FieldValue.delete() } : NO_DEADLINES),
+              updatedAt: FieldValue.serverTimestamp(),
+            }
+          : {}),
+      });
+      throw err;
+    }
+
+    const kept = ref
+      ? await adminDb.runTransaction(async (tx) => {
+          const fresh = (await tx.get(ref)).data() as InboundDfeDocument;
+          // A loja confirmou ou recusou enquanto a ciência era registrada: vale a resposta dela.
+          if (isAcknowledge && fresh.manifestStatus !== 'pendente') {
+            tx.update(ref, release);
+            return fresh.manifestStatus;
+          }
+          tx.update(ref, {
+            ...release,
+            manifestStatus: input.eventType,
+            manifestProtocol: res.protocol,
+            manifestedByUid: input.actorUid,
+            manifestedAt: new Date().toISOString(),
+            noticePending: input.actorUid === 'system',
+            ...(isAcknowledge ? { acknowledgeBy: FieldValue.delete() } : { ...NO_DEADLINES, stockReview: false }),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return null;
+        })
+      : null;
     await this.writeAudit(input.storeId, input.actorUid, {
       action: 'fiscal.manifest',
       entityType: 'fiscalInbound',
       entityId: normalizedChave,
       summary: `Manifestação "${input.eventType}" registrada para a nota ${normalizedChave}.`,
     });
-    return res;
+    return { status: kept ?? input.eventType, protocol: res.protocol, message: res.message, isNew: kept === null };
+  }
+
+  /**
+   * Ciência automática, só com o aceite do lojista. Sem ela a SEFAZ entrega apenas o resumo da nota; o XML completo
+   * chega na consulta seguinte. Devolve se ainda há notas para a próxima passagem.
+   */
+  private async acknowledgeInbound(ctx: FiscalContext, correlationId: string): Promise<boolean> {
+    const { storeId } = ctx;
+    const waiting = await listAwaitingAcknowledgement(ctx);
+    const done: InboundDfeDocument[] = [];
+    let isStopped = false;
+    for (const note of waiting.slice(0, 20)) {
+      try {
+        const { isNew } = await this.manifestInboundDfe({ storeId, chave: note.accessKey, eventType: 'ciencia', actorUid: 'system', correlationId });
+        if (isNew) done.push(note);
+      } catch (err) {
+        logStructured('warn', 'fiscal.inbound.acknowledge_failed', correlationId, {
+          storeId,
+          message: err instanceof Error ? err.message : 'erro',
+        });
+        // SEFAZ fora do ar, certificado vencido ou recusado, rotina desligada ou loja suspensa no meio: insistir nas outras daria no mesmo.
+        isStopped =
+          err instanceof GovConnectionError ||
+          (err instanceof FiscalError && (/^28\d$/.test(err.sefazCode || '') || /^FISCAL_(CERTIFICATE|CONSENT|STORE_SUSPENDED)/.test(err.code)));
+        if (isStopped) break;
+      }
+    }
+    announceInbound(ctx, 'acknowledged', done, correlationId);
+    // Sem nenhum avanço, repetir em seguida só cansaria a SEFAZ.
+    return done.length > 0 && !isStopped && waiting.length > 20;
   }
 
   async updateTaxAreaRules(input: {
     storeId: string;
     taxAreaRules?: Partial<TaxAreaRule>[];
-    autoIntegrateInboundNfe?: boolean;
     actorUid: string;
-    origin: string;
     correlationId: string;
   }): Promise<SanitizedFiscalConfigDTO> {
     await assertStoreEntitlement(input.storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const ctx = await this.loadStoreFiscalContext(input.storeId);
     const mergedRules = input.taxAreaRules
       ? mergeTaxAreaRules(input.taxAreaRules)
-      : mergeTaxAreaRules(ctx.fiscalDoc.taxAreaRules);
-    const autoIntegrate =
-      typeof input.autoIntegrateInboundNfe === 'boolean'
-        ? input.autoIntegrateInboundNfe
-        : ctx.fiscalDoc.autoIntegrateInboundNfe !== false;
+      : mergeTaxAreaRules(ctx.settings.taxAreaRules);
 
     await adminDb.doc(`stores/${input.storeId}/settings/fiscal`).set(
       stripUndefined({
         taxAreaRules: mergedRules,
-        autoIntegrateInboundNfe: autoIntegrate,
         updatedByUid: input.actorUid,
         updatedAtIso: new Date().toISOString(),
         updatedAt: FieldValue.serverTimestamp(),
@@ -4927,11 +3066,10 @@ export class FiscalService {
 
     logStructured('info', 'fiscal.tax_areas.updated', input.correlationId, {
       storeId: input.storeId,
-      autoIntegrateInboundNfe: autoIntegrate,
       rulesCount: mergedRules.length,
     });
 
-    return this.getSanitizedConfig(input.storeId, input.origin);
+    return this.getSanitizedConfig(input.storeId);
   }
 
   async downloadMonthlyXmlZip(
@@ -4939,7 +3077,6 @@ export class FiscalService {
     targetMonth: string,
     correlationId: string,
   ): Promise<FiscalBinaryPayload & { count: number; targetMonth: string }> {
-    await assertStoreEntitlement(storeId, 'fiscal');
     let availability;
     try {
       availability = getMonthlyXmlAvailability(targetMonth);
@@ -4956,7 +3093,7 @@ export class FiscalService {
       throw err;
     }
 
-    const ctx = await this.loadStoreFiscalContext(storeId, correlationId);
+    const ctx = await this.loadStoreFiscalContext(storeId);
 
     // F23: paginação completa sem truncar em 500 documentos
     const PAGE_SIZE = 300;
@@ -5006,15 +3143,7 @@ export class FiscalService {
     }> = [];
 
     for (const doc of eligibleDocs) {
-      let xml = String(doc.xmlContent || '').trim();
-      if (!xml && !ctx.isDemo) {
-        try {
-          const downloaded = await ctx.adapter.downloadXml(doc.externalId || doc.accessKey || doc.id);
-          xml = downloaded.buffer.toString('utf8').trim();
-        } catch {
-          xml = '';
-        }
-      }
+      const xml = String(doc.xmlContent || '').trim();
 
       if (!xml) {
         missingXmlDocs.push({
@@ -5024,7 +3153,10 @@ export class FiscalService {
           number: doc.number,
           status: doc.status,
           accessKey: doc.accessKey || '',
-          motivo: 'XML autorizado indisponível no armazenamento e no provedor',
+          motivo:
+            doc.provider === 'sefaz'
+              ? 'XML não gravado no sistema'
+              : 'Nota emitida pelo serviço antigo: baixe o XML no painel dele',
         });
         continue;
       }
@@ -5033,9 +3165,19 @@ export class FiscalService {
       const safeKey = String(doc.accessKey || doc.id).replace(/[^a-zA-Z0-9_-]/g, '');
       const filename = `mod${doc.model}_serie${String(doc.serie || '001').replace(/\D/g, '')}_num${doc.number}_${safeKey}.xml`;
       entries.push({ name: filename, content: xml });
+      // Cancelamento e carta de correção são arquivos próprios, que o contador também precisa guardar.
+      const base = filename.slice(0, -'.xml'.length);
+      if (doc.cancellationXml) entries.push({ name: `${base}_cancelamento.xml`, content: doc.cancellationXml });
+      for (const cce of doc.cceHistory || []) {
+        if (cce.xml) entries.push({ name: `${base}_carta-correcao-${cce.seq}.xml`, content: cce.xml });
+      }
     }
 
+    const serviceXmls = await listServiceInvoiceXmls(adminDb, storeId, (issuedAt) => getYearMonthSaoPaulo(issuedAt) === availability.targetMonth);
+    entries.push(...serviceXmls);
+
     const manifest = {
+      totalArquivosNotaDeServico: serviceXmls.length,
       storeId,
       competencia: availability.targetMonth,
       fusoHorario: 'America/Sao_Paulo',
@@ -5082,7 +3224,6 @@ export class FiscalService {
 
   async autoIntegrateInboundNfe(input: {
     storeId: string;
-    lastNsu?: string;
     targetAccessKey?: string;
     reapplyTaxOnly?: boolean;
     itemOverrides?: InboundItemTaxOverrideInput[];
@@ -5091,19 +3232,22 @@ export class FiscalService {
     correlationId: string;
   }): Promise<{
     integratedNotesCount: number;
-    /** Notas anteriores ao início da captura, à espera de lançamento manual. */
+    /** Notas anteriores ao início da captura, devoluções e remessas, à espera de lançamento manual. */
     waitingManualCount: number;
+    waitingXmlCount: number;
+    /** Resposta da loja a caminho da SEFAZ: a nota entra depois, se não for uma recusa. */
+    beingAnsweredCount: number;
     skippedAlreadyIntegratedCount: number;
     updatedTaxNotesCount: number;
     totalItemsIntegrated: number;
     notes: InboundDfeDocument[];
   }> {
     await assertStoreEntitlement(input.storeId, 'fiscal');
-    const ctx = await this.loadStoreFiscalContext(input.storeId, input.correlationId);
+    const ctx = await this.loadStoreFiscalContext(input.storeId);
     const storeCnpj = normalizeCnpj(String(ctx.storeData.cnpj || ''));
     const storeUf = ctx.uf;
     const taxRegime = ctx.taxRegime;
-    const areaRules = mergeTaxAreaRules(ctx.fiscalDoc.taxAreaRules);
+    const areaRules = mergeTaxAreaRules(ctx.settings.taxAreaRules);
 
     const [mainSettingsSnap, categoriesSnap, variantsSnap] = await Promise.all([
       adminDb.doc(`stores/${input.storeId}/settings/main`).get(),
@@ -5128,40 +3272,39 @@ export class FiscalService {
       ...(d.data() as Omit<ProductVariant, 'id'>),
     }));
 
-    let inboundNotes: InboundDfeDocument[];
-    try {
-      inboundNotes = (await this.searchInboundDfe(input.storeId, input.lastNsu, input.correlationId)).documents;
-    } catch (err) {
-      // Provedor sem consulta de entrada: as notas já guardadas ainda podem ser integradas.
-      if ((err as { code?: string }).code !== 'FISCAL_OPERATION_NOT_SUPPORTED') throw err;
-      inboundNotes = await this.listStoredInbound(input.storeId);
-      if (inboundNotes.length === 0) throw err;
-    }
-
+    const { startDate: captureStart } = await this.captureInbound(ctx, input.correlationId);
     const targetKeyNorm = input.targetAccessKey ? normalizeNfeAccessKey(input.targetAccessKey) : '';
-    const candidateNotes = targetKeyNorm
-      ? inboundNotes.filter((n) => normalizeNfeAccessKey(n.accessKey) === targetKeyNorm)
-      : inboundNotes;
-
-    const captureStart =
-      ctx.fiscalDoc.inboundStartDate || (ctx.adapter.downloadInboundXml ? getCalendarDateSaoPaulo() : '');
+    const candidateNotes = await this.listStockCandidates(ctx, targetKeyNorm);
     let integratedNotesCount = 0;
     let waitingManualCount = 0;
+    let waitingXmlCount = 0;
+    let beingAnsweredCount = 0;
     let skippedAlreadyIntegratedCount = 0;
     let updatedTaxNotesCount = 0;
     let totalItemsIntegrated = 0;
 
+    const leftToStore: InboundDfeDocument[] = [];
+    const leaveToStore = async (note: InboundDfeDocument, needsReview: boolean) => {
+      if (!note.stockQueued) return;
+      await adminDb.doc(`stores/${input.storeId}/fiscalInbound/${note.id}`).update({ stockQueued: false, stockReview: needsReview });
+      if (needsReview) leftToStore.push(note);
+    };
     const overridesList = Array.isArray(input.itemOverrides) ? input.itemOverrides : [];
     const actorName = String(input.actorName || 'Integração Automática NF-e').slice(0, 120);
 
     for (const note of candidateNotes) {
-      // F19: tolera documento-resumo (resNFe) sem XML sem derrubar a integração
-      if (!note.xmlContent || !String(note.xmlContent).trim()) continue;
       // Nota que a loja recusou não é compra dela.
-      if (REFUSED_MANIFEST.has(note.manifestStatus)) continue;
-      // Compra anterior à captura já deve estar no estoque: só entra se o lojista pedir esta nota.
-      if (!targetKeyNorm && !note.importedToStock && note.issuedAt < captureStart) {
+      if (REFUSED_MANIFEST.has(note.manifestStatus) || (note.canceledBySupplier && !note.importedToStock)) continue;
+      // F19: tolera documento-resumo (resNFe) sem XML sem derrubar a integração
+      if (!note.xmlContent || !String(note.xmlContent).trim()) {
+        if (!note.importedToStock) waitingXmlCount += 1;
+        continue;
+      }
+      // Compra anterior à captura já deve estar no estoque, e devolução ou remessa não é compra: só entram a pedido.
+      if (!targetKeyNorm && !note.importedToStock && (note.issuedAt < captureStart || !isOrdinaryPurchase(note.xmlContent))) {
         waitingManualCount += 1;
+        // Compra com item bonificado ou outra operação: a loja é avisada, uma vez, para conferir e lançar.
+        await leaveToStore(note, note.issuedAt >= captureStart);
         continue;
       }
 
@@ -5169,12 +3312,14 @@ export class FiscalService {
       try {
         parsed = parseNfeSupplierXml(note.xmlContent);
       } catch {
+        await leaveToStore(note, true);
         continue;
       }
 
       // F25: comparação de CNPJ compatível com formato numérico e alfanumérico
       const destCnpj = normalizeCnpj(parsed.destinationCnpj || note.destinationCnpj || '');
       if (!ctx.isDemo && storeCnpj.length === 14 && destCnpj.length === 14 && destCnpj !== storeCnpj) {
+        await leaveToStore(note, false);
         continue;
       }
 
@@ -5185,21 +3330,6 @@ export class FiscalService {
       if (alreadyImported && !input.reapplyTaxOnly) {
         skippedAlreadyIntegratedCount += 1;
         continue;
-      }
-
-      // Manifesta ciência automaticamente se pendente
-      if (!alreadyImported && note.manifestStatus === 'pendente') {
-        try {
-          await this.manifestInboundDfe({
-            storeId: input.storeId,
-            chave: normalizedAccessKey || note.accessKey,
-            eventType: 'ciencia',
-            actorUid: input.actorUid,
-            correlationId: input.correlationId,
-          });
-        } catch {
-          // Segue integração mesmo se manifestação remota retornar aviso em homologação
-        }
       }
 
       const emitterUf = parsed.supplierUf || inferUfFromAccessKey(parsed.nfeKey) || storeUf;
@@ -5262,8 +3392,14 @@ export class FiscalService {
           : {};
         const isAlreadyImportedInDb = Boolean(freshInboundData.importedToStock || integrationLockSnap.exists);
 
-        if (isAlreadyImportedInDb && !input.reapplyTaxOnly) {
+        // A loja pode ter recusado a compra, ou o fornecedor cancelado a nota, enquanto a entrada era preparada.
+        const isRefused = freshInboundData.manifestStatus && REFUSED_MANIFEST.has(freshInboundData.manifestStatus);
+        if (isAlreadyImportedInDb ? !input.reapplyTaxOnly : isRefused || freshInboundData.canceledBySupplier) {
           return { status: 'skipped' as const, itemsCount: 0 };
+        }
+        // Pode ser uma recusa: a nota fica para a próxima passagem.
+        if (!isAlreadyImportedInDb && Number(freshInboundData.answeringUntilMs || 0) > Date.now()) {
+          return { status: 'being_answered' as const, itemsCount: 0 };
         }
 
         // Pre-read all matched variants inside transaction
@@ -5532,6 +3668,8 @@ export class FiscalService {
           inboundRef,
           stripUndefined({
             importedToStock: true,
+            stockQueued: false,
+            stockReview: false,
             integratedItemsCount: preparedItems.length,
             autoIntegratedAt: integratedAtIso,
             destinationCnpj: destCnpj || storeCnpj,
@@ -5549,20 +3687,15 @@ export class FiscalService {
         totalItemsIntegrated += txOutcome.itemsCount;
       } else if (txOutcome.status === 'tax_updated') {
         updatedTaxNotesCount += 1;
+      } else if (txOutcome.status === 'being_answered') {
+        beingAnsweredCount += 1;
       } else {
         skippedAlreadyIntegratedCount += 1;
       }
     }
 
-    const refreshedSnap = await adminDb
-      .collection(`stores/${input.storeId}/fiscalInbound`)
-      .orderBy('issuedAt', 'desc')
-      .limit(50)
-      .get();
-    const notes = refreshedSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<InboundDfeDocument, 'id'>),
-    }));
+    announceInbound(ctx, 'review', leftToStore, input.correlationId);
+    const notes = await this.listStoredInbound(ctx);
 
     logStructured('info', 'fiscal.inbound.auto_integrated', input.correlationId, {
       storeId: input.storeId,
@@ -5576,250 +3709,14 @@ export class FiscalService {
     return {
       integratedNotesCount,
       waitingManualCount,
+      waitingXmlCount,
+      beingAnsweredCount,
       skippedAlreadyIntegratedCount,
       updatedTaxNotesCount,
       totalItemsIntegrated,
       notes,
     };
   }
-
-  async handleWebhook(input: {
-    provider: FiscalProviderKey;
-    secretHeader?: string;
-    signatureHeader?: string;
-    deliveryIdHeader?: string;
-    rawBody?: Buffer;
-    payload: Record<string, unknown>;
-    correlationId: string;
-  }): Promise<{ ok: boolean; duplicate?: boolean; unmatched?: boolean; ignoredRegression?: boolean; updatedDocId?: string }> {
-    // F14 + F15: exige segredo configurado e valida HMAC-SHA256 sobre rawBody (ou header de segredo) em tempo constante
-    verifyWebhookAuth({
-      provider: input.provider,
-      signatureHeader: input.signatureHeader,
-      secretHeader: input.secretHeader,
-      rawBody: input.rawBody,
-      payload: input.payload,
-    });
-
-    const adapter = createFiscalProvider(input.provider, {
-      storeId: String(input.payload.storeId || 'webhook'),
-      environment: 'producao',
-      isDemo: false,
-      correlationId: input.correlationId,
-    });
-
-    // F16: deduplicação por ID de entrega/evento (não somente ID da nota)
-    const event = adapter.parseWebhookEvent(input.payload, input.deliveryIdHeader);
-    const safeEventId = event.eventId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
-    const eventDocRef = adminDb.doc(`fiscalWebhookEvents/${safeEventId}`);
-
-    const txResult = await this.applyProviderEvent(input.provider, event, eventDocRef);
-    if (txResult.duplicate) return { ok: true, duplicate: true };
-
-    logStructured('info', 'fiscal.webhook.processed', input.correlationId, {
-      provider: input.provider,
-      eventId: event.eventId,
-      updatedDocId: txResult.updatedDocId || 'none',
-      unmatched: txResult.unmatched,
-      ignoredRegression: txResult.ignoredRegression,
-    });
-
-    return {
-      ok: true,
-      ...(txResult.unmatched ? { unmatched: true } : {}),
-      ...(txResult.ignoredRegression ? { ignoredRegression: true } : {}),
-      updatedDocId: txResult.updatedDocId,
-    };
-  }
-
-  /** Índice global nota do provedor → loja: o webhook oficial da Notaas não informa a loja. */
-  private externalIndexRef(provider: FiscalProviderKey, externalId: string) {
-    return adminDb.doc(`fiscalExternalRefs/${`${provider}_${externalId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 200)}`);
-  }
-
-  /**
-   * Registra a nota no índice e aplica avisos que chegaram antes dela ser gravada.
-   * Retorna o documento atualizado quando algum aviso pendente mudou a situação.
-   */
-  private async linkExternalDocument(
-    provider: FiscalProviderKey,
-    storeId: string,
-    doc: FiscalDocument,
-    correlationId: string,
-  ): Promise<FiscalDocument | null> {
-    if (!doc.externalId || doc.externalId === doc.externalRef) return null;
-    const indexRef = this.externalIndexRef(provider, doc.externalId);
-    await indexRef.set({ provider, storeId, docId: doc.id, updatedAt: FieldValue.serverTimestamp() });
-    const waiting = await adminDb.collection('fiscalWebhookEvents').where('externalIndexId', '==', indexRef.id).get();
-    let applied = false;
-    for (const snap of waiting.docs) {
-      const data = snap.data() as { status?: string; event?: FiscalWebhookNormalizedEvent };
-      if (data.status !== 'unmatched' || !data.event) continue;
-      const result = await this.applyProviderEvent(provider, data.event, snap.ref);
-      applied = applied || Boolean(result.updatedDocId);
-    }
-    if (!applied) return null;
-    logStructured('info', 'fiscal.webhook.replayed', correlationId, { storeId, provider, docId: doc.id });
-    const fresh = await adminDb.doc(`stores/${storeId}/fiscalDocuments/${doc.id}`).get();
-    return { ...(fresh.data() as Omit<FiscalDocument, 'id'>), id: fresh.id };
-  }
-
-  /** F17 + F18: registro do aviso, atualização monotônica da nota e auditoria na mesma transação. */
-  private async applyProviderEvent(
-    provider: FiscalProviderKey,
-    event: FiscalWebhookNormalizedEvent,
-    eventDocRef: FirebaseFirestore.DocumentReference,
-  ): Promise<{ duplicate: boolean; unmatched: boolean; ignoredRegression: boolean; updatedDocId?: string }> {
-    let knownRef: FirebaseFirestore.DocumentReference | null = null;
-    if (event.storeId) {
-      for (const key of [event.externalId, event.accessKey, event.externalRef]) {
-        const found = key ? await this.findDocumentRef(event.storeId, key) : null;
-        if (found) {
-          knownRef = found.ref;
-          break;
-        }
-      }
-    }
-    const indexRef = event.externalId ? this.externalIndexRef(provider, event.externalId) : null;
-
-    const outcome = await adminDb.runTransaction(async (tx) => {
-      const [alreadySnap, indexSnap] = await Promise.all([tx.get(eventDocRef), indexRef ? tx.get(indexRef) : null]);
-      if (alreadySnap.exists && alreadySnap.data()?.status === 'processed') {
-        return { duplicate: true, unmatched: false, ignoredRegression: false };
-      }
-      const link = indexSnap?.exists ? (indexSnap.data() as { storeId: string; docId: string }) : null;
-      const docRef = knownRef || (link ? adminDb.doc(`stores/${link.storeId}/fiscalDocuments/${link.docId}`) : null);
-      const docSnap = docRef ? await tx.get(docRef) : null;
-
-      const eventBase = {
-        provider,
-        eventId: event.eventId,
-        storeId: event.storeId || link?.storeId || '',
-        accessKey: event.accessKey || '',
-        targetStatus: event.status || '',
-        receivedAt: FieldValue.serverTimestamp(),
-      };
-      const owner = (docSnap?.data() as FiscalDocument | undefined)?.provider;
-      if (!docRef || !docSnap?.exists || (owner && owner !== provider)) {
-        // Aviso adiantado, de nota emitida fora do CampoPet ou por outro provedor: fica guardado até a nota aparecer.
-        tx.set(
-          eventDocRef,
-          stripUndefined({ ...eventBase, status: 'unmatched', externalIndexId: indexRef?.id || '', event }),
-        );
-        return { duplicate: false, unmatched: true, ignoredRegression: false };
-      }
-
-      const current = { ...(docSnap.data() as Omit<FiscalDocument, 'id'>), id: docSnap.id };
-      const transitionAllowed = event.status ? canTransitionFiscalStatus(current.status, event.status) : true;
-      const numbering = transitionAllowed ? issuedNumberingPatch(event, current) : {};
-      const settingsRef = adminDb.doc(`stores/${current.storeId}/settings/fiscal`);
-      const settings = ((await tx.get(settingsRef)).data() || {}) as StoredFiscalSettingsDoc;
-      const storeNumbering = await this.storeNumberingPatch(settings, current, { ...current, ...numbering });
-      if (storeNumbering) tx.set(settingsRef, storeNumbering, { merge: true });
-      const cancelRefused = !transitionAllowed && event.status === 'rejected' && Boolean(current.cancellationRequestedAt);
-
-      if (transitionAllowed && event.status) {
-        const canceling = event.status === 'canceled';
-        tx.set(
-          docRef,
-          stripUndefined({
-            status: event.status,
-            // O protocolo do cancelamento não substitui o de autorização.
-            ...(event.protocol ? { [canceling ? 'cancellationProtocol' : 'protocol']: event.protocol } : {}),
-            ...(canceling ? { cancellationRequestedAt: FieldValue.delete() } : {}),
-            ...(event.accessKey ? { accessKey: event.accessKey } : {}),
-            ...numbering,
-            ...(event.sefazCode ? { sefazCode: event.sefazCode } : {}),
-            ...(event.sefazMessage ? { sefazMessage: event.sefazMessage } : {}),
-            ...(event.status === 'rejected'
-              ? { friendlyError: mapSefazRejection(event.sefazCode, event.sefazMessage) }
-              : current.friendlyError
-                ? { friendlyError: FieldValue.delete() }
-                : {}),
-            ...(event.xmlContent ? { xmlContent: event.xmlContent } : {}),
-            updatedAt: FieldValue.serverTimestamp(),
-          }),
-          { merge: true },
-        );
-      } else if (cancelRefused) {
-        tx.set(
-          docRef,
-          {
-            cancellationRequestedAt: FieldValue.delete(),
-            lastCancellationError: mapSefazRejection(event.sefazCode, event.sefazMessage),
-            lastCancellationCode: event.sefazCode || '999',
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-      }
-
-      const label = provider.toUpperCase();
-      tx.set(adminDb.doc(`stores/${current.storeId}/auditLogs/whk_${crypto.randomUUID().slice(0, 12)}`), {
-        action: `fiscal.webhook.${provider}`,
-        entityType: 'fiscalDocument',
-        entityId: current.id,
-        summary: transitionAllowed
-          ? `Webhook ${label} atualizou nota para ${event.status || current.status}`
-          : `Webhook ${label} ignorado por regressão de estado (${current.status} -> ${event.status})`,
-        actorUid: 'system_webhook',
-        actorEmail: '',
-        actorRole: 'system',
-        createdAt: FieldValue.serverTimestamp(),
-      });
-      tx.set(eventDocRef, {
-        ...eventBase,
-        status: 'processed',
-        updatedDocId: current.id,
-        ignoredRegression: !transitionAllowed,
-      });
-      return {
-        duplicate: false,
-        unmatched: false,
-        ignoredRegression: !transitionAllowed,
-        updatedDocId: current.id,
-        authorized:
-          transitionAllowed && event.status === 'authorized' && current.status !== 'authorized'
-            ? { organizationId: current.organizationId, issuedAt: current.issuedAt }
-            : undefined,
-      };
-    });
-
-    // F09: contabiliza a cota uma única vez quando o aviso confirma a autorização
-    if ('authorized' in outcome && outcome.authorized?.organizationId && outcome.updatedDocId) {
-      await this.recordFiscalQuotaOnce(outcome.authorized.organizationId, outcome.updatedDocId, outcome.authorized.issuedAt);
-    }
-    return {
-      duplicate: outcome.duplicate,
-      unmatched: outcome.unmatched,
-      ignoredRegression: outcome.ignoredRegression,
-      ...('updatedDocId' in outcome && outcome.updatedDocId ? { updatedDocId: outcome.updatedDocId } : {}),
-    };
-  }
 }
 
 export const fiscalService = new FiscalService();
-
-/**
- * Facade retrocompatível para o fluxo PDV sync-sale existente.
- */
-export const notaasFiscalProvider = {
-  async issueDocument(input: {
-    storeId: string;
-    organizationId: string;
-    model: '65' | '55';
-    orderOrSaleId: string;
-    customerName: string;
-    customerDocument?: string;
-    paymentMethod: string;
-    totalBrl: number;
-    items: FiscalEmissionItem[];
-    actorUid: string;
-    correlationId: string;
-  }): Promise<FiscalDocument> {
-    return fiscalService.emitDocument({
-      ...input,
-      clientTransactionId: input.orderOrSaleId,
-    });
-  },
-};

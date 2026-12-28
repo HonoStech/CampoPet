@@ -56,11 +56,10 @@
         "maxUsers": { "type": "number" },
         "cnpj": { "type": "string", "maxLength": 20 },
         "stateRegistration": { "type": "string", "maxLength": 30 },
-        "taxRegime": { "type": "string", "enum": ["simples_nacional", "regime_regular"] },
+        "taxRegime": { "type": "string", "enum": ["simples_nacional", "mei", "regime_regular"] },
         "hasA1Certificate": { "type": "boolean" },
         "a1CertSubject": { "type": "string", "maxLength": 160 },
         "a1CertExpiresAt": { "type": "string", "maxLength": 20 },
-        "notaasCompanyId": { "type": "string", "maxLength": 120 },
         "nfceSerie": { "type": "string", "maxLength": 10 },
         "nfceNextNumber": { "type": "number" },
         "nfeSerie": { "type": "string", "maxLength": 10 },
@@ -116,7 +115,7 @@
         "cityUf": { "type": "string", "minLength": 2, "maxLength": 80 },
         "cnpj": { "type": "string", "maxLength": 20 },
         "stateRegistration": { "type": "string", "maxLength": 30 },
-        "taxRegime": { "type": "string", "enum": ["simples_nacional", "regime_regular"] },
+        "taxRegime": { "type": "string", "enum": ["simples_nacional", "mei", "regime_regular"] },
         "inactivityActiveDays": { "type": "number" },
         "inactivityAttentionDays": { "type": "number" },
         "inactivityInactiveDays": { "type": "number" },
@@ -136,38 +135,6 @@
         "feedAlertDaysBefore", "marketingCooldownDays", "ibsCbsRegularStart",
         "ibsCbsSimplesStart", "ibsRatePercent", "cbsRatePercent", "updatedByUid",
         "createdAt", "updatedAt"
-      ]
-    },
-    "IntegrationSettings": {
-      "title": "IntegrationSettings",
-      "description": "Parametros fiscais Notaas e WhatsApp da unidade.",
-      "type": "object",
-      "properties": {
-        "fiscalProvider": { "type": "string", "enum": ["none", "notaas", "nnotas"] },
-        "fiscalEnvironment": { "type": "string", "enum": ["simulator", "homologation", "production"] },
-        "fiscalTokenHint": { "type": "string", "maxLength": 40 },
-        "nfceSerie": { "type": "string", "maxLength": 10 },
-        "nfceNextNumber": { "type": "number" },
-        "nfeSerie": { "type": "string", "maxLength": 10 },
-        "nfeNextNumber": { "type": "number" },
-        "cscId": { "type": "string", "maxLength": 40 },
-        "whatsappEnvironment": { "type": "string", "enum": ["simulator", "production"] },
-        "whatsappPhoneId": { "type": "string", "maxLength": 60 },
-        "whatsappWabaId": { "type": "string", "maxLength": 60 },
-        "whatsappMonthlyLimitBrl": { "type": "number" },
-        "mpConnected": { "type": "boolean" },
-        "mpEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
-        "mpPublicKey": { "type": "string", "maxLength": 140 },
-        "mpMaskedAccessToken": { "type": "string", "maxLength": 80 },
-        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "fiscalProvider", "fiscalEnvironment", "fiscalTokenHint",
-        "nfceSerie", "nfceNextNumber", "whatsappEnvironment",
-        "whatsappPhoneId", "whatsappWabaId", "whatsappMonthlyLimitBrl",
-        "updatedByUid", "createdAt", "updatedAt"
       ]
     },
     "RegisterSession": {
@@ -191,7 +158,7 @@
     },
     "FiscalDocument": {
       "title": "FiscalDocument",
-      "description": "NFC-e (65) ou NF-e (55) emitida via Notaas Multi-CNPJ ou fila de contingencia.",
+      "description": "NFC-e (65) ou NF-e (55). Com provider sefaz, foi emitida direto na SEFAZ com o certificado da loja; notaas e nnotas marcam as notas dos serviços antigos, guardadas para consulta.",
       "type": "object",
       "properties": {
         "organizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -200,7 +167,8 @@
         "serie": { "type": "string", "maxLength": 10 },
         "number": { "type": "number" },
         "accessKey": { "type": "string", "maxLength": 60 },
-        "status": { "type": "string", "enum": ["pending_contingency", "authorized", "canceled", "rejected", "inutilized"] },
+        "provider": { "type": "string", "enum": ["sefaz", "notaas", "nnotas"] },
+        "status": { "type": "string", "enum": ["pending_contingency", "processing", "authorized", "canceled", "rejected", "inutilized"] },
         "totalBrl": { "type": "number" },
         "issuedAt": { "type": "string", "maxLength": 40 }
       },
@@ -609,10 +577,6 @@
     "/stores/{storeId}/settings/main": {
       "schema": { "$ref": "#/entities/StoreMainSettings" },
       "description": "Configuracoes operacionais e tributarias isoladas da loja."
-    },
-    "/stores/{storeId}/settings/integrations": {
-      "schema": { "$ref": "#/entities/IntegrationSettings" },
-      "description": "Configuracoes fiscais Notaas e WhatsApp da loja."
     },
     "/stores/{storeId}/registerSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/RegisterSession" },

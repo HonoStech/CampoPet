@@ -7,9 +7,12 @@ export interface ProviderCall {
   url: string;
   headers: Record<string, string>;
   body: Record<string, unknown> | null;
+  /** Conteúdo binário, como o de uma notificação cifrada. */
+  bytes?: Uint8Array;
 }
 
-export type ProviderHandler = (call: ProviderCall) => { status?: number; body?: unknown } | undefined;
+type ProviderAnswer = { status?: number; body?: unknown } | undefined;
+export type ProviderHandler = (call: ProviderCall) => ProviderAnswer | Promise<ProviderAnswer>;
 
 export interface ProviderStub {
   calls: ProviderCall[];
@@ -43,9 +46,10 @@ export function installProviderStub(): ProviderStub {
       url,
       headers,
       body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null,
+      ...(init?.body instanceof Uint8Array ? { bytes: init.body } : {}),
     };
     stub.calls.push(call);
-    const out = stub.handler(call);
+    const out = await stub.handler(call);
     if (!out) throw new Error(`Chamada externa não simulada no teste: ${call.method} ${url}`);
     return new Response(JSON.stringify(out.body ?? {}), {
       status: out.status ?? 200,

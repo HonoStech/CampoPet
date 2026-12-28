@@ -1,6 +1,6 @@
 # CampoPet — Gestão Multi-Loja para Agropecuárias e Pet Shops
 
-Sistema SaaS web/PWA offline-first para gestão de varejo agropecuário, lojas de ração e pet shops (React 19, Vite, Express API, Firebase Auth & Firestore, Mercado Pago e Notaas fiscal).
+Sistema SaaS web/PWA offline-first para gestão de varejo agropecuário, lojas de ração e pet shops (React 19, Vite, Express API, Firebase Auth & Firestore, Mercado Pago e emissão fiscal direta na SEFAZ).
 
 ## Arquitetura
 
@@ -8,7 +8,8 @@ Sistema SaaS web/PWA offline-first para gestão de varejo agropecuário, lojas d
 - **Backend (`server.ts` / `server/`)**: API Express montada com Vite middleware em desenvolvimento (`npm run dev`). Responsável por:
   - Pedidos transacionais com cálculo de preço/estoque no servidor (`POST /api/orders`).
   - Integração **Mercado Pago** (assinaturas SaaS e checkout por loja via Pix/Checkout Pro; segredos exclusivamente no servidor).
-  - Emissão fiscal multi-CNPJ **Notaas** (NFC-e/NF-e com criptografia AES-256-GCM).
+  - Contratação pelo site: escolha do plano, termos de uso e anexo de dados com aceite gravado, pagamento no Checkout Pro e loja criada depois do pagamento. Como abrir em [`docs/contratacao.md`](docs/contratacao.md).
+  - Emissão fiscal direta: NF-e (55) e NFC-e (65) na SEFAZ do estado e NFS-e no sistema nacional, com o certificado A1 de cada loja. Manual ou automática com a ciência do proprietário. As NF-e contra o CNPJ da loja são captadas de hora em hora, com ciência manual ou automática e notificação no aparelho. Fontes e licenças em [`docs/fiscal-fontes.md`](docs/fiscal-fontes.md); teste antes de produção em [`docs/fiscal-homologacao.md`](docs/fiscal-homologacao.md).
   - Verificação de webhooks com HMAC-SHA256.
 - **Banco e Regras (`firestore.rules`, `firebase-blueprint.json`)**: Firestore multi-tenant com isolamento por `storeId` e `organizationId`, além de segregação de acesso do `super_admin`.
 - **Cloud Functions (`functions/`)**: Esqueleto pronto para migração de jobs/callables no plano Blaze do Firebase.
@@ -29,11 +30,14 @@ npm run build        # Build de produção em dist/
 
 Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` para segredos):
 
-- `APP_URL`: Origem pública da aplicação.
-- `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS.
+- `NODE_ENV=production`: obrigatória na hospedagem. Sem ela o servidor sobe em modo de desenvolvimento e não reenvia sozinho as notas pendentes nem busca as de compra.
+- `APP_URL`: Origem pública da aplicação, com `https://`. É para onde o Mercado Pago devolve quem pagou o plano, e identifica o remetente das notificações.
+- `MERCADOPAGO_SAAS_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET`, `MERCADOPAGO_BASE_URL`, `MERCADOPAGO_TIMEOUT_MS`: Credenciais Mercado Pago SaaS. O endereço dos avisos e os eventos estão em [`docs/contratacao.md`](docs/contratacao.md).
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
 - `BILLING_ENFORCE_ALL_PLANS`: com `true`, planos antigos e de cortesia também vencem. Sem ela, só vence quem já teve um pagamento confirmado por esta versão. Há 5 dias de tolerância.
-- `NOTAAS_BASE_URL`, `NOTAAS_HOMOLOG_URL`, `NOTAAS_ORG_API_KEY`, `NOTAAS_API_CONTRACT`, `FISCAL_WEBHOOK_SECRET`: Emissão fiscal. Na API oficial da Notaas, empresa, certificado A1, CSC, série e ambiente são cadastrados no painel da Notaas, no projeto dono da chave.
+- `FISCAL_TICK_SECRET`: protege `POST /api/internal/fiscal/tick`. Enquanto está no ar, o servidor reenvia as notas pendentes a cada minuto, busca as de compra a cada hora, confere os pagamentos do plano a cada 10 minutos, repete as devoluções que falharam e apaga os registros de acesso com mais de 6 meses. Se a hospedagem o desliga quando ninguém usa (Cloud Run com mínimo zero), configure um agendador externo (Cloud Scheduler, cron) para chamar esse endereço a cada poucos minutos: ele faz tudo isso, não só a parte fiscal.
+- `FISCAL_HTTP_TIMEOUT_MS`: espera máxima por uma resposta da SEFAZ (padrão 30000).
+- `FISCAL_TECH_CNPJ`, `FISCAL_TECH_NAME`, `FISCAL_TECH_EMAIL`, `FISCAL_TECH_PHONE`: opcionais; empresa responsável pelo sistema, impressa na nota (alguns estados exigem). Só entram com os quatro preenchidos.
 - `APP_ENCRYPTION_KEY`: Chave do cofre de credenciais fiscais e de pagamento (obrigatória em produção).
 - `WHATSAPP_CLOUD_TOKEN`, `WHATSAPP_APP_SECRET`: WhatsApp Business Cloud API.
 
@@ -60,7 +64,7 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 5. **Dependências (`package.json` / `bun.lock`)**:
    - Este repositório usa `bun.lock`. Para migrar para `npm` puro ou atualizar `esbuild`/`vite`/Vitest, valide em uma branch separada para não quebrar o ambiente de build.
 6. **Conferência dos dados antigos**:
-   - `GOOGLE_APPLICATION_CREDENTIALS=/caminho/service-account.json npm run audit:producao` procura notas duplicadas, notas do regime regular emitidas como Simples, itens com NCM de ração sem confirmação, planos ativos sem fatura paga, pedidos com itens cortados e lotes com validade inventada. Só lê os dados e gera `auditoria-producao.csv`.
+   - `GOOGLE_APPLICATION_CREDENTIALS=/caminho/service-account.json npm run audit:producao` procura cadastros que apontam para outra empresa, notas duplicadas, notas do regime regular emitidas como Simples, itens com NCM de ração sem confirmação, planos ativos sem fatura paga, pedidos com itens cortados e lotes com validade inventada. Só lê os dados e gera `auditoria-producao.csv`.
 7. **Pix dinâmico da Efí**:
    - Na Efí, crie a aplicação com os escopos `cob.write`, `cob.read`, `webhook.write` e `webhook.read`, gere o certificado de produção e converta: `openssl pkcs12 -in certificado.p12 -out certificado.pem -nodes -password pass:`.
    - Em Configurações > Pagamentos, cole o mesmo `.pem` nos campos de certificado e de chave privada, salve em produção, teste a conexão e ative o aviso automático.

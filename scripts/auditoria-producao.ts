@@ -12,6 +12,8 @@ import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { applicationDefault } from 'firebase-admin/app';
 import type { Firestore, Query, QueryDocumentSnapshot } from 'firebase-admin/firestore';
+import { isUnansweredLegacyNote } from '../src/lib/fiscalAutomation.ts';
+import type { FiscalDocument } from '../src/types/domain.ts';
 
 export interface Achado {
   conferencia: string;
@@ -58,6 +60,28 @@ async function auditarLoja(db: Firestore, loja: string): Promise<Achado[]> {
     ncmByProduct.set(text(p.name).trim().toLowerCase(), text(p.ncm).replace(/\D/g, ''));
   }
 
+  for (const status of ['processing', 'pending_contingency'] as const) {
+    for await (const doc of pages(db.collection(`${base}/fiscalDocuments`).where('status', '==', status))) {
+      const nota = doc.data();
+      if (!isUnansweredLegacyNote(nota as FiscalDocument)) continue;
+      add(
+        'Nota do serviço antigo sem resposta',
+        `modelo ${text(nota.model)}, venda ${text(nota.orderOrSaleId) || doc.id}`,
+        `enviada em ${text(nota.issuedAt || nota.createdAt).slice(0, 10)}, R$ ${Number(nota.totalBrl || 0).toFixed(2)}; veja no painel antigo se ela foi emitida e informe a chave no Hub Fiscal`,
+      );
+    }
+  }
+
+  const checkXml = (id: string, nota: Json, situation: 'autorizada' | 'cancelada') => {
+    if (text(nota.xmlContent) || nota.environment === 'simulator') return;
+    const ref = `modelo ${text(nota.model)} série ${text(nota.serie)} nº ${text(nota.number) || id}`;
+    add(`Nota ${situation} sem o XML guardado`, ref, `emitida em ${text(nota.issuedAt || nota.createdAt).slice(0, 10)} por ${text(nota.provider) || 'origem não informada'}; baixe o XML no painel do emissor antigo`);
+  };
+  // A guarda do XML vale também para as canceladas.
+  for await (const doc of pages(db.collection(`${base}/fiscalDocuments`).where('status', '==', 'canceled'))) {
+    checkXml(doc.id, doc.data() as Json, 'cancelada');
+  }
+
   const notesBySale = new Map<string, string[]>();
   for await (const doc of pages(db.collection(`${base}/fiscalDocuments`).where('status', '==', 'authorized'))) {
     const nota = doc.data() as Json;
@@ -67,6 +91,7 @@ async function auditarLoja(db: Firestore, loja: string): Promise<Achado[]> {
       notesBySale.set(sale, [...(notesBySale.get(sale) || []), `${ref} (R$ ${Number(nota.totalBrl || 0).toFixed(2)})`]);
     }
     const xml = text(nota.xmlContent);
+    checkXml(doc.id, nota, 'autorizada');
     if (regular && (xml.includes('<CSOSN>') || ['1', '2', '4'].includes(tag(xml, 'CRT')))) {
       add('Nota do regime regular emitida como Simples', ref, `CRT ${tag(xml, 'CRT') || 'ausente'}; ${xml.includes('<CSOSN>') ? 'com' : 'sem'} CSOSN`);
     }
@@ -129,8 +154,29 @@ async function auditarAssinaturas(db: Firestore): Promise<Achado[]> {
   return achados;
 }
 
+/**
+ * O sistema nunca grava a empresa no cadastro da pessoa. Quando está lá e não é a da loja em que ela trabalha,
+ * alguém pode ter escrito à mão para entrar na loja de outra empresa, o que as regras antigas permitiam.
+ */
+async function auditarCadastros(db: Firestore): Promise<Achado[]> {
+  const orgOfStore = new Map<string, string>();
+  for await (const store of pages(db.collection('stores'))) orgOfStore.set(store.id, text((store.data() as Json).organizationId));
+  const achados: Achado[] = [];
+  for await (const user of pages(db.collection('users'))) {
+    const { organizationId, storeId } = user.data() as Json;
+    if (!organizationId || orgOfStore.get(text(storeId)) === text(organizationId)) continue;
+    achados.push({
+      conferencia: 'Cadastro com o código de outra empresa',
+      loja: text(storeId) || 'sem loja',
+      referencia: `conta ${user.id}`,
+      detalhe: `aponta para a empresa ${text(organizationId)}; veja com a pessoa e procure acessos estranhos nas lojas dessa empresa`,
+    });
+  }
+  return achados;
+}
+
 export async function auditarProducao(db: Firestore): Promise<Achado[]> {
-  const achados = await auditarAssinaturas(db);
+  const achados = [...(await auditarAssinaturas(db)), ...(await auditarCadastros(db))];
   for await (const store of pages(db.collection('stores'))) {
     if ((store.data() as Json).isDemo === true) continue;
     achados.push(...(await auditarLoja(db, store.id)));

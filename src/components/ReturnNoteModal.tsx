@@ -1,28 +1,17 @@
 import { Send, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import {
-  getFiscalReturnSourceViaServer,
-  type FiscalRecipientAddressInput,
-} from '../lib/apiClient.ts';
+import { getFiscalReturnSourceViaServer } from '../lib/apiClient.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AppOperationalError } from '../lib/errorHandling.ts';
 import { describeFiscalOutcome } from '../lib/fiscalAutomation.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
-import { formatBRL, lookupCep, mergeCepIntoAddress } from '../lib/utils.ts';
+import { formatBRL } from '../lib/utils.ts';
 import type { FiscalDocument, FiscalReturnSource } from '../types/domain.ts';
+import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
 import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
 
 const INPUT =
   'rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]';
-
-const ADDRESS_FIELDS = [
-  ['logradouro', 'Logradouro', 'col-span-4'],
-  ['numero', 'Número', 'col-span-2'],
-  ['bairro', 'Bairro', 'col-span-3'],
-  ['cidade', 'Cidade', 'col-span-3'],
-  ['uf', 'UF', 'col-span-2'],
-  ['codigoMunicipio', 'Código IBGE do município', 'col-span-4'],
-] as const;
 
 const toCents = (value: number) => Math.round((value + Number.EPSILON) * 100);
 
@@ -45,9 +34,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
   const [name, setName] = useState('');
   const [document, setDocument] = useState('');
   const [stateRegistration, setStateRegistration] = useState('');
-  const [address, setAddress] = useState<FiscalRecipientAddressInput>({
-    logradouro: '', numero: '', bairro: '', codigoMunicipio: '', cidade: '', uf: '', cep: '',
-  });
+  const [address, setAddress] = useState(EMPTY_ADDRESS);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const emission = useFiscalEmission(storeId, 'devolucao');
@@ -81,16 +68,6 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
     .filter((line) => line.qty > 0);
   const totalCents = lines.reduce((sum, line) => sum + line.totalCents, 0);
   const exceeding = lines.find((line) => line.qty > line.item.availableQty);
-
-  const handleCep = async () => {
-    if (address.cep.replace(/\D/g, '').length !== 8) return;
-    try {
-      const found = await lookupCep(address.cep);
-      setAddress((prev) => (prev.cep === address.cep ? mergeCepIntoAddress(prev, found) : prev));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Não foi possível consultar o CEP.');
-    }
-  };
 
   const buildPayload = () => {
     if (!source) return null;
@@ -183,7 +160,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
 
         {source && source.items.length === 0 && (
           <p className="text-xs text-[#5B673D] dark:text-[#A7B293]">
-            Esta nota foi emitida sem itens guardados no CampoPet. Emita a devolução no painel do provedor.
+            Esta nota foi emitida sem itens guardados no CampoPet. Peça ao contador para emitir a devolução a partir do XML original.
           </p>
         )}
 
@@ -270,35 +247,10 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
                 onChange={(e) => setStateRegistration(e.target.value)}
                 placeholder="Inscrição estadual"
                 aria-label="Inscrição estadual"
-                className={`${INPUT} col-span-2`}
+                className={`${INPUT} col-span-4`}
               />
-              <input
-                type="text"
-                inputMode="numeric"
-                value={address.cep}
-                onChange={(e) => setAddress({ ...address, cep: e.target.value })}
-                onBlur={() => void handleCep()}
-                placeholder="CEP"
-                aria-label="CEP"
-                className={`${INPUT} col-span-2`}
-              />
-              {ADDRESS_FIELDS.map(([field, label, span]) => (
-                <input
-                  key={field}
-                  type="text"
-                  value={address[field]}
-                  onChange={(e) =>
-                    setAddress({
-                      ...address,
-                      [field]: field === 'uf' ? e.target.value.toUpperCase().slice(0, 2) : e.target.value,
-                    })
-                  }
-                  placeholder={label}
-                  aria-label={label}
-                  className={`${INPUT} ${span}`}
-                />
-              ))}
             </div>
+            <AddressFields value={address} onChange={setAddress} />
           </>
         )}
 

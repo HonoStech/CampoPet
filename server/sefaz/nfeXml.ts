@@ -1,0 +1,130 @@
+/** XML da NF-e/NFC-e: chave de acesso, QR Code, assinatura e conferência pelo esquema oficial. */
+import crypto from 'node:crypto';
+import {
+  buildInfNFeSupl,
+  DefaultXmlBuilder,
+  DefaultXmlSigner,
+  getNFCeConsultaUrl,
+  getNFCeQRCodeUrl,
+  type NFeProps,
+  type ResponsavelTecnico,
+} from '@brasil-fiscal/nfe';
+import { getCalendarDateSaoPaulo } from '../../src/lib/fiscalAutomation.ts';
+import { computeNfeAccessKeyDv } from '../../src/lib/fiscalIdentifiers.ts';
+import type { A1Certificate } from './certificate.ts';
+import { plainQuotes } from './officialText.ts';
+import { assertValidXml } from './xmlSchema.ts';
+
+export interface SignedNote {
+  /** `<NFe>` assinada, como vai para a SEFAZ. */
+  xml: string;
+  accessKey: string;
+}
+
+const PROCESS_VERSION = 'CampoPet 1.0';
+
+/** Dados da empresa que desenvolve o sistema, exigidos por parte dos estados (grupo infRespTec). */
+export function readTechnicalContact(env: NodeJS.ProcessEnv = process.env): ResponsavelTecnico | undefined {
+  const contact = {
+    cnpj: String(env.FISCAL_TECH_CNPJ || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase(),
+    contato: String(env.FISCAL_TECH_NAME || '').trim(),
+    email: String(env.FISCAL_TECH_EMAIL || '').trim(),
+    telefone: String(env.FISCAL_TECH_PHONE || '').replace(/\D/g, ''),
+  };
+  return Object.values(contact).every(Boolean) ? contact : undefined;
+}
+
+/** A SEFAZ recusa código numérico igual ao número da nota (rejeição 897). */
+function randomNumericCode(noteNumber: number): string {
+  const forbidden = String(noteNumber).padStart(8, '0').slice(-8);
+  let code = '';
+  do {
+    code = String(crypto.randomInt(1, 100_000_000)).padStart(8, '0');
+  } while (code === forbidden || /^(\d)\1{7}$/.test(code) || code === '12345678');
+  return code;
+}
+
+const readTag = (xml: string, tag: string) => xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1] || '';
+
+/**
+ * A biblioteca calcula o mês da chave no fuso do servidor e sorteia o código com um gerador previsível.
+ * Aqui a chave usa a data de Brasília, a mesma do `dhEmi`, e um sorteio criptográfico.
+ */
+function replaceAccessKey(
+  xml: string,
+  props: NFeProps,
+  fixed?: { yearMonth: string; code: string },
+): { xml: string; accessKey: string } {
+  const libraryKey = xml.match(/Id="NFe([0-9A-Z]{44})"/)?.[1];
+  if (!libraryKey) throw new Error('XML da nota sem chave de acesso.');
+  const issuedOn = getCalendarDateSaoPaulo(props.identificacao.dataEmissao ?? new Date());
+  const code = fixed?.code ?? randomNumericCode(props.identificacao.numero);
+  const yearMonth = fixed?.yearMonth ?? `${issuedOn.slice(2, 4)}${issuedOn.slice(5, 7)}`;
+  const body = `${libraryKey.slice(0, 2)}${yearMonth}${libraryKey.slice(6, 35)}${code}`;
+  const digit = String(computeNfeAccessKeyDv(body));
+  return {
+    accessKey: `${body}${digit}`,
+    xml: xml
+      .replace(`Id="NFe${libraryKey}"`, `Id="NFe${body}${digit}"`)
+      .replace(/<cNF>\d+<\/cNF>/, `<cNF>${code}</cNF>`)
+      .replace(/<cDV>\d<\/cDV>/, `<cDV>${digit}</cDV>`),
+  };
+}
+
+/** QR Code versão 3 (NT 2025.001): dispensa o CSC; sem conexão, leva a assinatura do certificado da loja. */
+export function buildQrCodeUrl(xml: string, accessKey: string, uf: string, privateKeyPem: string): string {
+  const environment = readTag(xml, 'tpAmb');
+  const url = getNFCeQRCodeUrl(uf, environment === '1' ? 'producao' : 'homologacao');
+  const base = `${accessKey}|3|${environment}`;
+  if (readTag(xml, 'tpEmis') !== '9') return `${url}?p=${base}`;
+  const recipient = xml.match(/<dest>.*?<\/dest>/s)?.[0] || '';
+  const cnpj = readTag(recipient, 'CNPJ');
+  const cpf = readTag(recipient, 'CPF');
+  const payload = [
+    base,
+    readTag(xml, 'dhEmi').slice(8, 10),
+    readTag(xml, 'vNF'),
+    cnpj ? '1' : cpf ? '2' : '',
+    cnpj || cpf,
+  ].join('|');
+  const signature = crypto.createSign('RSA-SHA1').update(payload, 'utf8').sign(privateKeyPem, 'base64');
+  return `${url}?p=${payload}|${signature}`;
+}
+
+/** A nota completa, ainda sem assinatura. A loja de demonstração para aqui; `fixed` mantém a chave dos exemplos. */
+export function buildUnsignedNote(props: NFeProps, fixed?: { yearMonth: string; code: string }): SignedNote {
+  const technicalContact = readTechnicalContact();
+  const built = new DefaultXmlBuilder().build({
+    ...props,
+    ...(technicalContact ? { responsavelTecnico: technicalContact } : {}),
+  });
+  const { xml: keyed, accessKey } = replaceAccessKey(built, props, fixed);
+  let xml = keyed.replace(/<verProc>[^<]*<\/verProc>/, `<verProc>${PROCESS_VERSION}</verProc>`);
+  // Só operação a distância informa se houve intermediador (rejeição 435 no balcão).
+  if (![2, 3, 4, 9].includes(props.identificacao.presencaComprador)) xml = xml.replace(/<indIntermed>\d<\/indIntermed>/, '');
+  // No Simples vai só o grupo próprio (NT 2026.005, tabela 2.3); a biblioteca acrescenta o do regime regular zerado.
+  if (props.emitente.regimeTributario === 1 && xml.includes('<gTribSN>')) xml = xml.replace(/<gIBSCBS>.*?<\/gIBSCBS>/gs, '');
+  // Alguns autorizadores de NFC-e recusam acentos.
+  if (props.identificacao.modelo === '65') xml = xml.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return { xml: plainQuotes(xml), accessKey };
+}
+
+/** Gera, assina e confere a nota. Falha aqui não gasta numeração: nada foi enviado. */
+export async function buildSignedNote(props: NFeProps, cert: A1Certificate): Promise<SignedNote> {
+  const { xml: unsigned, accessKey } = buildUnsignedNote(props);
+  let xml = new DefaultXmlSigner().sign(unsigned, {
+    pfx: Buffer.alloc(0),
+    password: '',
+    notAfter: cert.validUntil,
+    privateKey: cert.privateKeyPem,
+    certPem: cert.certPem,
+  });
+  if (props.identificacao.modelo === '65') {
+    const { uf } = props.identificacao;
+    const environment = props.identificacao.ambiente === 1 ? 'producao' : 'homologacao';
+    const supplement = buildInfNFeSupl(buildQrCodeUrl(xml, accessKey, uf, cert.privateKeyPem), getNFCeConsultaUrl(uf, environment));
+    xml = xml.replace('<Signature', () => `${supplement}<Signature`);
+  }
+  await assertValidXml(xml, 'nfe_v4.00.xsd');
+  return { xml, accessKey };
+}

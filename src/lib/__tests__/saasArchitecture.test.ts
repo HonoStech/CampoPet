@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import {
-  decryptSensitiveFiscalSecret,
-  encryptSensitiveFiscalSecret,
-} from '../../../server/fiscalProvider.ts';
+import { decryptSecret, encryptSecret } from '../../../server/secretVault.ts';
 import type {
   OrganizationSubscription,
   ProductBatch,
@@ -18,7 +15,7 @@ import {
   isTrialExpired,
 } from '../entitlements.ts';
 import { allocateBatchesFEFO, computeBulkConversion } from '../fefoEngine.ts';
-import { PLAN_CATALOG } from '../plans.ts';
+import { ADDON_CATALOG, PLAN_CATALOG } from '../plans.ts';
 import { parseScaleBarcodeEan13 } from '../scaleBarcode.ts';
 
 function buildSub(overrides: Partial<OrganizationSubscription> = {}): OrganizationSubscription {
@@ -54,22 +51,18 @@ function buildUsage(overrides: Partial<UsageMeters> = {}): UsageMeters {
 }
 
 describe('SaaS Plans, Trial & Entitlements (Good-Better-Best + Add-ons)', () => {
-  it('aplica desconto anual (~17% a 18% off) e calcula recorrência com add-ons', () => {
-    assert.equal(PLAN_CATALOG.starter.monthlyPriceBrl, 76.4);
-    assert.equal(PLAN_CATALOG.starter.annualMonthlyPriceBrl, 63.6);
-    assert.equal(PLAN_CATALOG.starter.annualTotalBrl, 763.2);
-    assert.equal(PLAN_CATALOG.essential.monthlyPriceBrl, 144.4);
-    assert.equal(PLAN_CATALOG.essential.annualMonthlyPriceBrl, 118.9);
-    assert.equal(PLAN_CATALOG.essential.annualTotalBrl, 1426.8);
-    assert.equal(PLAN_CATALOG.pro.monthlyPriceBrl, 254.9);
-    assert.equal(PLAN_CATALOG.pro.annualMonthlyPriceBrl, 212.4);
-    assert.equal(PLAN_CATALOG.pro.annualTotalBrl, 2548.8);
-
-    const starterWithFiscalAndRegister = calculateRecurringMonthlyBrl('starter', 'monthly', {
-      addon_fiscal: 1,
-      addon_extra_register: 2,
-    });
-    assert.equal(starterWithFiscalAndRegister, 266.1);
+  // Os valores saem do catálogo: mudar um preço não quebra o teste, mas um anual que não fecha com o mensal quebra.
+  it('o preço anual fecha com o desconto anunciado, e os adicionais somam na mensalidade', () => {
+    for (const plan of Object.values(PLAN_CATALOG)) {
+      assert.equal(Number((plan.annualMonthlyPriceBrl * 12).toFixed(2)), plan.annualTotalBrl, plan.name);
+      assert.equal(Math.round((1 - plan.annualMonthlyPriceBrl / plan.monthlyPriceBrl) * 100), plan.annualDiscountPercent, plan.name);
+    }
+    const expected =
+      PLAN_CATALOG.starter.monthlyPriceBrl + ADDON_CATALOG.addon_fiscal.monthlyPriceBrl + 2 * ADDON_CATALOG.addon_extra_register.monthlyPriceBrl;
+    assert.equal(
+      calculateRecurringMonthlyBrl('starter', 'monthly', { addon_fiscal: 1, addon_extra_register: 2 }),
+      Number(expected.toFixed(2)),
+    );
   });
 
   it('libera recursos do Essential durante o trial de 20 dias e bloqueia ao expirar', () => {
@@ -293,11 +286,13 @@ describe('FEFO, Fracionamento a Granel e Balança EAN-13', () => {
   });
 });
 
-describe('Criptografia AES-256-GCM de credenciais fiscais A1 / CSC', () => {
-  it('cifra e decifra senha do Certificado A1 com autenticidade', () => {
-    const encrypted = encryptSensitiveFiscalSecret('SenhaSuperSecretaA1!@#');
-    assert.notEqual(encrypted.cipherHex.length, 0);
-    const decrypted = decryptSensitiveFiscalSecret(encrypted);
-    assert.equal(decrypted, 'SenhaSuperSecretaA1!@#');
+describe('Criptografia AES-256-GCM do certificado A1', () => {
+  it('cifra e decifra a senha do certificado, e recusa conteúdo adulterado', () => {
+    const encrypted = encryptSecret('SenhaSuperSecretaA1!@#');
+    assert.ok(!Buffer.from(encrypted, 'base64').toString('latin1').includes('SenhaSuper'));
+    assert.equal(decryptSecret(encrypted), 'SenhaSuperSecretaA1!@#');
+    const tampered = Buffer.from(encrypted, 'base64');
+    tampered[tampered.length - 1] ^= 1;
+    assert.throws(() => decryptSecret(tampered.toString('base64')));
   });
 });

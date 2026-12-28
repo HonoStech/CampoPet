@@ -30,12 +30,16 @@ import {
   ApiEntitlementError,
   closeRegisterSessionViaServer,
   createPdvDynamicPixViaServer,
+  downloadFiscalArtifactBlob,
+  fetchStoreFiscalConfig,
   pollCheckoutIntentStatusViaServer,
   openRegisterSessionViaServer,
   recordRegisterMovementViaServer,
   syncPdvSaleViaServer,
 } from '../lib/apiClient.ts';
+import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { saveBlob } from './fiscal/panel.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
 import { maskDocument } from '../lib/masking.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
@@ -97,6 +101,12 @@ interface ReceiptPreviewData {
   fiscalDoc?: FiscalDocument | null;
   fiscalWarning?: string;
 }
+
+const NOTE_OPTIONS = [
+  { id: 'none', label: 'Recibo Balcão' },
+  { id: '65', label: 'NFC-e (Mod. 65)' },
+  { id: '55', label: 'NF-e (Mod. 55)' },
+] as const;
 
 interface PdvPosViewProps {
   storeId: string;
@@ -170,6 +180,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [cashReceived, setCashReceived] = useState<string>('');
   const [fiscalMode, setFiscalMode] = useState<'none' | '65' | '55'>('none');
+  /** CPF na nota pedido no caixa; vazio usa o do cliente cadastrado. */
+  const [noteDocument, setNoteDocument] = useState('');
+  /** A loja deu ciência e a nota sai em toda venda do caixa. */
+  const [isNoteAutomatic, setIsNoteAutomatic] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -853,8 +867,38 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     () => customers.find((c) => c.id === selectedCustomerId) || null,
     [customers, selectedCustomerId],
   );
+  // O campo só aparece com nota escolhida: escondido, o que ficou digitado não vale.
+  const typedDocument = fiscalMode === 'none' ? '' : normalizeCpfOrCnpj(noteDocument);
+  const isNoteForOther = Boolean(typedDocument && selectedCustomer?.document) && typedDocument !== normalizeCpfOrCnpj(selectedCustomer?.document);
+
+  // O CPF digitado é da venda em andamento: sem itens, a próxima começa em branco.
+  useEffect(() => {
+    if (cart.length === 0) setNoteDocument('');
+  }, [cart.length]);
+
+  useEffect(() => {
+    if (!hasFiscalFeature || publicDemo) return;
+    let isStale = false;
+    // Sem resposta, vale a escolha feita na tela: quem decide a automática é o servidor.
+    fetchStoreFiscalConfig(storeId)
+      .then(({ config }) => {
+        if (isStale) return;
+        const { issue } = config.automation;
+        const isAutomatic = issue.enabled && issue.triggers.counter;
+        setIsNoteAutomatic(isAutomatic);
+        if (isAutomatic) setFiscalMode((prev) => (prev === 'none' ? '65' : prev));
+      })
+      .catch(() => undefined);
+    return () => {
+      isStale = true;
+    };
+  }, [hasFiscalFeature, publicDemo, storeId]);
 
   const handleCycleFiscalMode = useCallback(() => {
+    if (isNoteAutomatic) {
+      setFiscalMode((prev) => (prev === '65' ? '55' : '65'));
+      return;
+    }
     setFiscalMode((prev) => {
       if (prev === 'none') {
         if (!hasFiscalFeature) {
@@ -862,7 +906,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
             new ApiEntitlementError({
               code: 'FEATURE_NOT_INCLUDED',
               message:
-                'Emissão de NFC-e (65) / NF-e (55) no PDV requer o plano Essential ou o Add-on Fiscal.',
+                'A emissão de notas no caixa faz parte do plano Essential ou do adicional fiscal.',
               correlationId: 'pdv_cli',
               upgradePlanId: 'essential',
               addonId: 'addon_fiscal',
@@ -875,7 +919,20 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       if (prev === '65') return '55';
       return 'none';
     });
-  }, [hasFiscalFeature, onEntitlementError]);
+  }, [hasFiscalFeature, isNoteAutomatic, onEntitlementError]);
+
+  const openDanfe = async (note: FiscalDocument) => {
+    // A aba abre no clique; depois da espera, o navegador bloquearia.
+    const tab = window.open('', '_blank');
+    try {
+      const { blob, filename } = await downloadFiscalArtifactBlob(storeId, note.id, 'pdf');
+      if (!tab) return saveBlob(blob, filename);
+      tab.location.href = URL.createObjectURL(blob);
+    } catch (err) {
+      tab?.close();
+      setReceipt((current) => current && { ...current, fiscalWarning: err instanceof Error ? err.message : 'Falha ao abrir o DANFE.' });
+    }
+  };
 
   const handleFinalizeSale = useCallback(async () => {
     if (readOnly) {
@@ -901,6 +958,15 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       return;
     }
 
+    if (typedDocument && !isValidCpfOrCnpj(typedDocument)) {
+      setErrorMsg('CPF ou CNPJ da nota inválido. Corrija ou deixe em branco.');
+      return;
+    }
+    if (isNoteForOther && fiscalMode === '55') {
+      setErrorMsg(`A NF-e leva o nome e o endereço do dono do CPF ou CNPJ, e o número digitado não é de ${selectedCustomer?.name}. Selecione o cliente certo ou use a NFC-e.`);
+      return;
+    }
+
     setSubmitting(true);
     setErrorMsg(null);
     setFeedback(null);
@@ -912,7 +978,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       registerSessionId: activeSession?.id || 'offline_local_session',
       customerId: selectedCustomer?.id || undefined,
       customerName: selectedCustomer?.name || 'Consumidor Final',
-      customerDocument: selectedCustomer?.document || undefined,
+      customerDocument: typedDocument || selectedCustomer?.document || undefined,
       paymentMethod,
       discountPercent: Math.max(0, Math.min(30, Number(discountPercent || 0))),
       issueFiscalDoc: effectiveOnline ? fiscalMode : 'none',
@@ -945,8 +1011,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       cashReceivedBrl: paymentMethod === 'dinheiro' ? cashReceivedNum : undefined,
       changeBrl: paymentMethod === 'dinheiro' ? changeBrl : undefined,
       offlinePending,
-      // Só nota autorizada pode sair impressa como DANFE.
-      fiscalDoc: fiscalDoc?.status === 'authorized' ? fiscalDoc : null,
+      // Nota sem autorização nem contingência ainda não existe para o cliente.
+      fiscalDoc: fiscalDoc?.status === 'authorized' || fiscalDoc?.contingency === 9 ? fiscalDoc : null,
       fiscalWarning,
     });
 
@@ -1025,6 +1091,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     discountPercent,
     effectiveOnline,
     fiscalMode,
+    isNoteForOther,
     loadOutbox,
     onEntitlementError,
     onRefresh,
@@ -1034,6 +1101,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     selectedCustomer,
     storeId,
     totals,
+    typedDocument,
   ]);
 
   const selectedCartLine = useMemo(() => {
@@ -1233,12 +1301,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   };
 
   const nextSaleSeq = String((activeSession?.salesCount ?? 0) + 1).padStart(4, '0');
-  const activeFiscalLabel =
-    fiscalMode === '65'
-      ? 'NFC-e (Mod. 65)'
-      : fiscalMode === '55'
-        ? 'NF-e (Mod. 55)'
-        : 'Recibo Balcão';
+  const activeFiscalLabel = NOTE_OPTIONS.find((opt) => opt.id === fiscalMode)?.label;
 
   return (
     <div className="space-y-3">
@@ -1514,13 +1577,12 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   </button>
                 </div>
 
-                {/* Atalho rápido de Documento Fiscal (mantém 100% das funções de notas intactas) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={handleCycleFiscalMode}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
-                    title="Alternar emissão fiscal no fechamento (Recibo / NFC-e 65 / NF-e 55)"
+                    title={isNoteAutomatic ? 'Emissão automática: trocar entre NFC-e e NF-e' : 'Trocar entre recibo, NFC-e e NF-e'}
                   >
                     {!hasFiscalFeature && (
                       <Lock className="h-3 w-3 text-[#964427] dark:text-[#F0997B]" />
@@ -2567,11 +2629,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               </div>
             )}
 
-            {/* Documento Fiscal no Fechamento (100% intacto) */}
             <div>
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Emissão Fiscal no fechamento
+                  {isNoteAutomatic ? 'Nota fiscal (sai sozinha ao finalizar)' : 'Nota fiscal'}
                 </span>
                 {!hasFiscalFeature && (
                   <button
@@ -2588,13 +2649,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 )}
               </div>
               <div className="mt-1.5 grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    { id: 'none', label: 'Recibo Balcão' },
-                    { id: '65', label: 'NFC-e (Mod. 65)' },
-                    { id: '55', label: 'NF-e (Mod. 55)' },
-                  ] as const
-                ).map((opt) => {
+                {NOTE_OPTIONS.filter((opt) => !isNoteAutomatic || opt.id !== 'none').map((opt) => {
                   const needsUpgrade = opt.id !== 'none' && !hasFiscalFeature;
                   return (
                     <button
@@ -2606,7 +2661,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                             new ApiEntitlementError({
                               code: 'FEATURE_NOT_INCLUDED',
                               message:
-                                'Emissão fiscal NFC-e/NF-e no PDV está disponível no plano Essential ou com o Add-on Fiscal no Starter.',
+                                'A emissão de notas no caixa faz parte do plano Essential ou do adicional fiscal.',
                               correlationId: 'pdv_fiscal_btn',
                               upgradePlanId: 'essential',
                               addonId: 'addon_fiscal',
@@ -2628,6 +2683,22 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   );
                 })}
               </div>
+              {fiscalMode !== 'none' && (
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={noteDocument}
+                  onChange={(e) => setNoteDocument(e.target.value)}
+                  placeholder={selectedCustomer?.document ? 'CPF na nota: o do cadastro do cliente' : 'CPF ou CNPJ na nota (opcional)'}
+                  aria-label="CPF ou CNPJ na nota"
+                  className="mt-1.5 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                />
+              )}
+              {isNoteForOther && isValidCpfOrCnpj(typedDocument) && (
+                <p role="status" className="mt-1 text-[11px] text-[#5B673D] dark:text-[#A7B293]">
+                  Este número não é o de {selectedCustomer?.name}: a nota sai com ele e sem o nome do cliente.
+                </p>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-[#DFD6BE] pt-3 dark:border-[#323A27]">
@@ -3037,11 +3108,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <p className="text-sm font-bold">{storeTitle}</p>
                 {storeCnpj && <p className="text-[11px]">CNPJ: {storeCnpj}</p>}
                 {storeCityUf && <p className="text-[11px]">{storeCityUf}</p>}
-                <p className="mt-1 font-bold">
-                  {receipt.fiscalDoc
-                    ? `DANFE ${receipt.fiscalDoc.model === '65' ? 'NFC-e' : 'NF-e'} Nº ${receipt.fiscalDoc.number}`
-                    : `COMPROVANTE PDV · ${receipt.orderNumber}`}
-                </p>
+                <p className="mt-1 font-bold">COMPROVANTE DE VENDA · {receipt.orderNumber}</p>
                 {receipt.offlinePending && (
                   <p className="text-[10px] font-bold">
                     *** EMITIDO EM MODO OFFLINE (AGUARDANDO SYNC) ***
@@ -3093,7 +3160,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <p>Cliente: {receipt.customerName}</p>
                 {receipt.fiscalDoc && (
                   <p className="mt-1 break-all">
-                    Chave: {receipt.fiscalDoc.accessKey} · Prot: {receipt.fiscalDoc.protocol}
+                    {receipt.fiscalDoc.model === '65' ? 'NFC-e' : 'NF-e'} nº {receipt.fiscalDoc.number}
+                    {receipt.fiscalDoc.status !== 'authorized' && ' (emitida em contingência)'} · Chave: {receipt.fiscalDoc.accessKey}
                   </p>
                 )}
                 {receipt.fiscalWarning && (
@@ -3104,14 +3172,27 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-end gap-2 border-t border-gray-200 pt-3">
+            {receipt.fiscalDoc && (
+              <p className="mt-3 text-[11px] text-gray-700">Entregue ao cliente o DANFE: é ele que traz o QR Code da nota. Este comprovante não o substitui.</p>
+            )}
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-gray-200 pt-3">
+              {receipt.fiscalDoc && receipt.fiscalDoc.environment !== 'simulator' && (
+                <button
+                  type="button"
+                  onClick={() => receipt.fiscalDoc && void openDanfe(receipt.fiscalDoc)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4B5D28] cursor-pointer"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Abrir o DANFE para imprimir
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4B5D28] cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-100 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5" />
-                Imprimir 58/80mm
+                Imprimir comprovante
               </button>
               <button
                 type="button"

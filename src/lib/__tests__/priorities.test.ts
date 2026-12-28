@@ -10,9 +10,7 @@ import {
   maskUid,
   sanitizeForLog,
 } from '../../../server/logger.ts';
-import {
-  verifySaasMercadoPagoWebhookSignature,
-} from '../../../server/saasBilling.ts';
+import { verifySaasMercadoPagoWebhookSignature } from '../../../server/mercadoPagoSaas.ts';
 import type { Product, ProductVariant } from '../../types/domain.ts';
 import {
   getCachedStoreCatalog,

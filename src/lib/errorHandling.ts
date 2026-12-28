@@ -151,3 +151,15 @@ export function classifyError(
     safeCode: code || 'unknown',
   };
 }
+
+const SIGN_IN_ERRORS: Record<string, string> = {
+  'auth/popup-closed-by-user': 'Janela de login fechada antes da conclusão. Tente novamente.',
+  'auth/popup-blocked': 'O navegador bloqueou a janela do Google. Permita pop-ups para entrar.',
+  'auth/network-request-failed': 'Sem conexão no momento. Verifique sua internet e tente novamente.',
+};
+
+/** Erro da janela de login do Google em palavras para quem está entrando. */
+export function describeSignInError(error: unknown): string {
+  const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code || '') : '';
+  return SIGN_IN_ERRORS[code] || (error instanceof Error ? error.message : 'Não foi possível entrar com o Google agora.');
+}

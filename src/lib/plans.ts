@@ -1,7 +1,10 @@
 import type { AddonDefinition, AddonId, PlanDefinition, PlanId } from '../types/domain.ts';
+import { formatBRL } from './utils.ts';
 
 export const TRIAL_DURATION_DAYS = 20;
 export const TRIAL_UNLOCKED_PLAN: PlanId = 'essential';
+
+const FISCAL_ADDON_BRL = 89.9;
 
 export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
   starter: {
@@ -28,20 +31,20 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'crediario_caderneta',
     ],
     highlights: [
-      '1 frente de caixa (PDV) ativa por loja',
-      'Até 2 usuários ativos (Proprietário + Caixa)',
-      '1 CNPJ / 1 unidade',
-      'PDV PWA Offline-First + fracionamento a granel (kg/g)',
-      'Crediário / Caderneta de fiado no PDV com controle de baixas',
-      'Controle de lotes e validade FEFO com alertas',
-      'Catálogo digital com link compartilhável e pedidos on-line',
-      'Emissão fiscal opcional via Add-on Fiscal (+R$ 89,90/mês)',
+      '1 caixa aberto por vez',
+      'Até 2 pessoas com acesso',
+      '1 loja (CNPJ)',
+      'Vendas mesmo sem internet e venda a granel por peso',
+      'Fiado para cliente cadastrado, com registro dos recebimentos',
+      'Lotes e validade com aviso de vencimento',
+      'Catálogo on-line com até 100 produtos e pedidos pelo link',
+      `Notas fiscais pelo adicional fiscal (+${formatBRL(FISCAL_ADDON_BRL)}/mês)`,
     ],
   },
   essential: {
     id: 'essential',
     name: 'Essential',
-    tagline: 'Mais popular para agropecuárias e pet shops estruturados com NFC-e/NF-e.',
+    tagline: 'Para agropecuárias e pet shops que emitem NFC-e e NF-e.',
     badge: 'Mais Popular',
     monthlyPriceBrl: 144.4,
     annualMonthlyPriceBrl: 118.9,
@@ -60,7 +63,6 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'customers_pets',
       'register_cash_control',
       'basic_reports',
-      'rbac_granular',
       'fiscal_nfce_nfe',
       'supplier_xml_auto_import',
       'peripherals_scale_thermal',
@@ -69,19 +71,19 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'predictive_repurchase',
     ],
     highlights: [
-      'Até 3 caixas (PDV) simultâneos',
-      'Até 5 usuários com RBAC granular (Admin, Gerente, Caixa, Estoquista)',
-      'Franquia de até 500 NFC-e / NF-e por mês inclusa',
-      'Importação automática XML NF-e de fornecedor com lote/custo',
-      'Leitura de etiqueta EAN-13 de balança + impressão térmica 58/80mm',
-      'Financeiro completo (Contas a Pagar/Receber e Crediário/Fiado)',
-      'Alertas preditivos de recompra e vacinação no painel',
+      'Até 3 caixas abertos ao mesmo tempo',
+      'Até 5 pessoas com acesso',
+      'Até 500 notas por mês (NFC-e, NF-e e NFS-e)',
+      'Busca automática das notas de compra, com entrada no estoque',
+      'Etiqueta de balança EAN-13 e cupom em bobina de 80 mm',
+      'Contas a pagar e a receber, junto com o fiado',
+      'Lista de clientes sem compra há 20 dias ou mais',
     ],
   },
   pro: {
     id: 'pro',
     name: 'Pro',
-    tagline: 'Para redes multi-loja, operações de alto giro e inteligência tributária.',
+    tagline: 'Para quem tem mais de uma loja ou muitos caixas.',
     badge: 'Multi-Loja',
     monthlyPriceBrl: 254.9,
     annualMonthlyPriceBrl: 212.4,
@@ -100,7 +102,6 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'customers_pets',
       'register_cash_control',
       'basic_reports',
-      'rbac_granular',
       'fiscal_nfce_nfe',
       'supplier_xml_auto_import',
       'peripherals_scale_thermal',
@@ -110,16 +111,14 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'multi_store',
       'tax_audit_intelligence',
       'advanced_reports',
-      'api_webhooks',
-      'priority_support',
     ],
     highlights: [
-      'Caixas PDV e usuários ilimitados',
-      'Gestão Multi-Loja / Multi-CNPJ com visão consolidada',
-      'Transferência de estoque e lotes entre filiais + tabela centralizada',
-      '1.500+ NFC-e / NF-e mensais com auditoria NCM/CEST/CFOP e PIS/COFINS monofásico',
-      'Relatórios gerenciais: Curva ABC, margem líquida por lote, giro e perdas',
-      'Acesso a API de integração, webhooks e suporte prioritário',
+      'Caixas e usuários sem limite (teto técnico de 500 usuários)',
+      'Até 10 lojas na mesma conta, com troca de loja sem novo login',
+      'Transferência de saldo de estoque entre lojas',
+      'Até 1.500 notas por mês (NFC-e, NF-e e NFS-e)',
+      'Conferência do cadastro fiscal dos produtos',
+      'Curva ABC por valor em estoque e perdas por validade',
     ],
   },
 };
@@ -128,8 +127,8 @@ export const ADDON_CATALOG: Record<AddonId, AddonDefinition> = {
   addon_fiscal: {
     id: 'addon_fiscal',
     name: 'Add-on Fiscal NFC-e / NF-e',
-    description: 'Habilita emissão de NFC-e (65) e NF-e (55) no plano Starter com franquia de 150 notas/mês.',
-    monthlyPriceBrl: 89.9,
+    description: 'Libera a emissão de notas, a busca das notas de compra e 150 notas por mês.',
+    monthlyPriceBrl: FISCAL_ADDON_BRL,
     eligiblePlans: ['starter'],
     unlocksFeatures: ['fiscal_nfce_nfe', 'supplier_xml_auto_import'],
     addsQuota: { fiscalDocuments: 150 },
@@ -138,7 +137,7 @@ export const ADDON_CATALOG: Record<AddonId, AddonDefinition> = {
   addon_extra_register: {
     id: 'addon_extra_register',
     name: 'Caixa PDV Adicional',
-    description: 'Adiciona +1 frente de caixa (PDV) simultânea além do limite do seu plano.',
+    description: 'Um caixa a mais aberto ao mesmo tempo na empresa. Pode ser contratado mais de uma vez.',
     monthlyPriceBrl: 49.9,
     eligiblePlans: ['starter', 'essential'],
     addsQuota: { activeRegisters: 1 },
@@ -147,32 +146,11 @@ export const ADDON_CATALOG: Record<AddonId, AddonDefinition> = {
   addon_extra_store: {
     id: 'addon_extra_store',
     name: 'Loja / CNPJ Adicional',
-    description: 'Adiciona +1 CNPJ/filial e libera o seletor multi-unidade consolidado na organização.',
+    description: 'Uma loja (CNPJ) a mais na mesma conta. Não aumenta o número de caixas, de usuários nem de notas.',
     monthlyPriceBrl: 49.9,
     eligiblePlans: ['starter', 'essential', 'pro'],
     unlocksFeatures: ['multi_store'],
     addsQuota: { activeStores: 1 },
     repeatable: true,
   },
-};
-
-export const FEATURE_LABELS: Record<string, string> = {
-  pdv_offline: 'PDV Web/PWA Offline-First',
-  bulk_fractioning: 'Fracionamento a Granel (kg/g)',
-  fefo_batches: 'Controle de Lotes & Validade FEFO',
-  customers_pets: 'Clientes, Tutores & Pets',
-  register_cash_control: 'Controle de Caixa Diário',
-  basic_reports: 'Relatórios Básicos de Vendas',
-  rbac_granular: 'RBAC Granular por Perfil',
-  fiscal_nfce_nfe: 'Emissão Fiscal NFC-e / NF-e',
-  supplier_xml_auto_import: 'Importação Automática XML Fornecedor',
-  peripherals_scale_thermal: 'Balança EAN-13 & Impressora Térmica',
-  crediario_caderneta: 'Crediário / Caderneta de Fiado',
-  financial_module: 'Financeiro Completo (Contas a Pagar/Receber)',
-  predictive_repurchase: 'Alertas Preditivos de Recompra',
-  multi_store: 'Gestão Multi-Loja / Multi-CNPJ',
-  tax_audit_intelligence: 'Auditoria Tributária & Monofásico',
-  advanced_reports: 'Curva ABC, Margem Líquida & Perdas',
-  api_webhooks: 'API de Integração & Webhooks',
-  priority_support: 'Suporte Prioritário',
 };

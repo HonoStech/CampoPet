@@ -13,13 +13,16 @@ import {
 } from 'lucide-react';
 import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { needsRecipientReview, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
 import { formatBRL, formatDateBR, formatKg } from '../lib/utils.ts';
 import {
   ORDER_STATUS_LABELS,
+  type FiscalDocumentStatus,
   type OrderLineItem,
   type OrderStatus,
   type StoreOrder,
 } from '../types/domain.ts';
+import { OrderNoteModal } from './OrderNoteModal.tsx';
 
 interface OrdersViewProps {
   storeId: string;
@@ -31,7 +34,7 @@ interface OrdersViewProps {
   loadingMoreOrders?: boolean;
   onLoadMoreOrders?: () => Promise<void>;
   /** Devolve a situação da nota para o operador; null quando a ação foi tratada fora daqui. */
-  onIssueFiscalForOrder?: (order: StoreOrder) => Promise<string | null>;
+  onIssueFiscalForOrder?: (order: StoreOrder, recipient?: OrderNoteRecipient) => Promise<string | null>;
   onRefresh: () => Promise<void>;
 }
 
@@ -42,6 +45,21 @@ const PAYMENT_ALERTS: Record<string, string | undefined> = {
   duplicate_payment: 'Pago duas vezes: devolva uma das cobranças',
   amount_mismatch: 'Valor recebido menor que o cobrado',
 };
+
+const NOTE_STATUS_LABELS: Record<FiscalDocumentStatus, string> = {
+  authorized: 'nota emitida',
+  processing: 'nota aguardando a SEFAZ',
+  pending_contingency: 'nota ainda sem resposta da SEFAZ',
+  canceled: 'nota cancelada',
+  rejected: 'nota recusada',
+  inutilized: 'sem nota',
+};
+
+function noteLabel(order: StoreOrder): string {
+  if (order.fiscalDocId) return ` · ${order.fiscalDocStatus ? NOTE_STATUS_LABELS[order.fiscalDocStatus] : 'com nota'}`;
+  const isWaiting = order.fiscalQueuedAt && !order.fiscalNoteDismissed && order.status !== 'cancelado';
+  return isWaiting ? ' · nota pendente, veja no Hub Fiscal' : '';
+}
 
 const FILTER_TABS: { id: 'ALL' | OrderStatus; label: string }[] = [
   { id: 'ALL', label: 'Todos' },
@@ -69,6 +87,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [cancelConfirmId, setCancelConfirmId] = useState<string | null>(null);
+  /** Pedido de entrega à espera do CPF e do endereço para a nota. */
+  const [noteOrder, setNoteOrder] = useState<StoreOrder | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -105,13 +125,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setFeedback(null);
     setErrorMsg(null);
     try {
-      await updateOrderStatusViaServer(order.id, storeId, nextStatus, isDemoPresenter);
+      const { fiscalMessage } = await updateOrderStatusViaServer(order.id, storeId, nextStatus, isDemoPresenter);
       setCancelConfirmId(null);
-      setFeedback(
+      const outcome =
         nextStatus === 'cancelado' && order.paymentStatus === 'paid'
           ? `Pedido ${order.orderNumber} cancelado. O pagamento de ${formatBRL(order.totalBrl)} não volta sozinho: devolva o valor ao cliente.`
-          : `Pedido ${order.orderNumber} atualizado para "${ORDER_STATUS_LABELS[nextStatus]}".`,
-      );
+          : `Pedido ${order.orderNumber} atualizado para "${ORDER_STATUS_LABELS[nextStatus]}".`;
+      setFeedback([outcome, fiscalMessage].filter(Boolean).join(' '));
       await onRefresh();
     } catch (err) {
       const classified = classifyError(err);
@@ -141,13 +161,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     }
   };
 
-  const handleIssueFiscal = async (order: StoreOrder) => {
+  const handleIssueFiscal = async (order: StoreOrder, recipient?: OrderNoteRecipient) => {
     if (readOnly || !onIssueFiscalForOrder) return;
+    if (!recipient && needsRecipientReview(order)) {
+      setErrorMsg(null);
+      setNoteOrder(order);
+      return;
+    }
     setUpdatingId(order.id);
     setFeedback(null);
     setErrorMsg(null);
     try {
-      setFeedback(await onIssueFiscalForOrder(order));
+      setFeedback(await onIssueFiscalForOrder(order, recipient));
+      // Se falhar, a janela continua aberta com o que foi digitado.
+      setNoteOrder(null);
     } catch (err) {
       const classified = classifyError(err);
       setErrorMsg(err instanceof Error ? err.message : classified.userMessage);
@@ -366,7 +393,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     <p className="text-[11px] uppercase text-[#4E5C2E] dark:text-[#B4BEA3]">
                       Pagamento: {ord.paymentMethod}
                       {ord.paymentStatus === 'paid' ? ' · pago' : ''}
-                      {ord.fiscalDocId ? ` · NFC-e ${ord.fiscalDocId}` : ''}
+                      {noteLabel(ord)}
                     </p>
                   </div>
                 </div>
@@ -476,7 +503,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20]/35 bg-[#EBF0DB] dark:bg-[#232D1B] px-3 py-2 text-xs font-semibold text-[#3D4C20] dark:text-[#C8DDA2] hover:opacity-90 cursor-pointer whitespace-nowrap"
                           >
                             <FileSpreadsheet className="h-3.5 w-3.5" />
-                            {ord.fiscalDocId ? 'Conferir / reenviar nota' : 'Emitir NFC-e'}
+                            {ord.fiscalDocId ? 'Conferir / reenviar nota' : 'Emitir nota'}
                           </button>
                         )}
                       </div>
@@ -538,6 +565,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </div>
           )}
         </div>
+      )}
+      {noteOrder && (
+        <OrderNoteModal
+          order={noteOrder}
+          busy={updatingId !== null}
+          errorMsg={errorMsg}
+          onClose={() => setNoteOrder(null)}
+          onSubmit={(recipient) => void handleIssueFiscal(noteOrder, recipient)}
+        />
       )}
     </div>
   );

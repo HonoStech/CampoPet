@@ -20,13 +20,8 @@ import {
   preserveSecretIfMasked,
 } from '../../../server/secretVault.ts';
 import { sanitizeForLog } from '../../../server/logger.ts';
-import {
-  buildSanitizedFiscalConfigDTO,
-  createFiscalProvider,
-  mapSefazRejection,
-  NOTAAS_ENDPOINTS,
-  NNOTAS_ENDPOINTS,
-} from '../../../server/fiscalProvider.ts';
+import { DemoGateway } from '../../../server/sefaz/demoGateway.ts';
+import { mapSefazRejection } from '../../../server/sefaz/rejections.ts';
 import {
   createPaymentAdapter,
   generatePixEmvBrCode,
@@ -66,8 +61,8 @@ test('secretVault encrypts/decrypts AES-256-GCM and preserveSecretIfMasked never
 test('server logger redacts sensitive keys, tokens, PEM blocks, CPF and CNPJ recursively', () => {
   const sanitized = sanitizeForLog({
     authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.secret',
-    apiKey: 'notaas_key_999',
-    api_key: 'nnotas_key_888',
+    apiKey: 'chave_999',
+    api_key: 'chave_888',
     senha: 'pfx_password_123',
     csc: 'ABC123456789',
     pfx: 'MIIK...base64...',
@@ -98,89 +93,36 @@ test('server logger redacts sensitive keys, tokens, PEM blocks, CPF and CNPJ rec
   assert.ok(!nested.note.includes('12.345.678/0001-99'));
 });
 
-test('dual fiscal adapters (Notaas & NNotas) emit, search DistDF-e, cancel, CC-e, and map SEFAZ errors', async () => {
-  assert.ok(NOTAAS_ENDPOINTS.emitNfce.includes('nfce'));
-  assert.ok(NNOTAS_ENDPOINTS.emitNfce.includes('nfce'));
+test('loja de demonstração emite, consulta entradas, manifesta e cancela sem falar com nenhum órgão', async (t) => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('a demonstração não acessa a internet'));
+  const gateway = new DemoGateway({
+    cnpj: '11222333000181', stateRegistration: '', razaoSocial: 'Loja Demonstração Ltda', nomeFantasia: 'Loja Demonstração', crt: '1',
+    address: { logradouro: 'Rua A', numero: '1', bairro: 'Centro', codigoMunicipio: '3543402', cidade: 'Ribeirão Preto', uf: 'SP', cep: '14010000' },
+  } as ConstructorParameters<typeof DemoGateway>[0]);
 
-  for (const providerKey of ['notaas', 'nnotas'] as const) {
-    const adapter = createFiscalProvider(providerKey, {
-      storeId: 'demo_campopet',
-      environment: 'homologacao',
-      cnpj: '12345678000199',
-      uf: 'SP',
-      isDemo: true,
-    });
+  const note = await gateway.prepare({
+    storeId: 'demo_campopet', externalRef: 'sale_001', model: '65', serie: '001', number: 42, environment: 'homologacao',
+    taxRegime: 'simples_nacional', crt: '1', customerName: 'Consumidor Teste', paymentMethod: 'pix', totalBrl: 149.9,
+    items: [{ name: 'Racao 15kg', ncm: '23091000', cfop: '5102', csosn: '102', unit: 'UN', qty: 1, unitPrice: 149.9, itemTotalBrl: 149.9 }],
+  } as unknown as Parameters<typeof gateway.prepare>[0]);
+  const sent = await gateway.send(note);
+  assert.equal(sent.status, 'authorized');
+  assert.equal(sent.accessKey.length, 44);
+  assert.match(sent.xmlContent, /<nfeProc.*sem valor fiscal/s);
 
-    const conn = await adapter.testConnection('SP');
-    assert.equal(conn.ok, true);
-    assert.equal(conn.provider, providerKey);
-
-    const emitted = await adapter.emitDocument({
-      externalRef: `sale_${providerKey}_001`,
-      model: '65',
-      serie: '001',
-      number: 42,
-      customerName: 'Consumidor Teste',
-      customerDocument: '12345678901',
-      paymentMethod: 'pix',
-      totalBrl: 149.9,
-      items: [{ name: 'Racao 15kg', ncm: '23091000', cfop: '5102', unit: 'UN', qty: 1, unitPrice: 149.9 }],
-    });
-    assert.equal(emitted.document.provider, providerKey);
-    assert.equal(emitted.document.status, 'authorized');
-    assert.equal(emitted.document.accessKey.length, 44);
-    assert.ok(emitted.document.xmlContent?.includes('<nfeProc'));
-
-    const inbound = await adapter.searchInboundDfe({ cnpj: '12345678000199' });
-    assert.ok(inbound.documents.length >= 1);
-    assert.ok(inbound.documents[0].issuerCnpjMasked.includes('**.***.***'));
-
-    const manifest = await adapter.manifestInboundDfe({
-      chave: inbound.documents[0].accessKey,
-      eventType: 'ciencia',
-    });
-    assert.equal(manifest.status, 'ciencia');
-
-    const cancelRes = await adapter.cancelDocument(emitted.document.externalId, 'Cancelamento de teste operacional');
-    assert.equal(cancelRes.status, 'canceled');
-
-    const cceRes = await adapter.sendCorrectionLetter(emitted.document.externalId, 'Correcao de endereco de entrega no campo adicional', 1);
-    assert.ok(cceRes.protocol.includes('CCE'));
-
-    const whk = adapter.parseWebhookEvent({
-      eventId: `evt_${providerKey}_1`,
-      storeId: 'store_1',
-      status: 'autorizada',
-      chave_acesso: emitted.document.accessKey,
-    });
-    assert.equal(whk.provider, providerKey);
-    assert.equal(whk.status, 'authorized');
+  const inbound = await gateway.searchInbound();
+  assert.ok(inbound.documents.length >= 1);
+  assert.match(inbound.documents[0].issuerCnpjMasked, /^\*\*/);
+  for (const event of [await gateway.manifest(inbound.documents[0].accessKey, 'ciencia'), await gateway.cancel(), await gateway.correct()]) {
+    assert.ok(event.protocol);
   }
-
-  assert.ok(mapSefazRejection('204').includes('Numeração duplicada'));
-  assert.ok(mapSefazRejection('280').includes('Certificado digital A1'));
-  assert.ok(mapSefazRejection('706').includes('CSC'));
 });
 
-test('SanitizedFiscalConfigDTO never leaks plaintext CNPJ or raw API/CSC secrets', () => {
-  const dto = buildSanitizedFiscalConfigDTO({
-    storeId: 'store_abc',
-    storeData: { cnpj: '12.345.678/0001-99', name: 'AgroPet Teste', cityUf: 'Ribeirao Preto/SP' },
-    fiscalDoc: { provider: 'nnotas', environment: 'producao', cscId: '000001' },
-    secrets: {
-      apiKeyEncrypted: encryptSecret('nnotas_secret_live_key_7777'),
-      cscTokenEncrypted: encryptSecret('CSC_REAL_SECRET_8888'),
-    },
-    origin: 'https://campopet.store',
-  });
-
-  const serialized = JSON.stringify(dto);
-  assert.equal(dto.cnpjMasked, '**.***.***/****-99');
-  assert.equal(dto.apiKeyMasked, '••••••••7777');
-  assert.equal(dto.cscTokenMasked, '••••••••8888');
-  assert.ok(!serialized.includes('12.345.678/0001-99'));
-  assert.ok(!serialized.includes('nnotas_secret_live_key_7777'));
-  assert.ok(!serialized.includes('CSC_REAL_SECRET_8888'));
+test('rejeições comuns da SEFAZ viram uma orientação para o lojista', () => {
+  assert.match(mapSefazRejection('539'), /número/i);
+  assert.match(mapSefazRejection('280'), /certificado/i);
+  assert.match(mapSefazRejection('778'), /NCM/);
+  assert.match(mapSefazRejection('9999', 'Rejeicao: Motivo novo'), /Motivo novo/);
 });
 
 test('15-provider payment catalog enforces supported methods per agency and generates valid EMV Pix BR Code', async () => {

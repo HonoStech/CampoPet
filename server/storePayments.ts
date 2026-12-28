@@ -282,7 +282,7 @@ export class PaymentOrchestrator {
       publicKey: String(stored.publicKey || rawSecrets.publicKey || ''),
       pixKey,
       pixBeneficiaryName: String(stored.pixBeneficiaryName || storeData.name || 'CAMPOPET LOJA'),
-      pixCity: String(stored.pixCity || String(storeData.cityUf || 'SAO PAULO').split('/')[0] || 'SAO PAULO'),
+      pixCity: String(stored.pixCity || String(storeData.cityUf || '').split('/')[0]).trim(),
       accountMetadata,
       secrets: decryptedSecrets,
       pixExpirationMinutes: clampInt(stored.pixExpirationMinutes, 30, 5, 1440),
@@ -474,7 +474,7 @@ export class PaymentOrchestrator {
         publicKey: String(nextPublicKey).trim().slice(0, 300),
         pixKey: normalizePixKey(String(nextPixKey)).slice(0, 77),
         pixBeneficiaryName: (input.pixBeneficiaryName ?? stored.pixBeneficiaryName ?? runtime.storeName).trim().slice(0, 25),
-        pixCity: (input.pixCity ?? stored.pixCity ?? runtime.pixCity).trim().slice(0, 15),
+        pixCity: (input.pixCity ?? stored.pixCity ?? runtime.pixCity).trim().slice(0, 15).trim(),
         accountMetadata: nextAccountMeta,
         // Trocar de agência invalida o último teste de conexão.
         ...(sameProvider ? {} : { lastTestedAt: '', lastTestMessage: '' }),

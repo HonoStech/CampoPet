@@ -51,6 +51,7 @@ import {
   loadGuestCartSnapshots,
   saveGuestCartSnapshots,
 } from '../lib/storeLink.ts';
+import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
@@ -67,6 +68,7 @@ import {
   ORDER_STATUS_LABELS,
   type CatalogCategory,
   type CustomerAnimal,
+  type DeliveryFiscalAddress,
   type OrderLineItem,
   type PaymentMethodKey,
   type Product,
@@ -82,6 +84,16 @@ interface CartItem {
   product: Product;
   qty: number;
 }
+
+const DEMO_ADDRESS: DeliveryFiscalAddress = {
+  logradouro: 'Av. Professor João Fiúsa',
+  numero: '840',
+  bairro: 'Alto da Boa Vista',
+  codigoMunicipio: '3543402',
+  cidade: 'Ribeirão Preto',
+  uf: 'SP',
+  cep: '14025-310',
+};
 
 interface CustomerStorefrontViewProps {
   storeId: string;
@@ -157,11 +169,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [fulfillmentType, setFulfillmentType] = useState<'entrega' | 'retirada'>('entrega');
-  const [deliveryAddress, setDeliveryAddress] = useState(() =>
-    livePublicStore
-      ? ''
-      : 'Av. Professor João Fiúsa, 840 · Alto da Boa Vista · Ribeirão Preto/SP',
-  );
+  const [address, setAddress] = useState(() => (livePublicStore ? EMPTY_ADDRESS : DEMO_ADDRESS));
+  const [addressComplement, setAddressComplement] = useState('');
   const [customerPhone, setCustomerPhone] = useState(() =>
     livePublicStore ? '' : '(16) 99182-4410',
   );
@@ -200,7 +209,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [consultationProduct, setConsultationProduct] = useState<Product | null>(null);
-  const [lgpdConsent, setLgpdConsent] = useState(true);
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(null);
   const [localDemoOrders, setLocalDemoOrders] = useState<StoreOrder[]>([]);
   const displayedOrders = useMemo(
@@ -211,6 +219,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     Record<string, Partial<RecurringSubscription>>
   >({});
   const [payerDocument, setPayerDocument] = useState('');
+  const [isDocumentChecked, setIsDocumentChecked] = useState(false);
+  const documentRef = useRef<HTMLInputElement>(null);
   const [copiedOrderPixId, setCopiedOrderPixId] = useState<string | null>(null);
   const checkoutIdempKeyRef = useRef<string>(makeSafeId('idemp'));
 
@@ -395,8 +405,25 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   // Documento digitado para outro meio de pagamento e ainda incompleto não vai junto com a cobrança.
   const validPayerDocument = isValidCpfOrCnpj(payerDocument) ? payerDocument : undefined;
 
+  const deliveryAddress = address.logradouro ? formatAddress(address, addressComplement) : '';
+  /** Nota automática na entrega: a SEFAZ exige o CPF ou CNPJ de quem recebe. */
+  const needsDeliveryDocument = !publicDemo && fulfillmentType === 'entrega' && Boolean(checkoutOptions?.requiresDeliveryDocument);
+
   const needsPayerDocument = (method: PaymentMethodKey) =>
     !publicDemo && Boolean(checkoutOptions?.methodsRequiringDocument?.includes(method));
+  const documentProblem = validPayerDocument
+    ? ''
+    : needsPayerDocument(dynamicMethod)
+      ? 'Informe um CPF ou CNPJ válido para gerar a cobrança.'
+      : needsDeliveryDocument
+        ? 'Informe um CPF ou CNPJ válido: ele vai na nota fiscal da entrega.'
+        : '';
+
+  const documentLabel = needsPayerDocument(dynamicMethod)
+    ? 'CPF ou CNPJ de quem paga'
+    : needsDeliveryDocument
+      ? 'CPF ou CNPJ para a nota fiscal'
+      : 'CPF ou CNPJ para a nota fiscal (opcional)';
 
   const handleTriggerCheckoutAuth = async () => {
     if (!onRequestAuthForCheckout) return;
@@ -431,8 +458,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       setErrorBanner('Esta loja ainda não configurou uma forma de pagamento. Fale com o lojista para concluir a compra.');
       return;
     }
-    if (needsPayerDocument(dynamicMethod) && !isValidCpfOrCnpj(payerDocument)) {
-      setErrorBanner('Informe um CPF ou CNPJ válido para gerar a cobrança.');
+    if (documentProblem) {
+      setErrorBanner(null);
+      setIsDocumentChecked(true);
+      documentRef.current?.focus();
       return;
     }
 
@@ -458,7 +487,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
         customerName: actorName,
         customerPhone: customerPhone.trim() || '(16) 99182-4410',
         fulfillmentType,
-        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress,
         paymentMethod,
         paymentStatus: 'pending',
         status: 'aguardando_pagamento',
@@ -495,7 +524,9 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           qty: item.qty,
         })),
         fulfillmentType,
-        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress,
+        deliveryFiscalAddress: fulfillmentType === 'retirada' ? undefined : address,
+        customerDocument: validPayerDocument,
         customerPhone: customerPhone.trim(),
         paymentMethod,
         isRecurring: makeRecurring,
@@ -959,7 +990,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           </div>
         )}
 
-        {errorBanner && (
+        {errorBanner && !cartOpen && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-sm text-[#964427]">
             <span className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 shrink-0" />
@@ -1716,7 +1747,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       <strong>{feedDaysRemaining} dias</strong>.
                     </p>
                     <p className="text-xs text-[#4E5C2E]">
-                      O aviso de reposição e o pedido recorrente são programados para 5 dias antes de acabar.
+                      Programe a próxima compra para uns 5 dias antes de acabar.
                     </p>
                   </div>
                   <CalendarClock className="h-8 w-8 shrink-0 text-[#556B2F]" />
@@ -1763,7 +1794,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             <p className="text-xs text-[#4E5C2E]">
                               Pet: {sub.petName || primaryPet.name} ·{' '}
                               {sub.paymentMethod === 'pix_automatico'
-                                ? 'Pix Automático'
+                                ? 'Pix'
                                 : 'Cartão'}
                             </p>
                             <h2 className="mt-1 text-base font-bold text-[#2C3618]">
@@ -1925,27 +1956,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </>
                 )}
               </div>
-
-              <div className="border-t border-[#DFD6BE] pt-4">
-                <label className="flex items-start gap-2.5 text-xs text-[#2C3618] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={lgpdConsent}
-                    onChange={(e) => {
-                      setLgpdConsent(e.target.checked);
-                      setFeedback(
-                        e.target.checked
-                          ? 'Preferência LGPD atualizada: avisos de vacina, ração e ofertas ativados.'
-                          : 'Preferência LGPD atualizada: mensagens promocionais desativadas (mantendo apenas avisos de pedido).',
-                      );
-                    }}
-                    className="mt-0.5 rounded border-[#DFD6BE]"
-                  />
-                  <span>
-                    Autorizo receber avisos da loja quando a ração estiver acabando, lembretes de vacina e ofertas (LGPD · você pode desativar quando quiser).
-                  </span>
-                </label>
-              </div>
             </div>
 
             <div className="lg:col-span-6 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 space-y-4">
@@ -1986,7 +1996,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </div>
 
                   <p className="text-xs text-[#4E5C2E]">
-                    A loja envia lembretes preventivos antes da data da vacina e do término do saco de ração cadastrado para {primaryPet.name}.
+                    Confira estas datas para marcar a próxima dose e repor a ração de {primaryPet.name}.
                   </p>
                 </>
               )}
@@ -2125,14 +2135,24 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     </div>
 
                     {fulfillmentType === 'entrega' && (
-                      <input
-                        type="text"
-                        required
-                        value={deliveryAddress}
-                        onChange={(e) => setDeliveryAddress(e.target.value)}
-                        placeholder="Endereço completo para entrega"
-                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
-                      />
+                      <>
+                        <AddressFields
+                          value={address}
+                          onChange={setAddress}
+                          required
+                          fieldClassName="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                          labelClassName="block text-[11px] text-[#4E5C2E]"
+                        />
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={addressComplement}
+                          onChange={(e) => setAddressComplement(e.target.value)}
+                          placeholder="Complemento ou ponto de referência"
+                          aria-label="Complemento ou ponto de referência"
+                          className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                        />
+                      </>
                     )}
                     <input
                       type="text"
@@ -2190,18 +2210,24 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         Esta loja ainda não configurou uma forma de pagamento.
                       </p>
                     )}
-                    {needsPayerDocument(dynamicMethod) && (
+                    {(needsPayerDocument(dynamicMethod) || fulfillmentType === 'entrega') && (
                       <input
+                        ref={documentRef}
                         type="text"
                         inputMode="numeric"
-                        required
+                        required={needsPayerDocument(dynamicMethod) || needsDeliveryDocument}
                         value={payerDocument}
                         onChange={(e) => setPayerDocument(e.target.value)}
-                        placeholder="CPF ou CNPJ de quem paga"
-                        aria-label="CPF ou CNPJ de quem paga"
+                        placeholder={documentLabel}
+                        aria-label={documentLabel}
+                        aria-invalid={isDocumentChecked && documentProblem !== ''}
+                        aria-describedby="documento-do-pedido-erro"
                         className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
                       />
                     )}
+                    <p id="documento-do-pedido-erro" role="alert" className="text-[11px] font-medium text-[#964427] empty:hidden">
+                      {isDocumentChecked && documentProblem}
+                    </p>
                     {dynamicMethod === 'credit_card' && (checkoutOptions?.maxInstallments || 1) > 1 && (
                       <select
                         value={dynamicInstallments}
@@ -2253,6 +2279,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                 {/* Resumo e botoes finais */}
                 <div className="border-t border-[#DFD6BE] bg-[#FAF6EC] p-5 space-y-2.5">
+                  {errorBanner && (
+                    <p role="alert" className="rounded-lg border border-[#964427]/40 bg-[#F8E9DF] px-3 py-2 text-xs font-medium text-[#964427]">
+                      {errorBanner}
+                    </p>
+                  )}
                   <div className="space-y-1 text-xs tabular-nums">
                     <div className="flex justify-between text-[#4E5C2E]">
                       <span>Subtotal estimado</span>

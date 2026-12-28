@@ -2,6 +2,7 @@
  * Rotas Multi-Provedor de Pagamentos das Vendas da Loja (Vitrine & PDV).
  * Assinaturas do SaaS permanecem isoladas em `server/saasBilling.ts`.
  */
+import { loadIssueSettings } from '../fiscalSales.ts';
 import type { Express, Response } from 'express';
 import type { PaymentMethodKey, PaymentProviderId, UserRole } from '../../src/types/domain.ts';
 import {
@@ -217,9 +218,12 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
         return;
       }
-      const options = await paymentOrchestrator.getPublicCheckoutOptions(storeId, ctx.extractRequestOrigin(req));
+      const [options, { triggers }] = await Promise.all([
+        paymentOrchestrator.getPublicCheckoutOptions(storeId, ctx.extractRequestOrigin(req)),
+        loadIssueSettings(storeId),
+      ]);
       res.setHeader('Cache-Control', 'public, max-age=15');
-      res.status(200).json({ ok: true, options, correlationId });
+      res.status(200).json({ ok: true, options: { ...options, requiresDeliveryDocument: Boolean(triggers?.delivery) }, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'CHECKOUT_OPTIONS_ERROR', 'Erro ao consultar opções de pagamento.', correlationId);
     }
