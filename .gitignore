@@ -7,5 +7,6 @@ coverage/
 .env*
 !.env.example
 tests/k6/results/
-
-auditoria-producao.csv
+campopet-audited.zip
+campopet-fiscal-corrigido.zip
+.aistudio/

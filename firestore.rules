@@ -37,8 +37,8 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == uid;
     }
 
-    function isBootstrapSuperAdmin() {
-      return isVerifiedUser() && authEmailLower() == 'aourui098@gmail.com';
+    function hasSuperAdminClaim() {
+      return isVerifiedUser() && request.auth.token.get('super_admin', false) == true;
     }
 
     function hasUserDoc() {
@@ -50,8 +50,7 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isBootstrapSuperAdmin()
-        || (isVerifiedUser() && request.auth.token.get('super_admin', false) == true)
+      return hasSuperAdminClaim()
         || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'super_admin');
     }
 
@@ -750,7 +749,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          (isBootstrapSuperAdmin() && isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
+          (hasSuperAdminClaim() && isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
           (isOwner(userId) && incoming().uid == request.auth.uid && hasValidInviteForAuth(incoming())) ||
           (isOwner(userId) && incoming().uid == request.auth.uid && incoming().email.lower() == authEmailLower() && incoming().role == 'customer' && incoming().storeId == '' && incoming().inviteId == '' && incoming().active == true)
         );
@@ -761,7 +760,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isBootstrapSuperAdmin() && isOwner(userId) && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
+          (hasSuperAdminClaim() && isOwner(userId) && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
           (isSuperAdmin() && existing().role != 'super_admin' && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
           (existing().storeId != '' && existing().role != 'super_admin' && isStoreAdmin(existing().storeId) && incoming().storeId == existing().storeId && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
           (isOwner(userId) && existing().role == 'customer' && hasValidInviteForAuth(incoming())) ||
@@ -824,6 +823,16 @@ service cloud.firestore {
 
       match /fiscalInbound/{docId} {
         allow get, list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow write: if false;
+      }
+
+      match /fiscalInboundIntegrations/{lockId} {
+        allow read, write: if false;
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(storeId) && isValidId(notificationId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow write: if false;
       }
 

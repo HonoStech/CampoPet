@@ -3,33 +3,32 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import compression from 'compression';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { FieldValue, type Transaction } from 'firebase-admin/firestore';
-import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
+import { FieldValue } from 'firebase-admin/firestore';
+import helmet from 'helmet';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
+import { filterFiscalEligibleItems } from '../src/lib/fiscalAutomation.ts';
 import {
   canTransitionOrderStatus,
   normalizeAndValidateOrderItems,
   OrderValidationError,
-  resolveStoreDiscounts,
   roundBrl,
   roundQty,
   type RequestedOrderItemInput,
-  parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
-import { formatBRL } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
   BillingInvoice,
   CatalogCategory,
-  Customer,
   FinancialEntry,
   FiscalDocument,
   OrderLineItem,
   OrderStatus,
+  OrganizationApiKey,
   PlanId,
   Product,
   ProductBatch,
@@ -50,45 +49,25 @@ import {
   EntitlementError,
   invalidateOrganizationEntitlementCache,
 } from './entitlementGuard.ts';
-import { flushAccessLogs, recordAccess } from './accessLog.ts';
-import { listContracts } from './contracting.ts';
 import {
   adminDb,
+  detectGoogleCredentialsStatus,
   FIREBASE_PROJECT_ID,
   FIRESTORE_DATABASE_ID,
   verifyBearerToken,
 } from './firebaseAdmin.ts';
-import { fiscalJobRef, type FiscalJob } from './fiscalJobs.ts';
-import { hasOpenNote } from './fiscalProvider.ts';
-import { startServerClock } from './serverClock.ts';
-import {
-  issueQueuedSale,
-  loadIssueSettings,
-  modelForOrder,
-  needsNote,
-  queueSaleIssue,
-  settleCanceledOrder,
-  triggerForStatus,
-} from './fiscalSales.ts';
+import { fiscalService } from './fiscalProvider.ts';
 import { logHttpRequest, logStructured, newCorrelationId } from './logger.ts';
-import { canWithdraw, withdrawalDeadline } from './planCancellation.ts';
-import { staffRole } from './pushNotifications.ts';
-import { createBoundedRateLimiter } from './rateLimiter.ts';
-import { registerContractRoutes } from './routes/contractRoutes.ts';
 import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
-import { registerPushRoutes } from './routes/pushRoutes.ts';
-import type { RouteContext } from './routes/routeContext.ts';
 import {
+  activateOrganizationSubscription,
   changeSubscriptionAddon,
   confirmSimulatedInvoice,
-  refreshOpenInvoices,
+  createSaasCheckoutSession,
+  processSaasWebhook,
+  verifySaasMercadoPagoWebhookSignature,
 } from './saasBilling.ts';
-import { activateDemoPlan, processSaasWebhook } from './saasSettlement.ts';
-import { verifySaasMercadoPagoWebhookSignature } from './mercadoPagoSaas.ts';
-import { cityUfLabel, requireMunicipio } from './municipios.ts';
-import { readDeliveryAddress } from './recipientAddress.ts';
-import { makeServerId } from './serverIds.ts';
 
 function extractRequestOrigin(req: Request): string {
   const rawProto = String(req.header('x-forwarded-proto') || req.protocol || 'http')
@@ -112,7 +91,6 @@ interface RequestWithCorrelation extends Request {
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const VALID_IDEMPOTENCY_RE = /^[a-zA-Z0-9_-]{8,128}$/;
-const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'aourui098@gmail.com';
 const DEFAULT_CONTACT_EMAIL = 'erik.honorato_rod@outlook.com';
 
 function todayIsoSaoPaulo(): string {
@@ -130,40 +108,9 @@ function addDaysIso(iso: string, days: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-/** Número de venda com data: quatro dígitos aleatórios sozinhos se repetiam em poucas centenas de vendas. */
-function makeOrderNumber(prefix: 'PDV' | 'PED', isoDate: string): string {
-  const suffix = crypto.randomInt(0, 36 ** 4).toString(36).toUpperCase().padStart(4, '0');
-  return `${prefix}-${isoDate.slice(2).replace(/-/g, '')}-${suffix}`;
+function makeServerId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 }
-
-/** Valor em reais vindo do cliente; `null` quando não é um número utilizável. */
-function parseMoneyInput(raw: unknown): number | null {
-  if (raw === null || raw === undefined || raw === '') return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && Math.abs(value) <= 10_000_000 ? roundBrl(value) : null;
-}
-
-/** Cliente e soma do que ele ainda deve no crediário. Só lê, para poder ser chamada antes das gravações da transação. */
-async function readCustomerCredit(tx: Transaction, storeId: string, customerId: string) {
-  const customerRef = adminDb.doc(`stores/${storeId}/customers/${customerId}`);
-  const [customerSnap, entriesSnap] = await Promise.all([
-    tx.get(customerRef),
-    tx.get(adminDb.collection(`stores/${storeId}/financialEntries`).where('customerId', '==', customerId)),
-  ]);
-  const openBrl = entriesSnap.docs
-    .map((d) => d.data() as FinancialEntry)
-    .filter((e) => e.type === 'crediario' && e.status !== 'pago')
-    .reduce((sum, e) => roundBrl(sum + Number(e.amountBrl || 0)), 0);
-  return {
-    customerRef,
-    customer: customerSnap.exists ? (customerSnap.data() as Partial<Customer>) : null,
-    openBrl,
-  };
-}
-
-const PDV_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const;
-const FINANCIAL_PAYMENT_METHODS = [...PDV_PAYMENT_METHODS, 'boleto'] as const;
-const ONLINE_PAYMENT_METHODS = ['pix', 'cartao', 'dinheiro', 'debito', 'boleto'] as const;
 
 function sendErrorResponse(
   res: Response,
@@ -194,18 +141,46 @@ function sendErrorResponse(
   }
   const typedErr = err as Error & {
     statusCode?: number;
-    code?: string;
+    code?: string | number;
     sefazCode?: string;
     recoverable?: boolean;
     document?: unknown;
   };
-  const statusCode = typedErr.statusCode || 500;
-  res.status(statusCode).json({
-    error: typedErr.code || (statusCode === 401 || statusCode === 403 ? 'FORBIDDEN' : fallbackCode),
-    message: err instanceof Error ? err.message : fallbackMessage,
-    ...(typedErr.sefazCode ? { sefazCode: typedErr.sefazCode } : {}),
-    ...(typedErr.recoverable !== undefined ? { recoverable: typedErr.recoverable } : {}),
-    ...(typedErr.document ? { document: typedErr.document } : {}),
+  const rawStatus =
+    typeof typedErr?.statusCode === 'number' &&
+    typedErr.statusCode >= 400 &&
+    typedErr.statusCode <= 599
+      ? typedErr.statusCode
+      : 500;
+  const isServerError = rawStatus >= 500;
+
+  if (isServerError) {
+    logStructured('error', 'api.error_5xx', correlationId, {
+      statusCode: rawStatus,
+      fallbackCode,
+      errorName: err instanceof Error ? err.name : typeof err,
+      errorCode: typedErr?.code !== undefined ? String(typedErr.code) : undefined,
+      errorMessage: err instanceof Error ? err.message : String(err || fallbackMessage),
+      ...(typedErr?.sefazCode ? { sefazCode: typedErr.sefazCode } : {}),
+    });
+  }
+
+  const safeCode = isServerError
+    ? fallbackCode
+    : (typeof typedErr?.code === 'string' && typedErr.code) ||
+      (rawStatus === 401 || rawStatus === 403 ? 'FORBIDDEN' : fallbackCode);
+  const safeMessage = isServerError
+    ? fallbackMessage
+    : err instanceof Error && err.message
+      ? err.message
+      : fallbackMessage;
+
+  res.status(rawStatus).json({
+    error: safeCode,
+    message: safeMessage,
+    ...(typedErr?.sefazCode ? { sefazCode: typedErr.sefazCode } : {}),
+    ...(typedErr?.recoverable !== undefined ? { recoverable: typedErr.recoverable } : {}),
+    ...(typedErr?.document ? { document: typedErr.document } : {}),
     correlationId,
   });
 }
@@ -215,7 +190,7 @@ async function resolveCallerAccess(
   email: string | undefined,
   emailVerified: boolean | undefined,
   storeId: string,
-  options: { allowSuspended?: boolean } = {},
+  isSuperAdminClaim = false,
 ): Promise<{
   effectiveRole: UserRole;
   displayName: string;
@@ -238,8 +213,8 @@ async function resolveCallerAccess(
     throw err;
   }
 
-  const store = { ...(storeSnap.data() as Omit<StoreTenant, 'id'>), id: storeSnap.id };
-  if (store.status === 'suspended' && !options.allowSuspended) {
+  const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
+  if (store.status === 'suspended') {
     const err = new Error('Loja temporariamente suspensa.');
     (err as Error & { statusCode?: number }).statusCode = 403;
     throw err;
@@ -247,9 +222,8 @@ async function resolveCallerAccess(
 
   const userProfile = userSnap.exists ? (userSnap.data() as Partial<UserProfile>) : null;
   const emailLower = (email || '').trim().toLowerCase();
-  const isBootstrapSuper = emailLower === BOOTSTRAP_SUPER_ADMIN_EMAIL;
   const isSuper =
-    isBootstrapSuper ||
+    isSuperAdminClaim === true ||
     (userProfile?.active === true && userProfile?.role === 'super_admin');
   const isDemoStore =
     store.isDemo === true &&
@@ -270,11 +244,17 @@ async function resolveCallerAccess(
     };
   }
 
-  const role = await staffRole(userProfile, store);
-  if (role) {
+  if (
+    userProfile &&
+    userProfile.active === true &&
+    (userProfile.storeId === storeId ||
+      ((userProfile.role === 'admin' || userProfile.role === 'manager') &&
+        Boolean(userProfile.organizationId) &&
+        userProfile.organizationId === store.organizationId))
+  ) {
     return {
-      effectiveRole: role,
-      displayName: userProfile?.displayName || emailLower || 'Usuário CampoPet',
+      effectiveRole: (userProfile.role as UserRole) || 'customer',
+      displayName: userProfile.displayName || emailLower || 'Usuário CampoPet',
       store,
     };
   }
@@ -302,6 +282,7 @@ async function resolveStorefrontCustomerAccess(
   email: string | undefined,
   emailVerified: boolean | undefined,
   storeId: string,
+  isSuperAdminClaim = false,
 ): Promise<{
   effectiveRole: UserRole;
   displayName: string;
@@ -324,7 +305,7 @@ async function resolveStorefrontCustomerAccess(
     throw err;
   }
 
-  const store = { ...(storeSnap.data() as Omit<StoreTenant, 'id'>), id: storeSnap.id };
+  const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
   if (store.status === 'suspended') {
     const err = new Error('Loja temporariamente suspensa.');
     (err as Error & { statusCode?: number }).statusCode = 403;
@@ -334,7 +315,7 @@ async function resolveStorefrontCustomerAccess(
   const userProfile = userSnap.exists ? (userSnap.data() as Partial<UserProfile>) : null;
   const emailLower = (email || '').trim().toLowerCase();
   const isSuper =
-    emailLower === BOOTSTRAP_SUPER_ADMIN_EMAIL ||
+    isSuperAdminClaim === true ||
     (userProfile?.active === true && userProfile?.role === 'super_admin');
   const isDemoStore =
     store.isDemo === true &&
@@ -355,8 +336,23 @@ async function resolveStorefrontCustomerAccess(
     };
   }
 
+  if (
+    userProfile &&
+    userProfile.active === true &&
+    (userProfile.storeId === storeId ||
+      ((userProfile.role === 'admin' || userProfile.role === 'manager') &&
+        Boolean(userProfile.organizationId) &&
+        userProfile.organizationId === store.organizationId))
+  ) {
+    return {
+      effectiveRole: (userProfile.role as UserRole) || 'customer',
+      displayName: userProfile.displayName || emailLower || 'Cliente CampoPet',
+      store,
+    };
+  }
+
   return {
-    effectiveRole: (await staffRole(userProfile, store)) || 'customer',
+    effectiveRole: 'customer',
     displayName: userProfile?.displayName || emailLower.split('@')[0] || 'Cliente CampoPet',
     store,
   };
@@ -372,12 +368,14 @@ async function restoreOrderStockInTx(
   reason: string,
 ): Promise<void> {
   if (order.stockRestored) return;
-  const lineItems = parseOrderLineItems(order.itemsPayload);
-  if (lineItems.length === 0) {
-    // Pedidos antigos com muitos itens foram gravados cortados: o estorno precisa ser manual.
-    logStructured('error', 'orders.stock_restore_failed', newCorrelationId(), { storeId, orderId });
-    return;
+  let lineItems: OrderLineItem[] = [];
+  try {
+    const parsed = JSON.parse(order.itemsPayload || '[]');
+    if (Array.isArray(parsed)) lineItems = parsed as OrderLineItem[];
+  } catch {
+    lineItems = [];
   }
+  if (lineItems.length === 0) return;
 
   const variantRefs = lineItems.map((l) =>
     adminDb.doc(`stores/${storeId}/productVariants/${l.variantId}`),
@@ -419,6 +417,87 @@ async function restoreOrderStockInTx(
   tx.update(adminDb.doc(`stores/${storeId}/orders/${orderId}`), {
     stockRestored: true,
   });
+}
+
+export interface BoundedRateLimiter {
+  checkAndRecord(
+    key: string,
+    now?: number,
+  ): { allowed: boolean; remaining: number; retryAfterSec: number };
+  size(): number;
+}
+
+interface SlidingCounterBucket {
+  windowStart: number;
+  count: number;
+  prevCount: number;
+}
+
+export function createBoundedRateLimiter(options: {
+  windowMs: number;
+  maxPerWindow: number;
+  maxKeys?: number;
+}): BoundedRateLimiter {
+  const { windowMs, maxPerWindow, maxKeys = 5000 } = options;
+  const buckets = new Map<string, SlidingCounterBucket>();
+  let lastPruneAt = 0;
+
+  const prune = (now: number) => {
+    lastPruneAt = now;
+    const expireBefore = now - windowMs * 2;
+    for (const [k, b] of buckets.entries()) {
+      if (b.windowStart < expireBefore) {
+        buckets.delete(k);
+      }
+    }
+    while (buckets.size >= maxKeys) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      buckets.delete(oldestKey);
+    }
+  };
+
+  return {
+    checkAndRecord(key: string, now = Date.now()) {
+      const safeKey = String(key || 'unknown').slice(0, 64);
+      const currentWindowStart = Math.floor(now / windowMs) * windowMs;
+      let bucket = buckets.get(safeKey);
+
+      if (!bucket) {
+        if (buckets.size >= maxKeys && now - lastPruneAt > 1_000) {
+          prune(now);
+        } else if (buckets.size >= maxKeys) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey !== undefined) buckets.delete(oldestKey);
+        }
+        bucket = { windowStart: currentWindowStart, count: 0, prevCount: 0 };
+      } else if (bucket.windowStart !== currentWindowStart) {
+        const windowsElapsed = Math.floor((currentWindowStart - bucket.windowStart) / windowMs);
+        bucket.prevCount = windowsElapsed === 1 ? bucket.count : 0;
+        bucket.count = 0;
+        bucket.windowStart = currentWindowStart;
+      }
+
+      const elapsedRatio = Math.min(1, Math.max(0, (now - currentWindowStart) / windowMs));
+      const weightedCount = bucket.prevCount * (1 - elapsedRatio) + bucket.count;
+
+      if (weightedCount >= maxPerWindow) {
+        buckets.delete(safeKey);
+        buckets.set(safeKey, bucket);
+        const retryAfterSec = Math.max(1, Math.ceil((currentWindowStart + windowMs - now) / 1000));
+        return { allowed: false, remaining: 0, retryAfterSec };
+      }
+
+      bucket.count += 1;
+      buckets.delete(safeKey);
+      buckets.set(safeKey, bucket);
+      const remaining = Math.max(0, Math.floor(maxPerWindow - (weightedCount + 1)));
+      return { allowed: true, remaining, retryAfterSec: 0 };
+    },
+    size() {
+      return buckets.size;
+    },
+  };
 }
 
 export interface ServerPublicCatalogCache<T> {
@@ -541,6 +620,52 @@ export function createApiApp(): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  if (process.env.NODE_ENV === 'production') {
+    app.use(compression());
+    app.use(
+      helmet({
+        // AI Studio preview renders the app inside an iframe, so X-Frame-Options is omitted.
+        frameguard: false,
+        crossOriginEmbedderPolicy: false,
+        crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+        hsts: { maxAge: 31536000, includeSubDomains: true },
+        noSniff: true,
+        contentSecurityPolicy: {
+          reportOnly: true,
+          directives: {
+            defaultSrc: ["'self'"],
+            scriptSrc: [
+              "'self'",
+              'https://apis.google.com',
+              'https://www.gstatic.com',
+              'https://*.firebaseapp.com',
+            ],
+            styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+            fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+            imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+            connectSrc: [
+              "'self'",
+              'https://*.googleapis.com',
+              'https://*.firebaseio.com',
+              'wss://*.firebaseio.com',
+              'https://*.firebaseapp.com',
+              'https://securetoken.googleapis.com',
+              'https://identitytoolkit.googleapis.com',
+              'https://accounts.google.com',
+            ],
+            frameSrc: [
+              "'self'",
+              'https://*.firebaseapp.com',
+              'https://accounts.google.com',
+            ],
+            objectSrc: ["'none'"],
+            baseUri: ["'self'"],
+          },
+        },
+      }),
+    );
+  }
+
   const publicCatalogCache = createPublicCatalogCache<PublicCatalogCacheItem>({
     baseTtlMs: 30_000,
     jitterRatio: 0.2,
@@ -577,14 +702,12 @@ export function createApiApp(): express.Express {
     next();
   });
 
-  app.use('/api', recordAccess);
   app.use(
     '/api',
     express.json({
       limit: '4mb',
       verify: (req, _res, buf) => {
-        // Só a conferência de assinatura dos webhooks usa o corpo original.
-        if (/webhook/.test(req.url || '')) (req as RequestWithCorrelation).rawBody = Buffer.from(buf);
+        (req as RequestWithCorrelation).rawBody = Buffer.from(buf);
       },
     }),
   );
@@ -602,7 +725,7 @@ export function createApiApp(): express.Express {
         projectId: FIREBASE_PROJECT_ID,
         databaseId: FIRESTORE_DATABASE_ID,
         billingProvider: 'mercadopago_saas',
-        fiscalProvider: 'sefaz',
+        fiscalProvider: 'notaas',
         uptimeSec: Math.round(process.uptime()),
         correlationId,
       });
@@ -610,12 +733,25 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      await adminDb.doc('test/connection').get();
+      const firestorePromise = adminDb.doc('test/connection').get();
+      firestorePromise.catch(() => undefined);
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(
+          () => reject(new Error('Firestore deep health check timed out')),
+          5_000,
+        );
+      });
+      try {
+        await Promise.race([firestorePromise, timeoutPromise]);
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      }
       res.status(200).json({
         status: 'ok',
         firestore: 'reachable',
         billingProvider: 'mercadopago_saas',
-        fiscalProvider: 'sefaz',
+        fiscalProvider: 'notaas',
         latencyMs: Math.round(performance.now() - started),
         correlationId,
       });
@@ -639,16 +775,13 @@ export function createApiApp(): express.Express {
       id?: string | number;
       type?: string;
       action?: string;
-      data?: { id?: string | number; payment_id?: string | number };
+      data?: { id?: string | number; external_reference?: string };
     };
 
     const eventType = String(body.type || body.action || req.query.topic || '').toLowerCase();
-    const resourceId = String(req.query['data.id'] || body.data?.id || req.query.id || '').trim();
+    const resourceId = String(body.data?.id || req.query['data.id'] || req.query.id || '').trim();
 
-    // Contestação no cartão: o número do aviso é o da contestação, e o do pagamento vem ao lado.
-    const isChargeback = eventType.includes('chargeback');
     const isBillingEvent =
-      isChargeback ||
       eventType.includes('payment') ||
       eventType.includes('preapproval') ||
       eventType.includes('subscription');
@@ -678,10 +811,7 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const paymentId = String(body.data?.payment_id || '').trim();
-      const result = await processSaasWebhook(
-        isChargeback ? { eventType: 'payment', resourceId: paymentId || resourceId, correlationId } : { eventType, resourceId, correlationId },
-      );
+      const result = await processSaasWebhook({ eventType, resourceId, correlationId });
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
       logStructured('error', 'saas_webhook.error', correlationId, {
@@ -691,21 +821,25 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 2b. Rotas fiscais e de pagamento, em módulos próprios
-  const routeContext: RouteContext = {
+  // 2b. Rotas fiscais (Notaas & NNotas) e pagamentos multi-provedor registradas via módulos dedicados
+  registerFiscalRoutes(app, {
     validIdRe: VALID_ID_RE,
     validIdempotencyRe: VALID_IDEMPOTENCY_RE,
     extractRequestOrigin,
     sendErrorResponse,
     resolveCallerAccess,
-    requireSuperAdmin: requireSuperAdminCaller,
     resolveStorefrontCustomerAccess,
     invalidatePublicCatalogCache: (id?: string) => publicCatalogCache.invalidate(id),
-  };
-  registerFiscalRoutes(app, routeContext);
-  registerPushRoutes(app, routeContext);
-  registerPaymentRoutes(app, routeContext);
-  registerContractRoutes(app, routeContext);
+  });
+  registerPaymentRoutes(app, {
+    validIdRe: VALID_ID_RE,
+    validIdempotencyRe: VALID_IDEMPOTENCY_RE,
+    extractRequestOrigin,
+    sendErrorResponse,
+    resolveCallerAccess,
+    resolveStorefrontCustomerAccess,
+    invalidatePublicCatalogCache: (id?: string) => publicCatalogCache.invalidate(id),
+  });
 
   // 3. Organizacao, Assinatura, Quotas & Faturamento SaaS
   app.get('/api/org/billing', async (req: RequestWithCorrelation, res: Response) => {
@@ -718,51 +852,33 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const { store, effectiveRole } = await resolveCallerAccess(
+      await resolveCallerAccess(
         decoded.uid,
         decoded.email,
         decoded.email_verified,
         storeId,
-        { allowSuspended: true },
+        decoded.super_admin === true,
       );
-      // A loja suspensa só mostra o plano a quem pode pagar ou cancelar.
-      if (store.status === 'suspended' && effectiveRole !== 'admin') {
-        res.status(403).json({ error: 'FORBIDDEN', message: 'Loja temporariamente suspensa.', correlationId });
-        return;
-      }
-      // Cliente da loja virtual não vê nada da empresa. Da equipe, só quem administra vê as cobranças.
-      if (effectiveRole === 'customer' && !store.isDemo) {
-        res.status(403).json({ error: 'FORBIDDEN', message: 'Só a equipe da loja vê o plano.', correlationId });
-        return;
-      }
-      const isManaging = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
-      if (req.query.check === '1' && isManaging && store.organizationId) await refreshOpenInvoices(store.organizationId, correlationId);
 
       const state = await ensureOrganizationStateForStore(storeId);
       const quotas = computeEffectiveQuotas(state.subscription);
 
-      const [invoices, contracts, storeDocs] = await Promise.all([
-        isManaging
-          ? adminDb
-              .collection(`organizations/${state.organization.id}/invoices`)
-              .orderBy('issuedAt', 'desc')
-              .limit(20)
-              .get()
-              .then((s) => s.docs)
-          : [],
-        effectiveRole === 'admin' && !store.isDemo ? listContracts(state.organization.id) : [],
-        isManaging
-          ? adminDb
-              .collection('stores')
-              .where('organizationId', '==', state.organization.id)
-              .limit(30)
-              .get()
-              .then((s) => s.docs)
-          : [],
+      const [invoicesSnap, storesSnap, apiKeysSnap] = await Promise.all([
+        adminDb
+          .collection(`organizations/${state.organization.id}/invoices`)
+          .orderBy('issuedAt', 'desc')
+          .limit(20)
+          .get(),
+        adminDb
+          .collection('stores')
+          .where('organizationId', '==', state.organization.id)
+          .limit(30)
+          .get(),
+        adminDb
+          .collection(`organizations/${state.organization.id}/apiKeys`)
+          .limit(20)
+          .get(),
       ]);
-      const activeStores = storeDocs
-        .map((d) => ({ ...(d.data() as Omit<StoreTenant, 'id'>), id: d.id }))
-        .filter((s) => s.status !== 'suspended');
 
       res.status(200).json({
         organization: state.organization,
@@ -772,19 +888,83 @@ export function createApiApp(): express.Express {
           ...quotas,
           features: Array.from(quotas.features),
         },
-        invoices: invoices.map((d) => {
-          const invoice = { ...(d.data() as BillingInvoice), id: d.id };
-          return canWithdraw(invoice) ? { ...invoice, withdrawUntil: withdrawalDeadline(String(invoice.paidAt)) } : invoice;
-        }),
-        contracts,
-        isStoreSuspended: store.status === 'suspended',
-        // Só o administrador entra nas filiais. O gerente transfere estoque para elas: basta saber o nome.
-        stores: store.isDemo || effectiveRole === 'admin' ? activeStores : [store],
-        transferTargets: activeStores.filter((s) => s.id !== storeId).map(({ id, name }) => ({ id, name })),
+        invoices: invoicesSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<BillingInvoice, 'id'>),
+        })),
+        stores: storesSnap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<StoreTenant, 'id'>),
+          }))
+          .filter((s) => s.status !== 'suspended'),
+        apiKeys: apiKeysSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<OrganizationApiKey, 'id'>),
+        })),
         correlationId,
       });
     } catch (err) {
       sendErrorResponse(res, err, 'BILLING_LOAD_ERROR', 'Falha ao carregar plano.', correlationId);
+    }
+  });
+
+  app.post('/api/billing/checkout', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const decoded = await verifyBearerToken(req.headers.authorization);
+      const body = (req.body || {}) as {
+        storeId?: string;
+        targetPlanId?: PlanId;
+        billingCycle?: BillingCycle;
+        paymentMethod?: 'pix' | 'cartao_recorrente';
+        addons?: Partial<Record<AddonId, number>>;
+      };
+      const storeId = String(body.storeId || '').trim();
+      if (!VALID_ID_RE.test(storeId)) {
+        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
+        return;
+      }
+
+      const access = await resolveCallerAccess(
+        decoded.uid,
+        decoded.email,
+        decoded.email_verified,
+        storeId,
+        decoded.super_admin === true,
+      );
+      if (access.effectiveRole !== 'admin') {
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Apenas o Proprietário / Administrador pode alterar a assinatura.',
+          correlationId,
+        });
+        return;
+      }
+
+      const targetPlanId: PlanId =
+        body.targetPlanId === 'starter' || body.targetPlanId === 'pro'
+          ? body.targetPlanId
+          : 'essential';
+      const billingCycle: BillingCycle =
+        body.billingCycle === 'annual' ? 'annual' : 'monthly';
+      const paymentMethod =
+        body.paymentMethod === 'cartao_recorrente' ? 'cartao_recorrente' : 'pix';
+
+      const result = await createSaasCheckoutSession({
+        storeId,
+        store: access.store,
+        targetPlanId,
+        billingCycle,
+        paymentMethod,
+        payerEmail: decoded.email || access.store.ownerEmail,
+        addons: body.addons,
+        correlationId,
+      });
+
+      res.status(200).json({ ok: true, ...result, correlationId });
+    } catch (err) {
+      sendErrorResponse(res, err, 'CHECKOUT_ERROR', 'Erro ao gerar cobrança.', correlationId);
     }
   });
 
@@ -808,15 +988,18 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
       if (access.effectiveRole !== 'admin') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
 
-      const { organization } = await ensureOrganizationStateForStore(storeId, access.store);
-      await confirmSimulatedInvoice({ organizationId: organization.id, store: access.store, invoiceId });
-      const { subscription } = await ensureOrganizationStateForStore(storeId, access.store);
+      const subscription = await confirmSimulatedInvoice({
+        storeId,
+        store: access.store,
+        invoiceId,
+      });
 
       res.status(200).json({ ok: true, subscription, correlationId });
     } catch (err) {
@@ -843,6 +1026,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
       if (access.effectiveRole !== 'admin') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
@@ -853,7 +1037,7 @@ export function createApiApp(): express.Express {
         storeId,
         store: access.store,
         addonId: body.addonId,
-        delta: Number(body.delta ?? 1),
+        delta: Number(body.delta || 1),
         payerEmail: decoded.email || access.store.ownerEmail,
         correlationId,
       });
@@ -886,11 +1070,12 @@ export function createApiApp(): express.Express {
           decoded.email,
           decoded.email_verified,
           storeId,
+          decoded.super_admin === true,
         );
-        if (!access.store.isDemo) {
+        if (access.store.isDemo !== true) {
           res.status(403).json({
             error: 'FORBIDDEN',
-            message: 'A troca livre de plano existe apenas na loja de demonstração.',
+            message: 'A simulação de planos está disponível apenas para lojas de demonstração.',
             correlationId,
           });
           return;
@@ -916,7 +1101,7 @@ export function createApiApp(): express.Express {
           }
         }
 
-        const sub = await activateDemoPlan({
+        const sub = await activateOrganizationSubscription({
           organizationId: organization.id,
           targetPlanId: planId,
           billingCycle,
@@ -1211,8 +1396,8 @@ export function createApiApp(): express.Express {
           totalBrl: 261.06,
           accessKey: '35261212345678000190650010000000111000000118',
           protocol: '135260004192881',
-          provider: 'sefaz',
-          externalId: '',
+          provider: 'notaas',
+          externalId: 'notaas_sim_demo_11',
           danfeSummary: 'NFC-e Nº 11 · Série 001 · Mariana Almeida Silva · R$ 261,06 (Autorizada)',
           environment: 'simulator',
           xmlContent:
@@ -1233,8 +1418,8 @@ export function createApiApp(): express.Express {
           totalBrl: 1250.0,
           accessKey: '35261212345678000190550010000000031000000034',
           protocol: '135260004192510',
-          provider: 'sefaz',
-          externalId: '',
+          provider: 'notaas',
+          externalId: 'notaas_sim_demo_03',
           danfeSummary: 'NF-e Nº 3 · Série 001 · Agropecuária Boa Safra Ltda · R$ 1.250,00 (Autorizada)',
           environment: 'simulator',
           xmlContent:
@@ -1331,6 +1516,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
       if (!access.store.isDemo || access.effectiveRole !== 'admin') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
@@ -1371,6 +1557,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
       if (
         access.effectiveRole !== 'admin' &&
@@ -1385,12 +1572,6 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const openingFloat = parseMoneyInput(body.openingFloatBrl ?? 0);
-      if (openingFloat === null || openingFloat < 0) {
-        res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Informe um fundo de troco válido.', correlationId });
-        return;
-      }
-
       const ent = await assertEntitlementForStore(
         storeId,
         {
@@ -1401,7 +1582,7 @@ export function createApiApp(): express.Express {
         access.store,
       );
 
-      const openingFloatBrl = openingFloat;
+      const openingFloatBrl = roundBrl(Math.max(0, Number(body.openingFloatBrl || 0)));
       const sessionId = makeServerId('reg');
       const nowIso = new Date().toISOString();
       const registerName =
@@ -1477,43 +1658,29 @@ export function createApiApp(): express.Express {
           decoded.email,
           decoded.email_verified,
           storeId,
+          decoded.super_admin === true,
         );
         if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
 
-        const amountBrl = parseMoneyInput(body.amountBrl);
-        if (amountBrl === null || amountBrl <= 0) {
+        const amountBrl = roundBrl(Number(body.amountBrl || 0));
+        if (amountBrl <= 0) {
           res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Valor deve ser positivo.', correlationId });
           return;
         }
-        const moveType = body.type;
-        if (moveType !== 'sangria' && moveType !== 'suprimento') {
-          res.status(400).json({ error: 'INVALID_MOVEMENT', message: 'Informe sangria ou suprimento.', correlationId });
-          return;
-        }
+        const moveType = body.type === 'sangria' ? 'sangria' : 'suprimento';
 
         const updated = await adminDb.runTransaction(async (tx) => {
           const ref = adminDb.doc(`stores/${storeId}/registerSessions/${sessionId}`);
           const snap = await tx.get(ref);
-          if (!snap.exists) {
-            throw new OrderValidationError('REGISTER_NOT_FOUND', 'Sessão de caixa não encontrada.', 404);
-          }
+          if (!snap.exists) throw new Error('Sessão de caixa não encontrada.');
           const cur = snap.data() as RegisterSession;
-          if (cur.status !== 'open') {
-            throw new OrderValidationError('REGISTER_CLOSED', 'Este caixa já foi fechado.', 409);
-          }
+          if (cur.status !== 'open') throw new Error('Este caixa já foi fechado.');
 
-          const available = roundBrl(cur.expectedCashBrl || 0);
-          if (moveType === 'sangria' && amountBrl > available) {
-            throw new OrderValidationError(
-              'INSUFFICIENT_CASH',
-              `A sangria passa do dinheiro em caixa. Disponível: R$ ${available.toFixed(2).replace('.', ',')}.`,
-              409,
-            );
-          }
-          const expectedCashBrl = roundBrl(available + (moveType === 'sangria' ? -amountBrl : amountBrl));
+          const delta = moveType === 'sangria' ? -amountBrl : amountBrl;
+          const expectedCashBrl = roundBrl(Math.max(0, (cur.expectedCashBrl || 0) + delta));
           const movement: RegisterCashMovement = {
             id: makeServerId('rmov'),
             type: moveType,
@@ -1561,26 +1728,21 @@ export function createApiApp(): express.Express {
           decoded.email,
           decoded.email_verified,
           storeId,
+          decoded.super_admin === true,
         );
         if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
 
-        const closingCountedBrl = parseMoneyInput(body.closingCountedBrl);
-        if (closingCountedBrl === null || closingCountedBrl < 0) {
-          res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Informe o valor contado no caixa.', correlationId });
-          return;
-        }
         const { organization } = await ensureOrganizationStateForStore(storeId, access.store);
+        const closingCountedBrl = roundBrl(Math.max(0, Number(body.closingCountedBrl || 0)));
 
         const closed = await adminDb.runTransaction(async (tx) => {
           const ref = adminDb.doc(`stores/${storeId}/registerSessions/${sessionId}`);
           const usageRef = adminDb.doc(`organizations/${organization.id}/usageMeters/current`);
           const [snap, usageSnap] = await tx.getAll(ref, usageRef);
-          if (!snap.exists) {
-            throw new OrderValidationError('REGISTER_NOT_FOUND', 'Sessão de caixa não encontrada.', 404);
-          }
+          if (!snap.exists) throw new Error('Sessão de caixa não encontrada.');
           const cur = snap.data() as RegisterSession;
           if (cur.status === 'closed') return cur;
 
@@ -1663,6 +1825,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
       if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
         res.status(403).json({
@@ -1674,38 +1837,6 @@ export function createApiApp(): express.Express {
       }
 
       const ent = await assertEntitlementForStore(storeId, { feature: 'pdv_offline' }, access.store);
-
-      const paymentMethod = body.paymentMethod ?? 'dinheiro';
-      if (!PDV_PAYMENT_METHODS.includes(paymentMethod)) {
-        res.status(400).json({ error: 'INVALID_PAYMENT_METHOD', message: 'Forma de pagamento inválida.', correlationId });
-        return;
-      }
-      const requestedDiscount = Number(body.discountPercent ?? 0);
-      if (!Number.isFinite(requestedDiscount)) {
-        res.status(400).json({ error: 'INVALID_DISCOUNT', message: 'Desconto inválido.', correlationId });
-        return;
-      }
-      const discountPercent = Math.min(30, Math.max(0, requestedDiscount));
-      const customerId = String(body.customerId || '').trim();
-      if (paymentMethod === 'crediario') {
-        if (!VALID_ID_RE.test(customerId)) {
-          res.status(422).json({
-            error: 'CUSTOMER_REQUIRED',
-            message: 'Venda no crediário precisa de um cliente cadastrado.',
-            correlationId,
-          });
-          return;
-        }
-        await assertEntitlementForStore(storeId, { feature: 'crediario_caderneta' }, access.store);
-      }
-
-      const noteDocument = normalizeCpfOrCnpj(String(body.customerDocument || ''));
-      const registeredDocument =
-        noteDocument && VALID_ID_RE.test(customerId)
-          ? normalizeCpfOrCnpj(String((await adminDb.doc(`stores/${storeId}/customers/${customerId}`).get()).data()?.document || ''))
-          : '';
-      // O documento é de outra pessoa: o nome, a inscrição e o endereço do cliente da venda não podem ir na nota.
-      const isNoteForOther = registeredDocument !== '' && registeredDocument !== noteDocument;
 
       const items = Array.isArray(body.items) ? body.items : [];
       if (items.length === 0 || items.length > 80) {
@@ -1725,12 +1856,8 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      // No modo automático quem decide é a loja, não a tela do caixa; no manual vale a escolha do operador.
-      const issueSettings = await loadIssueSettings(storeId);
-      const isAutomaticIssue = Boolean(issueSettings.triggers?.counter);
-      const requestedModel = body.issueFiscalDoc === '55' || body.issueFiscalDoc === '65' ? body.issueFiscalDoc : null;
-      const issueModel = requestedModel || (isAutomaticIssue ? '65' : null);
-
+      const paymentMethod = body.paymentMethod || 'dinheiro';
+      const discountPercent = Math.min(30, Math.max(0, Number(body.discountPercent || 0)));
       const today = todayIsoSaoPaulo();
       const idempRef = adminDb.doc(
         `stores/${storeId}/idempotencyKeys/pdv_${clientTransactionId}`,
@@ -1741,13 +1868,12 @@ export function createApiApp(): express.Express {
         if (idempSnap.exists) {
           const prev = idempSnap.data() as { orderId: string };
           const prevOrderSnap = await tx.get(adminDb.doc(`stores/${storeId}/orders/${prev.orderId}`));
-          const prevOrder = prevOrderSnap.exists
-            ? { id: prevOrderSnap.id, ...(prevOrderSnap.data() as Omit<StoreOrder, 'id'>) }
-            : null;
           return {
             idempotentReplay: true,
-            order: prevOrder,
-            fiscalNotice: '',
+            order: prevOrderSnap.exists
+              ? ({ id: prevOrderSnap.id, ...(prevOrderSnap.data() as Omit<StoreOrder, 'id'>) })
+              : null,
+            lineItems: [] as OrderLineItem[],
           };
         }
 
@@ -1757,26 +1883,11 @@ export function createApiApp(): express.Express {
         );
         const [regSnap, ...variantSnaps] = await tx.getAll(regRef, ...variantRefs);
         if (!regSnap.exists) {
-          throw new OrderValidationError(
-            'REGISTER_NOT_FOUND',
-            'Sessão de caixa não encontrada. Abra um caixa PDV antes de vender.',
-            409,
-          );
+          throw new Error('Sessão de caixa não encontrada. Abra um caixa PDV antes de vender.');
         }
         const reg = regSnap.data() as RegisterSession;
         if (reg.status !== 'open') {
-          throw new OrderValidationError(
-            'REGISTER_CLOSED',
-            'Caixa PDV fechado. Abra um novo caixa para registrar vendas.',
-            409,
-          );
-        }
-
-        const credit = paymentMethod === 'crediario' ? await readCustomerCredit(tx, storeId, customerId) : null;
-        // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
-        const isOfflineReplay = Boolean(body.createdOfflineAt);
-        if (credit && !credit.customer && !isOfflineReplay) {
-          throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente do crediário não encontrado no cadastro.', 422);
+          throw new Error('Caixa PDV fechado. Abra um novo caixa para registrar vendas.');
         }
 
         const variantsById = new Map<string, ProductVariant>();
@@ -1810,14 +1921,6 @@ export function createApiApp(): express.Express {
           const q = roundQty3(Number(raw.qty || 0));
           if (!variantsById.has(vid) || !Number.isFinite(q) || q <= 0) {
             throw new OrderValidationError('INVALID_PDV_ITEM', `Item inválido (${vid}).`, 400);
-          }
-          const variant = variantsById.get(vid)!;
-          if (!variant.isBulk && !Number.isInteger(q)) {
-            throw new OrderValidationError(
-              'NON_INTEGER_UNIT_QTY',
-              `${variant.productName} (${variant.label}) é vendido por unidade inteira.`,
-              400,
-            );
           }
           qtyMap.set(vid, roundQty3((qtyMap.get(vid) || 0) + q));
         }
@@ -1896,28 +1999,8 @@ export function createApiApp(): express.Express {
 
         const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
         const totalBrl = roundBrl(Math.max(0, subtotalBrl - discountBrl));
-        let creditWarning: string | undefined;
-        const creditLimit = Number(credit?.customer?.creditLimit) || 0;
-        if (credit && creditLimit > 0 && roundBrl(credit.openBrl + totalBrl) > creditLimit) {
-          const available = roundBrl(Math.max(0, creditLimit - credit.openBrl));
-          const detail = `limite ${formatBRL(creditLimit)}, em aberto ${formatBRL(credit.openBrl)}, disponível ${formatBRL(available)}`;
-          if (!isOfflineReplay) {
-            throw new OrderValidationError(
-              'CREDIT_LIMIT_EXCEEDED',
-              `Venda acima do limite de crédito do cliente (${detail}). Receba parte da dívida, use outra forma de pagamento ou peça ao gerente para rever o limite.`,
-              422,
-            );
-          }
-          creditWarning = `Venda feita sem internet passou do limite de crédito do cliente (${detail}, venda ${formatBRL(totalBrl)}).`;
-        }
-        if (credit?.customer) {
-          tx.update(credit.customerRef, {
-            creditBalance: roundBrl(credit.openBrl + totalBrl),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
         const orderId = makeServerId('pdv');
-        const orderNumber = makeOrderNumber('PDV', today);
+        const orderNumber = `PDV-${Math.floor(1000 + crypto.randomInt(0, 8999))}`;
         const itemsSummary = lineItems
           .map((l) => (l.isBulk ? `${l.qty} kg ${l.productName}` : `${l.qty}x ${l.productName}`))
           .join(' · ')
@@ -1932,11 +2015,9 @@ export function createApiApp(): express.Express {
 
         const orderDoc: Omit<StoreOrder, 'id'> = {
           orderNumber,
-          customerUid: customerId || decoded.uid,
+          customerUid: body.customerId || decoded.uid,
           customerName: (body.customerName || 'Consumidor Balcão').slice(0, 140),
           customerPhone: '',
-          ...(noteDocument ? { customerDocument: noteDocument } : {}),
-          ...(isNoteForOther ? { noteRecipientName: 'Consumidor Final' } : {}),
           fulfillmentType: 'retirada',
           deliveryAddress: `PDV Balcão · ${reg.registerName}`,
           paymentMethod: orderPayMethod,
@@ -1945,7 +2026,7 @@ export function createApiApp(): express.Express {
           stockRestored: false,
           status: 'entregue',
           itemsSummary,
-          itemsPayload: JSON.stringify(lineItems),
+          itemsPayload: JSON.stringify(lineItems).slice(0, 1950),
           itemCount: lineItems.length,
           subtotalBrl,
           discountBrl,
@@ -1989,7 +2070,7 @@ export function createApiApp(): express.Express {
             category: 'Venda Crediário PDV',
             description: `Crediário ${orderNumber} · ${itemsSummary}`.slice(0, 160),
             counterpartyName: (body.customerName || 'Cliente Crediário').slice(0, 120),
-            customerId,
+            customerId: body.customerId,
             saleId: orderId,
             paymentMethod: 'crediario',
             amountBrl: totalBrl,
@@ -2011,55 +2092,87 @@ export function createApiApp(): express.Express {
           createdAt: FieldValue.serverTimestamp(),
         });
 
-        const queued = issueModel
-          ? queueSaleIssue(tx, {
-              storeId,
-              organizationId: access.store.organizationId || `org_${storeId}`,
-              orderId,
-              order: orderDoc,
-              trigger: isAutomaticIssue ? 'counter' : 'manual',
-              model: issueModel,
-              customerId: VALID_ID_RE.test(customerId) && !isNoteForOther ? customerId : undefined,
-              customerDocument: noteDocument,
-              paymentMethod,
-              scope: issueSettings.scope,
-              actor: { uid: decoded.uid, email: decoded.email || '', role: access.effectiveRole },
-            })
-          : null;
-
         return {
           idempotentReplay: false,
           order: { id: orderId, ...orderDoc },
-          fiscalNotice: queued?.notice || '',
-          creditWarning,
+          lineItems,
         };
       });
 
-      let fiscalDoc: FiscalDocument | null = null;
-      let fiscalWarning = txRes.fiscalNotice || undefined;
-      let isFiscalPending = false;
+      let fiscalDoc = null;
+      let fiscalWarning: string | undefined;
 
-      if (txRes.idempotentReplay && txRes.order?.fiscalDocId) {
-        const docSnap = await adminDb
-          .doc(`stores/${storeId}/fiscalDocuments/${txRes.order.fiscalDocId}`)
-          .get()
-          .catch(() => null);
-        if (docSnap?.exists) {
-          fiscalDoc = { id: docSnap.id, ...(docSnap.data() as Omit<FiscalDocument, 'id'>) };
-        }
-      }
+      if (
+        !txRes.idempotentReplay &&
+        txRes.order &&
+        (body.issueFiscalDoc === '65' || body.issueFiscalDoc === '55')
+      ) {
+        const fiscalSplit = filterFiscalEligibleItems(txRes.lineItems, discountPercent);
+        if (fiscalSplit.allExcluded) {
+          fiscalWarning =
+            'Venda gravada sem emissão fiscal: todos os itens foram adicionados manualmente e marcados para não lançar em nota fiscal.';
+        } else {
+          try {
+            const uniqueProductIds = Array.from(
+              new Set(fiscalSplit.fiscalItems.map((it) => it.productId).filter(Boolean)),
+            );
+            const productDocs = new Map<string, Partial<Product>>();
+            if (uniqueProductIds.length > 0) {
+              const snaps = await Promise.all(
+                uniqueProductIds.map((pid) => adminDb.doc(`stores/${storeId}/products/${pid}`).get()),
+              );
+              for (const snap of snaps) {
+                if (snap.exists) {
+                  productDocs.set(snap.id, snap.data() as Partial<Product>);
+                }
+              }
+            }
 
-      // No reenvio, a emissão é retomada se a primeira tentativa não chegou a gerar a nota.
-      if (!fiscalDoc && txRes.order && issueModel) {
-        const issued = await issueQueuedSale(storeId, txRes.order.id, correlationId, { isForced: true });
-        if (issued === 'pending') {
-          isFiscalPending = true;
-          fiscalWarning = 'Venda gravada. A nota ainda não ficou pronta: ela continua sendo enviada e aparece em Pendências.';
-        } else if (issued) {
-          // Nota rejeitada ou em contingência já existe e fica visível no recibo.
-          fiscalDoc = issued.document;
-          isFiscalPending = Boolean(issued.problem) && !issued.needsAction;
-          if (issued.problem) fiscalWarning = `Venda gravada, mas a nota não foi autorizada: ${issued.problem}`.slice(0, 400);
+            const emitted = await fiscalService.emitDocument({
+              storeId,
+              organizationId: access.store.organizationId || `org_${storeId}`,
+              model: body.issueFiscalDoc,
+              orderOrSaleId: txRes.order.id,
+              clientTransactionId: clientTransactionId || txRes.order.id,
+              customerName: txRes.order.customerName,
+              customerDocument: String(body.customerDocument || ''),
+              items: fiscalSplit.fiscalItems.map((it) => {
+                const prod = productDocs.get(it.productId);
+                return {
+                  productId: it.productId,
+                  variantId: it.variantId,
+                  name: `${it.productName} ${it.label}`.trim(),
+                  ncm: prod?.ncm || '23091000',
+                  cfop: prod?.cfop || '5102',
+                  csosn: prod?.csosn || '102',
+                  ibsPercent: prod?.ibsPercent,
+                  cbsPercent: prod?.cbsPercent,
+                  ibsCbsClass: prod?.ibsCbsClass,
+                  unit: it.isBulk ? 'KG' : 'UN',
+                  qty: Number(it.qty || 1),
+                  unitPrice: Number(it.unitPrice || 0),
+                };
+              }),
+              discountBrl: fiscalSplit.fiscalDiscountBrl,
+              totalBrl: fiscalSplit.fiscalTotalBrl,
+              paymentMethod,
+              actorUid: decoded.uid,
+              correlationId,
+            });
+            fiscalDoc = emitted;
+            await adminDb.doc(`stores/${storeId}/orders/${txRes.order.id}`).update({
+              fiscalDocId: fiscalDoc.id,
+            });
+            if (fiscalSplit.excludedManualItems.length > 0) {
+              fiscalWarning = `${fiscalSplit.excludedManualItems.length} item(ns) adicionado(s) manualmente ficaram fora da nota fiscal conforme marcação.`;
+            }
+          } catch (fiscalErr) {
+            if (fiscalErr instanceof EntitlementError) {
+              fiscalWarning = fiscalErr.message;
+            } else {
+              fiscalWarning = 'Venda gravada; emissão fiscal ficou pendente para reenvio.';
+            }
+          }
         }
       }
 
@@ -2073,8 +2186,6 @@ export function createApiApp(): express.Express {
         order: txRes.order,
         fiscalDoc,
         fiscalWarning,
-        fiscalPending: isFiscalPending,
-        ...(txRes.creditWarning ? { creditWarning: txRes.creditWarning } : {}),
         correlationId,
       });
     } catch (err) {
@@ -2110,11 +2221,12 @@ export function createApiApp(): express.Express {
       }
 
       const fulfillmentType = body.fulfillmentType === 'retirada' ? 'retirada' : 'entrega';
-      const paymentMethod = ONLINE_PAYMENT_METHODS.find((m) => m === (body.paymentMethod ?? 'pix'));
-      if (!paymentMethod) {
-        res.status(400).json({ error: 'INVALID_PAYMENT_METHOD', message: 'Forma de pagamento inválida.', correlationId });
-        return;
-      }
+      const paymentMethod =
+        body.paymentMethod === 'cartao'
+          ? 'cartao'
+          : body.paymentMethod === 'dinheiro'
+            ? 'dinheiro'
+            : 'pix';
       const isRecurring = Boolean(body.isRecurring);
       const frequencyDays = [15, 30, 45, 60].includes(Number(body.frequencyDays))
         ? Number(body.frequencyDays)
@@ -2133,13 +2245,6 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const customerDocument = String(body.customerDocument || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
-      if (customerDocument && !isValidCpfOrCnpj(customerDocument)) {
-        res.status(400).json({ error: 'INVALID_DOCUMENT', message: 'Confira o CPF ou CNPJ informado.', correlationId });
-        return;
-      }
-      const deliveryFiscalAddress = fulfillmentType === 'entrega' ? readDeliveryAddress(body.deliveryFiscalAddress) : null;
-
       const requestedItems = Array.isArray(body.items)
         ? (body.items as RequestedOrderItemInput[])
         : [];
@@ -2148,6 +2253,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
 
       const deliveryAddress =
@@ -2156,9 +2262,7 @@ export function createApiApp(): express.Express {
           : rawAddress;
 
       const today = todayIsoSaoPaulo();
-      const orderNumber = makeOrderNumber('PED', today);
-      const paymentSettings = await adminDb.doc(`stores/${storeId}/settings/payments`).get();
-      const { pixDiscountPercent, recurringDiscountPercent } = resolveStoreDiscounts(paymentSettings.data());
+      const orderNumber = `PED-${Math.floor(1100 + crypto.randomInt(0, 8800))}`;
       const customerLabel =
         store.isDemo && !displayName.includes('Demo')
           ? `${displayName} (Cliente Demo)`
@@ -2229,13 +2333,7 @@ export function createApiApp(): express.Express {
           requestedItems,
           variantsById,
           productsById,
-          {
-            fulfillmentType,
-            paymentMethod,
-            isRecurring,
-            storePixDiscountPercent: pixDiscountPercent,
-            storeRecurringDiscountPercent: recurringDiscountPercent,
-          },
+          { fulfillmentType, paymentMethod, isRecurring },
         );
 
         const orderId = makeServerId('ord');
@@ -2274,15 +2372,13 @@ export function createApiApp(): express.Express {
           customerPhone,
           fulfillmentType,
           deliveryAddress,
-          ...(customerDocument ? { customerDocument } : {}),
-          ...(deliveryFiscalAddress ? { deliveryFiscalAddress } : {}),
           paymentMethod,
           paymentStatus: 'pending',
           idempotencyKey,
           stockRestored: false,
           status: 'aguardando_pagamento',
           itemsSummary: pricing.itemsSummary,
-          itemsPayload: JSON.stringify(pricing.lineItems),
+          itemsPayload: JSON.stringify(pricing.lineItems).slice(0, 1950),
           itemCount: pricing.itemCount,
           subtotalBrl: pricing.subtotalBrl,
           discountBrl: pricing.discountBrl,
@@ -2311,7 +2407,7 @@ export function createApiApp(): express.Express {
             variantLabel: first.label.slice(0, 60),
             quantity: first.qty,
             unitPriceBrl: first.unitPrice,
-            discountPercent: recurringDiscountPercent,
+            discountPercent: 5,
             frequencyDays,
             status: 'ativa',
             paymentMethod: paymentMethod === 'pix' ? 'pix_automatico' : 'cartao',
@@ -2367,23 +2463,24 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const { effectiveRole, displayName, store } = await resolveStorefrontCustomerAccess(
+      const { effectiveRole, displayName } = await resolveStorefrontCustomerAccess(
         decoded.uid,
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
 
-      const emailLower = (decoded.email || '').toLowerCase();
       const userSnap = await adminDb.doc(`users/${decoded.uid}`).get();
       const isSuperAdminDemo =
         storeId === 'demo_campopet' &&
-        (emailLower === BOOTSTRAP_SUPER_ADMIN_EMAIL ||
-          (userSnap.exists && userSnap.data()?.role === 'super_admin'));
+        decoded.email_verified === true &&
+        (decoded.super_admin === true ||
+          (userSnap.exists &&
+            userSnap.data()?.active === true &&
+            userSnap.data()?.role === 'super_admin'));
       const actorRole: UserRole =
         isSuperAdminDemo && body.asStoreStaff === true ? 'admin' : effectiveRole;
-
-      const issueSettings = ['saiu_entrega', 'entregue'].includes(nextStatus) ? await loadIssueSettings(storeId) : null;
 
       const updated = await adminDb.runTransaction(async (tx) => {
         const orderRef = adminDb.doc(`stores/${storeId}/orders/${orderId}`);
@@ -2406,12 +2503,6 @@ export function createApiApp(): express.Express {
           (err as Error & { statusCode?: number }).statusCode = 403;
           throw err;
         }
-        const [noteSnap, jobSnap, isNoteOpen] = await Promise.all([
-          order.fiscalDocId ? tx.get(adminDb.doc(`stores/${storeId}/fiscalDocuments/${order.fiscalDocId}`)) : null,
-          tx.get(fiscalJobRef(adminDb, storeId, orderId)),
-          nextStatus === 'cancelado' && hasOpenNote(tx, storeId, orderId),
-        ]);
-        const note = noteSnap?.exists ? { id: noteSnap.id, ...(noteSnap.data() as Omit<FiscalDocument, 'id'>) } : null;
 
         if (nextStatus === 'cancelado' && !order.stockRestored) {
           await restoreOrderStockInTx(
@@ -2427,46 +2518,9 @@ export function createApiApp(): express.Express {
 
         tx.update(orderRef, {
           status: nextStatus,
-          // Entrega quita o que ainda estava em aberto; não troca a data de um pagamento nem apaga um estorno.
-          ...(nextStatus === 'entregue' && order.paymentStatus !== 'paid' && order.paymentStatus !== 'refunded'
-            ? { paymentStatus: 'paid', paidAt: FieldValue.serverTimestamp() }
-            : {}),
-          ...(nextStatus === 'cancelado'
-            ? {
-                mpQrCode: '',
-                mpQrCodeBase64: '',
-                mpCheckoutUrl: '',
-                ...(order.paymentStatus === 'paid' ? { mpPaymentStatusDetail: 'refund_required' } : {}),
-              }
-            : {}),
+          ...(nextStatus === 'entregue' ? { paymentStatus: 'paid', paidAt: FieldValue.serverTimestamp() } : {}),
           updatedAt: FieldValue.serverTimestamp(),
         });
-
-        const trigger = triggerForStatus(order, nextStatus);
-        const queued =
-          trigger && trigger !== 'manual' && issueSettings?.triggers?.[trigger] && needsNote(order, note, issueSettings.isProduction)
-            ? queueSaleIssue(tx, {
-                storeId,
-                organizationId: store.organizationId || `org_${storeId}`,
-                orderId,
-                order,
-                trigger,
-                model: modelForOrder(order, issueSettings.uf),
-                customerId: order.customerUid,
-                scope: issueSettings.scope,
-                actor: { uid: decoded.uid, email: decoded.email || '', role: actorRole },
-              })
-            : null;
-        const isNoteStillValid =
-          nextStatus === 'cancelado' &&
-          settleCanceledOrder(tx, {
-            storeId,
-            orderId,
-            orderNumber: order.orderNumber,
-            note,
-            job: jobSnap.data() as FiscalJob | undefined,
-            hasOpenNote: isNoteOpen,
-          });
 
         if (actorRole !== 'customer') {
           tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
@@ -2481,43 +2535,20 @@ export function createApiApp(): express.Express {
           });
         }
 
-        return {
-          orderNumber: order.orderNumber,
-          previousStatus: order.status,
-          status: nextStatus,
-          isNoteQueued: Boolean(queued?.isQueued),
-          isNoteStillValid,
-          fiscalNotice: queued?.notice || '',
-        };
+        return { orderNumber: order.orderNumber, previousStatus: order.status, status: nextStatus };
       });
 
-      let fiscalMessage = updated.fiscalNotice;
       if (nextStatus === 'cancelado') {
         publicCatalogCache.invalidate(storeId);
-        if (actorRole !== 'customer' && updated.isNoteStillValid) {
-          fiscalMessage = 'A nota deste pedido continua valendo. Cancele a nota no Hub Fiscal, em Pendências, ou faça a devolução.';
-        }
-      }
-      if (updated.isNoteQueued) {
-        const issued = await issueQueuedSale(storeId, orderId, correlationId);
-        fiscalMessage =
-          issued === 'pending'
-            ? 'A nota do pedido ainda não ficou pronta: ela continua sendo enviada e aparece em Pendências.'
-            : issued?.problem
-              ? `A nota do pedido ainda não saiu: ${issued.problem}`
-              : issued?.document
-                ? `Nota ${issued.document.model === '55' ? 'NF-e' : 'NFC-e'} nº ${issued.document.number} autorizada.`
-                : fiscalMessage;
       }
 
-      const { isNoteQueued: _isNoteQueued, isNoteStillValid: _isNoteStillValid, fiscalNotice: _fiscalNotice, ...result } = updated;
-      res.status(200).json({ ok: true, ...result, ...(fiscalMessage ? { fiscalMessage } : {}), correlationId });
+      res.status(200).json({ ok: true, ...updated, correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'ORDER_STATUS_ERROR', 'Erro ao atualizar pedido.', correlationId);
     }
   });
 
-  // 6. Módulo fiscal: server/routes/fiscalRoutes.ts
+  // 6. Modulo Fiscal Multi-Provedor (Notaas & NNotas) extraido para server/routes/fiscalRoutes.ts
 
   // 7. Modulo Financeiro AP/AR & Crediario (Essential+)
   app.post('/api/financial/entries', async (req: RequestWithCorrelation, res: Response) => {
@@ -2530,7 +2561,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
         return;
       }
-      const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId);
+      const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
       if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
@@ -2545,22 +2576,6 @@ export function createApiApp(): express.Express {
         access.store,
       );
 
-      const amountBrl = parseMoneyInput(body.amountBrl);
-      if (amountBrl === null || amountBrl <= 0) {
-        res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Informe um valor maior que zero.', correlationId });
-        return;
-      }
-      const dueDate = String(body.dueDate || todayIsoSaoPaulo()).slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || Number.isNaN(Date.parse(dueDate))) {
-        res.status(400).json({ error: 'INVALID_DUE_DATE', message: 'Data de vencimento inválida.', correlationId });
-        return;
-      }
-      const entryPaymentMethod = body.paymentMethod || (normalizedType === 'crediario' ? 'crediario' : 'pix');
-      if (!FINANCIAL_PAYMENT_METHODS.includes(entryPaymentMethod)) {
-        res.status(400).json({ error: 'INVALID_PAYMENT_METHOD', message: 'Forma de pagamento inválida.', correlationId });
-        return;
-      }
-
       const entryId = makeServerId('fin');
       const entry: FinancialEntry = {
         id: entryId,
@@ -2573,9 +2588,9 @@ export function createApiApp(): express.Express {
         description: String(body.description || 'Lançamento financeiro').slice(0, 160),
         counterpartyName: String(body.counterpartyName || 'Fornecedor / Cliente').slice(0, 120),
         ...(body.customerId ? { customerId: String(body.customerId).slice(0, 128) } : {}),
-        paymentMethod: entryPaymentMethod,
-        amountBrl,
-        dueDate,
+        paymentMethod: body.paymentMethod || (normalizedType === 'crediario' ? 'crediario' : 'pix'),
+        amountBrl: roundBrl(Math.max(0.01, Number(body.amountBrl || 0))),
+        dueDate: String(body.dueDate || todayIsoSaoPaulo()).slice(0, 10),
         status: body.status === 'pago' ? 'pago' : 'pendente',
         ...(body.status === 'pago' ? { paidAt: todayIsoSaoPaulo() } : {}),
         createdByUid: decoded.uid,
@@ -2603,7 +2618,7 @@ export function createApiApp(): express.Express {
           res.status(400).json({ error: 'INVALID_INPUT', correlationId });
           return;
         }
-        const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId);
+        const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
         if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
@@ -2623,37 +2638,10 @@ export function createApiApp(): express.Express {
           access.store,
         );
 
-        await adminDb.runTransaction(async (tx) => {
-          const fresh = (await tx.get(entryRef)).data() as FinancialEntry;
-          if (fresh.status === 'pago') return;
-          const saleRef =
-            fresh.type === 'crediario' && VALID_ID_RE.test(fresh.saleId || '')
-              ? adminDb.doc(`stores/${storeId}/orders/${fresh.saleId}`)
-              : null;
-          const saleSnap = saleRef ? await tx.get(saleRef) : null;
-          const credit =
-            fresh.type === 'crediario' && VALID_ID_RE.test(fresh.customerId || '')
-              ? await readCustomerCredit(tx, storeId, String(fresh.customerId))
-              : null;
-          tx.update(entryRef, {
-            status: 'pago',
-            paidAt: todayIsoSaoPaulo(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-          if (credit?.customer) {
-            tx.update(credit.customerRef, {
-              creditBalance: roundBrl(Math.max(0, credit.openBrl - Number(fresh.amountBrl || 0))),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-          // Sem isto a venda no crediário ficava "pendente" para sempre, mesmo quitada.
-          if (saleRef && saleSnap?.exists) {
-            tx.update(saleRef, {
-              paymentStatus: 'paid',
-              paidAt: FieldValue.serverTimestamp(),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
+        await entryRef.update({
+          status: 'pago',
+          paidAt: todayIsoSaoPaulo(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
         res.status(200).json({ ok: true, entryId, status: 'pago', correlationId });
       } catch (err) {
@@ -2670,7 +2658,7 @@ export function createApiApp(): express.Express {
       const body = (req.body || {}) as {
         sourceStoreId?: string;
         name?: string;
-        cityCode?: string;
+        cityUf?: string;
         cnpj?: string;
         contactPhone?: string;
       };
@@ -2684,6 +2672,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         sourceStoreId,
+        decoded.super_admin === true,
       );
       if (access.effectiveRole !== 'admin') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
@@ -2699,13 +2688,12 @@ export function createApiApp(): express.Express {
         access.store,
       );
 
-      const city = requireMunicipio(body.cityCode);
       const newStoreId = makeServerId('loja');
       const newStore: StoreTenant = {
         id: newStoreId,
         organizationId: ent.organization.id,
         name: String(body.name || 'Nova Filial CampoPet').trim().slice(0, 120),
-        cityUf: cityUfLabel(city),
+        cityUf: String(body.cityUf || access.store.cityUf).trim().slice(0, 80),
         status: 'active',
         plan: ent.subscription.planId,
         ownerName: access.store.ownerName,
@@ -2723,7 +2711,6 @@ export function createApiApp(): express.Express {
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
-        tx.set(adminDb.doc(`stores/${newStoreId}/settings/fiscal`), { uf: city.uf, cityCode: city.code });
         tx.update(adminDb.doc(`organizations/${ent.organization.id}/usageMeters/current`), {
           activeStoresCount: FieldValue.increment(1),
           updatedAt: FieldValue.serverTimestamp(),
@@ -2767,6 +2754,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         sourceStoreId,
+        decoded.super_admin === true,
       );
       if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
@@ -2888,7 +2876,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
         return;
       }
-      const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId);
+      const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
       await assertEntitlementForStore(
         storeId,
         { feature: 'tax_audit_intelligence' },
@@ -2947,6 +2935,56 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.post('/api/pro/api-keys', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const decoded = await verifyBearerToken(req.headers.authorization);
+      const body = (req.body || {}) as {
+        storeId?: string;
+        label?: string;
+        webhookUrl?: string;
+      };
+      const storeId = String(body.storeId || '').trim();
+      if (!VALID_ID_RE.test(storeId)) {
+        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
+        return;
+      }
+      const access = await resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
+      if (access.effectiveRole !== 'admin') {
+        res.status(403).json({ error: 'FORBIDDEN', correlationId });
+        return;
+      }
+      const ent = await assertEntitlementForStore(
+        storeId,
+        { feature: 'api_webhooks' },
+        access.store,
+      );
+
+      const rawKey = `cp_live_${crypto.randomBytes(20).toString('hex')}`;
+      const prefix = rawKey.slice(0, 14);
+      const keyId = makeServerId('key');
+      const apiKeyDoc: OrganizationApiKey = {
+        id: keyId,
+        organizationId: ent.organization.id,
+        label: String(body.label || 'Integração ERP / Webhook').slice(0, 80),
+        prefix,
+        scopes: ['orders:read', 'stock:sync', 'fiscal:read'],
+        webhookUrl: String(body.webhookUrl || '').slice(0, 200),
+        active: true,
+        createdByUid: decoded.uid,
+      };
+      await adminDb.doc(`organizations/${ent.organization.id}/apiKeys/${keyId}`).set({
+        ...apiKeyDoc,
+        keyHash: crypto.createHash('sha256').update(rawKey).digest('hex'),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      res.status(201).json({ ok: true, apiKey: apiKeyDoc, rawSecretOnce: rawKey, correlationId });
+    } catch (err) {
+      sendErrorResponse(res, err, 'API_KEY_ERROR', 'Erro ao gerar chave de API.', correlationId);
+    }
+  });
+
   // 10. Pagamentos Multi-Provedor por Loja (15 agências) extraido para server/routes/paymentRoutes.ts
 
   // Catálogo público somente-leitura por loja (sem custo, margem, fornecedor, fiscal ou PII)
@@ -2993,7 +3031,7 @@ export function createApiApp(): express.Express {
             return { kind: 'not_found' as const };
           }
 
-          const store = { ...(storeSnap.data() as Omit<StoreTenant, 'id'>), id: storeSnap.id };
+          const store = { id: storeSnap.id, ...(storeSnap.data() as Omit<StoreTenant, 'id'>) };
           if (store.status === 'suspended') {
             return { kind: 'suspended' as const };
           }
@@ -3101,6 +3139,7 @@ export function createApiApp(): express.Express {
         decoded.email,
         decoded.email_verified,
         storeId,
+        decoded.super_admin === true,
       );
       const snap = await adminDb
         .collection(`stores/${storeId}/orders`)
@@ -3136,16 +3175,14 @@ export function createApiApp(): express.Express {
       (err as Error & { statusCode?: number }).statusCode = 403;
       throw err;
     }
-    const emailLower = (decoded.email || '').trim().toLowerCase();
     const isClaimSuper = decoded.super_admin === true;
-    const isBootstrap = emailLower === BOOTSTRAP_SUPER_ADMIN_EMAIL;
     let isDocSuper = false;
-    if (!isClaimSuper && !isBootstrap) {
+    if (!isClaimSuper) {
       const userSnap = await adminDb.doc(`users/${decoded.uid}`).get();
       const userData = userSnap.exists ? (userSnap.data() as Partial<UserProfile>) : null;
       isDocSuper = userData?.active === true && userData?.role === 'super_admin';
     }
-    if (!isClaimSuper && !isBootstrap && !isDocSuper) {
+    if (!isClaimSuper && !isDocSuper) {
       const err = new Error('Acesso restrito ao Administrador Geral CampoPet.');
       (err as Error & { statusCode?: number }).statusCode = 403;
       throw err;
@@ -3156,7 +3193,13 @@ export function createApiApp(): express.Express {
   app.post('/api/public/contact-lead', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const rate = contactLeadRateLimiter.checkAndRecord(req.ip || 'unknown');
+      const clientIp =
+        String(req.header('x-forwarded-for') || '')
+          .split(',')[0]
+          .trim() ||
+        req.ip ||
+        'unknown';
+      const rate = contactLeadRateLimiter.checkAndRecord(clientIp);
       if (!rate.allowed) {
         res.setHeader('Retry-After', String(rate.retryAfterSec));
         res.status(429).json({
@@ -3399,13 +3442,8 @@ export function createApiApp(): express.Express {
         const secretPaths = [
           `stores/${storeDoc.id}/secrets/mercadopago`,
           `stores/${storeDoc.id}/private_secrets/payments`,
+          `stores/${storeDoc.id}/private_secrets/fiscal`,
         ];
-        // Chaves do emissor de notas antigo. O certificado A1 da loja não é chave de API e fica guardado.
-        const legacyFiscal = adminDb.doc(`stores/${storeDoc.id}/private_secrets/fiscal`);
-        if ((await legacyFiscal.get()).exists) {
-          const legacyFields = ['apiKeyEncrypted', 'apiSecretEncrypted', 'cscEncrypted', 'cscTokenEncrypted'];
-          await legacyFiscal.update(Object.fromEntries(legacyFields.map((field) => [field, FieldValue.delete()])));
-        }
         for (const sp of secretPaths) {
           const ref = adminDb.doc(sp);
           const snap = await ref.get();
@@ -3422,6 +3460,7 @@ export function createApiApp(): express.Express {
             mpConnected: false,
             mpPublicKey: '',
             mpMaskedAccessToken: '',
+            fiscalTokenHint: '',
             updatedAt: FieldValue.serverTimestamp(),
           });
           resetIntegrationsCount += 1;
@@ -3477,7 +3516,63 @@ export async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
   const port = Number(process.env.PORT || 3000);
   const isProduction = process.env.NODE_ENV === 'production';
-  if (isProduction) startServerClock();
+
+  const publicImagesDir = path.resolve(process.cwd(), 'public', 'images');
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const canonicalImagesDir =
+    isProduction && fs.existsSync(path.join(distDir, 'images'))
+      ? path.join(distDir, 'images')
+      : publicImagesDir;
+
+  // Serve /images/* diretamente com cache forte tanto em dev quanto em producao
+  if (fs.existsSync(canonicalImagesDir)) {
+    app.use(
+      '/images',
+      express.static(canonicalImagesDir, {
+        maxAge: '7d',
+        etag: true,
+        setHeaders(res) {
+          res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+        },
+      }),
+    );
+  }
+  app.use('/images', (_req, res) => {
+    res.status(404).end();
+  });
+
+  // Auto-cura de URLs legadas gravadas no Firestore (/src/assets/images/... ou /assets/prod_*-OLDHASH.webp|jpg)
+  const LEGACY_IMAGE_MAP: Array<{ pattern: RegExp; baseName: string }> = [
+    { pattern: /prod_racao_caes/i, baseName: 'prod_racao_caes' },
+    { pattern: /prod_suplemento_vet/i, baseName: 'prod_suplemento_vet' },
+    { pattern: /prod_acessorios_pet/i, baseName: 'prod_acessorios_pet' },
+    { pattern: /prod_pesca_equip/i, baseName: 'prod_pesca_equip' },
+    { pattern: /prod_jardinagem_agro/i, baseName: 'prod_jardinagem_agro' },
+    { pattern: /hero_campo_pet.*_480/i, baseName: 'hero_campo_pet_480' },
+    { pattern: /hero_campo_pet/i, baseName: 'hero_campo_pet' },
+    { pattern: /campopet_(?:logo|fe533801)/i, baseName: 'campopet_logo' },
+  ];
+
+  app.get(['/src/assets/images/:filename', '/assets/:filename'], (req, res, next) => {
+    const filename = String(req.params.filename || '');
+    // Em producao, se o arquivo exato existir em dist/assets, deixa o static servir com cache imutavel
+    if (isProduction && req.path.startsWith('/assets/')) {
+      const exactDistFile = path.join(distDir, 'assets', path.basename(filename));
+      if (fs.existsSync(exactDistFile)) return next();
+    }
+    const matched = LEGACY_IMAGE_MAP.find((entry) => entry.pattern.test(filename));
+    if (!matched) return next();
+
+    const prefersJpg = /\.jpe?g$/i.test(filename);
+    const ext = prefersJpg ? 'jpg' : 'webp';
+    const candidate = path.join(canonicalImagesDir, `${matched.baseName}.${ext}`);
+    const fallback = path.join(canonicalImagesDir, `${matched.baseName}.webp`);
+    const targetFile = fs.existsSync(candidate) ? candidate : fs.existsSync(fallback) ? fallback : '';
+    if (!targetFile) return next();
+
+    res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+    res.sendFile(targetFile);
+  });
 
   if (!isProduction) {
     const hmrDisabled =
@@ -3495,7 +3590,6 @@ export async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(
       express.static(distDir, {
         maxAge: '7d',
@@ -3514,13 +3608,23 @@ export async function startServer(): Promise<void> {
             return;
           }
           if (/\.(?:webp|jpg|jpeg|png|svg|ico|woff2?)$/i.test(filePath)) {
-            res.setHeader('Cache-Control', 'public, max-age=604800');
+            res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
           }
         },
       }),
     );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
+      // Nunca devolver index.html (200 text/html) para requisicoes de imagens ou assets estaticos inexistentes
+      if (
+        req.path.startsWith('/images/') ||
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/src/assets/') ||
+        /\.(?:webp|jpe?g|png|gif|svg|ico|avif|css|js|mjs|map|woff2?)$/i.test(req.path)
+      ) {
+        res.status(404).end();
+        return;
+      }
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.setHeader('Cache-Control', 'no-cache');
@@ -3543,14 +3647,21 @@ export async function startServer(): Promise<void> {
     const forceTimer = setTimeout(() => process.exit(0), 10_000);
     forceTimer.unref();
     httpServer.close(() => {
-      void flushAccessLogs(3_000).finally(() => {
-        clearTimeout(forceTimer);
-        process.exit(0);
-      });
+      clearTimeout(forceTimer);
+      process.exit(0);
     });
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
+
+  const credStatus = detectGoogleCredentialsStatus();
+  if (!credStatus.configured) {
+    logStructured('warn', 'firebase.adc_missing', 'boot', {
+      source: credStatus.source,
+      message: credStatus.message,
+      projectId: FIREBASE_PROJECT_ID,
+    });
+  }
 
   await new Promise<void>((resolve) => {
     httpServer.listen(port, '0.0.0.0', () => {
@@ -3558,6 +3669,7 @@ export async function startServer(): Promise<void> {
         port,
         mode: isProduction ? 'production' : 'development',
         projectId: FIREBASE_PROJECT_ID,
+        googleCredentialsSource: credStatus.source,
       });
       resolve();
     });

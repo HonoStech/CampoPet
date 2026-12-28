@@ -1307,7 +1307,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     <div className="space-y-3">
       {/* Frame principal Frente de Caixa · PDV (Paleta CampoPet) */}
       <div className="overflow-hidden rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] shadow-sm dark:border-[#323A27] dark:bg-[#1D2218]">
-        <div className="grid lg:grid-cols-12 lg:min-h-[680px]">
+        <div className="grid grid-cols-1 lg:grid-cols-12 lg:min-h-[680px]">
           {/* COLUNA ESQUERDA: Cabeçalho Escuro CampoPet + Área Central de Balcão + Barra Inferior de Pesquisa [F3] */}
           <div className="flex flex-col justify-between bg-[#FAF6EC] dark:bg-[#141710] lg:col-span-8">
             {/* Cabeçalho Frente de Caixa (Verde Oliva Profundo CampoPet) */}
@@ -1966,7 +1966,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
                   {filteredVariants.length === 0 ? (
                     <div className="col-span-full rounded-xl border border-dashed border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-xs text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
                       Nenhum produto encontrado para &ldquo;{searchInput}&rdquo;. Limpe a busca ou tente outro código.

@@ -551,6 +551,37 @@
         "frequencyDays", "status", "paymentMethod", "nextDeliveryDate",
         "isDemoShowcase", "createdAt", "updatedAt"
       ]
+    },
+    "StoreNotification": {
+      "title": "StoreNotification",
+      "description": "Notificacao do painel principal do lojista para aceite de NF-e (AUTO ou MANUAL) e entrada automatica de estoque.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["inbound_nfe_auto_accepted", "inbound_nfe_manual_accepted"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "acceptanceMode": { "type": "string", "enum": ["MANUAL", "AUTO"] },
+        "nfeAccessKey": { "type": "string", "maxLength": 60 },
+        "nfeNumber": { "type": "string", "maxLength": 30 },
+        "nfeSerie": { "type": "string", "maxLength": 10 },
+        "supplierName": { "type": "string", "maxLength": 120 },
+        "totalBrl": { "type": "number" },
+        "itemsIntegratedCount": { "type": "number" },
+        "batchesCreatedCount": { "type": "number" },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "maxLength": 40 },
+        "readByUid": { "type": "string", "maxLength": 128 },
+        "createdAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "storeId", "type", "title", "message", "acceptanceMode",
+        "nfeAccessKey", "nfeNumber", "nfeSerie", "supplierName",
+        "totalBrl", "itemsIntegratedCount", "batchesCreatedCount",
+        "read", "createdAtIso", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -637,6 +668,10 @@
     "/stores/{storeId}/subscriptions/{subId}": {
       "schema": { "$ref": "#/entities/RecurringSubscription" },
       "description": "Assinaturas de compra recorrente dos clientes da unidade."
+    },
+    "/stores/{storeId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/StoreNotification" },
+      "description": "Notificacoes de aceite de NF-e e entrada de estoque exibidas no painel principal da unidade."
     }
   }
 }

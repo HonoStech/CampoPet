@@ -5,9 +5,8 @@ import { signInWithGoogle } from '../lib/firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { EntryModeSwitcher } from './EntryModeSwitcher.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
-import heroCampoPetImg from '../assets/images/hero_campo_pet_1797277354149.jpg';
-import heroCampoPetWebp from '../assets/images/hero_campo_pet_1797277354149.webp';
-import heroCampoPet480Webp from '../assets/images/hero_campo_pet_1797277354149_480.webp';
+import { HERO_IMAGE_ASSET } from '../lib/imageAssets.ts';
+import { OptimizedImage } from './OptimizedImage.tsx';
 
 interface LoginScreenProps {
   onOpenPlansInfo?: () => void;
@@ -105,23 +104,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenPlansInfo }) => 
 
         <div className="lg:col-span-7 flex">
           <div className="relative w-full overflow-hidden rounded-2xl border border-[#DFD6BE] bg-[#F1EBDB] min-h-[300px]">
-            <picture className="block h-full w-full">
-              <source
-                type="image/webp"
-                srcSet={`${heroCampoPet480Webp} 480w, ${heroCampoPetWebp} 800w`}
-                sizes="(max-width: 1023px) 100vw, 58vw"
-              />
-              <img
-                src={heroCampoPetImg}
-                alt="Interior da loja CampoPet com rações, plantas e cão Golden Retriever"
-                width={800}
-                height={447}
-                decoding="async"
-                fetchPriority="high"
-                referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
-              />
-            </picture>
+            <OptimizedImage
+              src={HERO_IMAGE_ASSET.src}
+              fallbackSrc={HERO_IMAGE_ASSET.fallbackSrc}
+              webpSrcSet={HERO_IMAGE_ASSET.webpSrcSet}
+              sizes="(max-width: 1023px) 100vw, 58vw"
+              alt="Interior da loja CampoPet com rações, plantas e cão Golden Retriever"
+              width={HERO_IMAGE_ASSET.width}
+              height={HERO_IMAGE_ASSET.height}
+              loading="eager"
+              fetchPriority="high"
+              wrapperClassName="block h-full w-full bg-[#F1EBDB]"
+              className="h-full w-full object-cover"
+            />
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent p-6 text-[#FFFDF7]">
               <p className="text-sm font-medium">
                 Caixa com balança · Venda a granel · Loja on-line

@@ -1,4 +1,7 @@
 import React from 'react';
+import { PawPrint } from 'lucide-react';
+import { LOGO_IMAGE_ASSET } from '../lib/imageAssets.ts';
+import { OptimizedImage } from './OptimizedImage.tsx';
 
 interface BrandLogoProps {
   size?: 'sm' | 'md' | 'lg';
@@ -26,19 +29,20 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
     <span
       className={`inline-flex shrink-0 items-center justify-center overflow-hidden border border-[#DFD6BE] bg-white dark:border-[#323A27] ${SIZE_CLASSES[size]} ${className}`}
     >
-      <picture className="h-full w-full">
-        <source srcSet="/assets/aistudio/campopet_logo.webp" type="image/webp" />
-        <img
-          src="/assets/aistudio/campopet_fe533801.jpg"
-          alt="CampoPet"
-          width={px}
-          height={px}
-          decoding="async"
-          fetchPriority="high"
-          referrerPolicy="no-referrer"
-          className="h-full w-full scale-[1.72] object-contain select-none"
-        />
-      </picture>
+      <OptimizedImage
+        src={LOGO_IMAGE_ASSET.src}
+        fallbackSrc={LOGO_IMAGE_ASSET.fallbackSrc}
+        webpSrcSet={LOGO_IMAGE_ASSET.webpSrcSet}
+        sizes={LOGO_IMAGE_ASSET.sizes}
+        alt="CampoPet"
+        width={px}
+        height={px}
+        loading="eager"
+        fetchPriority="high"
+        wrapperClassName="block h-full w-full bg-white"
+        className="h-full w-full scale-[1.72] object-contain select-none"
+        fallbackIcon={<PawPrint className="h-5 w-5 text-[#3D4C20]" />}
+      />
     </span>
   );
 };

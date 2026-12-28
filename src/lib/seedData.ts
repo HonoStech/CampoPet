@@ -13,11 +13,7 @@ import { invalidateStoreCatalogCache } from './catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 import { trackedGetDoc, trackedGetDocs } from './queryMetrics.ts';
 import { addDaysIsoDate, computeMarginPercent, todayIsoDate } from './utils.ts';
-import imgRacao from '../assets/images/prod_racao_caes_1797277354456.webp';
-import imgVet from '../assets/images/prod_suplemento_vet_1797277354959.webp';
-import imgAcessorio from '../assets/images/prod_acessorios_pet_1797277355578.webp';
-import imgPesca from '../assets/images/prod_pesca_equip_1797277355353.webp';
-import imgJardinagem from '../assets/images/prod_jardinagem_agro_1797277355890.webp';
+import { CANONICAL_PRODUCT_IMAGES } from './imageAssets.ts';
 import {
   DEMO_ORG_ID,
   DEMO_STORE_ID,
@@ -174,13 +170,7 @@ export const INITIAL_CATEGORIES: Omit<CatalogCategory, 'createdAt' | 'updatedAt'
   },
 ];
 
-export const PRODUCT_IMAGES = {
-  racao: imgRacao,
-  vet: imgVet,
-  acessorio: imgAcessorio,
-  pesca: imgPesca,
-  jardinagem: imgJardinagem,
-} as const;
+export const PRODUCT_IMAGES = CANONICAL_PRODUCT_IMAGES;
 
 export async function isDatabaseSeeded(storeId: string): Promise<boolean> {
   if (!storeId) return false;

@@ -116,7 +116,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       // Perfis de usuários
       await setDoc(doc(db, 'users', 'super_1'), {
         uid: 'super_1',
-        email: 'aourui098@gmail.com',
+        email: 'superadmin@campopet.example',
         displayName: 'Admin Geral',
         role: 'super_admin',
         storeId: '',
@@ -342,7 +342,21 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       .firestore();
     const superAdmin = testEnv
       .authenticatedContext('super_1', {
-        email: 'aourui098@gmail.com',
+        email: 'superadmin@campopet.example',
+        email_verified: true,
+        super_admin: true,
+      })
+      .firestore();
+    const superAdminClaimOnly = testEnv
+      .authenticatedContext('super_claim_only', {
+        email: 'claim-only@campopet.example',
+        email_verified: true,
+        super_admin: true,
+      })
+      .firestore();
+    const noClaimUser = testEnv
+      .authenticatedContext('no_claim_uid', {
+        email: 'sem-claim@campopet.example',
         email_verified: true,
       })
       .firestore();
@@ -353,6 +367,8 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       })
       .firestore();
 
+    await assertSucceeds(getDoc(doc(superAdminClaimOnly, 'stores', 'store_a')));
+    await assertFails(getDoc(doc(noClaimUser, 'stores', 'store_a')));
     await assertFails(getDoc(doc(adminA, 'stores', 'store_b', 'orders', 'ord_b1')));
     await assertFails(getDoc(doc(adminA, 'stores', 'store_b', 'settings', 'main')));
     await assertFails(getDoc(doc(superAdmin, 'stores', 'store_b', 'settings', 'main')));

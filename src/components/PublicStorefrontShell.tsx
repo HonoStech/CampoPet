@@ -5,6 +5,7 @@ import {
   fetchMyStoreOrders,
   fetchPublicStoreCatalog,
 } from '../lib/apiClient.ts';
+import { classifyError } from '../lib/errorHandling.ts';
 import type { PublicCatalogPayload } from '../lib/storeLink.ts';
 import type { StoreOrder, UserProfile } from '../types/domain.ts';
 import { BrandLogo } from './BrandLogo.tsx';
@@ -40,10 +41,9 @@ export const PublicStorefrontShell: React.FC<PublicStorefrontShellProps> = ({
       setCatalog(data);
     } catch (err) {
       setCatalog(null);
+      const classified = classifyError(err);
       setErrorMessage(
-        err instanceof Error && err.message
-          ? err.message
-          : 'Não foi possível carregar o catálogo desta loja.',
+        classified.userMessage || 'Não foi possível carregar o catálogo desta loja.',
       );
     } finally {
       setLoading(false);

@@ -16,7 +16,13 @@ import {
 } from 'lucide-react';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import {
+  canonicalizeProductImageUrl,
+  PRODUCT_IMAGE_PRESETS,
+  resolveProductImage,
+} from '../lib/imageAssets.ts';
 import { PRODUCT_IMAGES } from '../lib/seedData.ts';
+import { OptimizedImage } from './OptimizedImage.tsx';
 import {
   computeMarginPercent,
   formatBRL,
@@ -42,13 +48,7 @@ interface CatalogViewProps {
   onRefresh: () => Promise<void>;
 }
 
-const IMAGE_PRESETS = [
-  { label: 'Ração / Saco', url: PRODUCT_IMAGES.racao },
-  { label: 'Medicamento / Suplemento', url: PRODUCT_IMAGES.vet },
-  { label: 'Acessórios Pet', url: PRODUCT_IMAGES.acessorio },
-  { label: 'Pesca', url: PRODUCT_IMAGES.pesca },
-  { label: 'Jardinagem / Agro', url: PRODUCT_IMAGES.jardinagem },
-];
+const IMAGE_PRESETS = PRODUCT_IMAGE_PRESETS;
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
   storeId,
@@ -222,7 +222,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         supplier: prod.supplier,
         description: prod.description,
         indication: prod.indication,
-        imageUrl: prod.imageUrl || PRODUCT_IMAGES.racao,
+        imageUrl: canonicalizeProductImageUrl(prod.imageUrl, {
+          categoryId: prod.categoryId,
+          categoryName: prod.categoryName,
+          name: prod.name,
+        }),
         restrictionType: prod.restrictionType,
         ncm: prod.ncm,
         cest: prod.cest,
@@ -289,7 +293,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         supplier: productForm.supplier.trim().slice(0, 120),
         description: productForm.description.trim().slice(0, 1000),
         indication: productForm.indication.trim().slice(0, 400),
-        imageUrl: productForm.imageUrl.trim().slice(0, 300),
+        imageUrl: canonicalizeProductImageUrl(productForm.imageUrl, {
+          categoryId: cat.id,
+          categoryName: cat.name,
+          name: productForm.name,
+        }).slice(0, 300),
         restrictionType: productForm.restrictionType,
         ncm: productForm.ncm.trim().slice(0, 12),
         cest: productForm.cest.trim().slice(0, 12),
@@ -551,22 +559,29 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 className="flex flex-col rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] overflow-hidden"
               >
                 <div className="aspect-[4/3] w-full bg-[#F1EBDB] overflow-hidden">
-                  {p.imageUrl ? (
-                    <img
-                      src={p.imageUrl}
-                      alt={p.name}
-                      width={600}
-                      height={448}
-                      loading={idx < 3 ? 'eager' : 'lazy'}
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full items-center justify-center text-[#687745]">
-                      <Package className="h-8 w-8" />
-                    </div>
-                  )}
+                  {(() => {
+                    const imgAsset = resolveProductImage(p.imageUrl, {
+                      categoryId: p.categoryId,
+                      categoryName: p.categoryName,
+                      name: p.name,
+                    });
+                    return (
+                      <OptimizedImage
+                        src={imgAsset.src}
+                        fallbackSrc={imgAsset.fallbackSrc}
+                        webpSrcSet={imgAsset.webpSrcSet}
+                        sizes={imgAsset.sizes}
+                        alt={p.name}
+                        width={imgAsset.width}
+                        height={imgAsset.height}
+                        loading={idx < 3 ? 'eager' : 'lazy'}
+                        fetchPriority={idx === 0 ? 'high' : 'auto'}
+                        wrapperClassName="block h-full w-full bg-[#F1EBDB]"
+                        className="h-full w-full object-cover"
+                        fallbackIcon={<Package className="h-8 w-8" />}
+                      />
+                    );
+                  })()}
                 </div>
 
                 <div className="flex flex-1 flex-col p-4">

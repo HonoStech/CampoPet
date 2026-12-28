@@ -1,3 +1,4 @@
+import { canonicalizeProductImageUrl } from './imageAssets.ts';
 import type {
   CatalogCategory,
   Product,
@@ -123,7 +124,13 @@ export function sanitizePublicStoreCatalog(input: {
       supplier: '', // omitido na vitrine pública
       description: p.description || '',
       indication: p.indication || '',
-      imageUrl: p.imageUrl || '',
+      imageUrl: p.imageUrl
+        ? canonicalizeProductImageUrl(p.imageUrl, {
+            categoryId: p.categoryId,
+            categoryName: p.categoryName,
+            name: p.name,
+          })
+        : '',
       restrictionType: p.restrictionType || 'livre',
       ncm: '',
       cest: '',

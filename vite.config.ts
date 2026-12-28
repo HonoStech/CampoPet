@@ -4,18 +4,17 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(({ command }) => {
+export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
-      ...(command === 'build'
-        ? [
-            VitePWA({
-        registerType: 'autoUpdate',
+      VitePWA({
+        registerType: 'prompt',
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
           id: '/',
+          lang: 'pt-BR',
           name: 'CampoPet — Agropecuária e Pet Shop',
           short_name: 'CampoPet',
           description:
@@ -47,10 +46,49 @@ export default defineConfig(({ command }) => {
           ],
         },
         workbox: {
-          importScripts: ['/push-sw.js'],
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,webp,svg,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/Screenshot_*.jpg', '**/assets/aistudio/*.md'],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/images\//,
+            /^\/assets\//,
+            /^\/src\//,
+            /\.(?:webp|jpe?g|png|gif|svg|ico|avif|css|js|mjs|map|woff2?)$/i,
+          ],
           runtimeCaching: [
+            {
+              urlPattern: ({ url }) =>
+                /^\/api\/public\/stores\/[^/]+\/catalog$/.test(url.pathname),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'campopet-public-catalog-v1',
+                networkTimeoutSeconds: 5,
+                expiration: {
+                  maxEntries: 30,
+                  maxAgeSeconds: 60 * 60 * 24,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
+            {
+              urlPattern: ({ url }) =>
+                /^\/images\/.*\.(?:webp|jpe?g|png|svg)$/i.test(url.pathname),
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'campopet-images-v2',
+                expiration: {
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: /\.(?:jpg|jpeg)$/i,
               handler: 'CacheFirst',
@@ -61,7 +99,7 @@ export default defineConfig(({ command }) => {
                   maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -99,9 +137,7 @@ export default defineConfig(({ command }) => {
           enabled: false,
           type: 'module',
         },
-            }),
-          ]
-        : []),
+      }),
     ],
     resolve: {
       alias: {

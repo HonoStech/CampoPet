@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
@@ -52,6 +53,70 @@ export function resetFirebaseAdminForTests(): void {
   }
   adminDb = defaultAdminDb;
   adminAuth = defaultAdminAuth;
+}
+
+export interface GoogleCredentialsStatus {
+  configured: boolean;
+  source: 'emulator' | 'adc_file' | 'gcloud_adc' | 'gcp_metadata' | 'missing_file' | 'none';
+  message: string;
+}
+
+export function detectGoogleCredentialsStatus(): GoogleCredentialsStatus {
+  if (process.env.FIRESTORE_EMULATOR_HOST) {
+    return {
+      configured: true,
+      source: 'emulator',
+      message: 'Usando Firestore Emulator local.',
+    };
+  }
+  const envCredPath = (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
+  if (envCredPath) {
+    if (fs.existsSync(envCredPath)) {
+      return {
+        configured: true,
+        source: 'adc_file',
+        message: 'Credencial Google ADC localizada via GOOGLE_APPLICATION_CREDENTIALS.',
+      };
+    }
+    return {
+      configured: false,
+      source: 'missing_file',
+      message:
+        'GOOGLE_APPLICATION_CREDENTIALS aponta para um arquivo inexistente. Rotas dependentes do Firestore responderão com erro 5xx até que uma credencial válida seja configurada.',
+    };
+  }
+  if (
+    process.env.K_SERVICE ||
+    process.env.CLOUD_RUN_JOB ||
+    process.env.FUNCTION_TARGET ||
+    process.env.GAE_ENV ||
+    process.env.GCE_METADATA_HOST
+  ) {
+    return {
+      configured: true,
+      source: 'gcp_metadata',
+      message: 'Ambiente GCP detectado (metadados da instância).',
+    };
+  }
+  const defaultGcloudAdc = path.join(
+    os.homedir(),
+    '.config',
+    'gcloud',
+    'application_default_credentials.json',
+  );
+  if (fs.existsSync(defaultGcloudAdc)) {
+    return {
+      configured: true,
+      source: 'gcloud_adc',
+      message: 'Credencial Google ADC localizada na configuração padrão do gcloud.',
+    };
+  }
+  return {
+    configured: false,
+    source: 'none',
+    message:
+      'Nenhuma credencial Google (ADC) detectada. Defina GOOGLE_APPLICATION_CREDENTIALS ou execute em ambiente GCP com conta de serviço; rotas que consultam o Firestore retornarão 5xx.',
+  };
 }
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;

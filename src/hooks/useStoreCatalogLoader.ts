@@ -17,6 +17,7 @@ import {
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { saveOfflineStoreSnapshot } from '../lib/offlineDb.ts';
+import { resolveOfflineWorkspaceFallback } from '../lib/offlineWorkspaceFallback.ts';
 import {
   recordCacheHit,
   trackedGetDoc,
@@ -91,6 +92,7 @@ export function useStoreCatalogLoader({
 
   const [hasMoreCatalog, setHasMoreCatalog] = useState(false);
   const [loadingMoreCatalog, setLoadingMoreCatalog] = useState(false);
+  const [offlineSnapshotAt, setOfflineSnapshotAt] = useState<string | null>(null);
   const lastProductDocRef = useRef<QueryDocumentSnapshot | null>(null);
   const loadedSectionsRef = useRef<Set<string>>(new Set());
   const activeContextKeyRef = useRef<string>('');
@@ -124,6 +126,7 @@ export function useStoreCatalogLoader({
     setStockTransfers([]);
     setHasMoreCatalog(false);
     setNeedsSeed(false);
+    setOfflineSnapshotAt(null);
   }, []);
 
   const fetchCatalogBundleSingleFlight = useCallback(
@@ -611,6 +614,7 @@ export function useStoreCatalogLoader({
         setVariants(bundle.variants);
         setBatches(loadedBatches);
         setCustomers(loadedCusts);
+        setOfflineSnapshotAt(null);
 
         void saveOfflineStoreSnapshot({
           storeId,
@@ -646,8 +650,25 @@ export function useStoreCatalogLoader({
           );
         }
       } catch (err) {
-        // A loja suspensa não deixa ler os dados dela. O plano vem do servidor, para quem administra pagar e voltar a usar.
-        if (role === 'admin') await refreshOrgBilling(storeId);
+        const offlineFallback = await resolveOfflineWorkspaceFallback(storeId);
+        if (offlineFallback) {
+          setProducts(offlineFallback.snapshot.products);
+          setVariants(offlineFallback.snapshot.variants);
+          setBatches(offlineFallback.snapshot.batches);
+          setCustomers(offlineFallback.snapshot.customers);
+          setOfflineSnapshotAt(offlineFallback.updatedAtIso);
+          setCurrentStore((prev) =>
+            prev && prev.id === storeId
+              ? prev
+              : ({
+                  id: storeId,
+                  name: 'Loja (modo offline)',
+                  cityUf: '',
+                  status: 'active',
+                } as StoreTenant),
+          );
+          return;
+        }
         handleFirestoreError(err, OperationType.LIST, `stores/${storeId}`);
       } finally {
         setLoadingData(false);
@@ -747,6 +768,7 @@ export function useStoreCatalogLoader({
     stockTransfers,
     hasMoreCatalog,
     loadingMoreCatalog,
+    offlineSnapshotAt,
     loadCustomerDemoData,
     loadSectionOnDemand,
     loadStoreWorkspaceData,
