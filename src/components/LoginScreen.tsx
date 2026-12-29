@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import { ArrowRight, ShieldCheck, Store } from 'lucide-react';
 import { describeSignInError } from '../lib/errorHandling.ts';
-import { signInWithGoogle } from '../lib/firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { EntryModeSwitcher } from './EntryModeSwitcher.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { HERO_IMAGE_ASSET } from '../lib/imageAssets.ts';
+import { signInWithGoogle } from '../lib/signIn.ts';
 import { OptimizedImage } from './OptimizedImage.tsx';
 
 interface LoginScreenProps {

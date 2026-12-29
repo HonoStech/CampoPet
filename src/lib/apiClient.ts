@@ -1,4 +1,3 @@
-import { auth } from './firebase.ts';
 import {
   AppOperationalError,
   classifyError,
@@ -149,6 +148,9 @@ export interface OrgBillingOverviewResponse {
 /** A emissão espera a SEFAZ; desistir antes faria o operador reenviar uma nota já aceita. */
 const FISCAL_TIMEOUT_MS = 45_000;
 
+// A biblioteca do Google só desce quando há uma chamada que precisa da conta: o catálogo do link da loja não espera por ela.
+const currentUser = async () => (await import('./firebaseApp.ts')).auth.currentUser;
+
 async function apiFetch<T>(
   url: string,
   options: {
@@ -159,7 +161,7 @@ async function apiFetch<T>(
   },
 ): Promise<T> {
   const correlationId = createCorrelationId('cli');
-  const user = auth.currentUser;
+  const user = await currentUser();
   if (!user) {
     throw new AppOperationalError({
       message: 'Sessão não autenticada.',
@@ -297,17 +299,8 @@ async function requestPublicStoreCatalog(storeId: string): Promise<{
   products: import('../types/domain.ts').Product[];
   variants: import('../types/domain.ts').ProductVariant[];
 }> {
-  const correlationId = createCorrelationId('pub');
-  const response = await fetch(
-    `/api/public/stores/${encodeURIComponent(storeId)}/catalog`,
-    {
-      method: 'GET',
-      headers: {
-        'X-Correlation-Id': correlationId,
-      },
-      signal: AbortSignal.timeout(12_000),
-    },
-  );
+  // Sem cabeçalho próprio: com ele, o navegador não aproveita o pedido que a página já fez (`server/publicPages.ts`).
+  const response = await fetch(`/api/public/stores/${encodeURIComponent(storeId)}/catalog`, { signal: AbortSignal.timeout(12_000) });
   const data = (await response.json().catch(() => ({}))) as {
     ok?: boolean;
     message?: string;
@@ -328,7 +321,7 @@ async function requestPublicStoreCatalog(storeId: string): Promise<{
       userMessage:
         data.message || 'Não foi possível carregar o catálogo desta loja no momento.',
       category: response.status === 404 ? 'validation' : 'network',
-      correlationId,
+      correlationId: response.headers.get('X-Correlation-Id') || createCorrelationId('pub'),
       statusCode: response.status,
     });
   }
@@ -1075,7 +1068,7 @@ export function fetchStoredFiscalDocumentViaServer(
 }
 
 async function fetchFileBlob(url: string, fallbackMessage: string): Promise<Blob> {
-  const user = auth.currentUser;
+  const user = await currentUser();
   if (!user) throw new Error('Sessão não autenticada.');
   const token = await user.getIdToken();
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
@@ -1235,7 +1228,7 @@ export async function downloadMonthlyFiscalXmlZipBlob(
   storeId: string,
   month: string,
 ): Promise<{ blob: Blob; filename: string; count: number }> {
-  const user = auth.currentUser;
+  const user = await currentUser();
   if (!user) throw new Error('Sessão não autenticada.');
   const token = await user.getIdToken();
   const res = await fetch(

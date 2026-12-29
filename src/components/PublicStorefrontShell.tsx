@@ -17,6 +17,8 @@ interface PublicStorefrontShellProps {
   userProfile: UserProfile | null;
   authLoading: boolean;
   onRequestGoogleSignIn: () => Promise<boolean>;
+  /** O catálogo chegou, ou a tela que explica por que ele não veio. */
+  onShown: () => void;
   onExitToApp: () => void;
 }
 
@@ -26,6 +28,7 @@ export const PublicStorefrontShell: React.FC<PublicStorefrontShellProps> = ({
   userProfile,
   authLoading,
   onRequestGoogleSignIn,
+  onShown,
   onExitToApp,
 }) => {
   const [catalog, setCatalog] = useState<PublicCatalogPayload | null>(null);
@@ -71,6 +74,10 @@ export const PublicStorefrontShell: React.FC<PublicStorefrontShellProps> = ({
   useEffect(() => {
     void loadMyOrders();
   }, [loadMyOrders]);
+
+  useEffect(() => {
+    if (!loading) onShown();
+  }, [loading, onShown]);
 
   const handleRefresh = useCallback(async () => {
     await Promise.all([loadCatalog(), loadMyOrders()]);
