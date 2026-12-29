@@ -1,13 +1,14 @@
 # Regras para quem trabalha neste projeto (pessoas e agentes de código)
 
-Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma cópia antiga já foi enviada por cima do trabalho pronto e o servidor parou de iniciar.
+Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma cópia antiga já foi gravada por cima do `main` duas vezes, em 27/12 e em 29/12/2026, e nas duas o servidor parou de iniciar.
 
 ## Antes de começar
 
-1. Trabalhe na branch `claude/sharp-sagan-2j5nn0`. A `main` está desatualizada até a junção dela.
+1. Comece por uma branch nova, criada do `main` atual. Não grave direto no `main`: tudo entra por pull request, com os testes do GitHub passando.
 2. Rode `git pull` antes de editar e de novo antes de enviar.
 3. Envie só os arquivos que você mudou, em commits pequenos. Nunca exporte o projeto inteiro por cima da branch e nunca use `git push --force`.
 4. Em conflito, junte as duas versões. Não escolha a sua inteira.
+5. Rode `npm run typecheck`. Se aparecerem dezenas de erros, ou se `server/notaasPlatformContract.ts` voltar a existir, a sua cópia é antiga: descarte-a e baixe o projeto de novo do GitHub.
 
 ## O que não pode voltar
 
@@ -20,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- Claude Code (29/12/2026): os 35 apontamentos da revisão do CodeRabbit no PR nº 5 (código e testes). Não corrija os mesmos.
+- Claude Code (29/12/2026): branch `claude/revisao-pr5-179856925531114`, que desfaz a cópia antiga do `main` (`565e7aa`) e traz as correções da revisão do PR nº 5. Espera a junção ao `main`.
 
 ## O que falta no código
 
