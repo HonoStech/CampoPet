@@ -336,7 +336,10 @@ test('MSG-08: o hash do CSRT usa a chave definitiva da nota, e o código do esta
     FISCAL_TECH_CSRT_SP: `01:${secret}`, FISCAL_TECH_CSRT_PR: '02:OUTRO',
   });
   for (const model of ['nfe', 'nfce'] as const) {
+    const sentBefore = h.gov.count('autorizacao');
     const answer = await emit(model, `msg-csrt-${model}`);
+    // Sem isto, a nota conferida abaixo poderia ser a do modelo anterior.
+    assert.deepEqual([answer.status, h.gov.count('autorizacao')], [201, sentBefore + 1], answer.text);
     const block = readXmlBlock(h.gov.lastNote, 'infRespTec');
     const accessKey = /Id="NFe(\d{44})"/.exec(h.gov.lastNote)?.[1] ?? '';
     assert.deepEqual([readXmlTag(block, 'idCSRT'), readXmlTag(block, 'hashCSRT')], ['01', csrtHash(secret, accessKey)], model);

@@ -49,7 +49,7 @@ import {
 import { isTaxCollected, officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
 import { maskDocument } from '../src/lib/masking.ts';
 import { digitsOf } from '../src/lib/itemTaxes.ts';
-import { parseNfeSupplierXml, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
+import { decodeXmlText, parseNfeSupplierXml, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
 import { resolveEmissionTaxes, type EmissionOperation } from './emissionTaxes.ts';
 import { assertEntitlementForStore, EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
@@ -102,7 +102,7 @@ import {
   scheduleCapture,
 } from './inboundNotices.ts';
 import { openInboundQueue, saveInboundQueue } from './inboundQueue.ts';
-import { logStructured } from './logger.ts';
+import { logStructured, newCorrelationId } from './logger.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
 import { listServiceInvoiceXmls } from './nfse.ts';
 import { assertCertificateBelongsToStore, assertCertificateInForce, readA1Certificate, type A1Certificate } from './sefaz/certificate.ts';
@@ -396,20 +396,25 @@ function applyRemote(base: FiscalDocument, note: PreparedNote, remote: RemoteNot
 }
 
 /** Impostos da compra que a devolução teria de destacar e o sistema ainda não calcula. */
-function returnBlockedReason({ name, taxes }: ParsedNfeItem): string | undefined {
-  const taxNames = [taxes.icmsStBrl > 0 && 'ICMS-ST', taxes.ipiBrl > 0 && 'IPI', taxes.situation === '51' && 'ICMS adiado'].filter(Boolean);
+function returnBlockedReason({ name, taxes }: ParsedNfeItem, isRegular: boolean): string | undefined {
+  const taxNames = [
+    taxes.icmsStBrl > 0 && 'ICMS-ST',
+    taxes.ipiBrl > 0 && 'IPI',
+    taxes.situation === '51' && 'ICMS adiado',
+    isRegular && taxes.pisCofinsSituation === '03' && 'PIS e COFINS por quantidade',
+  ].filter(Boolean);
   if (taxNames.length === 0) return undefined;
   return `${name}: a compra veio com ${taxNames.join(' e ')}, que a devolução precisa destacar, e o CampoPet ainda não faz esse cálculo. Emita esta devolução com o seu contador.`;
 }
 
 /** Fornecedor e itens de uma compra, com os tributos que a devolução precisa repetir. */
-function parsePurchaseForReturn(xml: string): {
+function parsePurchaseForReturn(xml: string, isRegular: boolean): {
   party: Omit<FiscalReturnSource, 'kind' | 'accessKey' | 'items'>;
   items: (FiscalDocumentItem & Pick<ReturnSourceItem, 'blockedReason'>)[];
 } {
   const parsed = parseNfeSupplierXml(xml);
   const block = (src: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(src)?.[1] || '';
-  const tag = (src: string, name: string) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(src)?.[1]?.trim() || '';
+  const tag = (src: string, name: string) => decodeXmlText(new RegExp(`<${name}>([^<]*)</${name}>`).exec(src)?.[1]?.trim() || '');
   const rate = (src: string, name: string) => (tag(src, name) ? Number(tag(src, name)) : undefined);
   const emit = block(xml, 'emit');
   const details = [...xml.matchAll(/<det\b[^>]*>([\s\S]*?)<\/det>/g)].map((m) => m[1]);
@@ -462,12 +467,13 @@ function parsePurchaseForReturn(xml: string): {
             : it.taxes.pisCofinsSituation === '06'
               ? ('aliquota_zero' as const)
               : undefined,
-        pisPercent: rate(pis, 'pPIS'),
-        cofinsPercent: rate(cofins, 'pCOFINS'),
+        // Sem alíquota na compra, nada foi cobrado: a devolução não usa a alíquota padrão.
+        pisPercent: rate(pis, 'pPIS') ?? 0,
+        cofinsPercent: rate(cofins, 'pCOFINS') ?? 0,
         ibsPercent,
         cbsPercent: rate(ibsCbs, 'pCBS'),
         ibsCbsClass: it.taxes.ibsCbsClass || tag(det, 'cClassTrib') || undefined,
-        blockedReason: returnBlockedReason(it),
+        blockedReason: returnBlockedReason(it, isRegular),
       });
     }),
   };
@@ -497,6 +503,10 @@ function didSupplierExcludeIbsCbsFromIcmsBase(xml: string): boolean {
   }
   return false;
 }
+
+const storeChanged = () =>
+  new FiscalError(409, 'FISCAL_STORE_CHANGED', 'O cadastro fiscal da loja mudou durante o envio. Nada foi emitido; tente de novo.', { recoverable: true });
+const emissionPaused = () => new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
 
 /** `pedido` → `pedido-r2` → `pedido-r3`. */
 function nextReissueRef(ref: string): string {
@@ -830,19 +840,18 @@ export class FiscalService {
       .reduce((max, d) => Math.max(max, Number(d.number) || 0), 0);
   }
 
+  /** Registra uma operação que já foi gravada: se o registro falhar, a operação continua valendo, e ele fica no log do servidor. */
   async writeAudit(
     storeId: string,
     actorUid: string,
     entry: { action: string; entityType: string; entityId: string; summary: string },
   ): Promise<void> {
-    await adminDb.doc(`stores/${storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set({
-      ...entry,
-      summary: entry.summary.slice(0, 240),
-      actorUid,
-      actorEmail: '',
-      actorRole: 'staff',
-      createdAt: FieldValue.serverTimestamp(),
-    });
+    const record = { ...entry, summary: entry.summary.slice(0, 240), actorUid, actorEmail: '', actorRole: 'staff' };
+    try {
+      await adminDb.doc(`stores/${storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set({ ...record, createdAt: FieldValue.serverTimestamp() });
+    } catch (err) {
+      logStructured('error', 'audit.write_failed', newCorrelationId(), { storeId, ...record, errorMessage: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   /** Titular e validade são lidos do próprio arquivo; a senha é usada só para abri-lo. */
@@ -1200,7 +1209,7 @@ export class FiscalService {
       if (!note.xmlContent) {
         throw new FiscalError(409, 'FISCAL_RETURN_XML_REQUIRED', 'O XML desta compra ainda não foi liberado. Registre a ciência e consulte de novo.');
       }
-      const parsed = parsePurchaseForReturn(note.xmlContent);
+      const parsed = parsePurchaseForReturn(note.xmlContent, ctx.taxRegime === 'regime_regular');
       // Cada estado tem a sua lista de benefícios: o código do fornecedor de outro estado seria recusado (rejeição 946).
       const isSameState = inferUfFromAccessKey(key) === ctx.uf;
       items = isSameState ? parsed.items : parsed.items.map(({ cBenef: _otherState, ...it }) => it);
@@ -1436,16 +1445,19 @@ export class FiscalService {
       return { ...it, itemTotalBrl: norm.itemTotalBrl, discountBrl: norm.itemDiscountBrl, ...(ibsCbs ? { ibsCbs } : {}) };
     });
 
-    const activeSetup = storeTaxSetup(ctx).setup;
+    // A exclusão foi assinada para um CNPJ, um estado e um regime: se algum mudou, ela não vale.
+    const { setup, problem: setupProblem } = storeTaxSetup(ctx);
+    const activeSetup = setupProblem ? null : setup;
+    // Devolução de venda: espelha como a venda original formou a base do ICMS e a parte de IBS e CBS do Simples.
+    const originalSale = isEntry && referenceAccessKey && isTaxCollected(taxDate) ? (await this.findDocumentRef(input.storeId, referenceAccessKey))?.doc : undefined;
+    const simplesRates = isEntry ? originalSale?.simplesRates : ctx.settings.simplesRates;
     let excludeIbsCbsFromIcmsBase = taxRegime === 'regime_regular' && activeSetup?.excludeIbsCbsFromIcmsBase === true;
     let icmsBaseProcessNumber = excludeIbsCbsFromIcmsBase ? activeSetup?.icmsBaseProcessNumber : undefined;
     let pricesExcludeIbsCbs = false;
     if (input.isReturn && referenceAccessKey && taxRegime === 'regime_regular' && isTaxCollected(taxDate)) {
       if (isEntry) {
-        // Devolução de venda: espelha como a venda original formou a base do ICMS.
-        const orig = await this.findDocumentRef(input.storeId, referenceAccessKey);
-        if (orig) {
-          excludeIbsCbsFromIcmsBase = orig.doc.excludeIbsCbsFromIcmsBase === true;
+        if (originalSale) {
+          excludeIbsCbsFromIcmsBase = originalSale.excludeIbsCbsFromIcmsBase === true;
           if (!excludeIbsCbsFromIcmsBase) icmsBaseProcessNumber = undefined;
         }
       } else {
@@ -1480,7 +1492,7 @@ export class FiscalService {
       additionsBrl: accounting.additionsBrl,
       totalBrl: accounting.totalBrl,
       taxRegime,
-      simplesRates: ctx.settings.simplesRates,
+      simplesRates,
       operationNature: input.operationNature,
       isReturn: input.isReturn,
       isEntry,
@@ -1515,6 +1527,7 @@ export class FiscalService {
       ...(taxRegime === 'regime_regular' && isTaxCollected(taxDate) && excludeIbsCbsFromIcmsBase
         ? { excludeIbsCbsFromIcmsBase: true }
         : {}),
+      ...(taxRegime === 'simples_nacional' && isTaxCollected(taxDate) && simplesRates ? { simplesRates } : {}),
       items: items.map((it, idx) => ({
         itemNumber: idx + 1,
         originalItemNumber: it.originalItemNumber,
@@ -1595,7 +1608,12 @@ export class FiscalService {
     const settingsRef = adminDb.doc(`stores/${ctx.storeId}/settings/fiscal`);
 
     return adminDb.runTransaction(async (tx) => {
-      const [lockSnap, settingsSnap, otherSnap] = await Promise.all([tx.get(lockRef), tx.get(settingsRef), tx.get(otherLockRef)]);
+      const [lockSnap, settingsSnap, otherSnap, storeSnap] = await Promise.all([
+        tx.get(lockRef),
+        tx.get(settingsRef),
+        tx.get(otherLockRef),
+        tx.get(adminDb.doc(`stores/${ctx.storeId}`)),
+      ]);
       const other = otherSnap.data() as StoredEmissionLock | undefined;
       // A do outro modelo que a SEFAZ não conhece, conferida em `hasOpenEmission`, dá lugar a esta.
       const isOtherReplaceable = other?.state === 'completed' && (other.sentNotes || []).every(isReplaceable);
@@ -1615,6 +1633,12 @@ export class FiscalService {
       const lock = isTestLock ? undefined : stored;
 
       const reserve = (canReuse: boolean, docId: string, attempt: number, previousDoc?: FiscalDocument) => {
+        // A loja pode ter mudado depois da conferência. A nota que já saiu é concluída mesmo assim.
+        if (!lock?.sentNotes?.length) {
+          if (settings.emissionPaused) throw emissionPaused();
+          const isSameStore = normalizeCnpj(String(storeSnap.data()?.cnpj || '')) === ctx.issuer.cnpj && normalizeFiscalEnvironment(settings.environment) === ctx.environment;
+          if (!isSameStore) throw storeChanged();
+        }
         // Com um envio ainda sem resposta, o número dele fica até se saber se outra nota vai mesmo sair.
         const isKept = lock && (canReuse || Boolean(lock.sentNotes?.length));
         const { serie, number } = isKept ? { serie: lock.serie, number: lock.allocatedNumber } : this.takeNumber(tx, ctx, settingsSnap, model);
@@ -1832,7 +1856,7 @@ export class FiscalService {
     const isSameStore = scope === automationScope(ctx) && ctx.environment === normalizeFiscalEnvironment(ctx.settings.environment);
     const changedError = isSameStore
       ? undefined
-      : new FiscalError(409, 'FISCAL_STORE_CHANGED', 'O cadastro fiscal da loja mudou durante o envio. Nada foi emitido; tente de novo.', { recoverable: true });
+      : storeChanged();
     const sale = await this.resolveSale(request, ctx);
     const { linked, order, orderRef, externalRef } = sale;
     if (linked) {
@@ -2035,7 +2059,7 @@ export class FiscalService {
     }
     if (ctx.isSuspended) return new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A nota sai quando ela for reativada.');
     if (changedError) return changedError;
-    if (ctx.settings.emissionPaused) return new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
+    if (ctx.settings.emissionPaused) return emissionPaused();
     try {
       await assertStoreEntitlement(ctx.storeId, 'fiscal', { checkQuota: true });
     } catch (err) {

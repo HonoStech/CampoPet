@@ -629,6 +629,8 @@ export interface FiscalDocument {
   referenceAccessKey?: string;
   /** Em notas do regime regular a partir de 01/03/2027: IBS e CBS ficaram fora da base do ICMS (ex.: decisão judicial). */
   excludeIbsCbsFromIcmsBase?: boolean;
+  /** Em notas do Simples a partir de 01/03/2027: IBS e CBS de dentro do DAS informados nesta nota. A devolução repete. */
+  simplesRates?: { ibs: number; cbs: number };
   attemptsHistory?: Array<{
     attempt: number;
     number: number;
@@ -1029,6 +1031,8 @@ export interface PurchaseAnswer {
   /** Variação da loja, `new` para criar o produto ou `skip` para não lançar o item. */
   target: string;
   unitsPerPackage: number;
+  /** Produto novo cobrado por quilo e vendido em embalagem fechada. Sem isto, com 1 unidade por quilo, ele nasce a granel. */
+  isSealed?: boolean;
 }
 
 export interface InboundDfeDocument {
@@ -1537,6 +1541,8 @@ export interface OrderLineItem {
   excludeFromFiscal?: boolean;
   /** Lotes de onde a venda do balcão saiu, para voltarem a eles se ela for desfeita. */
   lots?: Array<{ batchId: string; qty: number }>;
+  /** Quanto a venda tirou do saldo, quando o sistema tinha menos do que saiu da loja. */
+  stockTaken?: number;
 }
 
 export type PaymentStatus =

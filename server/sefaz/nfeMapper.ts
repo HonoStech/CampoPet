@@ -217,7 +217,7 @@ function readItemContext(
       `A alíquota de ICMS do ${label} precisa ser maior que 0% e de até 100%. Corrija o cadastro do produto.`,
     );
   }
-  const hasReduction = situation === '20' || (!regular && needsRate);
+  const hasReduction = situation === '20' || situation === '90' || (!regular && needsRate);
   const icmsReductionPercent = hasReduction ? Number(item.icmsReductionPercent || 0) : 0;
   if (regular && situation === '20' && !input.isReturn && !(icmsReductionPercent > 0 && icmsReductionPercent < 100)) {
     throw new FiscalError(
@@ -291,12 +291,15 @@ function buildContribution(cst: string, baseCents = 0, percent = 0) {
 const DEFAULT_PIS_PERCENT = 0.65;
 const DEFAULT_COFINS_PERCENT = 3;
 
-function buildPisCofins(regular: boolean, item: FiscalEmissionItem, baseCents: number, date: string) {
+function buildPisCofins(input: FiscalEmissionInput, item: FiscalEmissionItem, baseCents: number, date: string) {
+  const regular = input.taxRegime === 'regime_regular';
   // PIS/COFINS deixa de existir quando a CBS passa a ser cobrada (LC 214/2025, art. 542).
   if (regular && isTaxCollected(date)) return { pis: buildContribution('08'), cofins: buildContribution('08') };
   // Monofásico: já recolhido na indústria.
   if (item.pisCofins === 'monofasico') return { pis: buildContribution('04'), cofins: buildContribution('04') };
   if (!regular) return { pis: buildContribution('49'), cofins: buildContribution('49') };
+  // Compra em que o fornecedor não pagou PIS nem COFINS: a devolução também não paga.
+  if (input.isReturn && !input.isEntry && item.pisPercent === 0 && item.cofinsPercent === 0) return { pis: buildContribution('49'), cofins: buildContribution('49') };
   if (item.pisCofins === 'aliquota_zero') return { pis: buildContribution('06'), cofins: buildContribution('06') };
   return {
     pis: buildContribution('01', baseCents, item.pisPercent ?? DEFAULT_PIS_PERCENT),
@@ -495,7 +498,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
         }).icms
       : computeIcms(baseCents, ctx);
     const icmsCents = icms.icmsCents + icms.fcpCents;
-    const { pis, cofins } = buildPisCofins(regular, it, baseCents - icmsCents, taxDate);
+    const { pis, cofins } = buildPisCofins(input, it, baseCents - icmsCents, taxDate);
     // A base do IBS/CBS não inclui os tributos que ele substitui (LC 214/2025, art. 12, § 2º).
     const ibsCbs = buildIbsCbs(
       it,

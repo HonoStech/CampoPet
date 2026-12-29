@@ -82,6 +82,15 @@ const decodeXmlEntities = (text: string) =>
     name ? ENTITIES[name.toLowerCase()] : String.fromCodePoint(Number(decimal ?? `0x${hex}`)),
   );
 
+/** Texto de uma tag, lido uma vez só: o que está em CDATA vale como está escrito. */
+export function decodeXmlText(raw: string): string {
+  const [start, ...sections] = raw.split('<![CDATA[');
+  return sections.reduce((text, section) => {
+    const end = section.indexOf(']]>');
+    return end < 0 ? text + section : text + section.slice(0, end) + decodeXmlEntities(section.slice(end + 3));
+  }, decodeXmlEntities(start));
+}
+
 interface XmlNode {
   all(tag: string): XmlNode[];
   text(tag: string): string;
@@ -105,7 +114,7 @@ function* elements(xml: string, tag: string): Generator<{ attrs: string; body: s
 const xmlNode = (attrs: string, body: string): XmlNode => ({
   all: (tag) => [...elements(body, tag)].map((found) => xmlNode(found.attrs, found.body)),
   text: (tag) => {
-    for (const found of elements(body, tag)) return decodeXmlEntities(found.body.trim());
+    for (const found of elements(body, tag)) return decodeXmlText(found.body.trim());
     return '';
   },
   attr: (name) => new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`).exec(attrs)?.[1] ?? '',

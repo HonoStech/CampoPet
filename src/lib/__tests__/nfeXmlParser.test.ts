@@ -119,6 +119,12 @@ describe('NF-e XML Parser (Entrada de Fornecedores)', () => {
     assert.deepEqual([protocol(doc.nfeKey, '100'), protocol(doc.nfeKey, '110'), protocol(`${doc.nfeKey.slice(0, 43)}0`, '100')], [true, false, false]);
   });
 
+  it('texto em CDATA vale como está escrito, sem a marca do CDATA', () => {
+    const nameIn = (xProd: string) => parseNfeSupplierXml(SAMPLE_SUPPLIER_NFE_XML.replace(/<xProd>[^<]*<\/xProd>/, `<xProd>${xProd}</xProd>`)).items[0].name;
+    assert.equal(nameIn('<![CDATA[Ração A & B]]>'), 'Ração A & B');
+    assert.equal(nameIn('Ração <![CDATA[A &amp; B]]> &amp; C'), 'Ração A &amp; B & C');
+  });
+
   it('arquivo feito para travar é recusado em bem menos de um segundo', () => {
     const start = performance.now();
     const noise = '<det '.repeat(200_000);

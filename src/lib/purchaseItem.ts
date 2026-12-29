@@ -77,18 +77,22 @@ function notedUnits(item: ParsedNfeItem): number {
   return round(item.unitQuantity / item.quantity, FACTOR_PLACES);
 }
 
+/** A resposta guardada vale enquanto a nota não mostrar outro número. */
+const isStillTrue = (confirmed: number, noted: number) => noted === 1 || Math.abs(noted - confirmed) < 0.0001;
+
 /** Produto vendido por peso: o estoque conta quilos. */
 export function resolveStockWeight(item: ParsedNfeItem, confirmedFactor?: number): StockUnits {
   if (isWeight(item.unit)) return { factor: 1 };
-  if (confirmedFactor) return { factor: confirmedFactor };
-  if (isWeight(item.unitName) && item.unitQuantity > 0) return { factor: round(item.unitQuantity / item.quantity, FACTOR_PLACES) };
-  return { factor: namedWeight(item.name) || 1, question: `1 ${item.unit} de "${item.name}" tem quantos quilos? Na sua loja, este produto é vendido por peso.` };
+  const noted = isWeight(item.unitName) && item.unitQuantity > 0 ? round(item.unitQuantity / item.quantity, FACTOR_PLACES) : undefined;
+  const question = `1 ${item.unit} de "${item.name}" tem quantos quilos? Na sua loja, este produto é vendido por peso.`;
+  if (confirmedFactor) return isStillTrue(confirmedFactor, noted ?? 1) ? { factor: confirmedFactor } : { factor: noted!, question };
+  return noted ? { factor: noted } : { factor: namedWeight(item.name) || 1, question };
 }
 
 /** O fornecedor cobrou por quilo. Sem embalagem conhecida, é produto que a loja também vende por quilo. */
 function unitsOfWeight(item: ParsedNfeItem, known: KnownUnits): StockUnits {
-  if (known.confirmedFactor) return { factor: known.confirmedFactor };
   const noted = notedUnits(item);
+  if (known.confirmedFactor && isStillTrue(known.confirmedFactor, noted)) return { factor: known.confirmedFactor };
   if (noted !== 1 && sameBarcode(known.barcode, item.unitGtin)) return { factor: noted };
   const packWeightKg = known.packWeightKg || namedWeight(item.name);
   if (noted === 1 && !known.isInStore && !packWeightKg) return { factor: 1 };
@@ -117,8 +121,7 @@ export function resolveStockUnits(item: ParsedNfeItem, known: KnownUnits): Stock
   const noted = notedUnits(item);
   const question = `1 ${item.unit} de "${item.name}" são quantas unidades na sua loja?`;
   if (known.confirmedFactor) {
-    const agrees = noted === 1 || Math.abs(noted - known.confirmedFactor) < 0.0001;
-    return agrees ? { factor: known.confirmedFactor } : { factor: noted, question };
+    return isStillTrue(known.confirmedFactor, noted) ? { factor: known.confirmedFactor } : { factor: noted, question };
   }
   if (sameBarcode(known.barcode, item.gtin)) return { factor: 1 };
   if (sameBarcode(known.barcode, item.unitGtin)) return Number.isInteger(noted) ? { factor: noted } : { factor: noted, question };

@@ -187,6 +187,7 @@ export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveIte
   // O centavo que faltar em um item pode ser coberto por outro.
   let missing = work.reduce((sum, w) => sum + w.target - w.totalFor(w.base), 0);
   for (const w of work) {
+    if (w.target <= 0) continue;
     const step = w.totalFor(w.base + 1) - w.totalFor(w.base);
     if (missing >= step) {
       w.base += 1;
