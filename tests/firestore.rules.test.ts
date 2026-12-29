@@ -628,4 +628,23 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await assertSucceeds(updateDoc(lot(adminA), { quantity: 0, status: 'vencido', updatedAt: serverTimestamp() }));
     await assertFails(updateDoc(lot(adminA), { expiresAt: 'sem data', updatedAt: serverTimestamp() }));
   });
+
+  it('CUSTO: o estoquista muda saldo, custo e margem da embalagem, mas nunca o preço', async () => {
+    const variant = {
+      productId: 'p1', productName: 'Ração', label: 'Saco 15 kg', sku: 'R15', barcode: '', packWeightKg: 15, isBulk: false,
+      bulkSourceVariantId: '', costPrice: 100, salePrice: 160, marginPercent: 60, stockQty: 10, reservedQty: 0, minStock: 1, active: true,
+    };
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'users', 'stock_a'), {
+        uid: 'stock_a', email: 'estoque@alpha.com', displayName: 'Estoque', role: 'stockist', storeId: 'store_a', active: true,
+      });
+      await setDoc(doc(db, 'stores', 'store_a', 'productVariants', 'v_custo'), { ...variant, createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
+    });
+    const stock = testEnv.authenticatedContext('stock_a', { email: 'estoque@alpha.com', email_verified: true }).firestore();
+    const target = doc(stock, 'stores', 'store_a', 'productVariants', 'v_custo');
+    await assertSucceeds(updateDoc(target, { stockQty: 20, costPrice: 110, marginPercent: 45.45, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(target, { salePrice: 1, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(target, { costPrice: -1, updatedAt: serverTimestamp() }));
+  });
 });
