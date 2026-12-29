@@ -1297,7 +1297,7 @@ test('FIS-62: com o plano encerrado, a loja vê, baixa, cancela e conclui as not
 
 test('FIS-67: exclusão de IBS/CBS da base do ICMS em 2027 aplica processo no fisco e é espelhada na devolução da venda', async (t) => {
   at(t, '2027-03-02T15:00:00Z');
-  const proc = '1005586-56.2026.8.26.0562';
+  const proc = '0000000-00.2026.8.26.0000';
   await setFiscal({
     taxRegime: 'regime_regular',
     crt: '3',
@@ -1449,3 +1449,97 @@ test('FIS-68: devolução ao fornecedor em 2027 não remove IBS/CBS duas vezes e
   assert.equal(num('vItem', lineOut), 125.57);
 });
 
+// ----------------------------------------------------------------------------
+// Conferência do fiscal tributário
+// ----------------------------------------------------------------------------
+
+const REGULAR = { taxRegime: 'regime_regular', crt: '3' };
+const OTHER_STATE = { customerUf: 'MG', customerAddress: UBERLANDIA };
+
+test('FIS-69: a devolução do cliente repete a nota original mesmo se a tabela de impostos mudou depois', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const xampu = { productId: 'prod_racao_01', name: 'Xampu', ncm: '33079000', unit: 'UN', qty: 1, unitPrice: 100 };
+  const sold = docOf(await nfce({ clientTransactionId: 'fis69', items: [{ ...xampu, csosn: '00', icmsPercent: 18, ...TAXES }] }));
+  const { suggestTaxSetup } = await import('../../src/lib/itemTaxes.ts');
+  await setFiscal({ taxSetup: { ...suggestTaxSetup(), profit: 'real', icmsPercent: 20, fcpPercent: 2, version: 1, cnpj: SYNTHETIC_STORE_1_CNPJ, uf: 'SP', regime: 'regime_regular', confirmedAt: '2026-12-10T00:00:00Z', confirmedByName: 'M', reviewBy: '2027-06-01', hash: 'h' } });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ taxByTable: true, ncm: '33079000' });
+  // A tela não decide o imposto: mesmo enviado errado, vale o que a nota original guardou.
+  const res = await nfe({ clientTransactionId: 'fis69d', customerUf: 'SP', isReturn: true, referenceAccessKey: sold.accessKey, items: [{ ...xampu, csosn: '00', icmsPercent: 7, pisCofins: 'aliquota_zero', originalItemNumber: 1 }] });
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(['CST', 'pICMS', 'pFCP'].map((tag) => sentTag(tag, 'ICMS')), ['00', '18.0000', '']);
+  assert.deepEqual([sentTag('CST', 'PIS'), Number(sentTag('pPIS', 'PIS')), Number(sentTag('pCOFINS', 'COFINS'))], ['01', 0.65, 3]);
+});
+
+test('FIS-70: venda feita no Simples não é devolvida com imposto depois da troca de regime', async (t) => {
+  at(t, ANO_TESTE);
+  const sold = docOf(await nfce({ clientTransactionId: 'fis70' }));
+  await setFiscal(REGULAR);
+  const res = await nfe({ clientTransactionId: 'fis70d', customerUf: 'SP', isReturn: true, referenceAccessKey: sold.accessKey, items: [item({ icmsPercent: 18, ...TAXES, originalItemNumber: 1 })] });
+  assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_RETURN_REGIME_CHANGED'], res.text);
+  assert.equal(sentCount(), 1);
+});
+
+test('FIS-71: devolução de compra: no Simples o ICMS volta destacado com CSOSN 900; com ST ou IPI o sistema recusa', async () => {
+  const arrive = async (number: number, change: (xml: string) => string = (xml) => xml) => {
+    const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number });
+    const xml = buildSupplierNfeXml({ accessKey: key, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number, items: [{ code: 'A', name: 'Ração Lote Ruim', ncm: '23091000', cfop: '5102', qty: 2, unitPrice: 50, icmsPct: 18 }] });
+    await h.db.doc(`${S}/fiscalInbound/n${number}`).set({ id: `n${number}`, accessKey: key, issuedAt: '2026-10-15', xmlContent: change(xml), manifestStatus: 'confirmacao' });
+    const [original] = ((await h.request('GET', `${API}/return-source/${key}`, { token: admin })).json?.source as { items: Json[] }).items;
+    const res = await nfe({ clientTransactionId: `fis71_${number}`, customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerUf: 'SP', customerStateRegistration: '123456789', isReturn: true, referenceAccessKey: key, items: [{ ...original, cfop: '', qty: 1, originalItemNumber: 1 }] });
+    return { original, res };
+  };
+  const { res } = await arrive(7201);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(['CSOSN', 'vBC', 'pICMS', 'vICMS'].map((tag) => sentTag(tag, 'ICMS')), ['900', '50.00', '18.0000', '9.00']);
+  assert.deepEqual([sentTag('CFOP'), sentTag('vBC', 'ICMSTot'), sentTag('vICMS', 'ICMSTot')], ['5202', '50.00', '9.00']);
+
+  const withSt = await arrive(7202, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMS10><orig>2</orig><CST>10</CST><pICMS>18.00</pICMS><vICMSST>7.20</vICMSST></ICMS10>'));
+  assert.match(String(withSt.original.blockedReason), /ICMS-ST/);
+  assert.deepEqual([withSt.res.status, withSt.res.json?.error], [422, 'FISCAL_RETURN_TAX_NOT_SUPPORTED']);
+  const withIpi = await arrive(7203, (xml) => xml.replace('<PIS>', '<IPI><cEnq>999</cEnq><IPITrib><CST>50</CST><vIPI>10.00</vIPI></IPITrib></IPI><PIS>'));
+  assert.match(String(withIpi.res.json?.message), /IPI/);
+  assert.equal(sentCount(), 1);
+
+  // Regime regular devolvendo a fornecedor do Simples, que não destaca o ICMS: nenhuma alíquota é inventada.
+  await setFiscal(REGULAR);
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18 });
+  const fromSimples = await arrive(7204, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMSSN102><orig>0</orig><CSOSN>102</CSOSN></ICMSSN102>'));
+  assert.match(String(fromSimples.res.json?.message), /não inventa a alíquota/);
+});
+
+test('FIS-72: no regime regular, ICMS-ST pago aqui não cobre venda para outro estado', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const items = [item({ csosn: '60', cest: '2200100', ...TAXES })];
+  for (const [id, customerStateRegistration] of [['fis72a', ''], ['fis72b', '0623079040081']]) {
+    const res = await nfe({ clientTransactionId: id, ...OTHER_STATE, customerStateRegistration, items });
+    assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_ST_OTHER_STATE'], res.text);
+  }
+  assert.equal((await nfe({ clientTransactionId: 'fis72c', customerUf: 'SP', items })).status, 201);
+});
+
+test('FIS-73: CSOSN que só vale no Simples não vira venda sem ICMS no regime regular', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  for (const csosn of ['103', '400']) {
+    const res = await nfce({ clientTransactionId: `fis73_${csosn}`, items: [item({ csosn, ...TAXES })] });
+    assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_CSOSN_OF_SIMPLES'], res.text);
+  }
+  assert.equal(sentCount(), 0);
+});
+
+test('FIS-74: a partir da cobrança, insumo agropecuário para quem tem inscrição estadual não sai com IBS e CBS a mais', async (t) => {
+  await setFiscal(REGULAR);
+  await h.db.doc(`${S}/settings/main`).set({ ibsRatePercent: 0.1, cbsRatePercent: 10.4 }, { merge: true });
+  const items = [item({ csosn: '00', icmsPercent: 18, ibsCbsClass: '200038', ncm: '31052000' })];
+  const sell = (id: string, customerStateRegistration = '') => nfe({ clientTransactionId: id, customerUf: 'SP', customerStateRegistration, items });
+  at(t, '2027-02-10T15:00:00Z');
+  const before = await sell('fis74a', '110042490114');
+  assert.equal(before.status, 201, before.text);
+  t.mock.timers.setTime(Date.parse('2027-03-02T15:00:00Z'));
+  const blocked = await sell('fis74b', '110042490114');
+  assert.deepEqual([blocked.status, blocked.json?.error], [422, 'FISCAL_DEFERRAL_NOT_SUPPORTED'], blocked.text);
+  const consumer = await sell('fis74c');
+  assert.equal(consumer.status, 201, consumer.text);
+});

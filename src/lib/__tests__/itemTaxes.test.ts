@@ -78,7 +78,7 @@ test('regime regular: alíquota interna, base reduzida, isenção e PIS/COFINS d
   const real = setup('regime_regular', (d) => { d.profit = 'real'; d.fcpPercent = 2; });
   assert.deepEqual([resolveItemTaxes(product('42010090'), real).pisPercent, resolveItemTaxes(product('42010090'), real).fcpPercent], [1.65, 2]);
   assert.deepEqual([resolveItemTaxes(product('30049099'), real).pisCofins, resolveItemTaxes(product('30049099'), real).cofinsPercent], ['monofasico', 0]);
-  const reduced = setup('regime_regular', (d) => { Object.assign(d.groups.racao_producao, { icms: 'reduzida', icmsReductionPercent: 60, cBenef: 'SP020410' }); });
+  const reduced = setup('regime_regular', (d) => { Object.assign(d.groups.racao_producao, { purpose: 'producao', icms: 'reduzida', icmsReductionPercent: 60, cBenef: 'SP020410' }); });
   const feed = resolveItemTaxes(product('23099090'), reduced);
   assert.deepEqual([feed.situation, feed.icmsPercent, feed.icmsReductionPercent, feed.cBenef, feed.ibsCbsClass], ['20', 18, 60, 'SP020410', '200038']);
   const exempt = setup('regime_regular', (d) => { d.groups.semente_adubo.icms = 'isento'; });
@@ -204,7 +204,7 @@ test('a primeira configuração só passa com todas as respostas do regime', () 
   // No Simples, alíquota e lucro digitados por engano não entram na tabela.
   assert.equal(cleanTaxSetupDraft({ ...answers, icmsPercent: 18, profit: 'real' }, 'simples_nacional').draft.icmsPercent, undefined);
   assert.equal(
-    cleanTaxSetupDraft({ ...answers, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: '1005586-56.2026.8.26.0562' }, 'simples_nacional')
+    cleanTaxSetupDraft({ ...answers, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: '0000000-00.2026.8.26.0000' }, 'simples_nacional')
       .draft.excludeIbsCbsFromIcmsBase,
     undefined,
   );
@@ -212,12 +212,12 @@ test('a primeira configuração só passa com todas as respostas do regime', () 
   const regularBase = { ...answers, profit: 'presumido', icmsPercent: 18 };
   assert.equal(cleanTaxSetupDraft(regularBase, 'regime_regular').draft.excludeIbsCbsFromIcmsBase, undefined);
   const optOut = cleanTaxSetupDraft(
-    { ...regularBase, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: ' 1005586-56.2026.8.26.0562 ' },
+    { ...regularBase, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: ' 0000000-00.2026.8.26.0000 ' },
     'regime_regular',
   );
   assert.deepEqual(optOut.problems, []);
   assert.equal(optOut.draft.excludeIbsCbsFromIcmsBase, true);
-  assert.equal(optOut.draft.icmsBaseProcessNumber, '1005586-56.2026.8.26.0562');
+  assert.equal(optOut.draft.icmsBaseProcessNumber, '0000000-00.2026.8.26.0000');
   const badProc = cleanTaxSetupDraft(
     { ...regularBase, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: '12' },
     'regime_regular',
@@ -228,4 +228,52 @@ test('a primeira configuração só passa com todas as respostas do regime', () 
     'regime_regular',
   );
   assert.match(badChars.problems.join(' '), /processo/);
+});
+
+test('a nota de compra sem ST vence a resposta geral da categoria, mas não o ajuste do produto', () => {
+  const table = setup('regime_regular', (d) => { d.groups.racao_pet.icms = 'st_paga'; });
+  const taxes = (extra: Partial<TaxFacts>) => resolveItemTaxes(product('23091000', extra), table);
+  assert.deepEqual([taxes({}).situation, taxes({ stPaid: true }).situation], ['60', '60']);
+  const disproved = taxes({ stPaid: false });
+  assert.deepEqual([disproved.situation, disproved.cfop, disproved.icmsPercent], ['00', '5102', 18]);
+  assert.match(disproved.notices.join(), /última compra deste produto veio sem ST/);
+  assert.equal(taxes({ stPaid: false, taxChoice: { ncm: '23091000', icms: 'st_paga' } }).situation, '60');
+  // Prova que é só o código antigo do cadastro pede conferência.
+  const simples = setup('simples_nacional');
+  const old = resolveItemTaxes(product('23091000', { stPaid: true, stPaidFrom: 'cadastro anterior' }), simples);
+  assert.deepEqual([old.situation, old.notices.length], ['500', 1]);
+  assert.deepEqual(resolveItemTaxes(product('23091000', { stPaid: true, stPaidFrom: 'NF-e 10 de Atacado' }), simples).notices, []);
+});
+
+test('fundo de pobreza por categoria, NCM e produto: zero também é resposta', () => {
+  const table = setup('regime_regular', (d) => {
+    d.fcpPercent = 1;
+    d.groups.higiene_pet.fcpPercent = 2;
+    d.ncmRules = [{ ncm: '42010090', fcpPercent: 0 }];
+  });
+  const fcp = (ncm: string, extra?: Partial<TaxFacts>) => resolveItemTaxes(product(ncm, extra), table).fcpPercent;
+  assert.deepEqual([fcp('95030099'), fcp('33079000'), fcp('42010090')], [1, 2, undefined]);
+  assert.equal(fcp('42010090', { taxChoice: { ncm: '42010090', fcpPercent: 1.5 } }), 1.5);
+  assert.deepEqual(cleanTaxChoice({ fcpPercent: 0 }, '42010090', 'regime_regular'), { choice: { fcpPercent: 0 }, problems: [] });
+  assert.match(cleanTaxChoice({ fcpPercent: 9 }, '42010090', 'regime_regular').problems.join(), /0% a 5%/);
+});
+
+test('benefício que o sistema não reconhece para o NCM vale, mas pede conferência', () => {
+  const table = setup('regime_regular');
+  const notices = (ncm: string, choice: TaxChoice) => resolveItemTaxes(product(ncm, { taxChoice: { ncm, ...choice } }), table).notices.join(' ');
+  assert.match(notices('42010090', { pisCofins: 'aliquota_zero' }), /Lei 10.925/);
+  for (const ibsCbsClass of ['200035', '200036', '200038']) assert.match(notices('42010090', { ibsCbsClass }), new RegExp(`código ${ibsCbsClass}`));
+  assert.equal(notices('10059010', { ibsCbsClass: '200036' }), '');
+  assert.equal(notices('33061000', { ibsCbsClass: '200035' }), '');
+  // Ração de gado e de pássaro têm o mesmo código: a loja precisa dizer.
+  const feed = resolveItemTaxes(product('23099010'), table);
+  assert.equal(feed.ibsCbsClass, '000001');
+  assert.match(feed.notices.join(), /para criação ou para animal de estimação/);
+});
+
+test('o código do benefício vale também para CST 41 e 90', () => {
+  const { choice, problems } = cleanTaxChoice({ situation: '41', cBenef: 'PR800000' }, '42010090', 'regime_regular');
+  assert.deepEqual([choice, problems], [{ situation: '41', cBenef: 'PR800000' }, []]);
+  const taxes = resolveItemTaxes(product('42010090', { taxChoice: { ncm: '42010090', ...choice } }), setup('regime_regular'));
+  assert.deepEqual([taxes.situation, taxes.cBenef], ['41', 'PR800000']);
 });

@@ -645,3 +645,24 @@ test('COM-25: a SEFAZ entrega a mesma nota outra vez: a entrada, a resposta da l
   const { notifications, unreadCount } = await arrivals();
   assert.deepEqual([notifications.length, unreadCount, records('fiscalInbound').length], [1, 0, 1]);
 });
+
+test('COM-30: o aviso da compra diz o que a venda vai fazer: seguir a nota ou continuar como a loja definiu', async () => {
+  const table = suggestTaxSetup();
+  table.groups.racao_pet.icms = 'st_paga';
+  await saveSetup({ groups: table.groups });
+  const facts = { ncm: '23091000', origin: '0', taxByTable: true, stPaid: true, stPaidFrom: 'cadastro anterior' };
+  await addVariant('segue', { barcode: '7891000315507' }, facts);
+  await addVariant('fixo', { barcode: '7891000100103' }, { ...facts, taxChoice: { ncm: '23091000', icms: 'st_paga' } });
+  const lines: Line[] = [
+    { code: 'A', name: 'Ração A', ncm: '23091000', gtin: '7891000315507', qty: 1, price: 10 },
+    { code: 'B', name: 'Ração B', ncm: '23091000', gtin: '7891000100103', qty: 1, price: 10, icms: NO_ST.replace('<orig>0', '<orig>2') },
+  ];
+  const { items } = await preview({ xml: noteXml(300, lines) });
+  const [follows, fixed] = items.map((item) => item.notices.join(' '));
+  assert.match(follows, /A venda passa a seguir esta nota/);
+  assert.match(fixed, /A venda continua como ICMS já pago, como a loja definiu/);
+  assert.match(fixed, /traz a origem 2/);
+  assert.equal((await enter({ xml: noteXml(300, lines) }, [], true)).status, 201);
+  assert.equal(read('products/prd_segue').stPaid, false);
+  assert.match(String(read('products/prd_segue').stPaidFrom), /NF-e 300/);
+});

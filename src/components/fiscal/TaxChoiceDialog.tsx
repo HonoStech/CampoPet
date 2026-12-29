@@ -92,7 +92,7 @@ export const TaxChoiceDialog: React.FC<TaxChoiceDialogProps> = ({ storeId, produ
 
   /** O mesmo cálculo da nota, com o ajuste ainda não gravado. */
   const resolve = (values: TaxChoice) => {
-    const facts = { ncm, cest: product.cest, origin: product.origin, stPaid: product.stPaid };
+    const facts = { ncm, cest: product.cest, origin: product.origin, stPaid: product.stPaid, stPaidFrom: product.stPaidFrom };
     // Sem nenhuma resposta não há ajuste: vale a tabela, como o servidor grava.
     const adjusted = Object.values(values).some((value) => value !== undefined) ? [{ ncm, ...values }] : [];
     if (scope === 'produto') return resolveItemTaxes({ ...facts, taxChoice: adjusted[0] }, setup);
@@ -105,6 +105,7 @@ export const TaxChoiceDialog: React.FC<TaxChoiceDialogProps> = ({ storeId, produ
   const usualIcms = above?.icms ?? groupRule?.icms ?? 'nota';
   const usualPurpose = above?.purpose ?? groupRule?.purpose;
   const usualPercent = above?.icmsPercent ?? groupRule?.icmsPercent ?? setup.icmsPercent;
+  const usualFcp = above?.fcpPercent ?? groupRule?.fcpPercent ?? setup.fcpPercent ?? 0;
   const usualPisCofins = resolve({ ...choice, pisCofins: undefined }).pisCofins;
   const usualClass = resolve({ ...choice, ibsCbsClass: undefined }).ibsCbsClass;
   const pisCofinsKinds = PIS_COFINS_KINDS.filter((kind) => kind !== 'monofasico' || cleanTaxChoice({ pisCofins: kind }, ncm, regime).problems.length === 0);
@@ -174,6 +175,8 @@ export const TaxChoiceDialog: React.FC<TaxChoiceDialogProps> = ({ storeId, produ
                 onChange={change}
                 inheritedText={`Como na tabela: ${icmsLabel(usualIcms, regime)}`}
                 usualPercent={percentText(usualPercent)}
+                usualFcp={percentText(usualFcp)}
+                hasSpecialCase={Boolean(form.situation)}
               />
             </div>
             <div>

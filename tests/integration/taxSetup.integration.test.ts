@@ -382,7 +382,7 @@ test('IMP-13: em 2027 o regime regular inclui IBS/CBS na base do ICMS por padrã
   assert.equal(readXmlTag(h.gov.lastNote, 'infAdFisco'), '');
 
   // Opt-out assinado com número de processo: exige confirmação explícita e exclui IBS/CBS da base do ICMS.
-  const proc = '1005586-56.2026.8.26.0562';
+  const proc = '0000000-00.2026.8.26.0000';
   const optOutPatch = { ...REGULAR, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: proc };
   const optOutPreview = await preview(optOutPatch);
   assert.ok(

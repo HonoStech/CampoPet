@@ -561,7 +561,13 @@ export interface FiscalReturnSource {
   partyDocument: string;
   partyStateRegistration: string;
   partyAddress: { logradouro: string; numero: string; bairro: string; codigoMunicipio: string; cidade: string; uf: string; cep: string } | null;
-  items: Array<FiscalDocumentItem & { availableQty: number }>;
+  items: ReturnSourceItem[];
+}
+
+export interface ReturnSourceItem extends FiscalDocumentItem {
+  availableQty: number;
+  /** Imposto da nota original que o sistema ainda não sabe devolver. O item não pode voltar por aqui. */
+  blockedReason?: string;
 }
 
 export interface FiscalDocument {
@@ -650,6 +656,8 @@ export interface TaxChoice {
   purpose?: TaxPurpose;
   icms?: IcmsTreatment;
   icmsPercent?: number;
+  /** Fundo de pobreza deste produto. Zero é resposta: há estado que só o cobra de alguns. */
+  fcpPercent?: number;
   icmsReductionPercent?: number;
   cBenef?: string;
   cest?: string;
@@ -662,6 +670,7 @@ export interface TaxChoice {
 export interface TaxGroupRule {
   icms: IcmsTreatment;
   icmsPercent?: number;
+  fcpPercent?: number;
   icmsReductionPercent?: number;
   cBenef?: string;
   purpose?: TaxPurpose;

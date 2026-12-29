@@ -36,6 +36,7 @@ export function describeChoice(choice: TaxChoice, regime: TaxRegime): string {
     choice.purpose && PURPOSE_LABELS[choice.purpose],
     choice.icms && `ICMS: ${icmsLabel(choice.icms, regime)}`,
     choice.icmsPercent && `alíquota de ${percentLabel(choice.icmsPercent)}`,
+    choice.fcpPercent !== undefined && `fundo de pobreza de ${percentLabel(choice.fcpPercent)}`,
     choice.icmsReductionPercent && `redução de ${percentLabel(choice.icmsReductionPercent)}`,
     choice.cBenef && `cBenef ${choice.cBenef}`,
     choice.situation && `código ${choice.situation}`,
@@ -90,6 +91,7 @@ export const readPercent = (text: string) => (text.trim() ? (parseDecimalInput(t
 export interface IcmsForm {
   icms: IcmsTreatment | '';
   icmsPercent: string;
+  fcpPercent: string;
   icmsReductionPercent: string;
   cBenef: string;
 }
@@ -97,6 +99,7 @@ export interface IcmsForm {
 export const icmsForm = (value: TaxChoice): IcmsForm => ({
   icms: value.icms ?? '',
   icmsPercent: percentText(value.icmsPercent),
+  fcpPercent: percentText(value.fcpPercent),
   icmsReductionPercent: percentText(value.icmsReductionPercent),
   cBenef: value.cBenef ?? '',
 });
@@ -104,6 +107,7 @@ export const icmsForm = (value: TaxChoice): IcmsForm => ({
 export const readIcms = (form: IcmsForm) => ({
   icms: form.icms || undefined,
   icmsPercent: readPercent(form.icmsPercent),
+  fcpPercent: readPercent(form.fcpPercent),
   icmsReductionPercent: readPercent(form.icmsReductionPercent),
   cBenef: form.cBenef.trim() || undefined,
 });
@@ -114,14 +118,17 @@ interface IcmsFieldsProps {
   onChange: (change: Partial<IcmsForm>) => void;
   /** O que vale sem escolha. Existe só no ajuste de um produto. */
   inheritedText?: string;
-  /** Alíquota usada quando o campo fica vazio. */
+  /** Alíquota e fundo de pobreza usados quando o campo fica vazio. */
   usualPercent?: string;
+  usualFcp?: string;
+  /** O caso especial escolhido também pode ter código de benefício. */
+  hasSpecialCase?: boolean;
 }
 
 /** Como fica o ICMS na venda. Alíquota, redução e benefício só existem no regime regular. */
-export const IcmsFields: React.FC<IcmsFieldsProps> = ({ regime, form, onChange, inheritedText, usualPercent }) => {
+export const IcmsFields: React.FC<IcmsFieldsProps> = ({ regime, form, onChange, inheritedText, usualPercent, usualFcp, hasSpecialCase }) => {
   const isReduced = form.icms === 'reduzida';
-  const input = (field: 'icmsPercent' | 'icmsReductionPercent' | 'cBenef', label: string, placeholder = '') => (
+  const input = (field: 'icmsPercent' | 'fcpPercent' | 'icmsReductionPercent' | 'cBenef', label: string, placeholder = '') => (
     <label className={`${LABEL} w-36`}>
       {label}
       <input
@@ -147,9 +154,14 @@ export const IcmsFields: React.FC<IcmsFieldsProps> = ({ regime, form, onChange, 
           ))}
         </select>
       </label>
-      {regime === 'regime_regular' && form.icms !== 'st_paga' && form.icms !== 'isento' && input('icmsPercent', 'Alíquota própria (%)', usualPercent)}
+      {regime === 'regime_regular' && form.icms !== 'st_paga' && form.icms !== 'isento' && (
+        <>
+          {input('icmsPercent', 'Alíquota própria (%)', usualPercent)}
+          {input('fcpPercent', 'Fundo de pobreza (%)', usualFcp)}
+        </>
+      )}
       {isReduced && input('icmsReductionPercent', 'Redução da base (%)')}
-      {(isReduced || form.icms === 'isento') && input('cBenef', 'Benefício (cBenef)')}
+      {(isReduced || form.icms === 'isento' || (hasSpecialCase && regime === 'regime_regular')) && input('cBenef', 'Benefício (cBenef)')}
     </>
   );
 };

@@ -207,6 +207,12 @@ export const SPECIAL_SITUATIONS: Record<TaxRegime, string[]> = {
   regime_regular: ['41', '90'],
 };
 const RATED_SITUATIONS = new Set(['00', '20', '90']);
+/** CST em que o estado pode exigir o código do benefício. */
+const BENEFIT_SITUATIONS = new Set(['20', '40', '41', '90']);
+/** Isenção e não tributação do próprio Simples: fora dele não dizem nada sobre o ICMS do produto. */
+export const SIMPLES_ONLY_CSOSN = new Set(['103', '400']);
+/** Origem da "prova" de ICMS-ST quando ela é só o código que a loja tinha digitado. */
+export const ST_FROM_OLD_RECORD = 'cadastro anterior';
 
 export const digitsOf = (value: unknown) => String(value ?? '').replace(/\D/g, '');
 
@@ -239,7 +245,24 @@ export function lawPisCofins(ncm: string, group: TaxGroupKey): PisCofinsKind {
   return isSinglePhaseNcm(ncm) ? 'monofasico' : 'tributado';
 }
 
-export type TaxFacts = Pick<Product, 'ncm' | 'cest' | 'origin' | 'taxChoice' | 'stPaid'>;
+/** Benefícios que o sistema não reconhece para o NCM. Aceita a escolha, porque a lei tem exceções, mas pede conferência. */
+export function benefitDoubts(ncm: string, group: TaxGroupKey, pisCofins: PisCofinsKind, classTrib: string): string[] {
+  const doubts: string[] = [];
+  if (pisCofins === 'aliquota_zero' && lawPisCofins(ncm, group) !== 'aliquota_zero') {
+    doubts.push('PIS e COFINS estão com alíquota zero, mas este NCM não está na lista da Lei 10.925/2004 que o sistema conhece. Confirme com o contador para não pagar menos do que deve.');
+  }
+  const fits: Record<string, boolean> = {
+    '200035': HYGIENE_BASKET.has(ncm),
+    '200036': /^(0[1-9]|1[0-4])/.test(ncm),
+    [FARM_INPUT_CLASS]: Object.values(FARM_INPUT).some((list) => list.test(ncm)),
+  };
+  if (fits[classTrib] === false) {
+    doubts.push(`O código ${classTrib} reduz o IBS e a CBS em 60%, mas o sistema não reconhece essa redução para este NCM. Confirme com o contador.`);
+  }
+  return doubts;
+}
+
+export type TaxFacts = Pick<Product, 'ncm' | 'cest' | 'origin' | 'taxChoice' | 'stPaid' | 'stPaidFrom'>;
 
 export interface ItemTaxes {
   group: TaxGroupKey | null;
@@ -312,7 +335,15 @@ export function resolveItemTaxes(product: TaxFacts, setup: TaxSetup): ItemTaxes 
   }
 
   const treatment = pick('icms') ?? rule.icms;
-  const stPaid = treatment === 'st_paga' || (treatment === 'nota' && product.stPaid === true);
+  // A resposta da categoria é geral; a nota de compra é deste produto e prova que a ST não foi paga.
+  const isDisproved = !pick('icms') && treatment === 'st_paga' && product.stPaid === false;
+  const stPaid = (treatment === 'st_paga' && !isDisproved) || (treatment === 'nota' && product.stPaid === true);
+  if (isDisproved && !special) {
+    notices.push('A categoria está como ICMS-ST já pago, mas a última compra deste produto veio sem ST. A venda sai com o ICMS normal. Se a ST foi paga de outro jeito, ajuste os impostos do produto.');
+  }
+  if (stPaid && !special && treatment === 'nota' && product.stPaidFrom === ST_FROM_OLD_RECORD) {
+    notices.push('O ICMS-ST já pago vem só do código que estava no cadastro, sem nota de compra que prove. Confirme se o estado ainda cobra ST deste produto.');
+  }
   if (special) {
     result.situation = special;
   } else if (stPaid) {
@@ -331,14 +362,15 @@ export function resolveItemTaxes(product: TaxFacts, setup: TaxSetup): ItemTaxes 
     if (RATED_SITUATIONS.has(result.situation)) {
       result.icmsPercent = pick('icmsPercent') ?? rule.icmsPercent ?? setup.icmsPercent;
       if (!result.icmsPercent) missing.push('a alíquota interna de ICMS');
-      if (setup.fcpPercent) result.fcpPercent = setup.fcpPercent;
+      const fcpPercent = pick('fcpPercent') ?? rule.fcpPercent ?? setup.fcpPercent;
+      if (fcpPercent) result.fcpPercent = fcpPercent;
     }
     if (result.situation === '20') {
       result.icmsReductionPercent = pick('icmsReductionPercent') ?? rule.icmsReductionPercent;
       if (!result.icmsReductionPercent) missing.push('o percentual de redução da base do ICMS');
     }
-    if (result.situation === '20' || result.situation === '40') {
-      result.cBenef = pick('cBenef') ?? rule.cBenef;
+    if (BENEFIT_SITUATIONS.has(result.situation)) {
+      result.cBenef = pick('cBenef') ?? (special ? undefined : rule.cBenef);
       if (!result.cBenef) notices.push('Confira com o contador se o estado exige o código do benefício (cBenef).');
     }
   }
@@ -366,6 +398,7 @@ export function resolveItemTaxes(product: TaxFacts, setup: TaxSetup): ItemTaxes 
       notices.push('O IBS e a CBS deste NCM podem ter redução de 60% (código 200035). Confirme com o contador.');
     }
   }
+  notices.push(...benefitDoubts(ncm, group, result.pisCofins, result.ibsCbsClass));
   return result;
 }
 
@@ -395,7 +428,6 @@ export function activeTaxSetup(saved: TaxSetup | null | undefined, store: StoreT
 /** Sugestão mostrada na primeira configuração. Só vale depois que o proprietário confirma. */
 export function suggestTaxSetup(): TaxSetupDraft {
   const groups = Object.fromEntries(TAX_GROUP_KEYS.map((key) => [key, { icms: 'nota' }])) as TaxSetupDraft['groups'];
-  groups.racao_producao.purpose = 'producao';
   return { groups, ncmRules: [], newProducts: { active: false } };
 }
 
@@ -403,6 +435,9 @@ const isPercent = (value: unknown, max: number) => typeof value === 'number' && 
 const isOneOf = <T extends string>(value: unknown, options: readonly T[]): value is T => options.includes(value as T);
 const MAX_ICMS = 40;
 export const MAX_NCM_RULES = 200;
+
+/** Zero vale: diz que o produto não paga o fundo. */
+const isFcp = (value: unknown) => value === 0 || isPercent(value, 5);
 
 function cleanIcms(raw: Record<string, unknown>, regime: TaxRegime, where: string, problems: string[]): TaxChoice {
   const choice: TaxChoice = {};
@@ -420,12 +455,16 @@ function cleanIcms(raw: Record<string, unknown>, regime: TaxRegime, where: strin
       if (isPercent(raw.icmsPercent, MAX_ICMS)) choice.icmsPercent = raw.icmsPercent as number;
       else problems.push(`${where}: a alíquota de ICMS precisa ser maior que 0% e de até ${MAX_ICMS}%.`);
     }
+    if (raw.fcpPercent !== undefined) {
+      if (isFcp(raw.fcpPercent)) choice.fcpPercent = raw.fcpPercent as number;
+      else problems.push(`${where}: o fundo de pobreza (FCP) vai de 0% a 5%.`);
+    }
     if (choice.icms === 'reduzida') {
       if (isPercent(raw.icmsReductionPercent, 99.99)) choice.icmsReductionPercent = raw.icmsReductionPercent as number;
       else problems.push(`${where}: informe quanto a base do ICMS é reduzida.`);
     }
     const cBenef = String(raw.cBenef ?? '').trim().toUpperCase();
-    if (cBenef && (choice.icms === 'reduzida' || choice.icms === 'isento')) {
+    if (cBenef && (choice.icms === 'reduzida' || choice.icms === 'isento' || raw.situation !== undefined)) {
       if (/^([A-Z0-9]{8}|[A-Z0-9]{10})$/.test(cBenef)) choice.cBenef = cBenef;
       else problems.push(`${where}: o código do benefício (cBenef) tem 8 ou 10 letras e números.`);
     }
@@ -510,7 +549,7 @@ export function cleanTaxSetupDraft(input: unknown, regime: TaxRegime): { draft: 
     if (isPercent(raw.icmsPercent, MAX_ICMS)) draft.icmsPercent = raw.icmsPercent as number;
     else problems.push('Informe a alíquota interna de ICMS do estado da loja.');
     if (raw.fcpPercent !== undefined && raw.fcpPercent !== 0) {
-      if (isPercent(raw.fcpPercent, 5)) draft.fcpPercent = raw.fcpPercent as number;
+      if (isFcp(raw.fcpPercent)) draft.fcpPercent = raw.fcpPercent as number;
       else problems.push('O fundo de pobreza (FCP) vai de 0% a 5%.');
     }
     if (raw.excludeIbsCbsFromIcmsBase === true) {

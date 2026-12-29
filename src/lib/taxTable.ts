@@ -2,6 +2,7 @@
 import type { Product, TaxAudit, TaxAuditFinding, TaxChoice, TaxImpact, TaxProductNote, TaxRegime, TaxSetup } from '../types/domain.ts';
 import { ibsCbsReductionPercent } from './ibsCbsRates.ts';
 import {
+  benefitDoubts,
   cleanTaxChoice,
   describeItemTaxes,
   digitsOf,
@@ -11,7 +12,9 @@ import {
   percentLabel,
   productItemTaxes,
   resolveItemTaxes,
+  SIMPLES_ONLY_CSOSN,
   SPECIAL_SITUATIONS,
+  ST_FROM_OLD_RECORD,
   TAX_GROUPS,
   taxGroupsForNcm,
   typedItemTaxes,
@@ -24,6 +27,9 @@ const TABLE_CFOPS = new Set(['5102', '5405']);
 const INTERSTATE_RATES = new Set([4, 7, 12]);
 const MAX_LISTED = 50;
 
+const isLeftoverCsosn = (product: Product, regime: TaxRegime) =>
+  regime === 'regime_regular' && SIMPLES_ONLY_CSOSN.has(digitsOf(product.csosn));
+
 /** O que a loja escreveu e a tabela não tem como saber vira ajuste do próprio produto. */
 export function joinTaxTable(product: Product, setup: TaxSetup): { fields: TableFields; notices: string[] } | { outside: string } {
   const { regime } = setup;
@@ -34,8 +40,10 @@ export function joinTaxTable(product: Product, setup: TaxSetup): { fields: Table
   const choice: TaxChoice = {};
   const notices: string[] = [];
   const { situation } = typed;
-  if (SPECIAL_SITUATIONS[regime].includes(situation)) choice.situation = situation;
-  else if (situation === '500' || situation === '60') Object.assign(fields, { stPaid: true, stPaidFrom: 'cadastro anterior' });
+  if (isLeftoverCsosn(product, regime)) {
+    notices.push(`O cadastro tinha o CSOSN ${digitsOf(product.csosn)}, que só vale no Simples. A nota passa a seguir a tabela.`);
+  } else if (SPECIAL_SITUATIONS[regime].includes(situation)) choice.situation = situation;
+  else if (situation === '500' || situation === '60') Object.assign(fields, { stPaid: true, stPaidFrom: ST_FROM_OLD_RECORD });
   else if (situation === '40') choice.icms = 'isento';
   else if (situation === '20') choice.icms = 'reduzida';
   else if (regime !== 'mei' && situation !== '102' && situation !== '00') {
@@ -128,11 +136,19 @@ function typedDoubts(product: Product, regime: TaxRegime): Doubts {
   const typed = typedItemTaxes(product, regime);
   const alerts: string[] = [];
   const notes: string[] = [];
-  if ((typed.situation === '500' || typed.situation === '60') && typed.cest.length !== 7) {
+  const isStPaid = typed.situation === '500' || typed.situation === '60';
+  if (isStPaid && typed.cest.length !== 7) {
     alerts.push('Está como ICMS-ST já pago, mas falta o CEST de 7 dígitos. A SEFAZ recusa a nota.');
   }
+  if (isLeftoverCsosn(product, regime)) {
+    alerts.push(`Está com o CSOSN ${digitsOf(product.csosn)}, que só vale no Simples. Sem o CST certo, a nota não sai.`);
+  }
   if (regime === 'mei') return { alerts, notes };
-  const law = lawPisCofins(ncm, taxGroupsForNcm(ncm)[0]);
+  if (isStPaid && typed.cest.length === 7) notes.push('Está como ICMS-ST já pago pelo código digitado. Confirme com o contador se o estado ainda cobra ST deste produto.');
+  const group = taxGroupsForNcm(ncm)[0];
+  const law = lawPisCofins(ncm, group);
+  // No Simples, alíquota zero não diminui o DAS: não há o que conferir.
+  alerts.push(...benefitDoubts(ncm, group, regime === 'regime_regular' ? typed.pisCofins : 'tributado', typed.ibsCbsClass));
   if (typed.pisCofins === 'monofasico' && cleanTaxChoice({ pisCofins: 'monofasico' }, ncm, regime).problems.length > 0) {
     alerts.push('Está como PIS e COFINS monofásicos, mas o NCM não está na lista da Lei 10.147/2000. A loja pode estar pagando menos do que deve.');
   } else if (typed.pisCofins === 'tributado' && law === 'monofasico') {

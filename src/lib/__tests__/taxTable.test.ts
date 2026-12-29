@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Product, TaxRegime, TaxSetup, TaxSetupDraft } from '../../types/domain.ts';
 import { suggestTaxSetup } from '../itemTaxes.ts';
-import { joinTaxTable, taxTableImpact } from '../taxTable.ts';
+import { auditTaxes, joinTaxTable, taxTableImpact } from '../taxTable.ts';
 
 const setup = (regime: TaxRegime, change: (draft: TaxSetupDraft) => void = () => {}): TaxSetup => {
   const draft = suggestTaxSetup();
@@ -102,4 +102,22 @@ test('mil e quinhentos produtos: os totais contam todos e as listas vêm curtas'
   const many = Array.from({ length: 1_500 }, (_, i) => product({ id: `p${i}`, name: `Remédio ${i}`, ncm: i % 2 ? '30049099' : '' }));
   const impact = taxTableImpact(many, null, setup('simples_nacional'), true);
   assert.deepEqual([impact.pendingTotal, impact.pending.length, impact.changes[0].count, impact.changes[0].names.length], [750, 50, 750, 5]);
+});
+
+test('CSOSN 103 e 400 não viram isenção quando a loja sai do Simples', () => {
+  for (const csosn of ['103', '400']) {
+    const joined = join({ csosn }, 'regime_regular');
+    assert.deepEqual(fieldsOf(joined), { taxByTable: true });
+    assert.match(JSON.stringify(joined), new RegExp(`tinha o CSOSN ${csosn}`));
+    const [finding] = auditTaxes([product({ csosn })], null, '', 'regime_regular').findings;
+    assert.match(finding.finding, new RegExp(`CSOSN ${csosn}, que só vale no Simples`));
+  }
+  const [change] = taxTableImpact([product({ csosn: '400' })], null, setup('regime_regular'), true).changes;
+  assert.match(change.after, /CST 00 · CFOP 5102 · ICMS 18%/);
+});
+
+test('ICMS-ST que vem só do código antigo entra na lista de conferir', () => {
+  const impact = taxTableImpact([product({ ncm: '23091000', csosn: '500', cfop: '5405', cest: '2200100' })], null, setup('simples_nacional'), true);
+  assert.deepEqual([impact.changedTotal, impact.reviewTotal], [0, 1]);
+  assert.match(impact.review[0].text, /sem nota de compra que prove/);
 });

@@ -19,6 +19,7 @@ import type {
   StoreMainSettings,
   StoreOrder,
   TaxRegime,
+  ReturnSourceItem,
 } from '../src/types/domain.ts';
 import { TAX_REGIME_LABELS } from '../src/types/domain.ts';
 import {
@@ -46,7 +47,8 @@ import {
 } from '../src/lib/fiscalIdentifiers.ts';
 import { isTaxCollected, officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
 import { maskDocument } from '../src/lib/masking.ts';
-import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
+import { digitsOf } from '../src/lib/itemTaxes.ts';
+import { parseNfeSupplierXml, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
 import { resolveEmissionTaxes, type EmissionOperation } from './emissionTaxes.ts';
 import { assertEntitlementForStore, EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
@@ -371,10 +373,17 @@ function applyRemote(base: FiscalDocument, note: PreparedNote, remote: RemoteNot
   };
 }
 
+/** Impostos da compra que a devolução teria de destacar e o sistema ainda não calcula. */
+function returnBlockedReason({ name, taxes }: ParsedNfeItem): string | undefined {
+  const taxNames = [taxes.icmsStBrl > 0 && 'ICMS-ST', taxes.ipiBrl > 0 && 'IPI', taxes.situation === '51' && 'ICMS adiado'].filter(Boolean);
+  if (taxNames.length === 0) return undefined;
+  return `${name}: a compra veio com ${taxNames.join(' e ')}, que a devolução precisa destacar, e o CampoPet ainda não faz esse cálculo. Emita esta devolução com o seu contador.`;
+}
+
 /** Fornecedor e itens de uma compra, com os tributos que a devolução precisa repetir. */
 function parsePurchaseForReturn(xml: string): {
   party: Omit<FiscalReturnSource, 'kind' | 'accessKey' | 'items'>;
-  items: FiscalDocumentItem[];
+  items: (FiscalDocumentItem & Pick<ReturnSourceItem, 'blockedReason'>)[];
 } {
   const parsed = parseNfeSupplierXml(xml);
   const block = (src: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(src)?.[1] || '';
@@ -429,6 +438,7 @@ function parsePurchaseForReturn(xml: string): {
         ibsPercent,
         cbsPercent: rate(ibsCbs, 'pCBS'),
         ibsCbsClass: it.taxes.ibsCbsClass || tag(det, 'cClassTrib') || undefined,
+        blockedReason: returnBlockedReason(it),
       });
     }),
   };
@@ -1116,7 +1126,7 @@ export class FiscalService {
     const found = await this.findDocumentRef(storeId, idOrKey);
     const key = normalizeNfeAccessKey(found?.doc.accessKey || idOrKey);
     let source: Omit<FiscalReturnSource, 'items'>;
-    let items: FiscalDocumentItem[];
+    let items: (FiscalDocumentItem & Pick<ReturnSourceItem, 'blockedReason'>)[];
     if (found) {
       if (found.doc.status !== 'authorized' || found.doc.isReturn) {
         throw new FiscalError(
@@ -1195,23 +1205,26 @@ export class FiscalService {
     );
   }
 
-  /** A SEFAZ aceita devolver mais do que foi vendido; quem precisa barrar é o sistema. */
-  private async assertReturnWithinBalance(
+  /**
+   * Itens da nota original, já conferido o saldo: a SEFAZ aceita devolver mais do que foi vendido, e quem precisa
+   * barrar é o sistema. Vazio quando a nota foi emitida em outro lugar.
+   */
+  private async readReturnedItems(
     storeId: string,
     accessKey: string,
     externalRef: string,
     items: FiscalEmissionItem[],
-  ): Promise<void> {
+  ): Promise<ReturnSourceItem[]> {
     let source: FiscalReturnSource;
     try {
       source = await this.getReturnSource(storeId, accessKey, externalRef);
     } catch (err) {
       const code = (err as { code?: string }).code;
       // Nota emitida em outro sistema: não há saldo para conferir.
-      if (code === 'FISCAL_RETURN_SOURCE_NOT_FOUND' || code === 'FISCAL_RETURN_XML_REQUIRED') return;
+      if (code === 'FISCAL_RETURN_SOURCE_NOT_FOUND' || code === 'FISCAL_RETURN_XML_REQUIRED') return [];
       throw err;
     }
-    if (source.items.length === 0) return;
+    if (source.items.length === 0) return [];
     const requested = new Map<number, number>();
     for (const it of items) {
       const itemNumber = Number(it.originalItemNumber);
@@ -1230,6 +1243,7 @@ export class FiscalService {
         );
       }
     }
+    return source.items;
   }
 
   /** Pedido, nota já ligada a ele e referência única da venda. */
@@ -1320,9 +1334,8 @@ export class FiscalService {
     // Posições 7 a 20 da chave: quem emitiu a nota original. Se foi a loja, a mercadoria está voltando para ela.
     const isEntry = Boolean(input.isReturn) && normalizeCnpj(referenceAccessKey?.slice(6, 20) || '') === ctx.issuer.cnpj;
     const requestedItems = Array.isArray(input.items) ? input.items : [];
-    if (input.isReturn && referenceAccessKey) {
-      await this.assertReturnWithinBalance(input.storeId, referenceAccessKey, sale.externalRef, requestedItems);
-    }
+    const originals =
+      input.isReturn && referenceAccessKey ? await this.readReturnedItems(input.storeId, referenceAccessKey, sale.externalRef, requestedItems) : [];
     const order = requestedItems.length === 0 && sale.order ? this.readOrderForEmission(sale.order) : null;
 
     // F04 + F05: resolve itens completos (descrição, NCM, CFOP de saída)
@@ -1331,6 +1344,8 @@ export class FiscalService {
       customerUf: input.customerUf,
       isReturn: input.isReturn,
       isEntry,
+      toConsumer: !digitsOf(input.customerStateRegistration),
+      originals,
     });
 
     // F03: validação contábil rigorosa em centavos inteiros

@@ -220,7 +220,7 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
                   </select>
                 </label>
                 {text('icmsPercent', `ICMS dentro de ${store.uf || 'seu estado'} (%)`, 'w-48')}
-                {text('fcpPercent', 'Fundo de pobreza (%)', 'w-40')}
+                {text('fcpPercent', 'Fundo de pobreza geral (%)', 'w-44')}
               </div>
               {usual && (
                 <p className={TEXT}>
@@ -253,7 +253,7 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
                       <input
                         type="text"
                         maxLength={60}
-                        placeholder="Ex.: 1005586-56.2026.8.26.0562"
+                        placeholder="Ex.: 0000000-00.0000.0.00.0000"
                         value={form.icmsBaseProcessNumber}
                         onChange={(e) => change({ icmsBaseProcessNumber: e.target.value })}
                         className={FIELD}
@@ -271,7 +271,7 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
           <section className={`${CARD} space-y-3`}>
             <h2 className={TITLE}>Impostos por categoria</h2>
             <p className={TEXT}>
-              O sistema acha a categoria pelo NCM do produto. "Conforme a nota do fornecedor" usa o ICMS já pago por substituição só quando a nota da compra provar que ele foi pago para o seu estado. Sem essa prova, a venda sai tributada.
+              O sistema acha a categoria pelo NCM do produto. "Conforme a nota do fornecedor" usa o ICMS já pago por substituição só quando a nota da compra provar que ele foi pago para o seu estado. Sem essa prova, a venda sai tributada. {isRegular && 'Onde o estado cobra o fundo de pobreza só de alguns produtos, escreva o percentual na categoria (0 para nenhum).'}
             </p>
             <ul className="divide-y divide-[#DFD6BE] dark:divide-[#323A27]">
               {TAX_GROUP_KEYS.map((key) => (
@@ -282,7 +282,7 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
                       <p className="text-xs font-semibold">{TAX_GROUPS[key].label}</p>
                       <p className={TEXT}>{TAX_GROUPS[key].hint}</p>
                     </div>
-                    <IcmsFields regime={regime} form={form.groups[key]} onChange={(values) => changeGroup(key, values)} usualPercent={form.icmsPercent} />
+                    <IcmsFields regime={regime} form={form.groups[key]} onChange={(values) => changeGroup(key, values)} usualPercent={form.icmsPercent} usualFcp={form.fcpPercent || '0'} />
                     {TAX_GROUPS[key].asksPurpose && (
                       <label className={`${LABEL} w-52`}>
                         Para

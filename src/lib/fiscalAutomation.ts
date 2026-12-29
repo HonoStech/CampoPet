@@ -376,6 +376,8 @@ export function validateAndNormalizeFiscalTotals(params: {
 // F04 — RESOLUÇÃO DE CFOP DE SAÍDA (NUNCA REUTILIZAR CFOP DE ENTRADA 1xxx/2xxx/3xxx)
 // =============================================================================
 
+/** Revenda de mercadoria, com ou sem ICMS-ST já pago. */
+const RESALE_CFOPS = new Set(['5102', '6102', '5405', '6404', '5403', '6403', '6108']);
 const ST_CFOPS = new Set(['1403', '2403', '5403', '6403', '5405', '6404', '5656', '6656', '5667', '6667']);
 
 export function resolveOutboundSaleCfop(params: {
@@ -385,6 +387,8 @@ export function resolveOutboundSaleCfop(params: {
   model: '55' | '65';
   storeUf?: string;
   customerUf?: string;
+  /** Quem compra não é contribuinte do ICMS. */
+  toConsumer?: boolean;
   isReturn?: boolean;
   /** Devolução de uma venda da própria loja: a mercadoria volta a entrar. */
   isEntry?: boolean;
@@ -405,6 +409,12 @@ export function resolveOutboundSaleCfop(params: {
   if (params.isReturn) {
     if (isInterstate) return isSt ? '6411' : '6202';
     return isSt ? '5411' : '5202';
+  }
+
+  // Consumidor de outro estado tem código próprio, com ou sem ICMS-ST já pago. O MEI usa sempre o 6102 (NT 2024.001).
+  if (isInterstate && params.toConsumer) {
+    if (['5101', '6101', '6107'].includes(cfop)) return '6107';
+    if (!/^[56]\d{3}$/.test(cfop) || RESALE_CFOPS.has(cfop)) return '6108';
   }
 
   // O CFOP de saída do cadastro fica, ajustado ao destino, enquanto não contradiz o CST. O de entrada nunca é reaproveitado.

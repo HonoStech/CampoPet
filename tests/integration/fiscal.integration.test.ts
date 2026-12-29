@@ -221,7 +221,7 @@ test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com g
 // =============================================================================
 // F04 — CFOP sempre de saída (5xxx/6xxx), nunca entrada (1xxx/2xxx/3xxx)
 // =============================================================================
-test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saída (5405/6404)', async () => {
+test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saída (5405, 6404 para empresa e 6108 para consumidor de fora)', async () => {
   // Venda interna SP -> SP (produto tem cfop='1403' no cadastro)
   const internalRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
@@ -246,10 +246,11 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
   assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '5405');
 
   // Venda interestadual SP -> MG (NF-e 55)
-  const interRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfe/emit`, {
+  const sellToMg = (clientTransactionId: string, customerStateRegistration = '') => h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfe/emit`, {
     token: SYNTHETIC_TOKENS.adminS1,
     body: {
-      clientTransactionId: 'tx_f04_interstate',
+      clientTransactionId,
+      customerStateRegistration,
       customerName: 'Agro Minas Ltda',
       customerDocument: '45997418000153',
       customerUf: 'MG',
@@ -269,10 +270,13 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
       ],
     },
   });
-  assert.equal(interRes.status, 201, interRes.text);
-  // Produto com CSOSN 500 (ST) em venda interestadual deve sair como 6404 (jamais 2102)
-  assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '6404');
-  assert.equal(readXmlTag(h.gov.lastNote, 'idDest'), '2');
+  // Produto com CSOSN 500 (ST) em venda interestadual: 6404 para contribuinte e 6108 para os outros (jamais 2102)
+  for (const [id, registration, cfop] of [['tx_f04_empresa', '0623079040081', '6404'], ['tx_f04_consumidor', '', '6108']]) {
+    const interRes = await sellToMg(id, registration);
+    assert.equal(interRes.status, 201, interRes.text);
+    assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), cfop);
+    assert.equal(readXmlTag(h.gov.lastNote, 'idDest'), '2');
+  }
 });
 
 // =============================================================================

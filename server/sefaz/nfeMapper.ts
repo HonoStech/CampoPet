@@ -27,6 +27,7 @@ import {
   splitTaxIncludedItems,
   type TaxExclusiveItem,
 } from '../../src/lib/ibsCbsRates.ts';
+import { FARM_INPUT_CLASS } from '../../src/lib/itemTaxes.ts';
 import { interstateIcmsPercent } from '../../src/lib/ufFiscalRules.ts';
 import { FiscalError } from '../fiscalErrors.ts';
 import type { FiscalEmissionInput, FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
@@ -132,6 +133,9 @@ export const CST_WITH_RATE = new Set(['00', '10', '20', '51', '70', '90']);
 /** Substituição tributária cobrada nesta nota: depende de MVA e base que o cadastro não tem. */
 const NEEDS_ST_CALCULATION = new Set(['10', '30', '70', '201', '202', '203']);
 
+const hasReturnedIcms = (input: FiscalEmissionInput, item: FiscalEmissionItem) =>
+  input.isReturn === true && !input.isEntry && item.csosn === '900' && Number(item.icmsPercent) > 0;
+
 interface ItemContext {
   label: string;
   situation: string;
@@ -156,7 +160,8 @@ function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, i
 
   const destinationUf = input.model === '55' ? upper(input.customerUf) || originUf : originUf;
   const interstate = regular && destinationUf !== originUf ? interstateIcmsPercent(originUf, destinationUf, item.origin) : null;
-  const needsRate = regular && CST_WITH_RATE.has(situation);
+  // Fora do regime regular, só a devolução de compra destaca o ICMS, com o CSOSN 900.
+  const needsRate = regular ? CST_WITH_RATE.has(situation) : hasReturnedIcms(input, item);
   const icmsPercent = input.isReturn ? item.icmsPercent : interstate ?? item.icmsPercent;
   if (needsRate && typeof icmsPercent !== 'number') {
     throw new FiscalError(
@@ -174,7 +179,8 @@ function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, i
       `A alíquota de ICMS do ${label} precisa ser maior que 0% e de até 100%. Corrija o cadastro do produto.`,
     );
   }
-  const icmsReductionPercent = regular && situation === '20' ? Number(item.icmsReductionPercent || 0) : 0;
+  const hasReduction = situation === '20' || (!regular && needsRate);
+  const icmsReductionPercent = hasReduction ? Number(item.icmsReductionPercent || 0) : 0;
   if (regular && situation === '20' && !input.isReturn && !(icmsReductionPercent > 0 && icmsReductionPercent < 100)) {
     throw new FiscalError(
       422,
@@ -226,11 +232,11 @@ function toOrigin(raw: unknown): ICMSProps['origem'] {
 
 function buildIcms(regular: boolean, ctx: ItemContext, origin: unknown, amounts: ReturnType<typeof computeIcms>): ICMSProps {
   const origem = toOrigin(origin);
-  if (!regular) return { origem, csosn: ctx.situation };
-  if (!CST_WITH_RATE.has(ctx.situation)) return { origem, cst: ctx.situation };
+  const code = regular ? { cst: ctx.situation } : { csosn: ctx.situation };
+  if (regular ? !CST_WITH_RATE.has(ctx.situation) : !ctx.icmsPercent) return { origem, ...code };
   return {
     origem,
-    cst: ctx.situation,
+    ...code,
     baseCalculo: fromCents(amounts.baseCents),
     ...(ctx.icmsReductionPercent ? { percentualReducaoBase: ctx.icmsReductionPercent } : {}),
     aliquota: ctx.icmsPercent,
@@ -481,6 +487,20 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       422,
       'FISCAL_DIFAL_NOT_SUPPORTED',
       `Empresa do regime regular que vende a consumidor de outro estado precisa recolher o DIFAL para ${recipientUf}, e o CampoPet ainda não faz esse cálculo. Emita esta nota com o seu contador.`,
+    );
+  }
+  if (regular && !isReturn && recipientUf !== originUf && contexts.some((c) => c.situation === '60')) {
+    throw new FiscalError(
+      422,
+      'FISCAL_ST_OTHER_STATE',
+      `O ICMS-ST deste produto foi pago para ${originUf} e não cobre a venda para ${recipientUf}, que tem o próprio ICMS. O CampoPet ainda não faz esse cálculo. Emita esta nota com o seu contador.`,
+    );
+  }
+  if (taxesOnTop && !isReturn && recipient?.indicadorIE === 1 && input.items.some((it) => it.ibsCbsClass === FARM_INPUT_CLASS)) {
+    throw new FiscalError(
+      422,
+      'FISCAL_DEFERRAL_NOT_SUPPORTED',
+      'Insumo agropecuário vendido a quem tem inscrição estadual pode ter o IBS e a CBS adiados (LC 214/2025, art. 138, § 2º), e o CampoPet ainda não faz esse cálculo. Emita esta nota com o seu contador.',
     );
   }
   const fiscoNotices: string[] = [];

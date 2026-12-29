@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { buildInboundAcceptanceNotificationPayload, inferUfFromAccessKey } from '../src/lib/fiscalAutomation.ts';
 import { normalizeCnpj, normalizeNfeAccessKey } from '../src/lib/fiscalIdentifiers.ts';
-import { describeItemTaxes, digitsOf, productItemTaxes, resolveItemTaxes, TAX_GROUPS, taxGroupsForNcm, type ItemTaxes } from '../src/lib/itemTaxes.ts';
+import { describeItemTaxes, digitsOf, productItemTaxes, resolveItemTaxes, ST_FROM_OLD_RECORD, TAX_GROUPS, taxGroupsForNcm, type ItemTaxes } from '../src/lib/itemTaxes.ts';
 import { parseNfeSupplierXml, type ParsedNfeDocument, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
 import {
   closesWithNoteTotal,
@@ -221,7 +221,7 @@ function planItem(ctx: FiscalContext, note: PurchaseNote, catalog: Catalog, inde
   const group = taxGroupsForNcm(item.ncm)[0] ?? null;
   const facts = readPurchaseTaxes(item, { supplierUf: parsed.supplierUf || inferUfFromAccessKey(note.accessKey) || ctx.uf, storeUf: ctx.uf, group });
   const taxes = product
-    ? productItemTaxes({ ...product, stPaid: facts.stPaid ?? product.stPaid }, validSetup, ctx.taxRegime)
+    ? productItemTaxes({ ...product, ...(facts.stPaid === undefined ? {} : { stPaid: facts.stPaid, stPaidFrom: '' }) }, validSetup, ctx.taxRegime)
     : validSetup && resolveItemTaxes({ ncm: item.ncm, cest: facts.cest, origin: facts.origin, stPaid: facts.stPaid }, validSetup);
   const costBrl = purchaseCostBrl(item, {
     regime: ctx.taxRegime,
@@ -230,6 +230,10 @@ function planItem(ctx: FiscalContext, note: PurchaseNote, catalog: Catalog, inde
     hasPisCofinsCredit: taxes?.pisCofins === 'tributado',
   });
   const stChange = product?.stPaid !== undefined && facts.stPaid !== undefined && facts.stPaid !== product.stPaid;
+  const isSoldAsStPaid = taxes?.situation === '500' || taxes?.situation === '60';
+  const followsNote = product && productItemTaxes(product, validSetup, ctx.taxRegime)?.situation !== taxes?.situation;
+  const saleText = followsNote ? 'A venda passa a seguir esta nota' : `A venda continua ${isSoldAsStPaid ? 'como ICMS já pago' : 'com o ICMS normal'}, como a loja definiu`;
+  const isOtherOrigin = product && facts.origin && product.origin && facts.origin !== product.origin;
   const isOtherNcm = product && isCatalogued(product.ncm) && isCatalogued(item.ncm) && digitsOf(product.ncm) !== digitsOf(item.ncm);
   return {
     index,
@@ -248,7 +252,9 @@ function planItem(ctx: FiscalContext, note: PurchaseNote, catalog: Catalog, inde
     question: match.question ?? unitsQuestion ?? (variant && !answer && !confirmedFactor ? costJumpQuestion(item, costBrl / units, variant.costPrice) : undefined),
     notices: [
       ...(isOtherNcm ? [`A nota traz o NCM ${digitsOf(item.ncm)} e o cadastro tem ${digitsOf(product.ncm)}. Confira com o contador qual é o certo.`] : []),
-      ...(stChange ? [`A compra anterior veio ${facts.stPaid ? 'sem' : 'com'} ICMS-ST pago, e esta veio ${facts.stPaid ? 'com' : 'sem'}. A venda passa a seguir esta nota. Confira com o contador.`] : []),
+      ...(stChange ? [`A compra anterior veio ${facts.stPaid ? 'sem' : 'com'} ICMS-ST pago, e esta veio ${facts.stPaid ? 'com' : 'sem'}. ${saleText}. Confira com o contador.`] : []),
+      ...(!stChange && facts.stPaid === false && isSoldAsStPaid ? ['Esta compra veio sem ICMS-ST, mas a loja definiu este produto como ICMS já pago, e a venda sai sem ICMS. Confira com o contador.'] : []),
+      ...(isOtherOrigin ? [`A nota traz a origem ${facts.origin} (nacional ou importado) e o cadastro tem ${product.origin}. Isso muda o ICMS da venda para outro estado. Confira.`] : []),
       ...facts.notices,
       ...(taxes?.notices ?? []),
       ...(taxes?.missing.length ? [`Para a nota de venda sair, falta ${taxes.missing.join(' e ')}.`] : []),
@@ -471,7 +477,7 @@ function updateProductFacts(tx: FirebaseFirestore.Transaction, store: StoreRef, 
   const { product, facts, item } = entry;
   if (!product) return;
   const learned = {
-    ...(facts.stPaid !== undefined && facts.stPaid !== product.stPaid ? { stPaid: facts.stPaid, stPaidFrom: origin.slice(0, 160) } : {}),
+    ...(facts.stPaid !== undefined && (facts.stPaid !== product.stPaid || product.stPaidFrom === ST_FROM_OLD_RECORD) ? { stPaid: facts.stPaid, stPaidFrom: origin.slice(0, 160) } : {}),
     ...(product.taxByTable && !isCatalogued(product.ncm) && isCatalogued(item.ncm) ? { ncm: digitsOf(item.ncm) } : {}),
     ...(product.taxByTable && !product.cest && facts.cest ? { cest: facts.cest } : {}),
     ...(product.taxByTable && !product.origin && facts.origin ? { origin: facts.origin } : {}),

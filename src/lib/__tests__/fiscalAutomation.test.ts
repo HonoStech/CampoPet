@@ -94,6 +94,9 @@ describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML, CF
     assert.deepEqual([cfop('102', '5101'), cfop('500', '5656'), cfop('102', '2102'), cfop('500', '1403')], ['5101', '5656', '5102', '5405']);
     const outside = { customerUf: 'MG' };
     assert.deepEqual([cfop('102', '5102', outside), cfop('500', '5405', outside), cfop('102', '6102')], ['6102', '6404', '5102']);
+    // Consumidor de outro estado: 6108 para revenda, com ou sem ST, e 6107 para o que a loja fabrica.
+    const consumer = { customerUf: 'MG', toConsumer: true };
+    assert.deepEqual([cfop('102', '5102', consumer), cfop('500', '5405', consumer), cfop('102', '1102', consumer), cfop('102', '5101', consumer), cfop('102', '5102', { toConsumer: true })], ['6108', '6108', '6108', '6107', '5102']);
     assert.deepEqual([cfop('60', '', { isReturn: true }), cfop('60', '', { isReturn: true, isEntry: true })], ['5411', '1411']);
     // Sem CST, vale o que o cadastro diz.
     assert.deepEqual([cfop('', '5405'), cfop('', '', { icmsSt: true }), cfop('', '')], ['5405', '5405', '5102']);

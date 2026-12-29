@@ -185,7 +185,10 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
                 <tbody>
                   {source.items.map((item) => (
                     <tr key={item.itemNumber} className="border-b border-[#EFE9D8] dark:border-[#252B1E]">
-                      <td className="py-1.5 pr-2">{item.name}</td>
+                      <td className="py-1.5 pr-2">
+                        {item.name}
+                        {item.blockedReason && <span className="block text-[11px] text-rose-700 dark:text-rose-300">{item.blockedReason}</span>}
+                      </td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{formatBRL(item.unitPrice)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">
                         {String(item.availableQty).replace('.', ',')} {item.unit}
@@ -195,7 +198,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
                           type="text"
                           inputMode="decimal"
                           aria-label={`Quantidade devolvida de ${item.name}`}
-                          disabled={item.availableQty <= 0}
+                          disabled={item.availableQty <= 0 || Boolean(item.blockedReason)}
                           value={quantities[item.itemNumber] || ''}
                           onChange={(e) => setQuantities((prev) => ({ ...prev, [item.itemNumber]: e.target.value }))}
                           placeholder="0"
@@ -212,7 +215,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
                 type="button"
                 onClick={() =>
                   setQuantities(
-                    Object.fromEntries(source.items.map((it) => [it.itemNumber, String(it.availableQty).replace('.', ',')])),
+                    Object.fromEntries(source.items.filter((it) => !it.blockedReason).map((it) => [it.itemNumber, String(it.availableQty).replace('.', ',')])),
                   )
                 }
                 className="rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] dark:text-[#F4F1E6] cursor-pointer"
