@@ -269,7 +269,23 @@ export function updateOrderStatusViaServer(
   });
 }
 
-export async function fetchPublicStoreCatalog(storeId: string): Promise<{
+let startedCatalog: { storeId: string; catalog: ReturnType<typeof requestPublicStoreCatalog> } | null = null;
+
+/** Pede o catálogo antes de a tela da loja terminar de baixar; `fetchPublicStoreCatalog` aproveita a resposta uma vez. */
+export function startPublicStoreCatalog(storeId: string): void {
+  const catalog = requestPublicStoreCatalog(storeId);
+  // A falha aparece na tela da loja, que espera a mesma resposta.
+  catalog.catch(() => undefined);
+  startedCatalog = { storeId, catalog };
+}
+
+export function fetchPublicStoreCatalog(storeId: string): ReturnType<typeof requestPublicStoreCatalog> {
+  const started = startedCatalog;
+  startedCatalog = null;
+  return started?.storeId === storeId ? started.catalog : requestPublicStoreCatalog(storeId);
+}
+
+async function requestPublicStoreCatalog(storeId: string): Promise<{
   store: {
     id: string;
     name: string;

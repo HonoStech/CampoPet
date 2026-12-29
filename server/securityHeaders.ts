@@ -22,8 +22,8 @@ export function useProductionHeaders(app: Express): void {
         directives: {
           defaultSrc: ["'self'"],
           scriptSrc: ["'self'", 'https://apis.google.com', 'https://www.gstatic.com', 'https://*.firebaseapp.com'],
-          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-          fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          fontSrc: ["'self'", 'data:'],
           imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
           connectSrc: [
             "'self'",

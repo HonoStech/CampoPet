@@ -1,5 +1,25 @@
 @import "tailwindcss";
 
+/* As letras ficam no próprio sistema: abrem sem esperar outro site, também sem internet. Licença em assets/fonts/OFL.txt. */
+@font-face {
+  font-family: "DM Sans";
+  font-weight: 100 1000;
+  font-display: swap;
+  src: url("./assets/fonts/dm-sans-latin-opsz-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("./assets/fonts/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("./assets/fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+}
+
 /* Dentro de `.light-only`, telas que ainda não têm tema escuro, tudo fica claro. */
 @custom-variant dark (&:where(.dark, .dark *):not(:where(.light-only, .light-only *)));
 
