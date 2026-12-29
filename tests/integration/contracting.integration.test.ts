@@ -1410,3 +1410,20 @@ test('CTR-52: na cópia em PDF, o destaque de uma cláusula continua depois da t
   assert.equal(fontsOf(pages[0]).length, 1);
   assert.deepEqual(fontsOf(pages[1]), fontsOf(pages[0]));
 });
+
+test('CTR-53: com a contratação fechada, a loja não compra módulo; desligar o que já tem continua valendo', async () => {
+  await openContracting();
+  const { organizationId, storeId } = await contractAndPay({ ...ESSENTIAL, addons: { addon_extra_register: 1 } });
+  const change = (delta: number, extra: Json = {}) => post('/api/billing/addons', visitor, { storeId, addonId: 'addon_extra_register', delta, ...extra });
+  const asked = await change(1);
+  assert.equal(asked.status, 200, asked.text);
+  const before = (await readAll(`organizations/${organizationId}/invoices`)).length;
+
+  await openContracting({ isEnabled: false });
+  const { hash } = asked.json?.terms as { hash: string };
+  for (const res of [await change(1), await change(1, { termHash: hash })]) {
+    assert.deepEqual([res.status, res.json?.error], [503, 'CONTRACTING_NOT_CONFIGURED'], res.text);
+  }
+  assert.equal((await readAll(`organizations/${organizationId}/invoices`)).length, before, 'nenhuma cobrança nova');
+  assert.equal((await change(-1)).status, 200);
+});

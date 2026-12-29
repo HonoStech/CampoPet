@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import React, { useState } from 'react';
 import { confirmTaxSetupViaServer, previewTaxSetupViaServer, type TaxDraftRequest } from '../../lib/apiClient.ts';
+import { classifyError } from '../../lib/errorHandling.ts';
 import { formatCnpj } from '../../lib/fiscalIdentifiers.ts';
 import { cleanTaxSetupDraft, GENERAL_ICMS_BY_UF, percentLabel, suggestTaxSetup, TAX_GROUP_KEYS, TAX_GROUPS } from '../../lib/itemTaxes.ts';
 import type {
@@ -176,11 +177,17 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
     void run(async () => {
       const { request, preview } = prepared!;
       const res = await confirmTaxSetupViaServer(storeId, { ...request, termHash: preview.hash, confirmations, declaredName });
-      await onConfirmed(res.config);
+      setPrepared(null);
+      // A tabela já está valendo: se a tela não atualizar, a pessoa não confirma de novo.
+      const problem = await onConfirmed(res.config).then(
+        () => '',
+        (err: unknown) => `A tela não atualizou: ${classifyError(err).userMessage} Abra esta página de novo.`,
+      );
       return [
         'Tabela de impostos confirmada.',
         res.joinedCount > 0 && `${countLabel(res.joinedCount, 'produto passou', 'produtos passaram')} a seguir a tabela.`,
         res.resumedCount > 0 && `${countLabel(res.resumedCount, 'nota pendente voltou', 'notas pendentes voltaram')} para a fila de envio.`,
+        problem,
       ]
         .filter(Boolean)
         .join(' ');
