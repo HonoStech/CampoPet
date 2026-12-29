@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Diagrama do CampoPet</title>
+<meta name="claude:search" content="Diagrama de apresentação do sistema CampoPet, para lojas de ração, agropecuárias e pet shops. Mostra quem usa, o aplicativo, o servidor, o banco de dados e os serviços ligados a ele, com setas legendadas. Traz também o caminho da venda, do pedido, da nota de compra e da contratação, quem pode fazer o quê e como os dados são protegidos. Fundo verde-oliva e detalhes em terracota.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400..700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#15190d);--ink:light-dark(#22280f,#f1efe2);--soft:light-dark(#5a6148,#b9bfa3);
+--line:light-dark(#d5d8c6,#3c4427);--olive:light-dark(#3d4c20,#a9bf74);--field:light-dark(#eef0e3,#1f2513);
+--gov:light-dark(#a04a2a,#e08a62);--top:light-dark(#33401a,#10140a);--box:light-dark(#fffdf6,#262d17);--boxink:light-dark(#22280f,#f1efe2)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "DM Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Plus Jakarta Sans","DM Sans",system-ui,sans-serif;margin:0;line-height:1.1;text-wrap:balance}
+h1{font-size:clamp(32px,3.6vw,48px);font-weight:800;letter-spacing:-.02em}
+h2{font-size:clamp(26px,2.6vw,36px);font-weight:800;letter-spacing:-.015em}
+h3{font-size:19px;font-weight:700}
+p{margin:0}
+.band{padding-block:clamp(28px,4vw,60px);padding-inline:max(5vw,16px)}
+.in{max-width:1240px;margin:auto}
+.lead{max-width:62ch;margin-top:12px;color:var(--soft);font-size:17px}
+
+/* mapa */
+.top{background:var(--top);color:#f6f3e4}
+.top .lead{color:#d3d9b9}
+.head{display:flex;gap:18px;align-items:center}
+.head svg{width:60px;height:60px;flex:none;border-radius:14px;background:#556b2f}
+.mapa{display:grid;grid-template-columns:minmax(0,1.05fr) 92px minmax(0,1.2fr) 100px minmax(0,1.3fr) minmax(0,2.3fr);margin-top:34px;align-items:stretch}
+.bx{background:var(--box);color:var(--boxink);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.bx small{color:var(--soft);font-size:14px;line-height:1.4}
+.bx ul{list-style:none;margin:0;padding:0;display:grid;font-size:15px;line-height:1.3;flex:1}
+.bx li{border-top:1px solid var(--line);padding-block:7px;display:flex;align-items:center}
+.app{background:#4d5e28;color:#fff}.core{background:#617530;color:#fff}.gov{background:#a64f2e;color:#fff}
+.app small,.core small{color:#eaf0d2}.gov small{color:#ffe9dd}.app li,.core li{border-color:#ffffff4d}
+.nb{white-space:nowrap}.so-estreito{display:none}
+.ponte{grid-column:3/-1;height:40px;position:relative;margin:0 calc(var(--fim)) 6px 9%;border:2px solid #f0eed9;border-bottom:0;border-radius:10px 10px 0 0;--fim:12%}
+.ponte::before,.ponte::after{content:"";position:absolute;bottom:-1px;border:5px solid transparent;border-top:8px solid #f0eed9;border-bottom:0}
+.ponte::before{left:-6px}.ponte::after{right:-6px}
+.ponte span{position:absolute;left:50%;top:0;translate:-50% -50%;background:var(--top);padding:0 12px;font-size:14px;white-space:nowrap}
+.fora{display:grid;gap:12px;align-content:space-between}
+.fora>div{display:grid;grid-template-columns:116px minmax(0,1fr);align-items:stretch}
+.fora .bx{padding:12px 16px;gap:4px;justify-content:center}
+.seta{display:flex;flex-direction:column;justify-content:center;gap:7px;padding-inline:8px;font-size:13px;line-height:1.25;text-align:center;color:#f0eed9}
+.seta i{height:2px;background:currentColor;position:relative;display:block}
+.seta i::after,.seta .ida::before{content:"";position:absolute;right:-1px;top:-4px;border:5px solid transparent;border-left:8px solid currentColor;border-right:0}
+.seta .ida::before{right:auto;left:-1px;border:5px solid transparent;border-right:8px solid currentColor;border-left:0}
+
+/* caminhos */
+.flow{margin-top:34px;padding-top:22px;border-top:2px solid var(--ink)}
+.flow>p{color:var(--soft);margin-top:6px;max-width:75ch}
+.flow ol{list-style:none;margin:18px 0 0;padding:0;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:26px}
+.flow li{position:relative;border-radius:12px;padding:14px;background:var(--field);font-size:15px;line-height:1.35}
+.flow li b{display:block;font-size:14px;margin-bottom:4px;color:var(--olive)}
+.flow li.sis{background:light-dark(#3d4c20,#3d4c20);color:#fff}.flow li.sis b{color:#d9e5b3}
+.flow li.ext{background:light-dark(#a64f2e,#9a4728);color:#fff}.flow li.ext b{color:#ffe2d3}
+.flow li+li::before{content:"";position:absolute;left:-21px;top:50%;margin-top:-7px;border:7px solid transparent;border-left:11px solid var(--ink);border-right:0}
+.flow>.nota{margin-top:16px;font-size:15px;padding-left:14px;border-left:3px solid var(--gov);color:var(--ink)}
+
+/* quem pode */
+.alt{background:var(--field)}
+table{border-collapse:collapse;width:100%;margin-top:22px;font-size:16px}
+th{font-weight:700;text-align:center;padding:10px 6px;border-bottom:2px solid var(--ink);vertical-align:bottom}
+td{border-bottom:1px solid light-dark(#cdd1ba,#3c4427);padding:10px 6px;text-align:center}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+td i{display:inline-block;width:16px;height:16px;border-radius:50%;background:var(--olive);vertical-align:-2px}
+td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5a6340);vertical-align:4px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.outros{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px;margin-top:24px}
+.outros p{color:var(--soft);margin-top:4px}
+
+/* proteção */
+.portas{list-style:none;padding:0;margin:26px 0 0;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px}
+.portas li{background:#3d4c20;color:#fff;padding:16px 14px;font-size:15px;line-height:1.35}
+.portas li:nth-child(2){background:#485926}.portas li:nth-child(3){background:#53662c}.portas li:nth-child(4){background:#5c6e33}.portas li:nth-child(5){background:#4d5e28}.portas li:nth-child(6){background:#33401a}
+.portas li:first-child{border-radius:12px 0 0 12px}.portas li:last-child{border-radius:0 12px 12px 0}
+.portas b{display:block;font-size:17px;margin-bottom:4px}
+.guarda{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 32px;margin-top:30px}
+.guarda p{color:var(--soft);margin-top:4px}
+
+/* situação */
+.num{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:24px;margin-top:26px}
+.num b{display:block;font:800 clamp(34px,4vw,54px)/1 "Plus Jakarta Sans",system-ui,sans-serif;letter-spacing:-.02em}
+.num span{display:block;margin-top:8px;color:#d3d9b9;font-size:15px;line-height:1.4}
+.falta{margin-top:34px;padding-top:20px;border-top:1px solid #ffffff44}
+.falta ul{margin:12px 0 0;padding-left:20px;display:grid;gap:6px;max-width:80ch}
+
+@media(max-width:1080px){
+.mapa{grid-template-columns:minmax(0,1fr);gap:0}.ponte{display:none}.so-estreito{display:block}
+.mapa>.seta{flex-direction:row;align-items:center;justify-content:flex-start;padding:4px 0 4px 26px;gap:16px;text-align:left;min-height:52px;font-size:14px}
+.mapa>.seta i{order:-1;width:2px;height:40px;flex:none}
+.mapa>.seta i::after{right:auto;left:-4px;top:auto;bottom:-1px;border:5px solid transparent;border-top:8px solid currentColor;border-bottom:0}
+.mapa>.seta .ida::before{left:-4px;top:-1px;border:5px solid transparent;border-bottom:8px solid currentColor;border-top:0}
+.bx.lista ul{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px}
+.fora{margin-left:26px;gap:0}.fora>div{grid-template-columns:clamp(92px,24vw,150px) minmax(0,1fr);border-left:2px solid #f0eed9;padding-top:14px}.fora>div:last-child{border:0;padding-left:2px;position:relative}.fora>div:last-child::before{content:"";position:absolute;left:0;top:0;height:calc(50% + 20px);border-left:2px solid #f0eed9}.fora .seta{padding-left:0}
+.flow ol{grid-auto-flow:row;gap:22px}
+.flow li{display:grid;grid-template-columns:120px minmax(0,1fr);gap:12px}.flow li b{margin:1px 0 0}
+.flow li+li::before{left:30px;top:-17px;margin:0;border:7px solid transparent;border-top:11px solid var(--ink);border-bottom:0}
+.portas{grid-template-columns:repeat(2,minmax(0,1fr))}.portas li,.portas li:first-child,.portas li:last-child{border-radius:8px}
+.guarda,.num,.outros{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.guarda,.outros,.portas{grid-template-columns:minmax(0,1fr)}
+.num{gap:22px 16px}.bx.lista ul{grid-template-columns:minmax(0,1fr)}
+.flow li{grid-template-columns:86px minmax(0,1fr)}table{font-size:14px}th{font-size:13px}th,td{padding-inline:3px}.head svg{width:46px;height:46px}}
+@media print{.band{break-inside:avoid}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style>
+</head>
+<body>
+
+<header class="band top"><div class="in">
+  <div class="head">
+    <svg viewBox="126 120 260 260" aria-hidden="true"><path d="M256 148C210 148 174 184 174 230C174 268 202 308 256 352C310 308 338 268 338 230C338 184 302 148 256 148Z" fill="#FAF6EC"/><circle cx="256" cy="240" r="34" fill="#3D4C20"/><circle cx="212" cy="198" r="16" fill="#B55835"/><circle cx="300" cy="198" r="16" fill="#B55835"/><circle cx="256" cy="182" r="18" fill="#B55835"/></svg>
+    <h1>Como o CampoPet funciona</h1>
+  </div>
+  <p class="lead">Um só sistema para a loja de ração, a agropecuária e o pet shop: caixa, estoque, vitrine na internet, nota fiscal e financeiro. Venda, pagamento e nota passam pelo servidor, que confere antes de gravar.</p>
+
+  <div class="mapa" role="group" aria-label="Pessoas usam o aplicativo; o aplicativo pede ao servidor; o aplicativo também consulta e cadastra direto no banco de dados, pelas regras dele; o servidor grava no banco de dados e fala com a SEFAZ, os bancos e o celular da equipe">
+    <div class="ponte"><span>consultas e cadastros, conferidos pelas regras do banco</span></div>
+    <div class="bx lista"><h3>Pessoas</h3><ul><li>Cliente da loja</li><li>Operador de caixa</li><li>Estoquista</li><li>Gerente</li><li>Proprietário</li><li>Administrador geral</li></ul></div>
+    <div class="seta"><span>entram com a conta Google</span><i></i></div>
+    <div class="bx app"><h3>Aplicativo</h3><small>Abre no navegador e pode ser instalado no celular e no computador.</small><ul><li>Vitrine e pedidos</li><li>Caixa, que vende mesmo sem internet</li><li>Painel da loja</li><li>Contratação do plano</li></ul></div>
+    <div class="seta"><span>pede e recebe a resposta</span><i class="ida"></i></div>
+    <div class="bx core"><h3>Servidor</h3><small>Confere quem é, o que pode fazer, o preço, o estoque e o limite do plano.</small><ul><li>Vendas, caixa e estoque</li><li>Impostos e notas fiscais</li><li>Pagamentos e contratos</li><li>Equipe e avisos</li></ul></div>
+    <div class="fora">
+      <div><div class="seta"><span>lê e grava</span><i class="ida"></i></div><div class="bx core"><h3>Banco de dados</h3><small>Google Firestore. Os dados de cada loja ficam separados.</small><small class="so-estreito">O aplicativo também consulta e cadastra direto aqui, conferido pelas regras do banco.</small></div></div>
+      <div><div class="seta"><span>envia e busca notas</span><i class="ida"></i></div><div class="bx gov"><h3>SEFAZ e <span class="nb">NFS-e</span> nacional</h3><small>Direto com o governo, com o certificado da própria loja.</small></div></div>
+      <div><div class="seta"><span>cobra e confirma</span><i class="ida"></i></div><div class="bx gov"><h3>Bancos e meios de pagamento</h3><small>O da loja recebe as vendas. O Mercado Pago recebe o plano.</small></div></div>
+      <div><div class="seta"><span>avisa</span><i></i></div><div class="bx"><h3>Celular da equipe</h3><small>Notificação quando chega nota de compra.</small></div></div>
+    </div>
+  </div>
+</div></header>
+
+<section class="band"><div class="in">
+  <h2>O caminho de cada operação</h2>
+  <p class="lead">Em verde, o que o sistema faz sozinho. Em terracota, o que vem do governo ou do banco. Em claro, o que uma pessoa faz.</p>
+  <div id="flows"></div>
+</div></section>
+
+<section class="band alt"><div class="in">
+  <h2>Quem pode fazer o quê</h2>
+  <p class="lead">A permissão é conferida no servidor e no banco de dados, não só na tela.</p>
+  <table><thead><tr><th scope="col">Tarefa</th><th scope="col">Dono</th><th scope="col">Gerente</th><th scope="col">Caixa</th><th scope="col">Estoque</th></tr></thead><tbody id="perm"></tbody></table>
+  <div class="outros">
+    <div><h3>Cliente da loja</h3><p>Vê a vitrine, faz pedidos e acompanha só os próprios pedidos.</p></div>
+    <div><h3>Visitante</h3><p>Vê a vitrine e os planos sem entrar com a conta.</p></div>
+    <div><h3>Administrador geral</h3><p>Cuida da plataforma: lojas, contatos e regras de contratação.</p></div>
+  </div>
+</div></section>
+
+<section class="band"><div class="in">
+  <h2>O que uma venda atravessa antes de ser gravada</h2>
+  <ol class="portas">
+    <li><b>Conta</b>O login do Google é válido?</li>
+    <li><b>Loja</b>A pessoa trabalha nesta loja?</li>
+    <li><b>Perfil</b>O cargo permite esta tarefa?</li>
+    <li><b>Plano</b>O recurso e o limite estão contratados?</li>
+    <li><b>Valores</b>Preço, estoque e total são refeitos aqui.</li>
+    <li><b>Gravação</b>Grava tudo junto, ou nada.</li>
+  </ol>
+  <div class="guarda">
+    <div><h3>Senhas e certificados em cofre</h3><p>O certificado da loja e as chaves do banco ficam criptografados (AES-256) e não voltam para a tela.</p></div>
+    <div><h3>Segunda barreira no banco</h3><p>O que vai direto do aplicativo ao banco passa pelas regras do Firestore. Uma loja não lê a outra.</p></div>
+    <div><h3>Pagamento conferido na origem</h3><p>O pagamento pela internet só vale com aviso assinado ou consulta ao banco, e com o valor certo.</p></div>
+    <div><h3>Aparelho limpo ao sair</h3><p>Sair da conta apaga a cópia local da loja. Só ficam as vendas ainda não enviadas.</p></div>
+    <div><h3>Venda repetida não duplica</h3><p>Cada venda leva um código único. Se a internet cair no meio, o reenvio não cobra nem baixa o estoque de novo.</p></div>
+    <div><h3>Aceites guardados</h3><p>Contrato e nota automática só valem com o aceite do proprietário, gravado com data e versão do texto.</p></div>
+  </div>
+</div></section>
+
+<footer class="band top"><div class="in">
+  <h2>Situação em 29/12/2026</h2>
+  <div class="num">
+    <div><b>113</b><span>rotas do servidor avaliadas, uma a uma</span></div>
+    <div><b>670</b><span>testes automáticos passando</span></div>
+    <div><b>22</b><span>testes das regras do banco passando</span></div>
+    <div><b>1,0 s</b><span>até a abertura aparecer, contra 2,5 s antes. A tela fica pronta em cerca de 2,6 s (celular simulado, internet de 1,6 Mb/s)</span></div>
+  </div>
+  <div class="falta"><h3>Ainda não testado com o serviço real</h3>
+    <ul><li>Emissão na SEFAZ com o certificado de uma loja</li><li>Pagamento no Mercado Pago e nos bancos das lojas</li><li>Notificação em um celular de verdade</li></ul></div>
+</div></footer>
+
+<script>
+{
+const flows=[
+ ['Venda no balcão','Funciona com ou sem internet.',[
+  ['Caixa','Passa os produtos e escolhe o pagamento.'],
+  ['Aplicativo','Sem internet, guarda a venda no aparelho e envia quando a conexão volta.','sis'],
+  ['Servidor','Confere preço e caixa aberto. Baixa primeiro o lote que vence antes.','sis'],
+  ['SEFAZ','Autoriza a nota do consumidor (NFC-e).','ext'],
+  ['Cliente','Leva a compra e o cupom.']],
+  'SEFAZ fora do ar: a nota sai em contingência e o sistema a envia depois.'],
+ ['Pedido pela vitrine','A loja divulga um link próprio, com os produtos e preços dela.',[
+  ['Cliente','Monta o pedido e escolhe entrega ou retirada.'],
+  ['Servidor','Calcula o total e separa o estoque.','sis'],
+  ['Banco da loja','Recebe o pagamento e avisa o sistema.','ext'],
+  ['Servidor','Confere o valor e marca o pedido como pago.','sis'],
+  ['Loja','Prepara, entrega e emite a nota.']]],
+ ['Nota de compra do fornecedor','O sistema procura as notas emitidas contra o CNPJ da loja.',[
+  ['SEFAZ','Guarda a nota que o fornecedor emitiu.','ext'],
+  ['Servidor','Busca de hora em hora e avisa a loja, na tela e no celular.','sis'],
+  ['Loja','Dá ciência da nota e confere os produtos.'],
+  ['Servidor','Lança lote, validade, custo e impostos de cada item.','sis'],
+  ['Estoque','Fica pronto para vender.']],
+  'Emitir e receber notas é manual por padrão. O automático só liga com a ciência gravada do proprietário.'],
+ ['Contratação do plano','Direto pelo site, sem vendedor.',[
+  ['Interessado','Escolhe Starter, Essential ou Pro.'],
+  ['Interessado','Lê e aceita os termos e o anexo de dados.'],
+  ['Mercado Pago','Recebe o pagamento e confirma.','ext'],
+  ['Servidor','Cria a empresa e a loja, e guarda o contrato.','sis'],
+  ['Proprietário','Convida a equipe e começa a usar.']]]];
+document.getElementById('flows').innerHTML=flows.map(([t,p,s,n])=>`<div class="flow"><h3>${t}</h3><p>${p}</p><ol>${s.map(([w,d,c])=>`<li class="${c||''}"><b>${w}</b><span>${d}</span></li>`).join('')}</ol>${n?`<p class="nota">${n}</p>`:''}</div>`).join('');
+const perm=[
+ ['Vender e abrir ou fechar o caixa','1110'],
+ ['Emitir a nota da venda','1110'],
+ ['Consultar estoque, lotes e receituário','1111'],
+ ['Receber nota de compra e dar entrada','1101'],
+ ['Cadastrar produto e mudar preço','1100'],
+ ['Cancelar nota fiscal','1100'],
+ ['Ver financeiro e fiado','1100'],
+ ['Confirmar impostos e ligar a nota automática','1000'],
+ ['Equipe, plano e contrato','1000']];
+document.getElementById('perm').innerHTML=perm.map(([t,v])=>`<tr><td>${t}</td>${[...v].map(x=>x==='1'?'<td><i></i><span class="vh">sim</span></td>':'<td><s></s><span class="vh">não</span></td>').join('')}</tr>`).join('');
+}
+</script>
+</body>
+</html>
