@@ -103,7 +103,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
           {
             id: 'trial_fin',
             label: '4. Financeiro & Recompra',
-            detail: 'Contas a pagar/receber + alertas preditivos',
+            detail: 'Contas a pagar e a receber e Curva ABC',
             action: () => onNavigate('financial'),
           },
         ]
@@ -135,7 +135,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
             },
             {
               id: 'st_upsell',
-              label: '5. Add-on Fiscal / Bloqueio',
+              label: '5. Módulo fiscal / Bloqueio',
               detail: 'Mostre módulo bloqueado ou ative +Fiscal acima',
               action: () => onNavigate('fiscal'),
             },
@@ -145,7 +145,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'es_xml',
                 label: '1. Importar XML NF-e Fornecedor',
-                detail: 'Carregue XML exemplo c/ lote, custo e margem automática',
+                detail: 'Carregue o XML de exemplo: lote, custo e impostos entram sozinhos',
                 action: () => onNavigate('stock', 'xml'),
               },
               {
@@ -168,7 +168,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               },
               {
                 id: 'es_rbac',
-                label: '5. RBAC Granular (5 usuários)',
+                label: '5. Perfis de acesso (5 pessoas)',
                 detail: 'Use "Testar visão por perfil" na barra lateral',
                 action: () => onNavigate('settings'),
               },
@@ -201,7 +201,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'pro_billing',
                 label: '5. Planos & Faturamento Anual',
-                detail: 'Mostre desconto anual (~18% off) e medidores ilimitados',
+                detail: 'Mostre o preço anual e os limites do plano',
                 action: () => onNavigate('billing'),
               },
             ];
@@ -227,7 +227,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
                     ? 'Trial 20 dias (Essential)'
                     : PLAN_CATALOG[activePlanId].name}{' '}
                   · {activeCycle === 'annual' ? 'Anual' : 'Mensal'} (
-                  {formatBRL(sub.monthlyRecurringBrl)}/mês) · PDVs:{' '}
+                  {formatBRL(sub.monthlyRecurringBrl ?? 0)}/mês) · PDVs:{' '}
                   {usage.activeRegistersCount}/
                   {quotas.maxRegisters === -1 ? '∞' : quotas.maxRegisters} · Notas:{' '}
                   {usage.fiscalDocumentsCount}/{quotas.fiscalMonthlyQuota} · Lojas:{' '}

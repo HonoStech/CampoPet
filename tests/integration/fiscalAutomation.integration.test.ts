@@ -1037,6 +1037,64 @@ test('SER-06: a partir de 01/03/2027 a nota do Simples é recusada com a explica
   assert.equal(h.gov.count('nfse-emitir'), 0);
 });
 
+test('SER-13: o MEI continua emitindo a nota de serviço depois de 01/03/2027', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-03-01T12:00:00Z') });
+  await setFiscal({ taxRegime: 'mei' });
+  const res = await issueService('servico-teste-13');
+  assert.equal(invoiceOf(res)?.status, 'authorized', res.text);
+  const meiDps = h.gov.calls.find((c) => c.service === 'nfse-emitir')?.xml || '';
+  assert.equal(readXmlTag(meiDps, 'opSimpNac'), '2');
+  assert.equal(readXmlTag(meiDps, 'indTotTrib'), '0', 'MEI mantém indTotTrib=0');
+});
+
+test('SER-14: DPS usa pTotTribSN no Simples (evita E0712), pTotTrib no regime regular (evita E0711), valida e-mail e não trava authorized sem XML', async (t) => {
+  beforeMarch2027(t);
+  // 1. Simples Nacional envia pTotTribSN e nunca indTotTrib (rejeição E0712).
+  const sn = await issueService('servico-teste-14-sn');
+  assert.equal(sn.status, 200, sn.text);
+  const snDps = h.gov.calls.find((c) => c.service === 'nfse-emitir')?.xml || '';
+  assert.equal(snDps.includes('<indTotTrib>'), false, 'ME/EPP nunca envia indTotTrib');
+  assert.equal(readXmlTag(snDps, 'pTotTribSN'), '6.00');
+
+  // 2. Regime Regular envia pTotTrib com alíquota municipal real e nunca indTotTrib (rejeição E0711).
+  h.gov.issRate = 4;
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3', cityCode: '3543402' });
+  const reg = await issueService('servico-teste-14-reg', { customerEmail: 'cliente@exemplo.com.br' });
+  assert.equal(reg.status, 200, reg.text);
+  const regDps = h.gov.calls.filter((c) => c.service === 'nfse-emitir').pop()?.xml || '';
+  assert.equal(regDps.includes('<indTotTrib>'), false);
+  assert.equal(readXmlTag(regDps, 'pTotTribMun'), '4.00');
+  assert.equal(readXmlTag(regDps, 'email'), 'cliente@exemplo.com.br');
+
+  // 3. E-mail inválido é recusado antes de alocar DPS (evita E1235).
+  const badEmail = await issueService('servico-teste-14-email', { customerEmail: 'email invalido sem arroba' });
+  assert.deepEqual([badEmail.status, badEmail.json?.error], [422, 'FISCAL_SERVICE_EMAIL']);
+
+  // 4. Se consultarPorDps acha a chave mas consultar ainda retorna 404 (consistência eventual), mantém processing até o XML existir.
+  let emitOnce = true;
+  let hideXmlOnce = true;
+  h.gov.handler = (request, answer) => {
+    const reply = answer();
+    if (request.service === 'nfse-emitir' && emitOnce) {
+      emitOnce = false;
+      throw connectionLost(true);
+    }
+    if (request.service === 'nfse-consulta' && hideXmlOnce) {
+      hideXmlOnce = false;
+      return { statusCode: 404, body: Buffer.from(JSON.stringify({ erros: [{ codigo: 'E2220', descricao: 'Ainda indisponível' }] })) };
+    }
+    return reply;
+  };
+  const pending = invoiceOf(await issueService('servico-teste-14-eventual'));
+  assert.equal(pending.status, 'processing');
+  const firstCheck = invoiceOf(await call('POST', `${API}/services/${pending.id}/check`, {}));
+  assert.equal(firstCheck.status, 'processing', 'não pode travar como authorized sem XML');
+  assert.ok(firstCheck.accessKey, 'guarda a chave encontrada para a próxima tentativa');
+  const secondCheck = invoiceOf(await call('POST', `${API}/services/${pending.id}/check`, {}));
+  assert.equal(secondCheck.status, 'authorized');
+  assert.match((await call('GET', `${API}/services/${pending.id}/xml`)).text, /<NFSe/);
+});
+
 // ----------------------------------------------------------------------------
 // Corridas entre telas, fila e SEFAZ
 // ----------------------------------------------------------------------------
@@ -1136,8 +1194,9 @@ test('MUN-08: salvar um campo não desfaz o que outra pessoa mudou no cadastro',
 test('SER-09: consulta atrasada não desfaz o cancelamento da nota de serviço', async (t) => {
   beforeMarch2027(t);
   h.gov.handler = (request, answer) => {
-    answer();
-    throw connectionLost(true);
+    const reply = answer();
+    if (request.service === 'nfse-emitir') throw connectionLost(true);
+    return reply;
   };
   const lost = invoiceOf(await issueService('servico-teste-9'));
   const path = `${API}/services/${lost.id}`;

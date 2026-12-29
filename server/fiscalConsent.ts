@@ -9,8 +9,9 @@ import type { FiscalAutomationTerm, FiscalIssueTriggers } from '../src/types/dom
 import { automationScope, loadFiscalContext, type FiscalContext } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import { cityUfLabel } from './municipios.ts';
+import type { SigningActor } from './routes/storeAccess.ts';
 
-export const CONSENT_VERSION = '2026-12-v2';
+export const CONSENT_VERSION = '2026-12-v4';
 
 export type AutomationKind = 'issue' | 'inbound';
 
@@ -45,9 +46,10 @@ export function buildAutomationTerm(ctx: FiscalContext, kind: AutomationKind, tr
       : [
           `O CampoPet busca de hora em hora as notas emitidas contra o CNPJ da loja ${store}, e registra a ciência de cada uma na SEFAZ, sem pedir confirmação.`,
           'A ciência informa ao Fisco que você sabe que a nota existe. Ela não confirma que a compra é sua nem que a mercadoria chegou.',
-          'Depois da ciência, a loja precisa confirmar ou recusar a compra em até 90 dias da autorização da nota. Sem resposta, o Fisco considera a compra confirmada. O sistema avisa quando o prazo está acabando, mas não responde por você.',
+          'Depois da ciência, a loja precisa confirmar ou recusar a compra em até 90 dias da autorização da nota. Sem resposta, o Fisco pode considerar a compra confirmada. O sistema avisa quando o prazo está acabando, mas não responde por você.',
           'Cada ciência registrada aparece em um aviso, no sistema e nos aparelhos com notificação ligada. Confira se a compra é sua.',
-          'Quando o XML completo chega, os produtos das compras comuns entram no estoque. Devolução, remessa e bonificação ficam para você lançar.',
+          'Quando o XML completo chega, os produtos das compras comuns entram no estoque. O custo do produto passa a ser o da nota, e a margem é refeita. O que a nota prova sobre os impostos, como o ICMS-ST já pago, vai para o cadastro.',
+          'Produto que a loja ainda não tem é cadastrado e fica fora da venda até a loja dar o preço, salvo se o proprietário escolheu vender com a margem dele. Devolução, remessa, bonificação e compra com dúvida ficam para você conferir e lançar.',
           `Ambiente atual: ${environment}.`,
           'Você pode desligar quando quiser. As ciências já registradas continuam valendo.',
         ];
@@ -72,13 +74,22 @@ export function buildAutomationTerm(ctx: FiscalContext, kind: AutomationKind, tr
   };
 }
 
-export interface AutomationActor {
-  uid: string;
-  email: string;
-  role: string;
-  ip: string;
-  userAgent: string;
-  correlationId: string;
+/** Confere o aceite: o texto lido é o de agora, tudo foi marcado e há um nome completo. Devolve o nome. */
+export function readAcceptance(
+  term: { hash: string; confirmations: string[] },
+  input: { termHash?: string; confirmations?: unknown; declaredName?: string },
+  changedMessage: string,
+): string {
+  if (input.termHash !== term.hash) throw new FiscalError(409, 'FISCAL_CONSENT_TERM_CHANGED', changedMessage);
+  const accepted = Array.isArray(input.confirmations) ? input.confirmations : [];
+  if (accepted.length !== term.confirmations.length || accepted.some((a) => a !== true)) {
+    throw new FiscalError(422, 'FISCAL_CONSENT_REQUIRED', 'Marque todas as confirmações para continuar.');
+  }
+  const declaredName = String(input.declaredName || '').replace(/\s+/g, ' ').trim();
+  if (!/^\S{2,}(\s+\S+)+$/.test(declaredName)) {
+    throw new FiscalError(422, 'FISCAL_CONSENT_NAME_REQUIRED', 'Digite o seu nome completo para registrar o aceite.');
+  }
+  return declaredName.slice(0, 120);
 }
 
 /** Liga ou desliga a rotina. Ligar exige o texto lido por inteiro, aceito pelo proprietário. */
@@ -92,7 +103,7 @@ export async function setAutomation(
     termHash?: string;
     confirmations?: unknown;
     declaredName?: string;
-    actor: AutomationActor;
+    actor: SigningActor;
   },
 ): Promise<void> {
   const ctx = await loadFiscalContext(db, input.storeId);
@@ -106,8 +117,8 @@ export async function setAutomation(
     uid: actor.uid,
     email: actor.email,
     role: actor.role,
-    ip: actor.ip.slice(0, 60),
-    userAgent: actor.userAgent.slice(0, 300),
+    ip: actor.ip,
+    userAgent: actor.userAgent,
     correlationId: actor.correlationId,
     cnpj: ctx.issuer.cnpj,
     uf: ctx.uf,
@@ -136,30 +147,20 @@ export async function setAutomation(
     }
     ctx.gateway.assertReady();
     const term = buildAutomationTerm(ctx, kind, triggers);
-    const declaredName = String(input.declaredName || '').replace(/\s+/g, ' ').trim();
-    const accepted = Array.isArray(input.confirmations) ? input.confirmations : [];
-    if (input.termHash !== term.hash) {
-      throw new FiscalError(409, 'FISCAL_CONSENT_TERM_CHANGED', 'O texto da ciência mudou. Leia de novo antes de aceitar.');
-    }
-    if (accepted.length !== term.confirmations.length || accepted.some((a) => a !== true)) {
-      throw new FiscalError(422, 'FISCAL_CONSENT_REQUIRED', 'Marque todas as confirmações para ligar a rotina automática.');
-    }
-    if (!/^\S{2,}(\s+\S+)+$/.test(declaredName)) {
-      throw new FiscalError(422, 'FISCAL_CONSENT_NAME_REQUIRED', 'Digite o seu nome completo para registrar a ciência.');
-    }
+    const declaredName = readAcceptance(term, input, 'O texto da ciência mudou. Leia de novo antes de aceitar.');
     Object.assign(record, {
       action: 'granted',
       termVersion: term.version,
       termText: term.text,
       termHash: term.hash,
-      declaredName: declaredName.slice(0, 120),
+      declaredName,
       ...(kind === 'issue' ? { triggers, models: ['55', '65'] } : {}),
     });
     automation = {
       enabled: true,
       consentId: consentRef.id,
       scope: automationScope(ctx),
-      acceptedByName: declaredName.slice(0, 120),
+      acceptedByName: declaredName,
       acceptedAt: now,
       ...(kind === 'issue' ? { triggers } : {}),
     };

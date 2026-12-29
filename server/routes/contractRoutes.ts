@@ -1,12 +1,14 @@
 /** Contratação pelo site, desistência, cancelamento e a tela do administrador geral que cuida disso. */
 import type { Express, Request, Response } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import { decodeSelection, quotePlan, readPlanSelection, type PlanPaymentMethod, type PlanSelection } from '../../src/lib/contracting.ts';
 import { getSubscriptionPeriodState } from '../../src/lib/entitlements.ts';
-import type { BillingIssue, ServiceContract } from '../../src/types/domain.ts';
+import type { BillingIssue, ContractAcceptance, ServiceContract } from '../../src/types/domain.ts';
 import { clientPort } from '../accessLog.ts';
 import { closeIssue, listOpenIssues, readOpenIssue } from '../billingIssues.ts';
 import { renderContractPdf } from '../contractPdf.ts';
 import {
+  changeAddon,
   contractForStore,
   contractNewStore,
   findOwnContract,
@@ -59,14 +61,18 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     }
   }
 
-  async function requireSigner(req: RequestWithCorrelation, correlationId: string): Promise<Signer> {
+  async function requireAccount(req: Request): Promise<DecodedIdToken> {
     const decoded = await verifyBearerToken(req.headers.authorization);
     if (!decoded.email || !decoded.email_verified) {
       throw new PaymentError(403, 'EMAIL_NOT_VERIFIED', 'Entre com uma conta do Google com e-mail confirmado.');
     }
+    return decoded;
+  }
+
+  function signerOf(req: Request, decoded: DecodedIdToken, correlationId: string): Signer {
     return {
       uid: decoded.uid,
-      email: decoded.email.trim().toLowerCase(),
+      email: (decoded.email || '').trim().toLowerCase(),
       displayName: String(decoded.name || '').trim(),
       ip: req.ip || '',
       port: clientPort(req),
@@ -75,11 +81,14 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     };
   }
 
+  const requireSigner = async (req: Request, correlationId: string) => signerOf(req, await requireAccount(req), correlationId);
+
   /** Administrador da loja. A loja suspensa também entra: ela precisa ver o plano, pagar e cancelar. */
   async function requireOwner(req: RequestWithCorrelation, correlationId: string, storeId: string) {
     if (!ctx.validIdRe.test(storeId)) throw new PaymentError(400, 'INVALID_STORE_ID', 'Loja inválida.');
-    const signer = await requireSigner(req, correlationId);
-    const { effectiveRole, store, displayName } = await ctx.resolveCallerAccess(signer.uid, signer.email, true, storeId, { allowSuspended: true });
+    const decoded = await requireAccount(req);
+    const signer = signerOf(req, decoded, correlationId);
+    const { effectiveRole, store, displayName } = await ctx.resolveCallerAccess(decoded, storeId, { allowSuspended: true });
     if (effectiveRole !== 'admin') {
       throw new PaymentError(403, 'FORBIDDEN', 'Só o proprietário da loja contrata, muda ou cancela o plano.');
     }
@@ -98,10 +107,10 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   async function requireContract(req: RequestWithCorrelation, correlationId: string): Promise<ServiceContract> {
     const id = String(req.params.contractId || '');
     if (!ctx.validIdRe.test(id)) throw new PaymentError(400, 'INVALID_CONTRACT', 'Contrato inválido.');
-    const signer = await requireSigner(req, correlationId);
+    const decoded = await requireAccount(req);
     const contract = await readContract(id);
-    if (contract.kind !== 'new_store' || contract.uid !== signer.uid) {
-      const access = await ctx.resolveCallerAccess(signer.uid, signer.email, true, contract.storeId, { allowSuspended: true }).catch(() => null);
+    if (contract.kind !== 'new_store' || contract.uid !== decoded.uid) {
+      const access = await ctx.resolveCallerAccess(decoded, contract.storeId, { allowSuspended: true }).catch(() => null);
       if (access?.effectiveRole !== 'admin' || access.store.organizationId !== contract.organizationId) {
         throw new PaymentError(404, 'CONTRACT_NOT_FOUND', 'Contrato não encontrado.');
       }
@@ -159,18 +168,24 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     return { view: await viewContract(await readContract(contract.id), correlationId) };
   });
 
-  app.get('/api/contracts/:contractId/document', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const contract = await requireContract(req, correlationId);
-      const pdf = await renderContractPdf(await readContractAcceptance(contract.id));
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="contrato-campopet-${contract.id}.pdf"`);
-      res.status(200).end(pdf);
-    } catch (err) {
-      ctx.sendErrorResponse(res, err, 'CONTRACT_ERROR', 'Não foi possível gerar a cópia do contrato.', correlationId);
-    }
-  });
+  const documentRoute = (path: string, load: (req: RequestWithCorrelation, correlationId: string) => Promise<ContractAcceptance>) =>
+    app.get(path, async (req: RequestWithCorrelation, res: Response) => {
+      const correlationId = req.correlationId || newCorrelationId();
+      try {
+        const acceptance = await load(req, correlationId);
+        const pdf = await renderContractPdf(acceptance);
+        const name = acceptance.kind === 'addon' ? 'adicional' : 'contrato';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${name}-campopet-${acceptance.contractId}.pdf"`);
+        res.status(200).end(pdf);
+      } catch (err) {
+        ctx.sendErrorResponse(res, err, 'CONTRACT_ERROR', 'Não foi possível gerar a cópia do contrato.', correlationId);
+      }
+    });
+
+  documentRoute('/api/contracts/:contractId/document', async (req, correlationId) =>
+    readContractAcceptance((await requireContract(req, correlationId)).id),
+  );
 
   // ---------------------------------------------------------------- Loja que já usa o sistema
   route('get', '/api/billing/terms', async (req, correlationId) => {
@@ -204,6 +219,36 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
       returnOrigin: returnOrigin(req),
     });
     return { invoice, checkoutMode, contractId };
+  });
+
+  route('post', '/api/billing/addons', async (req, correlationId) => {
+    const body = bodyOf(req);
+    const { signer, store, organization, subscription } = await requireOwner(req, correlationId, String(body.storeId || ''));
+    if (store.status === 'suspended') {
+      throw new PaymentError(403, 'STORE_SUSPENDED', 'Com a loja suspensa, os adicionais não mudam. Resolva a suspensão primeiro.');
+    }
+    if (body.termHash !== undefined) requireWithinLimit([perStore.checkAndRecord(store.id)]);
+    return {
+      ...(await changeAddon({
+        signer,
+        store,
+        organizationName: organization.name,
+        subscription,
+        addonId: body.addonId,
+        delta: body.delta ?? 1,
+        termHash: body.termHash,
+      })),
+    };
+  });
+
+  documentRoute('/api/billing/addon-orders/:invoiceId/document', async (req, correlationId) => {
+    const { organization } = await requireOwner(req, correlationId, String(req.query.storeId || ''));
+    const invoiceId = String(req.params.invoiceId || '');
+    const acceptance = ctx.validIdRe.test(invoiceId) ? await readContractAcceptance(invoiceId) : null;
+    if (acceptance?.kind !== 'addon' || acceptance.organizationId !== organization.id) {
+      throw new PaymentError(404, 'CONTRACT_NOT_FOUND', 'Aceite não encontrado.');
+    }
+    return acceptance;
   });
 
   route('post', '/api/billing/withdraw', async (req, correlationId) => {

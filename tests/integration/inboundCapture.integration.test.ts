@@ -143,8 +143,9 @@ async function received(device: Device, count: number) {
   while (mine().length < count && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
   // Um aviso a mais também seria erro.
   await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(mine().length, count, 'quantidade de notificações no aparelho');
-  return mine().map((c) => device.open(c.bytes!));
+  const messages = mine().map((c) => device.open(c.bytes!));
+  assert.equal(messages.length, count, `notificações no aparelho: ${messages.map((m) => `${m.title} (${m.body})`).join(' | ')}`);
+  return messages;
 }
 
 // ----------------------------------------------------------------------------
@@ -324,8 +325,9 @@ test('CAP-07: devolução, remessa e nota de entrada do fornecedor não entram s
   skipTime(t, 61 * 60_000);
   await runClock();
   assert.deepEqual(inStock(), ['Compra Comum']);
-  const chosen = await call('POST', '/fiscal/inbound/auto-integrate', { targetAccessKey: keyOf(151) });
-  assert.equal(chosen.json?.integratedNotesCount, 1, 'a pedido do lojista, entra');
+  const chosen = await call('POST', '/stock/purchases', { accessKey: keyOf(151), confirmed: true });
+  assert.equal(chosen.status, 201, 'a pedido do lojista, entra');
+  assert.deepEqual(inStock().sort(), ['Compra Comum', 'Em Comodato']);
 });
 
 // ----------------------------------------------------------------------------
@@ -411,7 +413,7 @@ test('CAP-12: perto do fim dos 90 dias, a loja é avisada uma vez para confirmar
   await runClock();
   const [push] = await received(phone, 1);
   assert.match(push.title, /Falta responder uma compra/);
-  assert.match(push.body, /o Fisco considera a compra confirmada/);
+  assert.match(push.body, /o Fisco pode considerar a compra confirmada/);
   skipTime(t, 61 * 60_000);
   await runClock();
   await received(phone, 1);
@@ -420,6 +422,46 @@ test('CAP-12: perto do fim dos 90 dias, a loja é avisada uma vez para confirmar
   const res = await call('POST', `/fiscal/inbound/${keyOf(200)}/manifest`, { eventType: 'confirmacao' });
   assert.equal(res.status, 200, res.text);
   assert.equal((await notices()).unanswered.length, 0);
+});
+
+test('CAP-29: nota sem ciência avisa uma vez, três dias antes do fim dos 10 dias', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
+  h.gov.inbound = [summary(205, { ageMs: 4 * DAY })];
+  await runClock();
+  assert.match((await received(phone, 1))[0].title, /Nova nota contra o seu CNPJ/);
+  skipTime(t, 2 * DAY);
+  await runClock();
+  await received(phone, 1);
+  skipTime(t, 1.5 * DAY);
+  await runClock();
+  const last = (await received(phone, 2)).at(-1)!;
+  assert.match(last.title, /O prazo da ciência está acabando/);
+  assert.match(last.body, /NF-e 205/);
+  skipTime(t, 4 * DAY + 2 * 3600_000);
+  await runClock();
+  await received(phone, 2);
+});
+
+test('CAP-30: SEFAZ fora do ar por 6 horas avisa uma vez, e o aviso some quando ela volta', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
+  h.gov.handler = () => {
+    throw connectionLost(false);
+  };
+  await runClock();
+  assert.equal((await notices()).problem, '', 'queda recente não assusta ninguém');
+  for (const hours of [7, 8]) {
+    skipTime(t, hours * 3600_000);
+    await runClock();
+    assert.match((await notices()).problem, /A SEFAZ não responde desde/);
+  }
+  const [push] = await received(phone, 1);
+  assert.match(push.body, /tenta de novo a cada 15 minutos/);
+  h.gov.handler = null;
+  skipTime(t, 9 * 3600_000);
+  await runClock();
+  assert.equal((await notices()).problem, '');
 });
 
 test('CAP-13: se a conexão cai no meio, o que já veio fica guardado e o resto vem depois', async (t) => {
@@ -553,6 +595,8 @@ test('CAP-19: trocar de ambiente e voltar não fura a espera de uma hora nem rec
 });
 
 test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de venda', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
   h.gov.inbound = [summary(2800)];
   let finish = () => {};
   const slow = new Promise<void>((resolve) => (finish = resolve));
@@ -567,8 +611,9 @@ test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de vend
     return collection(path);
   }) as typeof collection;
   const clocks = (await import('../../server/serverClock.ts')).startServerClock(20);
+  const stopClocks = () => clocks.forEach((clock) => clearInterval(clock));
   t.after(() => {
-    clocks.forEach((clock) => clearInterval(clock));
+    stopClocks();
     h.db.collection = collection;
   });
   const deadline = performance.now() + 2_000;
@@ -578,6 +623,10 @@ test('CAP-20: a demora da SEFAZ nas notas de compra não segura as notas de vend
   const during = salePasses - before;
   finish();
   assert.ok(during >= 3, `a fila de vendas rodou ${during} vezes durante a espera`);
+  // Quando a SEFAZ responde, a busca termina e avisa. Sem esperar, o aviso cairia no teste seguinte.
+  stopClocks();
+  const [push] = await received(phone, 1);
+  assert.match(push.body, /NF-e 2800/);
 });
 
 test('CAP-21: compra com bonificação fica para a loja conferir, com aviso; resposta dada em outro sistema não gera lembrete', async (t) => {
@@ -907,3 +956,25 @@ test('PUSH-07: aparelho que se inscreve de novo enquanto o serviço responde "in
   await call('POST', '/push/test', {});
   assert.equal(h.db.dumpDoc(path), undefined, 'a que não mudou sai');
 });
+
+test('CAP-28: procNFe de 01/03/2027 em diante usa vNFTot no total; antes disso usa vNF', async () => {
+  const { readDistributedDocuments } = await import('../../server/sefaz/inboundXml.ts');
+  const note2027 = fullNote(3100, 'Ração 2027');
+  const note2026 = fullNote(3101, 'Ração 2026');
+  const withTotals = (xml: string, date: string) =>
+    xml
+      .replace(/<dhEmi>[^<]+<\/dhEmi>/, `<dhEmi>${date}T10:00:00-03:00</dhEmi>`)
+      .replace(/<vNF>[^<]+<\/vNF>/, '<vNF>1000.00</vNF>')
+      .replace('</ICMSTot></total>', '</ICMSTot><vNFTot>1105.00</vNFTot></total>');
+  const { documents } = readDistributedDocuments(
+    [
+      { nsu: '000000000000001', schema: note2027.schema, xml: withTotals(note2027.xml, '2027-03-10') },
+      { nsu: '000000000000002', schema: note2026.schema, xml: withTotals(note2026.xml, '2026-12-10') },
+    ],
+    SYNTHETIC_STORE_1_CNPJ,
+  );
+  const byNumber = new Map(documents.map((d) => [d.number, d.totalBrl]));
+  assert.equal(byNumber.get('3100'), 1105);
+  assert.equal(byNumber.get('3101'), 1000);
+});
+

@@ -184,7 +184,7 @@ test('PDV-03: baixa do crediário quita a venda e repetir a baixa não muda a da
   const settle = () =>
     h.request('POST', `/api/financial/entries/${entry.id}/settle`, {
       token: SYNTHETIC_TOKENS.adminS1,
-      body: { storeId: SYNTHETIC_STORE_1 },
+      body: { storeId: SYNTHETIC_STORE_1, paymentMethod: 'pix' },
     });
   assert.equal((await settle()).status, 200);
   const order = (await h.db.doc(`${STORE}/orders/${orderOf(sale).id}`).get()).data() as Record<string, unknown>;
@@ -327,7 +327,7 @@ test('PDV-20: crediário respeita o limite somando o que o cliente já deve', as
   assert.equal((await sell({ paymentMethod: 'dinheiro', customerId: 'cli_01' })).status, 201, 'à vista continua liberado');
 
   const entry = (await h.db.collection(`${STORE}/financialEntries`).get()).docs[0];
-  await h.request('POST', `/api/financial/entries/${entry.id}/settle`, { token: SYNTHETIC_TOKENS.adminS1, body: { storeId: SYNTHETIC_STORE_1 } });
+  await h.request('POST', `/api/financial/entries/${entry.id}/settle`, { token: SYNTHETIC_TOKENS.adminS1, body: { storeId: SYNTHETIC_STORE_1, paymentMethod: 'pix' } });
   assert.equal((await customer()).creditBalance, 100, 'a baixa libera o limite');
   assert.equal((await sellOnCredit()).status, 201);
 });
@@ -343,7 +343,7 @@ test('PDV-22: venda feita sem internet acima do limite é gravada com aviso', as
   await h.db.doc(`${STORE}/customers/cli_01`).update({ creditLimit: 50 });
   const res = await sellOnCredit({ createdOfflineAt: new Date().toISOString() });
   assert.equal(res.status, 201, res.text);
-  assert.match(String(res.json?.creditWarning), /limite/);
+  assert.match(String(res.json?.saleWarning), /limite/);
 });
 
 test('PDV-23: item marcado como fora da nota fica registrado na auditoria', async () => {
@@ -369,4 +369,132 @@ test('VEN-20: a loja define o desconto do Pix e da recorrência, inclusive zero'
   assert.deepEqual([await discountOf({}), await discountOf({ isRecurring: true })], [0, 3]);
   const subs = (await h.db.collection(`${STORE}/subscriptions`).get()).docs.map((d) => (d.data() as { discountPercent: number }).discountPercent);
   assert.deepEqual(subs.sort(), [3, 5]);
+});
+
+type Json = Record<string, unknown>;
+const read = async (path: string) => (await h.db.doc(`${STORE}/${path}`).get()).data() as Json;
+const rows = async (path: string) => (await h.db.collection(`${STORE}/${path}`).get()).docs.map((d): Json => ({ ...d.data(), id: d.id }));
+const register = (id = REGISTER) => read(`registerSessions/${id}`);
+const undo = (orderId: string, role: 'managerS1' | 'cashierS1' = 'managerS1', body: Json = {}) =>
+  h.request('POST', `/api/orders/${orderId}/status`, { token: SYNTHETIC_TOKENS[role], body: { storeId: SYNTHETIC_STORE_1, nextStatus: 'cancelado', ...body } });
+const settle = (id: string, body: Json) =>
+  h.request('POST', `/api/financial/entries/${id}/settle`, { token: SYNTHETIC_TOKENS.adminS1, body: { storeId: SYNTHETIC_STORE_1, ...body } });
+const addLot = (id: string, quantity: number, expiresAt: string) =>
+  h.db.doc(`${STORE}/batches/${id}`).set({ variantId: 'item_a', batchCode: id.toUpperCase(), quantity, initialQty: quantity, expiresAt, costPrice: 40, status: 'ativo' });
+const openRegister = async (id: string, registerName: string) =>
+  h.db.doc(`${STORE}/registerSessions/${id}`).set({ ...(await register()), id, registerName, expectedCashBrl: 0, movements: [] });
+
+test('PDV-24: lote vencido não é vendido no caixa, nem quando parte do saldo ainda vale', async () => {
+  await addLot('vencido', 15, '2020-01-31');
+  await addLot('bom', 3, '2031-01-31');
+  // Dos 20, sobram 2 sem lote: 5 podem sair.
+  const refused = await sell({ items: [{ variantId: 'item_a', qty: 6 }] });
+  assert.deepEqual([refused.status, refused.json?.error], [409, 'EXPIRED_STOCK']);
+  assert.match(String(refused.json?.message), /Só há 5 .*Estoque & Lotes/);
+  assert.equal((await sell({ items: [{ variantId: 'item_a', qty: 5 }] })).status, 201);
+  assert.deepEqual([(await read('batches/vencido')).quantity, (await read('batches/bom')).quantity, await stockOf('item_a')], [15, 0, 15]);
+});
+
+test('PDV-25: venda feita sem internet entra com a data e o preço do cupom, e o gerente é avisado', async () => {
+  await h.db.doc(`${STORE}/productVariants/item_a`).update({ salePrice: 120, stockQty: 1 });
+  const soldAt = new Date(Date.now() - 3 * 86_400_000);
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(soldAt);
+  const res = await sell({ paymentMethod: 'crediario', customerId: 'cli_01', items: [{ variantId: 'item_a', qty: 2, unitPrice: 100 }], createdOfflineAt: soldAt.toISOString() });
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual([orderOf(res).totalBrl, orderOf(res).orderDate], [200, day]);
+  assert.match(String(res.json?.saleWarning), /saíram 2 e o sistema só tinha 1\..*cobrado R\$\s100,00.*R\$\s120,00/);
+  const [entry] = await rows('financialEntries');
+  assert.equal(entry.dueDate, new Date(Date.parse(day) + 30 * 86_400_000).toISOString().slice(0, 10));
+  const [move] = await rows('stockMovements');
+  assert.deepEqual([move.previousQty, move.quantityDelta, move.newQty], [1, -1, 0]);
+  assert.ok((await rows('auditLogs')).some((log) => log.action === 'OFFLINE_SALE_TO_REVIEW'));
+
+  // Com internet, o preço mandado pela tela não vale. Data no futuro ou antiga demais vira a de hoje.
+  await h.db.doc(`${STORE}/productVariants/item_a`).update({ stockQty: 20 });
+  assert.equal(orderOf(await sell({ items: [{ variantId: 'item_a', qty: 1, unitPrice: 1 }] })).totalBrl, 120);
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+  for (const days of [-5, 40]) {
+    const late = await sell({ items: [{ variantId: 'item_a', qty: 1, unitPrice: 120 }], createdOfflineAt: new Date(Date.now() - days * 86_400_000).toISOString() });
+    assert.deepEqual([orderOf(late).orderDate, late.json?.saleWarning], [today, undefined]);
+  }
+});
+
+test('PDV-26: o gerente desfaz a venda do balcão, e estoque, lote e dinheiro voltam', async () => {
+  await addLot('bom', 3, '2031-01-31');
+  const sale = await sell({ items: [{ variantId: 'item_a', qty: 4 }] });
+  assert.equal(sale.status, 201, sale.text);
+  assert.deepEqual([(await read('batches/bom')).status, (await register()).expectedCashBrl], ['esgotado', 450]);
+  assert.equal((await undo(orderOf(sale).id, 'cashierS1')).status, 403);
+
+  const res = await undo(orderOf(sale).id);
+  assert.equal(res.status, 200, res.text);
+  assert.match(String(res.json?.moneyMessage), /R\$\s400,00 saíram do Caixa Teste/);
+  const lot = await read('batches/bom');
+  assert.deepEqual([await stockOf('item_a'), lot.quantity, lot.status], [20, 3, 'ativo']);
+  const { expectedCashBrl, totalSalesBrl, salesCount, movements } = await register();
+  assert.deepEqual([expectedCashBrl, totalSalesBrl, salesCount], [50, 0, 0]);
+  assert.deepEqual((movements as Json[]).map((m) => [m.type, m.amountBrl]), [['venda', 400], ['estorno', 400]]);
+  const order = await read(`orders/${orderOf(sale).id}`);
+  assert.deepEqual([order.status, order.paymentStatus], ['cancelado', 'refunded']);
+  assert.equal((await undo(orderOf(sale).id)).status, 403, 'não se desfaz duas vezes');
+});
+
+test('PDV-27: desfazer fiado limpa a caderneta; no cartão, a loja é avisada de devolver', async () => {
+  const onCredit = await sellOnCredit();
+  assert.equal((await customer()).creditBalance, 100);
+  assert.match(String((await undo(orderOf(onCredit).id)).json?.moneyMessage), /caderneta/);
+  assert.deepEqual([(await customer()).creditBalance, (await rows('financialEntries')).length], [0, 0]);
+
+  const card = await sell({ paymentMethod: 'credito' });
+  assert.match(String((await undo(orderOf(card).id)).json?.moneyMessage), /Devolva R\$\s100,00/);
+  assert.equal((await read(`orders/${orderOf(card).id}`)).mpPaymentStatusDetail, 'refund_required');
+  assert.deepEqual([(await register()).expectedCashBrl, (await register()).totalSalesBrl], [50, 0]);
+});
+
+test('PDV-28: com o caixa da venda fechado, o dinheiro sai de outro que esteja aberto', async () => {
+  const sale = orderOf(await sell()).id;
+  await h.db.doc(`${STORE}/registerSessions/${REGISTER}`).update({ status: 'closed' });
+  assert.equal((await undo(sale)).json?.error, 'REGISTER_NOT_OPEN');
+  await openRegister('reg_b', 'Caixa B');
+  await openRegister('reg_c', 'Caixa C');
+  await h.db.doc(`${STORE}/registerSessions/reg_b`).update({ status: 'open' });
+  await h.db.doc(`${STORE}/registerSessions/reg_c`).update({ status: 'open', expectedCashBrl: 130 });
+  assert.equal((await undo(sale)).json?.error, 'REGISTER_CHOICE_REQUIRED');
+  const short = await undo(sale, 'managerS1', { registerSessionId: 'reg_b' });
+  assert.equal(short.json?.error, 'INSUFFICIENT_CASH');
+  assert.equal(await stockOf('item_a'), 19, 'recusa não devolve o estoque');
+  assert.equal((await undo(sale, 'managerS1', { registerSessionId: 'reg_c' })).status, 200);
+  assert.deepEqual([(await register('reg_c')).expectedCashBrl, (await register()).expectedCashBrl], [30, 150]);
+});
+
+test('FIN-02: fiado recebido em dinheiro entra no caixa; fora do caixa ou no Pix, não', async () => {
+  for (let i = 0; i < 3; i += 1) assert.equal((await sellOnCredit()).status, 201);
+  const [a, b, c] = (await rows('financialEntries')).map((e) => String(e.id));
+  assert.equal((await settle(a, {})).status, 400);
+  assert.equal((await settle(a, { paymentMethod: 'dinheiro' })).status, 200);
+  assert.equal((await settle(a, { paymentMethod: 'dinheiro' })).status, 200);
+  assert.equal((await settle(b, { paymentMethod: 'dinheiro', isOutsideRegister: true })).status, 200);
+  assert.equal((await settle(c, { paymentMethod: 'pix' })).status, 200);
+  assert.deepEqual([(await register()).expectedCashBrl, (await customer()).creditBalance], [150, 0], 'só um entrou na gaveta, e uma vez só');
+  assert.deepEqual((await rows('financialEntries')).map((e) => e.paymentMethod), ['dinheiro', 'dinheiro', 'pix']);
+  assert.equal(((await register()).movements as Json[]).filter((m) => m.type === 'recebimento').length, 1);
+});
+
+test('FIN-03: fiado lançado à mão soma na dívida e no limite do cliente', async () => {
+  const post = (customerId: string) =>
+    h.request('POST', '/api/financial/entries', { token: SYNTHETIC_TOKENS.adminS1, body: { storeId: SYNTHETIC_STORE_1, type: 'crediario', customerId, amountBrl: 80, counterpartyName: 'Cliente Fiado' } });
+  assert.equal((await post('cli_01')).status, 201);
+  assert.equal((await customer()).creditBalance, 80);
+  assert.equal((await post('nao_existe')).json?.error, 'CUSTOMER_NOT_FOUND');
+  await h.db.doc(`${STORE}/customers/cli_01`).update({ creditLimit: 150 });
+  assert.equal((await sellOnCredit()).json?.error, 'CREDIT_LIMIT_EXCEEDED');
+});
+
+test('CX-03: o caixa cheio de vendas não perde as retiradas', async () => {
+  const at = new Date().toISOString();
+  const sales = Array.from({ length: 80 }, (_, i) => ({ id: `v${i}`, type: 'venda', amountBrl: 1, createdAtIso: at }));
+  await h.db.doc(`${STORE}/registerSessions/${REGISTER}`).update({ movements: [{ id: 'a', type: 'abertura', amountBrl: 50 }, { id: 's', type: 'sangria', amountBrl: 5 }, ...sales] });
+  assert.equal((await sell()).status, 201);
+  const kept = (await register()).movements as Json[];
+  assert.deepEqual([kept.length, kept[0].id, kept[1].id, kept[2].id, kept.at(-1)?.amountBrl], [62, 'a', 's', 'v21', 100]);
 });

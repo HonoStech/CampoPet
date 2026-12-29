@@ -30,7 +30,7 @@ export const AcceptanceForm: React.FC<AcceptanceFormProps> = ({ terms, busy, err
   };
 
   return (
-    <form onSubmit={submit} className={`space-y-4 text-sm ${PAGE_TEXT}`}>
+    <form onSubmit={submit} className={`space-y-4 text-base ${PAGE_TEXT}`}>
       <div role="region" aria-label="Termos de uso" tabIndex={0} className={SCROLL}>
         <LegalText text={terms.text} />
       </div>
@@ -70,8 +70,8 @@ export const AcceptanceForm: React.FC<AcceptanceFormProps> = ({ terms, busy, err
           />
         </label>
       </div>
-      <p className={`text-xs ${SOFT_TEXT}`}>
-        Guardamos este texto, seu nome, seu cargo, seu e-mail, a data e o endereço de internet usado no aceite. Você pode baixar a cópia em PDF depois.
+      <p className={SOFT_TEXT}>
+        Guardamos este texto, seu nome, seu cargo, seu e-mail, a data, o endereço de internet e o navegador usados no aceite. Você pode baixar a cópia em PDF depois.
       </p>
       {errorMsg && (
         <p role="alert" className={ALERT}>

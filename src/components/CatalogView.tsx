@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   doc,
   serverTimestamp,
@@ -14,14 +14,14 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { fetchStoreFiscalConfig } from '../lib/apiClient.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
-import {
-  canonicalizeProductImageUrl,
-  PRODUCT_IMAGE_PRESETS,
-  resolveProductImage,
-} from '../lib/imageAssets.ts';
-import { PRODUCT_IMAGES } from '../lib/seedData.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
+import { resolveProductImage } from '../lib/imageAssets.ts';
+import { describeItemTaxes, percentLabel, productItemTaxes } from '../lib/itemTaxes.ts';
+import { trackedRunTransaction } from '../lib/queryMetrics.ts';
+import { joinTaxTable } from '../lib/taxTable.ts';
 import { OptimizedImage } from './OptimizedImage.tsx';
 import {
   computeMarginPercent,
@@ -29,15 +29,24 @@ import {
   formatKg,
   makeSafeId,
   sanitizeSlug,
+  textFilter,
 } from '../lib/utils.ts';
 import {
   RESTRICTION_LABELS,
   type CatalogCategory,
   type Product,
   type ProductVariant,
-  type RestrictionType,
+  type SanitizedFiscalConfigDTO,
+  type TaxableProduct,
   type UserRole,
 } from '../types/domain.ts';
+import { ProductEditor, type StoreTaxes } from './catalog/ProductEditor.tsx';
+import { isAwaitingPrice, ProductSale } from './catalog/ProductSale.tsx';
+import { TaxChoiceDialog } from './fiscal/TaxChoiceDialog.tsx';
+import { describeTaxSource } from './fiscal/TaxFields.tsx';
+import { WARNING } from './fiscal/panel.ts';
+import { LINK } from './SearchPicker.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface CatalogViewProps {
   storeId: string;
@@ -45,10 +54,19 @@ interface CatalogViewProps {
   products: Product[];
   variants: ProductVariant[];
   effectiveRole: UserRole;
+  hasFiscalFeature: boolean;
   onRefresh: () => Promise<void>;
 }
 
-const IMAGE_PRESETS = PRODUCT_IMAGE_PRESETS;
+/** Categoria à parte: o que chegou por nota de compra e ainda não tem preço. */
+const AWAITING = 'AWAITING';
+const NO_VARIANTS: ProductVariant[] = [];
+
+const readStoreTaxes = (config: SanitizedFiscalConfigDTO): StoreTaxes => ({
+  regime: config.taxRegime,
+  setup: config.taxSetupProblem ? null : config.taxSetup,
+  problem: config.taxSetupProblem,
+});
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
   storeId,
@@ -56,11 +74,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   products,
   variants,
   effectiveRole,
+  hasFiscalFeature,
   onRefresh,
 }) => {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
   const [restrictionFilter, setRestrictionFilter] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
+  const [shownCount, setShownCount] = useState(LIST_STEP);
+  const [successMsg, setSuccessMsg] = useState('');
+
+  const [taxes, setTaxes] = useState<StoreTaxes | null>(null);
+  const [taxesProblem, setTaxesProblem] = useState('');
+  const [taxesAttempt, setTaxesAttempt] = useState(1);
+  const [taxProduct, setTaxProduct] = useState<TaxableProduct | null>(null);
 
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [editingCategory, setEditingCategory] = useState<CatalogCategory | null>(null);
@@ -69,30 +95,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [catSubsText, setCatSubsText] = useState('');
   const [catTypesText, setCatTypesText] = useState('');
 
-  const [showProductModal, setShowProductModal] = useState(false);
-  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
-  const [productForm, setProductForm] = useState({
-    name: '',
-    sku: '',
-    categoryId: categories[0]?.id || '',
-    subdivision: categories[0]?.subdivisions[0] || '',
-    productType: categories[0]?.productTypes[0] || '',
-    brand: '',
-    supplier: '',
-    description: '',
-    indication: '',
-    imageUrl: PRODUCT_IMAGES.racao as string,
-    restrictionType: 'livre' as RestrictionType,
-    ncm: '23091000',
-    cest: '',
-    cfop: '5102',
-    csosn: '102',
-    origin: '0',
-    unit: 'UN',
-    gtin: '',
-    ibsCbsClass: '',
-    active: true,
-  });
+  /** `null` dentro da janela: produto novo. */
+  const [editing, setEditing] = useState<{ product: Product | null } | null>(null);
 
   const [showVariantModal, setShowVariantModal] = useState(false);
   const [variantProduct, setVariantProduct] = useState<Product | null>(null);
@@ -114,28 +118,59 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const canEdit = effectiveRole === 'admin' || effectiveRole === 'manager';
+  const readsTaxes = hasFiscalFeature && canEdit;
 
-  const filteredProducts = products.filter((p) => {
-    if (selectedCategoryId !== 'ALL' && p.categoryId !== selectedCategoryId)
-      return false;
-    if (
-      restrictionFilter !== 'ALL' &&
-      p.restrictionType !== restrictionFilter
-    )
-      return false;
-    const q = searchTerm.trim().toLowerCase();
-    if (!q) return true;
-    const prodVars = variants.filter((v) => v.productId === p.id);
-    const barcodeHit = prodVars.some((v) =>
-      v.barcode.toLowerCase().includes(q) || v.sku.toLowerCase().includes(q),
+  useEffect(() => {
+    if (!readsTaxes) return;
+    let isStale = false;
+    setTaxesProblem('');
+    fetchStoreFiscalConfig(storeId).then(
+      ({ config }) => !isStale && setTaxes(readStoreTaxes(config)),
+      (err: unknown) => !isStale && setTaxesProblem(classifyError(err).userMessage),
     );
-    return (
-      p.name.toLowerCase().includes(q) ||
-      p.sku.toLowerCase().includes(q) ||
-      p.brand.toLowerCase().includes(q) ||
-      barcodeHit
-    );
-  });
+    return () => {
+      isStale = true;
+    };
+  }, [readsTaxes, storeId, taxesAttempt]);
+
+  const variantsByProduct = useMemo(() => {
+    const groups = new Map<string, ProductVariant[]>();
+    for (const variant of variants) groups.set(variant.productId, [...(groups.get(variant.productId) ?? []), variant]);
+    return groups;
+  }, [variants]);
+  const variantsOf = (product: Product) => variantsByProduct.get(product.id) ?? NO_VARIANTS;
+
+  const awaiting = products.filter((p) => isAwaitingPrice(p, variantsOf(p)));
+  const matchesSearch = textFilter(searchTerm);
+  const filteredProducts = (selectedCategoryId === AWAITING ? awaiting : products).filter(
+    (p) =>
+      (selectedCategoryId === 'ALL' || selectedCategoryId === AWAITING || p.categoryId === selectedCategoryId) &&
+      (restrictionFilter === 'ALL' || p.restrictionType === restrictionFilter) &&
+      matchesSearch(p.name, p.sku, p.brand, ...variantsOf(p).flatMap((v) => [v.barcode, v.sku])),
+  );
+  const showCategory = (id: string) => {
+    setSelectedCategoryId(id);
+    setShownCount(LIST_STEP);
+  };
+
+  /** Depois de gravar: fecha a janela, avisa e busca só o que mudou. */
+  const finishSave = (message: string) => {
+    setShowCategoryModal(false);
+    setShowVariantModal(false);
+    setEditing(null);
+    setTaxProduct(null);
+    setErrorMsg(null);
+    setSuccessMsg(message);
+    invalidateStoreCatalogCache(storeId);
+    onRefresh().catch((err: unknown) => setSuccessMsg(`${message} A lista não atualizou: ${classifyError(err).userMessage}`));
+  };
+
+  const openTaxes = (product: Product) => {
+    if (!taxes?.setup) return;
+    // Quem ainda usa códigos digitados mostra o que muda ao entrar na tabela.
+    const joined = product.taxByTable ? null : joinTaxTable(product, taxes.setup);
+    setTaxProduct(joined && 'fields' in joined ? { ...product, ...joined.fields, taxByTable: false } : product);
+  };
 
   const openCategoryEditor = (cat: CatalogCategory | null) => {
     setErrorMsg(null);
@@ -198,136 +233,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           updatedAt: serverTimestamp(),
         });
       }
-      setShowCategoryModal(false);
-      invalidateStoreCatalogCache(storeId);
-      await onRefresh();
+      finishSave(`Categoria ${catName.trim()} salva.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'catalogCategories');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const openProductEditor = (prod: Product | null) => {
-    setErrorMsg(null);
-    if (prod) {
-      setEditingProduct(prod);
-      setProductForm({
-        name: prod.name,
-        sku: prod.sku,
-        categoryId: prod.categoryId,
-        subdivision: prod.subdivision,
-        productType: prod.productType,
-        brand: prod.brand,
-        supplier: prod.supplier,
-        description: prod.description,
-        indication: prod.indication,
-        imageUrl: canonicalizeProductImageUrl(prod.imageUrl, {
-          categoryId: prod.categoryId,
-          categoryName: prod.categoryName,
-          name: prod.name,
-        }),
-        restrictionType: prod.restrictionType,
-        ncm: prod.ncm,
-        cest: prod.cest,
-        cfop: prod.cfop,
-        csosn: prod.csosn,
-        origin: prod.origin,
-        unit: prod.unit,
-        gtin: prod.gtin,
-        ibsCbsClass: prod.ibsCbsClass,
-        active: prod.active,
-      });
-    } else {
-      const firstCat = categories[0];
-      setEditingProduct(null);
-      setProductForm({
-        name: '',
-        sku: '',
-        categoryId: firstCat?.id || '',
-        subdivision: firstCat?.subdivisions[0] || '',
-        productType: firstCat?.productTypes[0] || '',
-        brand: '',
-        supplier: '',
-        description: '',
-        indication: '',
-        imageUrl: PRODUCT_IMAGES.racao,
-        restrictionType: 'livre',
-        ncm: '23091000',
-        cest: '',
-        cfop: '5102',
-        csosn: '102',
-        origin: '0',
-        unit: 'UN',
-        gtin: '',
-        ibsCbsClass: '',
-        active: true,
-      });
-    }
-    setShowProductModal(true);
-  };
-
-  const handleSaveProduct = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canEdit) return;
-    const cat = categories.find((c) => c.id === productForm.categoryId);
-    if (!cat) {
-      setErrorMsg('Selecione uma categoria válida.');
-      return;
-    }
-    if (productForm.name.trim().length < 2 || !productForm.sku.trim()) {
-      setErrorMsg('Informe o nome e o SKU do produto.');
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const payload = {
-        name: productForm.name.trim().slice(0, 140),
-        sku: productForm.sku.trim().slice(0, 40),
-        categoryId: cat.id,
-        categoryName: cat.name,
-        subdivision: productForm.subdivision || cat.subdivisions[0] || 'Geral',
-        productType: productForm.productType || cat.productTypes[0] || 'Geral',
-        brand: productForm.brand.trim().slice(0, 80),
-        supplier: productForm.supplier.trim().slice(0, 120),
-        description: productForm.description.trim().slice(0, 1000),
-        indication: productForm.indication.trim().slice(0, 400),
-        imageUrl: canonicalizeProductImageUrl(productForm.imageUrl, {
-          categoryId: cat.id,
-          categoryName: cat.name,
-          name: productForm.name,
-        }).slice(0, 300),
-        restrictionType: productForm.restrictionType,
-        ncm: productForm.ncm.trim().slice(0, 12),
-        cest: productForm.cest.trim().slice(0, 12),
-        cfop: productForm.cfop.trim().slice(0, 8),
-        csosn: productForm.csosn.trim().slice(0, 8),
-        origin: productForm.origin.trim().slice(0, 4),
-        unit: productForm.unit.trim().slice(0, 10) || 'UN',
-        gtin: productForm.gtin.trim().slice(0, 20),
-        ibsCbsClass: productForm.ibsCbsClass.trim().slice(0, 40),
-        active: productForm.active,
-      };
-
-      if (editingProduct) {
-        await updateDoc(doc(db, 'stores', storeId, 'products', editingProduct.id), {
-          ...payload,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        const id = makeSafeId('prod');
-        await setDoc(doc(db, 'stores', storeId, 'products', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      setShowProductModal(false);
-      invalidateStoreCatalogCache(storeId);
-      await onRefresh();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'products');
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -378,10 +286,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
     setSaving(true);
     try {
-      const cost = Math.max(0, Number(variantForm.costPrice) || 0);
+      const typedCost = Math.max(0, Number(variantForm.costPrice) || 0);
       const sale = Math.max(0, Number(variantForm.salePrice) || 0);
-      const marginPercent = computeMarginPercent(cost, sale);
-
       const existingVariant = variantForm.id
         ? variants.find((v) => v.id === variantForm.id)
         : undefined;
@@ -396,55 +302,60 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         bulkSourceVariantId: variantForm.isBulk
           ? variantForm.bulkSourceVariantId
           : '',
-        costPrice: cost,
         salePrice: sale,
-        marginPercent,
-        stockQty: Math.max(0, Number(variantForm.stockQty) || 0),
         minStock: Math.max(0, Number(variantForm.minStock) || 0),
-        active: existingVariant ? existingVariant.active : true,
+        // Embalagem nova de produto fora da venda espera junto com ele.
+        active: existingVariant ? existingVariant.active : variantProduct.active,
       };
 
       if (variantForm.id) {
-        // Preserve reservedQty on update so editing price/label never wipes active reservations.
-        await updateDoc(doc(db, 'stores', storeId, 'productVariants', variantForm.id), {
-          ...basePayload,
-          updatedAt: serverTimestamp(),
-        });
+        // O caixa vende e as compras entram enquanto a janela está aberta: saldo e reserva ficam de fora, e o custo só
+        // muda se a pessoa o mudou aqui.
+        const ref = doc(db, 'stores', storeId, 'productVariants', variantForm.id);
+        const isCostChanged = typedCost !== existingVariant?.costPrice;
+        await trackedRunTransaction(
+          db,
+          async (tx) => {
+            const current = await tx.get(ref);
+            if (!current.exists()) throw new Error('Esta embalagem foi apagada.');
+            const costPrice = isCostChanged ? typedCost : Number(current.data().costPrice) || 0;
+            tx.update(ref, { ...basePayload, costPrice, marginPercent: computeMarginPercent(costPrice, sale), updatedAt: serverTimestamp() });
+          },
+          { module: 'CatalogView', logicalPath: 'stores/{storeId}/productVariants', docsEstimate: 1 },
+        );
       } else {
         const id = makeSafeId('var');
         await setDoc(doc(db, 'stores', storeId, 'productVariants', id), {
           ...basePayload,
+          costPrice: typedCost,
+          marginPercent: computeMarginPercent(typedCost, sale),
+          stockQty: Math.max(0, Number(variantForm.stockQty) || 0),
           reservedQty: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
-      setShowVariantModal(false);
-      invalidateStoreCatalogCache(storeId);
-      await onRefresh();
+      finishSave(`${variantProduct.name}, ${variantForm.label.trim()}: embalagem salva.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'productVariants');
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
   };
 
-  const selectedCatObj = categories.find(
-    (c) => c.id === productForm.categoryId,
-  );
   const closedVariantsForBulk = variantProduct
     ? variants.filter((v) => v.productId === variantProduct.id && !v.isBulk)
     : [];
 
   return (
-    <div className="space-y-6">
+    <div className="light-only space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
-            Catálogo, Produtos e Regras Fiscais
+            Catálogo e produtos
           </h1>
           <p className="mt-1 text-sm text-[#4E5C2E]">
-            Categorias editáveis por espécie/cultivo, embalagens, tributação (NCM, CFOP, IBS/CBS) e restrições de venda.
+            Produtos, embalagens, preços, impostos e restrições de venda.
           </p>
         </div>
 
@@ -460,8 +371,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => openProductEditor(null)}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#B55835] px-4 py-2 text-sm font-semibold text-[#FFFDF7] hover:bg-[#964427] whitespace-nowrap cursor-pointer"
+              // Produto novo nasce com ou sem a tabela: é preciso saber se ela vale.
+              disabled={readsTaxes && !taxes}
+              onClick={() => setEditing({ product: null })}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#B55835] px-4 py-2 text-sm font-semibold text-[#FFFDF7] hover:bg-[#964427] disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
               <Plus className="h-4 w-4" />
               Novo produto
@@ -470,11 +383,28 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         )}
       </div>
 
+      {successMsg && (
+        <p role="status" className="flex items-center justify-between gap-3 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
+          {successMsg}
+          <button type="button" onClick={() => setSuccessMsg('')} aria-label="Fechar aviso" className="cursor-pointer">
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </p>
+      )}
+      {taxesProblem && (
+        <p role="alert" className={WARNING}>
+          Os impostos da loja não abriram: {taxesProblem} Sem eles, não dá para cadastrar produto novo.{' '}
+          <button type="button" onClick={() => setTaxesAttempt(taxesAttempt + 1)} className={LINK}>
+            Tentar de novo
+          </button>
+        </p>
+      )}
+
       {/* Barra de categorias editaveis */}
       <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-2">
         <button
           type="button"
-          onClick={() => setSelectedCategoryId('ALL')}
+          onClick={() => showCategory('ALL')}
           className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
             selectedCategoryId === 'ALL'
               ? 'bg-[#3D4C20] text-[#FFFDF7]'
@@ -483,11 +413,22 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         >
           Todas ({products.length})
         </button>
+        {canEdit && (awaiting.length > 0 || selectedCategoryId === AWAITING) && (
+          <button
+            type="button"
+            onClick={() => showCategory(AWAITING)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+              selectedCategoryId === AWAITING ? 'bg-amber-700 text-white' : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+            }`}
+          >
+            Sem preço, chegaram por nota ({awaiting.length})
+          </button>
+        )}
         {categories.map((cat) => (
           <div key={cat.id} className="inline-flex items-center">
             <button
               type="button"
-              onClick={() => setSelectedCategoryId(cat.id)}
+              onClick={() => showCategory(cat.id)}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 selectedCategoryId === cat.id
                   ? 'bg-[#3D4C20] text-[#FFFDF7]'
@@ -517,15 +458,23 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setShownCount(LIST_STEP);
+            }}
             placeholder="Buscar por nome, marca, SKU ou código de barras..."
+            aria-label="Buscar produto"
             className="w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] py-2.5 pl-9 pr-3 text-sm text-[#2C3618] placeholder:text-[#687745] focus:border-[#3D4C20] focus:outline-none"
           />
         </div>
 
         <select
           value={restrictionFilter}
-          onChange={(e) => setRestrictionFilter(e.target.value)}
+          onChange={(e) => {
+            setRestrictionFilter(e.target.value);
+            setShownCount(LIST_STEP);
+          }}
+          aria-label="Filtrar por restrição de venda"
           className="rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2.5 text-sm text-[#2C3618]"
         >
           <option value="ALL">Todas as restrições de venda</option>
@@ -550,38 +499,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-          {filteredProducts.map((p, idx) => {
-            const prodVars = variants.filter((v) => v.productId === p.id);
+          {filteredProducts.slice(0, shownCount).map((p, idx) => {
+            const prodVars = variantsOf(p);
             const isRestricted = p.restrictionType !== 'livre';
+            const itemTaxes = taxes && productItemTaxes(p, taxes.setup, taxes.regime);
+            const photo = resolveProductImage(p.imageUrl, p);
             return (
               <article
                 key={p.id}
                 className="flex flex-col rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] overflow-hidden"
               >
                 <div className="aspect-[4/3] w-full bg-[#F1EBDB] overflow-hidden">
-                  {(() => {
-                    const imgAsset = resolveProductImage(p.imageUrl, {
-                      categoryId: p.categoryId,
-                      categoryName: p.categoryName,
-                      name: p.name,
-                    });
-                    return (
-                      <OptimizedImage
-                        src={imgAsset.src}
-                        fallbackSrc={imgAsset.fallbackSrc}
-                        webpSrcSet={imgAsset.webpSrcSet}
-                        sizes={imgAsset.sizes}
-                        alt={p.name}
-                        width={imgAsset.width}
-                        height={imgAsset.height}
-                        loading={idx < 3 ? 'eager' : 'lazy'}
-                        fetchPriority={idx === 0 ? 'high' : 'auto'}
-                        wrapperClassName="block h-full w-full bg-[#F1EBDB]"
-                        className="h-full w-full object-cover"
-                        fallbackIcon={<Package className="h-8 w-8" />}
-                      />
-                    );
-                  })()}
+                  <OptimizedImage
+                    src={photo.src}
+                    fallbackSrc={photo.fallbackSrc}
+                    webpSrcSet={photo.webpSrcSet}
+                    sizes={photo.sizes}
+                    alt={p.name}
+                    width={photo.width}
+                    height={photo.height}
+                    loading={idx < 3 ? 'eager' : 'lazy'}
+                    fetchPriority={idx === 0 ? 'high' : 'auto'}
+                    wrapperClassName="block h-full w-full bg-[#F1EBDB]"
+                    className="h-full w-full object-cover"
+                  />
                 </div>
 
                 <div className="flex flex-1 flex-col p-4">
@@ -596,9 +537,21 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     {p.name}
                   </h3>
 
-                  <p className="mt-1 text-xs text-[#4E5C2E] font-mono tabular-nums">
-                    NCM {p.ncm || '—'} · CFOP {p.cfop || '—'} · CSOSN {p.csosn || '—'}
+                  <p className="mt-1 text-xs text-[#4E5C2E] tabular-nums">
+                    NCM {p.ncm || 'não informado'}
+                    {itemTaxes && taxes ? ` · ${describeItemTaxes(itemTaxes, taxes.regime)}` : !p.taxByTable && ` · CFOP ${p.cfop || '—'} · CSOSN ${p.csosn || '—'}`}
                   </p>
+                  {taxes && (
+                    <p className={`mt-0.5 text-xs ${!itemTaxes || itemTaxes.missing.length > 0 ? 'font-medium text-[#964427]' : 'text-[#4E5C2E]'}`}>
+                      {!itemTaxes
+                        ? 'Sem impostos: falta o proprietário confirmar a tabela da loja'
+                        : itemTaxes.missing.length > 0
+                          ? `Para a nota sair, falta ${itemTaxes.missing.join(' e ')}`
+                          : p.taxByTable
+                            ? describeTaxSource(itemTaxes)
+                            : 'Códigos digitados no cadastro'}
+                    </p>
+                  )}
 
                   {isRestricted && (
                     <p className="mt-2 flex items-start gap-1.5 text-xs font-medium text-[#964427]">
@@ -631,7 +584,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                             {formatBRL(v.salePrice)}
                             {canEdit && (
                               <span className="ml-1.5 font-normal text-[#4E5C2E]">
-                                ({v.marginPercent}%)
+                                ({percentLabel(v.marginPercent)})
                               </span>
                             )}
                           </span>
@@ -640,8 +593,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     )}
                   </div>
 
+                  {!canEdit && !p.active && <p className="mt-3 text-xs font-medium text-[#964427]">Fora da venda</p>}
+                  {canEdit && !p.active && <ProductSale storeId={storeId} product={p} variants={prodVars} onSaved={finishSave} />}
                   {canEdit && (
-                    <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#DFD6BE] pt-3">
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#DFD6BE] pt-3">
                       <button
                         type="button"
                         onClick={() => openVariantModal(p)}
@@ -649,13 +604,27 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       >
                         + Embalagem / Granel
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => openProductEditor(p)}
-                        className="rounded-md border border-[#DFD6BE] px-2.5 py-1 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
-                      >
-                        Editar produto
-                      </button>
+                      {p.active && <ProductSale storeId={storeId} product={p} variants={prodVars} onSaved={finishSave} />}
+                      <span className="flex gap-2">
+                        {taxes?.setup && (
+                          <button
+                            type="button"
+                            onClick={() => openTaxes(p)}
+                            aria-label={`Impostos de ${p.name}`}
+                            className="rounded-md border border-[#DFD6BE] px-2.5 py-1 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+                          >
+                            Impostos
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setEditing({ product: p })}
+                          aria-label={`Editar ${p.name}`}
+                          className="rounded-md border border-[#DFD6BE] px-2.5 py-1 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+                        >
+                          Editar produto
+                        </button>
+                      </span>
                     </div>
                   )}
                 </div>
@@ -664,6 +633,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           })}
         </div>
       )}
+      <ShowMore total={filteredProducts.length} shown={shownCount} onMore={setShownCount} />
 
       {/* Modal Categoria */}
       {showCategoryModal && (
@@ -755,345 +725,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       )}
 
-      {/* Modal Produto */}
-      {showProductModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
-          <div className="w-full max-w-2xl rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 my-8">
-            <div className="flex items-center justify-between border-b border-[#DFD6BE] pb-3">
-              <h2 className="text-lg font-bold text-[#2C3618]">
-                {editingProduct ? 'Editar produto' : 'Cadastrar produto'}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowProductModal(false)}
-                className="p-1.5 text-[#4E5C2E]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveProduct} className="mt-4 space-y-4">
-              {errorMsg && (
-                <p className="rounded-lg bg-[#F8E9DF] px-3 py-2 text-xs text-[#964427]">
-                  {errorMsg}
-                </p>
-              )}
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Nome do produto *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={productForm.name}
-                    onChange={(e) =>
-                      setProductForm({ ...productForm, name: e.target.value })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    SKU base *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={productForm.sku}
-                    onChange={(e) =>
-                      setProductForm({ ...productForm, sku: e.target.value })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm font-mono"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Categoria
-                  </label>
-                  <select
-                    value={productForm.categoryId}
-                    onChange={(e) => {
-                      const c = categories.find((x) => x.id === e.target.value);
-                      setProductForm({
-                        ...productForm,
-                        categoryId: e.target.value,
-                        subdivision: c?.subdivisions[0] || '',
-                        productType: c?.productTypes[0] || '',
-                      });
-                    }}
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm"
-                  >
-                    {categories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    {selectedCatObj?.subdivisionLabel || 'Subdivisão'}
-                  </label>
-                  <select
-                    value={productForm.subdivision}
-                    onChange={(e) =>
-                      setProductForm({
-                        ...productForm,
-                        subdivision: e.target.value,
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm"
-                  >
-                    {(selectedCatObj?.subdivisions || []).map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Tipo de produto
-                  </label>
-                  <select
-                    value={productForm.productType}
-                    onChange={(e) =>
-                      setProductForm({
-                        ...productForm,
-                        productType: e.target.value,
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm"
-                  >
-                    {(selectedCatObj?.productTypes || []).map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Marca
-                  </label>
-                  <input
-                    type="text"
-                    value={productForm.brand}
-                    onChange={(e) =>
-                      setProductForm({ ...productForm, brand: e.target.value })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Fornecedor principal
-                  </label>
-                  <input
-                    type="text"
-                    value={productForm.supplier}
-                    onChange={(e) =>
-                      setProductForm({
-                        ...productForm,
-                        supplier: e.target.value,
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Foto do catálogo
-                  </label>
-                  <select
-                    value={productForm.imageUrl}
-                    onChange={(e) =>
-                      setProductForm({
-                        ...productForm,
-                        imageUrl: e.target.value,
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm"
-                  >
-                    {IMAGE_PRESETS.map((img) => (
-                      <option key={img.url} value={img.url}>
-                        {img.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Restricao de venda */}
-              <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3.5">
-                <label className="block text-xs font-semibold text-[#2C3618]">
-                  Regra de restrição de venda (Segurança e MAPA 837/2025)
-                </label>
-                <select
-                  value={productForm.restrictionType}
-                  onChange={(e) =>
-                    setProductForm({
-                      ...productForm,
-                      restrictionType: e.target.value as RestrictionType,
-                    })
-                  }
-                  className="mt-1.5 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm"
-                >
-                  <option value="livre">Livre — liberado para balcão e loja on-line</option>
-                  <option value="prescricao_veterinaria">
-                    Sob prescrição veterinária — exibe &quot;Consultar na loja&quot;
-                  </option>
-                  <option value="controle_especial">
-                    Controle especial SIPEAGRO (Portaria SDA/MAPA 837/2025) — exige notificação de receita
-                  </option>
-                  <option value="agrotoxico">
-                    Agrotóxico agrícola — exige receituário agronômico
-                  </option>
-                  <option value="somente_retirada">
-                    Somente retirada na loja (ex.: vacina refrigerada)
-                  </option>
-                </select>
-              </div>
-
-              {/* Dados fiscais e Reforma Tributaria */}
-              <div className="border-t border-[#DFD6BE] pt-3">
-                <p className="text-xs font-semibold text-[#2C3618]">
-                  Dados Fiscais (NF-e / NFC-e &amp; Reforma Tributária IBS/CBS)
-                </p>
-                <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">NCM</label>
-                    <input
-                      type="text"
-                      value={productForm.ncm}
-                      onChange={(e) =>
-                        setProductForm({ ...productForm, ncm: e.target.value })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">CEST</label>
-                    <input
-                      type="text"
-                      value={productForm.cest}
-                      onChange={(e) =>
-                        setProductForm({ ...productForm, cest: e.target.value })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">CFOP</label>
-                    <input
-                      type="text"
-                      value={productForm.cfop}
-                      onChange={(e) =>
-                        setProductForm({ ...productForm, cfop: e.target.value })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">
-                      CSOSN / CST
-                    </label>
-                    <input
-                      type="text"
-                      value={productForm.csosn}
-                      onChange={(e) =>
-                        setProductForm({
-                          ...productForm,
-                          csosn: e.target.value,
-                        })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">Origem</label>
-                    <input
-                      type="text"
-                      value={productForm.origin}
-                      onChange={(e) =>
-                        setProductForm({
-                          ...productForm,
-                          origin: e.target.value,
-                        })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">Unidade</label>
-                    <input
-                      type="text"
-                      value={productForm.unit}
-                      onChange={(e) =>
-                        setProductForm({ ...productForm, unit: e.target.value })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">
-                      GTIN / EAN
-                    </label>
-                    <input
-                      type="text"
-                      value={productForm.gtin}
-                      onChange={(e) =>
-                        setProductForm({ ...productForm, gtin: e.target.value })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#4E5C2E]">
-                      Classificação IBS/CBS (cClassTrib, 6 dígitos)
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      placeholder="000001"
-                      value={productForm.ibsCbsClass}
-                      onChange={(e) =>
-                        setProductForm({
-                          ...productForm,
-                          ibsCbsClass: e.target.value,
-                        })
-                      }
-                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2.5 border-t border-[#DFD6BE] pt-4">
-                <button
-                  type="button"
-                  onClick={() => setShowProductModal(false)}
-                  className="rounded-lg border border-[#DFD6BE] px-4 py-2 text-sm text-[#4E5C2E]"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="rounded-lg bg-[#3D4C20] px-5 py-2 text-sm font-semibold text-[#FFFDF7] cursor-pointer"
-                >
-                  {saving ? 'Salvando...' : 'Salvar produto'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {editing && (
+        <ProductEditor
+          storeId={storeId}
+          product={editing.product}
+          variants={variants}
+          categories={categories}
+          taxes={taxes}
+          isLoadingTaxes={readsTaxes && !taxes && !taxesProblem}
+          onSaved={finishSave}
+          onClose={() => setEditing(null)}
+        />
+      )}
+      {taxProduct && taxes?.setup && (
+        <TaxChoiceDialog
+          storeId={storeId}
+          product={taxProduct}
+          setup={taxes.setup}
+          isOwner={effectiveRole === 'admin'}
+          onSaved={(message, config) => {
+            setTaxes(readStoreTaxes(config));
+            finishSave(message);
+          }}
+          onClose={() => setTaxProduct(null)}
+        />
       )}
 
       {/* Modal Variacao / Embalagem / Granel */}
@@ -1189,7 +844,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="any"
                     min={0}
                     value={variantForm.costPrice}
                     onChange={(e) =>
@@ -1219,24 +874,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Saldo inicial
-                  </label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min={0}
-                    value={variantForm.stockQty}
-                    onChange={(e) =>
-                      setVariantForm({
-                        ...variantForm,
-                        stockQty: Number(e.target.value),
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
-                  />
-                </div>
+                {variantForm.id ? (
+                  <p className="self-end pb-2 text-xs text-[#4E5C2E]">
+                    O saldo muda em <strong>Estoque &amp; Lotes</strong>, com o motivo registrado.
+                  </p>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-medium text-[#4E5C2E]">
+                      Saldo inicial
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0}
+                      value={variantForm.stockQty}
+                      onChange={(e) =>
+                        setVariantForm({
+                          ...variantForm,
+                          stockQty: Number(e.target.value),
+                        })
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-[#4E5C2E]">
                     Estoque mínimo

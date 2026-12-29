@@ -264,7 +264,7 @@ async function main() {
     Array.from({ length: users }, async (_, u) => {
       const sorted = sortBatchesFefo(sampleBatches);
       const expired = sorted.filter((b) => isBatchExpired(b.expiresAt, '2026-12-15')).length;
-      const abc = calculateAbcCurve(sampleVariants);
+      const abc = calculateAbcCurve(sampleVariants, []);
       const exp = calculateRecipeExpiry('2026-12-15', u % 2 === 0);
       const docOk = validateCpfOrCnpjFormat('389.412.778-20');
       const hit = getCachedStoreCatalog('demo_campopet');

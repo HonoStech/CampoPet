@@ -1,4 +1,5 @@
 import { roundQty3 } from './fefoEngine.ts';
+import { roundCost } from './stockCost.ts';
 import type { BatchStatus } from '../types/domain.ts';
 
 export const ALLOWED_BATCH_FACTORS = [5, 10, 15] as const;
@@ -12,10 +13,6 @@ export function isAllowedBatchFactor(value: number): value is BatchFactorMultipl
 
 export function isValidManualFactor(value: number): value is ManualEntryFactor {
   return value === 1 || isAllowedBatchFactor(value);
-}
-
-function roundMoney2(n: number): number {
-  return Math.round((Math.max(0, n) + Number.EPSILON) * 100) / 100;
 }
 
 export interface ManualBatchEntryInput {
@@ -65,8 +62,8 @@ export function computeManualBatchEntry(
 
   const unitCost =
     isFactored && hasCustomCost
-      ? roundMoney2(baseCost / input.factor)
-      : roundMoney2(baseCost);
+      ? roundCost(baseCost / input.factor)
+      : roundCost(baseCost);
 
   return {
     baseQuantity,
@@ -148,9 +145,7 @@ export function computeBatchFactoring(
     ? nextSourceVariantStock
     : roundQty3(targetVariantStockQty + factoredOutputQty);
 
-  const factoredUnitCost = roundMoney2(
-    (Number(input.sourceBatchUnitCost) || 0) / input.factor,
-  );
+  const factoredUnitCost = roundCost((Number(input.sourceBatchUnitCost) || 0) / input.factor);
 
   return {
     deductedSourceQty,

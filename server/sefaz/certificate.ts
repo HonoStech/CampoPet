@@ -1,4 +1,5 @@
 /** Leitura do certificado A1 (.pfx) dentro do processo: a senha nunca vai para arquivo nem linha de comando. */
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import forge from 'node-forge';
 import type { CertificateData, CertificateProvider } from '@brasil-fiscal/core';
@@ -44,25 +45,94 @@ function readHolderCnpj(cert: forge.pki.Certificate, holder: string): string {
   return isValidCnpj(fromName) ? fromName : '';
 }
 
-export function readA1Certificate(pfx: Buffer, password: string): A1Certificate {
-  let bags: forge.pkcs12.Pkcs12Pfx;
+/** Ordena a cadeia intermediária folha → raiz e omite CAs raiz autoassinadas (RFC 5246 §7.4.2). */
+function orderIntermediateChain(own: forge.pki.Certificate, certs: forge.pki.Certificate[]): string[] {
+  const isSelfSigned = (c: forge.pki.Certificate) => c.subject.hash === c.issuer.hash;
+  const pool = certs.filter((c) => c !== own && !isSelfSigned(c));
+  const ordered: forge.pki.Certificate[] = [];
+  let current = own;
+  while (pool.length > 0) {
+    const idx = pool.findIndex((c) => c.subject.hash === current.issuer.hash);
+    if (idx === -1) break;
+    const [next] = pool.splice(idx, 1);
+    ordered.push(next);
+    current = next;
+  }
+  // Intermediárias restantes (caso algum PFX traga cross-certificado) vão depois das encadeadas.
+  for (const leftover of pool) ordered.push(leftover);
+  return ordered.map((c) => forge.pki.certificateToPem(c));
+}
+
+/**
+ * Fallback seguro para `.pfx` gerados no OpenSSL 3 (PBES2) com senha acentuada/UTF-8 ou cifra fora do `node-forge`.
+ * O arquivo vai por stdin e a senha por variável de ambiente dedicada (nunca em arquivo nem linha de comando).
+ */
+function parsePfxWithOpenssl(pfx: Buffer, password: string): { key: forge.pki.rsa.PrivateKey; certs: forge.pki.Certificate[] } {
+  const run = (extraArgs: string[]) =>
+    execFileSync('openssl', ['pkcs12', '-nodes', '-passin', 'env:CAMPOPET_PFX_PASS', ...extraArgs], {
+      input: pfx,
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', CAMPOPET_PFX_PASS: password },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      maxBuffer: 4 * 1024 * 1024,
+    }).toString('utf8');
+
+  let pem = '';
   try {
-    bags = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(pfx.toString('binary')), false, password);
+    pem = run([]);
   } catch (err) {
-    const wrongPassword = /password|mac could not be verified/i.test(err instanceof Error ? err.message : '');
-    throw new FiscalError(
-      400,
-      wrongPassword ? 'FISCAL_CERTIFICATE_PASSWORD' : 'FISCAL_CERTIFICATE_INVALID',
-      wrongPassword
-        ? 'A senha do certificado A1 não confere.'
-        : 'O arquivo não é um certificado A1 válido. Envie o .pfx ou .p12 recebido da certificadora.',
-    );
+    const stderr = String((err as { stderr?: Buffer | string })?.stderr || '');
+    if (/unsupported|legacy|RC2|0308010C/i.test(stderr)) {
+      pem = run(['-legacy']);
+    } else {
+      throw new Error(stderr || (err instanceof Error ? err.message : 'Falha ao abrir PKCS#12 no OpenSSL.'));
+    }
+  }
+  const keyPem = pem.match(/-----BEGIN (?:RSA )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA )?PRIVATE KEY-----/)?.[0];
+  const certPems = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
+  if (!keyPem || certPems.length === 0) {
+    throw new Error('PKCS#12 sem chave privada ou certificado.');
+  }
+  return {
+    key: forge.pki.privateKeyFromPem(keyPem) as forge.pki.rsa.PrivateKey,
+    certs: certPems.map((block) => forge.pki.certificateFromPem(block)),
+  };
+}
+
+export function readA1Certificate(pfx: Buffer, password: string): A1Certificate {
+  let key: forge.pki.rsa.PrivateKey | undefined;
+  let certs: forge.pki.Certificate[] = [];
+
+  try {
+    const bags = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(pfx.toString('binary')), false, password);
+    const all = (type: string) => bags.getBags({ bagType: type })[type] || [];
+    key = [...all(forge.pki.oids.pkcs8ShroudedKeyBag), ...all(forge.pki.oids.keyBag)].find((b) => b.key)
+      ?.key as forge.pki.rsa.PrivateKey | undefined;
+    certs = all(forge.pki.oids.certBag).flatMap((b) => (b.cert ? [b.cert] : []));
+  } catch (forgeErr) {
+    const forgeMessage = forgeErr instanceof Error ? forgeErr.message : '';
+    const canTryOpenssl = /failed to decrypt|unsupported|pbe|oid/i.test(forgeMessage);
+    let finalMessage = forgeMessage;
+    if (canTryOpenssl) {
+      try {
+        const parsed = parsePfxWithOpenssl(pfx, password);
+        key = parsed.key;
+        certs = parsed.certs;
+      } catch (opensslErr) {
+        finalMessage = opensslErr instanceof Error ? opensslErr.message : forgeMessage;
+      }
+    }
+    if (!key) {
+      const wrongPassword = /password|mac could not be verified|mac verify failure|failed to decrypt/i.test(finalMessage);
+      throw new FiscalError(
+        400,
+        wrongPassword ? 'FISCAL_CERTIFICATE_PASSWORD' : 'FISCAL_CERTIFICATE_INVALID',
+        wrongPassword
+          ? 'A senha do certificado A1 não confere.'
+          : 'O arquivo não é um certificado A1 válido. Envie o .pfx ou .p12 recebido da certificadora.',
+      );
+    }
   }
 
-  const all = (type: string) => bags.getBags({ bagType: type })[type] || [];
-  const key = [...all(forge.pki.oids.pkcs8ShroudedKeyBag), ...all(forge.pki.oids.keyBag)].find((b) => b.key)
-    ?.key as forge.pki.rsa.PrivateKey | undefined;
-  const certs = all(forge.pki.oids.certBag).flatMap((b) => (b.cert ? [b.cert] : []));
   const own = key
     ? certs.find((c) => (c.publicKey as forge.pki.rsa.PublicKey).n?.equals(key.n))
     : undefined;
@@ -79,7 +149,7 @@ export function readA1Certificate(pfx: Buffer, password: string): A1Certificate 
   return {
     privateKeyPem: forge.pki.privateKeyToPem(key),
     certPem,
-    chainPem: certs.filter((c) => c !== own).map((c) => forge.pki.certificateToPem(c)),
+    chainPem: orderIntermediateChain(own, certs),
     holderName: holder.split(':')[0],
     cnpj: readHolderCnpj(own, holder),
     issuerName: commonName(own.issuer.attributes),

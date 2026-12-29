@@ -25,7 +25,13 @@ export type AddonId =
   | 'addon_extra_register'
   | 'addon_extra_store';
 
-export type TaxRegime = 'simples_nacional' | 'regime_regular';
+export type TaxRegime = 'simples_nacional' | 'mei' | 'regime_regular';
+
+export const TAX_REGIME_LABELS: Record<TaxRegime, string> = {
+  simples_nacional: 'Simples Nacional',
+  mei: 'MEI',
+  regime_regular: 'Regime regular (Lucro Presumido ou Real)',
+};
 
 export type RestrictionType =
   | 'livre'
@@ -63,7 +69,6 @@ export type FeatureKey =
   | 'customers_pets'
   | 'register_cash_control'
   | 'basic_reports'
-  | 'rbac_granular'
   | 'fiscal_nfce_nfe'
   | 'supplier_xml_auto_import'
   | 'peripherals_scale_thermal'
@@ -72,9 +77,7 @@ export type FeatureKey =
   | 'predictive_repurchase'
   | 'multi_store'
   | 'tax_audit_intelligence'
-  | 'advanced_reports'
-  | 'api_webhooks'
-  | 'priority_support';
+  | 'advanced_reports';
 
 export type QuotaKey =
   | 'activeRegisters'
@@ -144,12 +147,34 @@ export interface OrganizationSubscription {
   recurrenceStatus?: 'paused' | 'cancelled';
   /** Recorrências de planos anteriores que ainda precisam ser canceladas no Mercado Pago. */
   preapprovalsToCancel?: string[];
+  /** Um adicional entrou ou saiu, e o valor cobrado no cartão ainda não foi atualizado no Mercado Pago. */
+  recurringAmountPending?: boolean;
   /** O plano para de funcionar após o vencimento e a tolerância. Gravado quando um pagamento real é confirmado. */
   expirationEnforced?: boolean;
   addons: Partial<Record<AddonId, number>>;
+  /** Preço mensal contratado, com os adicionais. O preço do catálogo pode mudar depois sem mudar este. */
   monthlyRecurringBrl: number;
+  /** Parte de cada adicional nesse preço, somando as unidades. */
+  addonsBrl?: Partial<Record<AddonId, number>>;
+  /** Contrato aceito que vale para esta assinatura. */
+  contractId?: string;
+  /** Identifica o plano atual e as renovações dele: é a fatura que começou a sequência. */
+  chainId?: string;
+  /** Dias trazidos do plano anterior, já convertidos para o preço do plano atual. */
+  carriedDays?: number;
+  /** Dias ganhos ao desligar um adicional já pago, também pelo preço do plano atual. */
+  addonDays?: number;
+  /** Pedido de encerrar o plano anual antes do fim. O acesso já vai só até `accessUntil`; a devolução é feita pela plataforma. */
+  endRequest?: { requestedAt: string; accessUntil: string; monthsToRefund: number; amountBrl: number };
+  /** Por que a assinatura terminou antes do fim, para a tela explicar o bloqueio. */
+  endedReason?: 'refunded' | 'charged_back' | 'withdrawal' | 'expired';
+  /** Assinatura que valia antes do plano atual. Volta a valer se o pagamento do plano atual for devolvido. */
+  replaced?: Omit<OrganizationSubscription, 'replaced' | 'preapprovalsToCancel' | 'recurringAmountPending' | 'endRequest' | 'updatedAt'>;
   updatedAt?: unknown;
 }
+
+/** O plano como a tela recebe: caixa e estoquista ficam sem o valor pago. */
+export type PlanSituation = Omit<OrganizationSubscription, 'monthlyRecurringBrl'> & { monthlyRecurringBrl?: number };
 
 export interface UsageMeters {
   id: string;
@@ -171,32 +196,205 @@ export interface BillingInvoice {
   description: string;
   amountBrl: number;
   addons?: Partial<Record<AddonId, number>>;
-  /** refund_required: o Mercado Pago cobrou uma recorrência que já tinha sido trocada por outro plano. */
-  status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required';
+  /** Preço mensal de cada adicional nesta compra, somando as unidades. */
+  addonsBrl?: Partial<Record<AddonId, number>>;
+  /** Unidades de adicional desta compra que a loja desligou: viraram dias a mais do plano e não voltam em dinheiro. */
+  convertedAddons?: Partial<Record<AddonId, number>>;
+  /**
+   * refund_required: pagamento recebido que não virou período de uso (cobrança repetida ou contratação já trocada).
+   * refunded e charged_back: o dinheiro voltou para quem pagou e o período correspondente saiu da assinatura.
+   */
+  status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required' | 'refunded' | 'charged_back';
   /** 'addon' cobra só um adicional pelo restante do período; o plano e o vencimento não mudam. */
   kind?: 'plan' | 'addon';
-  /** Cobranças do Mercado Pago já contabilizadas nesta fatura. */
+  /** Contrato aceito que esta cobrança paga. */
+  contractId?: string;
+  /** Adicional confirmado com resumo na tela. A cópia do aceite pode ser baixada. */
+  hasAcceptance?: boolean;
+  /** Referência enviada ao Mercado Pago. As faturas criadas antes do Checkout Pro não têm. */
+  reference?: string;
+  /** Cobranças do Mercado Pago já contabilizadas nesta fatura, inclusive as renovações e as repetidas. */
   chargeIds?: string[];
-  paymentMethod: 'pix' | 'cartao_recorrente';
+  /** Pagamentos que quitaram esta fatura. São dois quando o cliente divide a compra entre dois meios. */
+  paidBy?: string[];
+  paymentMethod: 'pix' | 'cartao_recorrente' | 'checkout_pro';
   mpPaymentId?: string;
   mpPreapprovalId?: string;
+  mpPreferenceId?: string;
   qrCode?: string;
   qrCodeBase64?: string;
   checkoutUrl?: string;
+  /** Prazo do link do Checkout Pro. */
+  checkoutExpiresAt?: string;
+  /** Última tentativa ainda não aprovada, com a situação informada pelo Mercado Pago. */
+  lastAttempt?: { status: string; method?: string; at: string };
+  /** Sequência de renovações a que o período pago pertence. */
+  chainId?: string;
+  /** Valor devolvido de cada pagamento, pelo número dele. */
+  refunds?: Record<string, number>;
+  /** Pedido de desistência. A devolução pode terminar depois, mas o pedido já vale. */
+  withdrawal?: { requestedAt: string; uid: string; name: string };
+  /** O período ou o adicional pago por esta fatura já saiu da assinatura, antes de a devolução terminar. */
+  isUndone?: boolean;
+  /** Último dia para desistir desta compra. Calculado na resposta do servidor, não fica gravado. */
+  withdrawUntil?: string;
   issuedAt: string;
   paidAt?: string;
+  /** Momento em que o pagamento foi contado. Põe em ordem as compras do mesmo dia. */
+  paidAtMs?: number;
 }
 
-export interface OrganizationApiKey {
+/** Pendência da cobrança que a equipe do CampoPet resolve no painel do administrador geral. */
+export interface BillingIssue {
   id: string;
-  organizationId: string;
+  /**
+   * refund_due: valor a devolver. dispute: contestação aberta no cartão. unknown_payment: pagamento sem fatura.
+   * amount_mismatch: valor pago diferente do cobrado. signup_review: loja criada para quem já trabalha em outra.
+   * annual_end: plano anual encerrado antes do fim, com meses a devolver.
+   */
+  kind: 'refund_due' | 'dispute' | 'unknown_payment' | 'amount_mismatch' | 'signup_review' | 'annual_end';
+  detail: string;
+  organizationId?: string;
+  invoiceId?: string;
+  chargeId?: string;
+  amountBrl?: number;
+  /** Quanto devolver de cada pagamento e quanto dele já tinha voltado. Gravado antes da primeira tentativa. */
+  refundParts?: Array<{ paymentId: string; amountBrl: number; returnedBefore: number }>;
+  /** Vezes em que o Mercado Pago recusou a devolução. */
+  refusedRefunds?: number;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+/** Quem presta o serviço. Aparece no rodapé da página de planos e no contrato. */
+export interface ContractProvider {
+  legalName: string;
+  /** CNPJ ou CPF, sem pontuação. */
+  document: string;
+  address: string;
+  contactEmail: string;
+  contactPhone: string;
+  /** Encarregado de dados ou canal de privacidade, com o e-mail. */
+  privacyContact: string;
+  /** Cidade e estado do foro. */
+  forum: string;
+}
+
+/** Configuração da contratação pelo site, feita pelo administrador geral. */
+export interface ContractingSettings {
+  provider: ContractProvider;
+  isEnabled: boolean;
+  hasReadTerms: boolean;
+  hasDataAddendum: boolean;
+  isSameCompany: boolean;
+}
+
+export interface ContractingChecklistItem {
   label: string;
-  prefix: string;
-  scopes: string[];
-  webhookUrl: string;
-  active: boolean;
-  createdByUid: string;
+  isOk: boolean;
+  hint: string;
+}
+
+/** Termos preenchidos com o plano escolhido. O `hash` prova que o texto aceito é o que estava na tela. */
+export interface ContractTerms {
+  version: string;
+  hash: string;
+  text: string;
+  annex: string;
+  confirmations: string[];
+}
+
+/** Resumo de um adicional, que o proprietário lê e confirma antes de o Pix ser gerado. */
+export interface AddonTerms {
+  version: string;
+  hash: string;
+  text: string;
+  confirmation: string;
+  amountBrl: number;
+}
+
+/**
+ * Contrato aceito pelo site. O texto aceito e a prova do aceite ficam em `contractAcceptances`, que ninguém altera;
+ * aqui só a situação muda.
+ */
+export interface ServiceContract {
+  id: string;
+  /** new_store cria a empresa quando o pagamento é confirmado; plan_change é de uma loja que já usa o sistema. */
+  kind: 'new_store' | 'plan_change';
+  status: 'awaiting_payment' | 'active' | 'replaced' | 'canceled';
+  closedReason?: 'refunded' | 'charged_back' | 'cnpj_in_use' | 'gave_up' | 'withdrawal' | 'expired' | 'replaced';
+  closedAt?: string;
+  activatedAt?: string;
+  uid: string;
+  organizationId: string;
+  storeId: string;
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  addons: Partial<Record<AddonId, number>>;
+  monthlyBrl: number;
+  chargeBrl: number;
+  company: ContractCompany;
+  invoiceId: string;
+  termVersion: string;
+  termHash: string;
+  acceptedAt: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+/** Prova do aceite: gravada uma vez, sem alteração. Pagamento e situação ficam no contrato. */
+export interface ContractAcceptance {
+  /** Adicional contratado no meio do período: o texto é o resumo dele, e `contractId` é o número do pedido. */
+  kind?: 'addon';
+  contractId: string;
+  uid: string;
+  organizationId: string;
+  storeId: string;
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  addons: Partial<Record<AddonId, number>>;
+  monthlyBrl: number;
+  chargeBrl: number;
+  company: ContractCompany;
+  invoiceId: string;
+  termVersion: string;
+  termHash: string;
+  acceptedAt: string;
+  termText: string;
+  annexText: string;
+  /** Texto de cada caixa marcada. Sem todas marcadas não há aceite. */
+  confirmations: string[];
+  paymentMethod: BillingInvoice['paymentMethod'];
+  declaredName: string;
+  jobTitle: string;
+  email: string;
+  emailVerified: boolean;
+  ip: string;
+  port: string;
+  userAgent: string;
+  correlationId: string;
+  previousContractId: string;
+  createdAt?: unknown;
+}
+
+/** Contrato e pagamento como a tela de acompanhamento mostra. */
+export interface ContractView {
+  contract: ServiceContract;
+  payment: Pick<BillingInvoice, 'status' | 'amountBrl' | 'checkoutUrl' | 'checkoutExpiresAt' | 'lastAttempt'> & { isSimulated: boolean };
+  /** A conta ainda está ligada a outra loja: o convite de administrador espera o desligamento. */
+  hasPendingInvite: boolean;
+}
+
+export interface ContractCompany {
+  legalName: string;
+  storeName: string;
+  cnpj: string;
+  uf: string;
+  cityCode: string;
+  cityUf: string;
+  contactPhone: string;
+  ownerName: string;
+  ownerEmail: string;
 }
 
 export interface StoreTenant {
@@ -213,10 +411,11 @@ export interface StoreTenant {
   cnpj?: string;
   stateRegistration?: string;
   taxRegime?: TaxRegime;
+  /** Por que a loja foi suspensa e até quando ela pode corrigir. O proprietário lê este texto. */
+  suspensionReason?: string;
   hasA1Certificate?: boolean;
   a1CertSubject?: string;
   a1CertExpiresAt?: string;
-  notaasCompanyId?: string;
   nfceSerie?: string;
   nfceNextNumber?: number;
   nfeSerie?: string;
@@ -236,6 +435,8 @@ export interface StoreInvite {
   role: 'admin' | 'manager' | 'cashier' | 'stockist' | 'customer';
   active: boolean;
   createdByUid: string;
+  /** Quem usou o convite. Cada um vale uma vez. */
+  acceptedByUid?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -293,34 +494,13 @@ export interface StoreMainSettings {
   updatedAt?: unknown;
 }
 
-export type FiscalProviderKey = 'notaas' | 'nnotas';
+/** `sefaz` é a emissão direta. Os outros só aparecem em notas antigas, que continuam legíveis. */
+export type FiscalProviderKey = 'sefaz' | 'notaas' | 'nnotas';
 export type FiscalEnvironment = 'homologacao' | 'producao';
-
-export interface IntegrationSettings {
-  fiscalProvider: 'none' | 'notaas' | 'nnotas';
-  fiscalEnvironment: 'simulator' | 'homologation' | 'production';
-  fiscalTokenHint: string;
-  nfceSerie: string;
-  nfceNextNumber: number;
-  nfeSerie?: string;
-  nfeNextNumber?: number;
-  cscId?: string;
-  whatsappEnvironment: 'simulator' | 'production';
-  whatsappPhoneId: string;
-  whatsappWabaId: string;
-  whatsappMonthlyLimitBrl: number;
-  mpConnected?: boolean;
-  mpEnvironment?: 'sandbox' | 'production';
-  mpPublicKey?: string;
-  mpMaskedAccessToken?: string;
-  updatedByUid: string;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
 
 export interface RegisterCashMovement {
   id: string;
-  type: 'abertura' | 'sangria' | 'suprimento' | 'venda' | 'fechamento';
+  type: 'abertura' | 'sangria' | 'suprimento' | 'venda' | 'recebimento' | 'estorno' | 'fechamento';
   amountBrl: number;
   paymentMethod?: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
   note: string;
@@ -378,6 +558,15 @@ export interface FiscalDocumentItem {
   ibsPercent?: number;
   cbsPercent?: number;
   ibsCbsClass?: string;
+  cfop?: string;
+  cest?: string;
+  origin?: string;
+  pisCofins?: PisCofinsKind;
+  icmsReductionPercent?: number;
+  fcpPercent?: number;
+  cBenef?: string;
+  /** Versão da tabela de impostos que calculou o item. */
+  taxVersion?: number;
 }
 
 /** Nota que pode ser devolvida, com o saldo de cada item. */
@@ -390,7 +579,13 @@ export interface FiscalReturnSource {
   partyDocument: string;
   partyStateRegistration: string;
   partyAddress: { logradouro: string; numero: string; bairro: string; codigoMunicipio: string; cidade: string; uf: string; cep: string } | null;
-  items: Array<FiscalDocumentItem & { availableQty: number }>;
+  items: ReturnSourceItem[];
+}
+
+export interface ReturnSourceItem extends FiscalDocumentItem {
+  availableQty: number;
+  /** Imposto da nota original que o sistema ainda não sabe devolver. O item não pode voltar por aqui. */
+  blockedReason?: string;
 }
 
 export interface FiscalDocument {
@@ -416,11 +611,13 @@ export interface FiscalDocument {
   sefazCode?: string;
   sefazMessage?: string;
   friendlyError?: string;
-  cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string }>;
+  cceHistory?: Array<{ seq: number; text: string; protocol: string; createdAt: string; xml?: string }>;
+  /** Cartas enviadas à SEFAZ e ainda sem resposta. */
+  pendingCorrections?: Array<{ seq: number; text: string }>;
   cancellationReason?: string;
   cancellationProtocol?: string;
-  /** Cancelamento enviado ao provedor, ainda sem resposta da SEFAZ. */
-  cancellationRequestedAt?: string;
+  /** Evento de cancelamento com o protocolo da SEFAZ. */
+  cancellationXml?: string;
   lastCancellationError?: string;
   lastCancellationCode?: string;
   discountBrl?: number;
@@ -430,6 +627,8 @@ export interface FiscalDocument {
   items?: FiscalDocumentItem[];
   isReturn?: boolean;
   referenceAccessKey?: string;
+  /** Em notas do regime regular a partir de 01/03/2027: IBS e CBS ficaram fora da base do ICMS (ex.: decisão judicial). */
+  excludeIbsCbsFromIcmsBase?: boolean;
   attemptsHistory?: Array<{
     attempt: number;
     number: number;
@@ -438,65 +637,480 @@ export interface FiscalDocument {
     sefazMessage?: string;
     at: string;
   }>;
+  /** Emissão fora do caminho normal: 9 = NFC-e sem conexão; 6 e 7 = SEFAZ virtual de contingência. */
+  contingency?: 6 | 7 | 9;
+  emissionLockId?: string;
   issuedAt: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
 
-export type TaxAreaKey =
-  | 'racao_nutricao'
-  | 'farmacia_veterinaria'
-  | 'agropecuaria_defensivos'
-  | 'higiene_acessorios'
-  | 'sementes_insumos'
+/** Categorias da tabela de impostos da loja. */
+export type TaxGroupKey =
+  | 'racao_pet'
+  | 'racao_producao'
+  | 'medicamento_vet'
+  | 'vacina_vet'
+  | 'defensivo_agro'
+  | 'domissanitario'
+  | 'higiene_pet'
+  | 'semente_adubo'
+  | 'grao_alimento'
+  | 'acessorios'
+  | 'animal_vivo'
   | 'geral';
 
-export interface TaxAreaRule {
-  area: TaxAreaKey;
-  label: string;
-  icmsPercent: number;
-  pisPercent: number;
-  cofinsPercent: number;
-  ibsPercent: number;
-  cbsPercent: number;
-  cfopEntradaInterna: string;
-  cfopEntradaInterestadual: string;
-  csosnPadrao: string;
-  monofasicoPisCofins: boolean;
-  icmsSt: boolean;
+/** Animal de estimação ou criação: muda a redução do IBS e da CBS. */
+export type TaxPurpose = 'pet' | 'producao';
+
+export type PisCofinsKind = 'tributado' | 'monofasico' | 'aliquota_zero';
+
+/** ICMS da venda. `nota` segue o que a nota do fornecedor provar sobre a substituição tributária (ST). */
+export type IcmsTreatment = 'nota' | 'normal' | 'st_paga' | 'reduzida' | 'isento';
+
+/** O que a loja decidiu para um produto ou para um NCM. O que faltar vem da tabela. */
+export interface TaxChoice {
+  group?: TaxGroupKey;
+  purpose?: TaxPurpose;
+  icms?: IcmsTreatment;
+  icmsPercent?: number;
+  /** Fundo de pobreza deste produto. Zero é resposta: há estado que só o cobra de alguns. */
+  fcpPercent?: number;
+  icmsReductionPercent?: number;
+  cBenef?: string;
+  cest?: string;
+  pisCofins?: PisCofinsKind;
+  ibsCbsClass?: string;
+  /** CSOSN ou CST fora dos casos acima, indicado pelo contador. */
+  situation?: string;
 }
 
-export interface InboundItemTaxAdjustment {
-  itemNumber: number;
+export interface TaxGroupRule {
+  icms: IcmsTreatment;
+  icmsPercent?: number;
+  fcpPercent?: number;
+  icmsReductionPercent?: number;
+  cBenef?: string;
+  purpose?: TaxPurpose;
+  /** A loja preferiu tratar a categoria inteira como tributada, sem usar a lista da lei. */
+  ignorePisCofinsList?: boolean;
+}
+
+export interface NcmTaxRule extends TaxChoice {
+  ncm: string;
+}
+
+/** Respostas da primeira configuração. */
+export interface TaxSetupDraft {
+  /** Só no regime regular: define as alíquotas de PIS e COFINS. */
+  profit?: 'presumido' | 'real';
+  /** Só no regime regular: alíquota interna de ICMS e do fundo de pobreza (FCP) do estado da loja. */
+  icmsPercent?: number;
+  fcpPercent?: number;
+  /** Só no regime regular, a partir de 01/03/2027: exclui IBS e CBS da base do ICMS (ex.: decisão judicial). */
+  excludeIbsCbsFromIcmsBase?: boolean;
+  /** Processo judicial ou administrativo que respalda a exclusão acima (opcional, sai em infAdFisco). */
+  icmsBaseProcessNumber?: string;
+  groups: Record<TaxGroupKey, TaxGroupRule>;
+  ncmRules: NcmTaxRule[];
+  /** Produto que chega em nota e a loja ainda não tem: entra inativo para conferir ou já à venda, com a margem dada. */
+  newProducts: { active: boolean; markupPercent?: number };
+  accountantName?: string;
+  accountantCrc?: string;
+}
+
+/** Tabela confirmada. Vale só para a empresa, o estado e o regime em que foi confirmada. */
+export interface TaxSetup extends TaxSetupDraft {
+  version: number;
+  cnpj: string;
+  uf: string;
+  regime: TaxRegime;
+  confirmedAt: string;
+  confirmedByName: string;
+  /** Quando a loja deve conferir de novo: a lei muda. */
+  reviewBy: string;
+  hash: string;
+}
+
+/** O que a tela de ajuste precisa saber do produto. */
+export type TaxableProduct = Pick<Product, 'id' | 'name' | 'ncm' | 'cest' | 'origin' | 'taxByTable' | 'taxChoice' | 'stPaid' | 'stPaidFrom'>;
+
+export interface TaxProductNote extends TaxableProduct {
+  /** O que falta, o que conferir ou por que o produto ficou fora da tabela. */
+  text: string;
+}
+
+/** O que a tabela faz com os produtos da loja. As listas vêm cortadas; os totais, não. */
+export interface TaxImpact {
+  byTableTotal: number;
+  /** Continuam com os códigos digitados no cadastro. */
+  typedTotal: number;
+  changedTotal: number;
+  /** Produtos com a mesma mudança vêm juntos. */
+  changes: { before: string; after: string; count: number; names: string[] }[];
+  /** Sem imposto resolvido: a nota deles não sai. */
+  pendingTotal: number;
+  pending: TaxProductNote[];
+  reviewTotal: number;
+  review: TaxProductNote[];
+  /** Usam códigos que a tabela não produz e por isso não entram nela. */
+  outsideTotal: number;
+  outside: TaxProductNote[];
+}
+
+export interface TaxSetupStatus {
+  setup: TaxSetup | null;
+  /** Por que a tabela não vale agora; vazio quando vale. */
+  problem: string;
+  /** Confirmada há mais de seis meses. */
+  isReviewDue: boolean;
+  store: { razaoSocial: string; cnpj: string; uf: string; regime: TaxRegime };
+  /** Nulo enquanto a tabela não vale. */
+  impact: TaxImpact | null;
+}
+
+/** Prévia que o proprietário confere antes de confirmar. */
+export interface TaxSetupPreview {
+  problems: string[];
+  confirmations: string[];
+  /** Identifica exatamente esta tabela e estes textos. */
+  hash: string;
+  impact: TaxImpact;
+}
+
+export interface TaxAuditFinding {
+  productId: string;
   productName: string;
   ncm: string;
-  gtin: string;
-  taxArea: TaxAreaKey;
-  taxAreaLabel: string;
-  emitterUf: string;
-  storeUf: string;
-  interstate: boolean;
-  cfop: string;
-  csosn: string;
-  icmsPercent: number;
-  pisPercent: number;
-  cofinsPercent: number;
-  ibsPercent: number;
-  cbsPercent: number;
-  monofasicoPisCofins: boolean;
-  adjustmentNote: string;
+  /** `alerta`: a nota não sai ou sai errada. `info`: vale perguntar ao contador. */
+  severity: 'alerta' | 'info';
+  finding: string;
 }
 
+/** Conferência dos impostos de todo o catálogo. */
+export interface TaxAudit {
+  auditedProductsCount: number;
+  /** Produtos com PIS e COFINS já pagos na indústria. No Simples, essa receita vai separada no PGDAS. */
+  monofasicoCount: number;
+  /** Motivo para a tabela de impostos não valer, quando há produto que depende dela. */
+  problem: string;
+  findings: TaxAuditFinding[];
+}
+
+/** `produto`: só este. `ncm`: todos com o mesmo código. `digitado`: volta aos códigos escritos no cadastro. */
+export type TaxChoiceScope = 'produto' | 'ncm' | 'digitado';
+
+/** Aceite do lojista que mantém uma rotina fiscal ligada. */
+export interface FiscalAutomationConsentRef {
+  enabled: boolean;
+  consentId: string;
+  /** Empresa, município e ambiente em que o aceite foi dado. */
+  scope: string;
+  acceptedByName: string;
+  acceptedAt: string;
+}
+
+/** Quando a nota sai sozinha: venda no caixa, saída para entrega e retirada na loja. */
+export interface FiscalIssueTriggers {
+  counter: boolean;
+  delivery: boolean;
+  pickup: boolean;
+}
+
+export interface FiscalAutomationSettings {
+  issue?: FiscalAutomationConsentRef & { triggers: FiscalIssueTriggers };
+  inbound?: FiscalAutomationConsentRef;
+}
+
+export type ServiceInvoiceStatus = 'processing' | 'authorized' | 'rejected' | 'canceled';
+
+/** Nota de serviço (NFS-e) emitida pelo sistema nacional. */
+export interface ServiceInvoice {
+  id: string;
+  status: ServiceInvoiceStatus;
+  environment: FiscalDocument['environment'];
+  serie: string;
+  number: number;
+  /** Identificação da declaração (DPS): é por ela que se descobre se um envio sem resposta virou nota. */
+  dpsId: string;
+  accessKey: string;
+  serviceKey: string;
+  serviceName: string;
+  serviceCode: string;
+  description: string;
+  customerName: string;
+  customerDocument: string;
+  cityCode: string;
+  cityUf: string;
+  totalBrl: number;
+  message: string;
+  errorCode: string;
+  issuedAt: string;
+  canceledAt?: string;
+}
+
+/** O que o município da loja informou ao sistema nacional. */
+export interface CityServiceRules {
+  cityUf: string;
+  /** Vazio quando a loja pode emitir pelo sistema nacional. */
+  blockedReason: string;
+  services: { key: string; issRate: number | null }[];
+}
+
+/** Texto da ciência, com os dados da loja, que o proprietário lê antes de ligar uma rotina automática. */
+export interface FiscalAutomationTerm {
+  kind: 'issue' | 'inbound';
+  version: string;
+  paragraphs: string[];
+  confirmations: string[];
+  hash: string;
+  text: string;
+}
+
+/** Momento que fez a nota ser pedida; `manual` é a escolha do operador. */
+export type FiscalJobTrigger = 'counter' | 'delivery' | 'pickup' | 'manual';
+export type FiscalJobStatus = 'waiting' | 'running' | 'needs_action';
+
+export type FiscalSetupStepId =
+  | 'company'
+  | 'certificate'
+  | 'taxes'
+  | 'test_note'
+  | 'production'
+  | 'simples_rates'
+  | 'legacy_notes'
+  | 'issue'
+  | 'inbound'
+  | 'devices';
+
+/** Um passo para a loja começar a emitir, conferido pelo servidor. */
+export interface FiscalSetupStep {
+  id: FiscalSetupStepId;
+  title: string;
+  /** O que falta, ou como ficou. */
+  detail: string;
+  isDone: boolean;
+  /** A loja funciona sem ele. */
+  isOptional?: boolean;
+}
+
+/** O que a loja precisa saber sobre as notas sem abrir o Hub Fiscal. */
+export interface FiscalAlerts {
+  needsAction: number;
+  waiting: number;
+  /** Por que a emissão automática parou; vazio quando não parou. */
+  automationSuspended: string;
+  emissionPaused: boolean;
+}
+
+/** Nota que devia ter saído e ainda não saiu. */
+export interface FiscalJobView {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  kind: 'issue' | 'cancel_note';
+  trigger: FiscalJobTrigger;
+  model: '55' | '65';
+  status: FiscalJobStatus;
+  attempts: number;
+  nextAttemptAt: string;
+  lastError: string;
+  lastErrorCode: string;
+  /** CNPJ, município e ambiente citados no aviso de que a loja mudou; volta ao servidor quando o operador confirma. */
+  askedScope: string;
+  fiscalDocId: string;
+  createdAt: string;
+}
+
+export interface SanitizedFiscalConfigDTO {
+  storeId: string;
+  environment: FiscalEnvironment;
+  cnpjMasked: string;
+  hasCnpj: boolean;
+  razaoSocial: string;
+  nomeFantasia: string;
+  stateRegistration: string;
+  municipalRegistration: string;
+  phone: string;
+  address: { logradouro: string; numero: string; complemento: string; bairro: string; cep: string };
+  uf: string;
+  /** Código IBGE do município. */
+  cityCode: string;
+  cityName: string;
+  cityUf: string;
+  taxRegime: TaxRegime;
+  crt: '1' | '3' | '4';
+  /** Alíquotas efetivas de IBS e CBS dentro do Simples; obrigatórias nas notas a partir de março de 2027. */
+  simplesRates?: { ibs: number; cbs: number };
+  nfceSerie: string;
+  nfceNextNumber: number;
+  nfeSerie: string;
+  nfeNextNumber: number;
+  certificate: {
+    installed: boolean;
+    subject: string;
+    cnpjMasked: string;
+    validUntil: string;
+    thumbprint: string;
+    status: 'missing' | 'unreadable' | 'valid' | 'expiring_soon' | 'expired';
+  };
+  /** O que falta no cadastro para emitir. */
+  missingFields: string[];
+  /** Servidores que autorizam as notas do município gravado. */
+  sefazHosts: { nfe: string; nfce: string } | null;
+  supportsInutilization: boolean;
+  emissionPaused: boolean;
+  automation: {
+    issue: {
+      enabled: boolean;
+      suspendedReason: string;
+      triggers: FiscalIssueTriggers;
+      acceptedByName: string;
+      acceptedAt: string;
+    };
+    inbound: { enabled: boolean; suspendedReason: string; acceptedByName: string; acceptedAt: string };
+  };
+  /** Tabela de impostos confirmada e por que ela não vale agora (vazio quando vale). */
+  taxSetup: TaxSetup | null;
+  taxSetupProblem: string;
+  isDemo: boolean;
+  updatedAt?: string;
+}
+
+export interface InboundStockItem {
+  name: string;
+  productName: string;
+  isNew: boolean;
+  units: number;
+  unitCostBrl: number;
+  /** Impostos da venda deste produto no momento da entrada. */
+  taxes: string;
+  notices: string[];
+}
+
+/** Item de uma compra antes de entrar no estoque. */
+export interface PurchaseItemView {
+  index: number;
+  name: string;
+  supplierCode: string;
+  gtin: string;
+  ncm: string;
+  unit: string;
+  quantity: number;
+  /** Variação da loja que recebe o item; vazio quando é produto novo. */
+  variantId: string;
+  productName: string;
+  /** Unidades da loja em cada unidade da nota. */
+  unitsPerPackage: number;
+  /** Custo total do item, já com o que foi pago por fora e sem o imposto que a loja recupera. */
+  costBrl: number;
+  taxes: string;
+  /** O que só a loja sabe. Sem resposta, a nota não entra. */
+  question?: string;
+  notices: string[];
+}
+
+export interface PurchasePreview {
+  accessKey: string;
+  number: string;
+  supplierName: string;
+  issuedAt: string;
+  totalBrl: number;
+  alreadyInStock: boolean;
+  /** Por que os impostos dos produtos ainda não saem sozinhos; vazio quando a tabela da loja está valendo. */
+  taxProblem: string;
+  /** Motivos para a loja conferir e confirmar antes de lançar. */
+  warnings: string[];
+  items: PurchaseItemView[];
+}
+
+export interface PurchaseAnswer {
+  itemIndex: number;
+  /** Variação da loja, `new` para criar o produto ou `skip` para não lançar o item. */
+  target: string;
+  unitsPerPackage: number;
+}
+
+export interface InboundDfeDocument {
+  id: string;
+  accessKey: string;
+  nsu: string;
+  issuerName: string;
+  issuerCnpjMasked: string;
+  destinationCnpj?: string;
+  number: string;
+  serie: string;
+  issuedAt: string;
+  totalBrl: number;
+  manifestStatus: 'pendente' | 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
+  manifestProtocol?: string;
+  xmlAvailable: boolean;
+  xmlContent?: string;
+  importedToStock?: boolean;
+  /** O XML completo chegou e a entrada automática ainda não tratou a nota. */
+  stockQueued?: boolean;
+  /** A entrada automática deixou a nota para a loja conferir e lançar. */
+  stockReview?: boolean;
+  integratedItemsCount?: number;
+  autoIntegratedAt?: string;
+  /** O que entrou no estoque com a nota. */
+  stockItems?: InboundStockItem[];
+  /** O que a loja precisa responder ou conferir para a nota entrar, ou o que aconteceu com ela depois. */
+  stockQuestions?: string[];
+  /** O fornecedor cancelou a nota depois de emitir. */
+  canceledBySupplier?: boolean;
+  /**
+   * Limites da SEFAZ, contados da autorização: 10 dias para a ciência e 90 para confirmar ou recusar a compra.
+   * Somem quando a loja responde, para as consultas de prazo lerem só o que falta.
+   */
+  acknowledgeBy?: string;
+  answerBy?: string;
+  /** Aviso de que o prazo da ciência está acabando, enviado uma vez. */
+  acknowledgeReminderAt?: string;
+  /** Aviso de que o prazo da resposta final está acabando, enviado uma vez. */
+  answerReminderAt?: string;
+  /** CNPJ da loja e ambiente em que a nota foi recebida. */
+  captureScope?: string;
+  manifestedAt?: string;
+  /** Resposta em envio à SEFAZ: outra igual espera. */
+  acknowledgingUntilMs?: number;
+  answeringUntilMs?: number;
+  /** A SEFAZ recusou a ciência de vez, com o motivo: não adianta repetir. */
+  acknowledgeProblem?: string;
+  /** Ciência registrada pela rotina automática, ainda não lida por ninguém da loja. */
+  noticePending?: boolean;
+  noticeConfirmedAt?: string;
+  noticeConfirmedByName?: string;
+  provider: FiscalProviderKey;
+}
+
+export type InboundNotice = Pick<
+  InboundDfeDocument,
+  'id' | 'accessKey' | 'issuerName' | 'issuerCnpjMasked' | 'number' | 'issuedAt' | 'totalBrl' | 'acknowledgeBy' | 'answerBy' | 'importedToStock' | 'stockQuestions'
+>;
+
+/** Resultado de uma passagem da entrada automática. */
+export interface StockEntryResult {
+  integratedNotesCount: number;
+  totalItemsIntegrated: number;
+  /** Produtos novos que entraram sem preço, à espera da loja. */
+  productsToCheckCount: number;
+  waitingManualCount: number;
+  /** Compras de que a SEFAZ só mandou o resumo: o XML completo vem depois da ciência. */
+  waitingXmlCount: number;
+  beingAnsweredCount: number;
+  skippedAlreadyIntegratedCount: number;
+  notes: InboundDfeDocument[];
+}
+
+/** `AUTO`: a rotina que o proprietário ligou com a ciência dele. `MANUAL`: alguém da loja lançou a nota. */
 export type InboundAcceptanceMode = 'MANUAL' | 'AUTO';
 
-export type StoreNotificationType =
-  | 'inbound_nfe_auto_accepted'
-  | 'inbound_nfe_manual_accepted';
-
+/** Compra que entrou no estoque, como aparece no painel da loja. */
 export interface StoreNotification {
   id: string;
   storeId: string;
-  type: StoreNotificationType;
+  type: 'inbound_nfe_auto_accepted' | 'inbound_nfe_manual_accepted';
   title: string;
   message: string;
   acceptanceMode: InboundAcceptanceMode;
@@ -515,67 +1129,24 @@ export interface StoreNotification {
   updatedAt?: unknown;
 }
 
-export interface SanitizedFiscalConfigDTO {
-  storeId: string;
-  provider: FiscalProviderKey;
-  environment: FiscalEnvironment;
-  companyId: string;
-  cnpjMasked: string;
-  hasCnpj: boolean;
-  razaoSocial: string;
-  nomeFantasia: string;
-  stateRegistration: string;
-  uf: string;
-  taxRegime: TaxRegime;
-  crt: '1' | '3';
-  nfceSerie: string;
-  nfceNextNumber: number;
-  nfeSerie: string;
-  nfeNextNumber: number;
-  cscId: string;
-  hasCscToken: boolean;
-  cscTokenMasked: string;
-  hasApiKey: boolean;
-  apiKeyMasked: string;
-  hasApiSecret: boolean;
-  apiSecretMasked: string;
-  certificate: {
-    installed: boolean;
-    subject: string;
-    validUntil: string;
-    thumbprint: string;
-    status: 'missing' | 'valid' | 'expiring_soon' | 'expired';
-  };
-  inboundAcceptanceMode: InboundAcceptanceMode;
-  autoIntegrateInboundNfe?: boolean;
-  taxAreaRules?: TaxAreaRule[];
-  isDemo: boolean;
-  webhookUrl: string;
-  updatedAt?: string;
-}
-
-export interface InboundDfeDocument {
-  id: string;
-  accessKey: string;
-  nsu: string;
-  issuerName: string;
-  issuerCnpjMasked: string;
-  destinationCnpj?: string;
-  number: string;
-  serie: string;
-  issuedAt: string;
-  totalBrl: number;
-  manifestStatus: 'pendente' | 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
-  xmlAvailable: boolean;
-  xmlContent?: string;
-  importedToStock?: boolean;
-  integratedItemsCount?: number;
-  autoIntegratedAt?: string;
-  acceptanceModeApplied?: InboundAcceptanceMode;
-  acceptedAt?: string;
-  acceptedByUid?: string;
-  taxAdjustments?: InboundItemTaxAdjustment[];
-  provider: FiscalProviderKey;
+/** O que a janela de aviso mostra. */
+export interface InboundNotices {
+  /** À espera da ciência, dentro do prazo. */
+  awaiting: InboundNotice[];
+  /** Ciências que o sistema registrou sozinho e ninguém da loja leu ainda. */
+  acknowledged: InboundNotice[];
+  /** Compras sem confirmação nem recusa, com o prazo no fim. */
+  unanswered: InboundNotice[];
+  /** Compras que esperam uma resposta para entrar no estoque e notas canceladas depois de entrarem. */
+  review: InboundNotice[];
+  /** Por que a busca parou, quando depende da loja (certificado vencido, por exemplo). */
+  problem: string;
+  /** Vazios enquanto a loja não fez a primeira busca. */
+  lastSearchAt: string;
+  nextSearchAt: string;
+  isAutomatic: boolean;
+  /** Loja em homologação: as notas não têm valor fiscal. */
+  isTest: boolean;
 }
 
 export type PaymentProviderId =
@@ -644,6 +1215,8 @@ export interface StoreCheckoutOptionsDTO {
   enabledMethods: PaymentMethodKey[];
   /** Métodos em que a agência exige CPF/CNPJ de quem paga. */
   methodsRequiringDocument?: PaymentMethodKey[];
+  /** A loja emite a nota sozinha na entrega: o CPF ou CNPJ de quem recebe é obrigatório. */
+  requiresDeliveryDocument?: boolean;
   maxInstallments: number;
   pixDiscountPercent: number;
   recurringDiscountPercent: number;
@@ -709,6 +1282,13 @@ export interface FinancialEntry {
   updatedAt?: unknown;
 }
 
+/** Como uma conta foi paga e, se foi em dinheiro, em qual caixa ele entrou. */
+export type SettlePayment = {
+  paymentMethod: Exclude<FinancialEntry['paymentMethod'], 'crediario'>;
+  registerSessionId?: string;
+  isOutsideRegister?: boolean;
+};
+
 export interface StockTransfer {
   id: string;
   organizationId: string;
@@ -763,12 +1343,18 @@ export interface Product {
   gtin: string;
   ibsCbsClass: string;
   monofasicoPisCofins?: boolean;
-  taxArea?: TaxAreaKey;
   icmsPercent?: number;
   pisPercent?: number;
   cofinsPercent?: number;
   ibsPercent?: number;
   cbsPercent?: number;
+  /** Impostos calculados pela tabela da loja. Ausente: valem os códigos digitados no cadastro. */
+  taxByTable?: boolean;
+  /** Ajuste só deste produto; nenhuma compra muda. Vale para o NCM em que foi feito. */
+  taxChoice?: NcmTaxRule;
+  /** A última compra provou que o ICMS-ST já foi pago (ou que não foi), e qual nota provou. */
+  stPaid?: boolean;
+  stPaidFrom?: string;
   active: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -949,6 +1535,8 @@ export interface OrderLineItem {
   unitPrice: number;
   isBulk: boolean;
   excludeFromFiscal?: boolean;
+  /** Lotes de onde a venda do balcão saiu, para voltarem a eles se ela for desfeita. */
+  lots?: Array<{ batchId: string; qty: number }>;
 }
 
 export type PaymentStatus =
@@ -958,6 +1546,16 @@ export type PaymentStatus =
   | 'canceled'
   | 'refunded';
 
+export interface DeliveryFiscalAddress {
+  logradouro: string;
+  numero: string;
+  bairro: string;
+  codigoMunicipio: string;
+  cidade: string;
+  uf: string;
+  cep: string;
+}
+
 export interface StoreOrder {
   id: string;
   orderNumber: string;
@@ -966,6 +1564,11 @@ export interface StoreOrder {
   customerPhone: string;
   fulfillmentType: 'entrega' | 'retirada';
   deliveryAddress: string;
+  /** CPF ou CNPJ e endereço em campos: a nota de uma venda com entrega exige os dois. */
+  customerDocument?: string;
+  /** O CPF ou CNPJ pedido no caixa é de outra pessoa: a nota sai com este nome, e não com o do cliente da venda. */
+  noteRecipientName?: string;
+  deliveryFiscalAddress?: DeliveryFiscalAddress;
   paymentMethod: 'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto' | 'a_prazo';
   paymentStatus?: PaymentStatus;
   mpPaymentId?: string;
@@ -990,6 +1593,17 @@ export interface StoreOrder {
   frequencyDays: number;
   isDemoShowcase: boolean;
   fiscalDocId?: string;
+  /** Situação da nota ligada ao pedido, gravada pelo servidor. */
+  fiscalDocStatus?: FiscalDocumentStatus;
+  fiscalDocModel?: '55' | '65';
+  /** Quando a nota do pedido entrou na fila pela última vez. */
+  fiscalQueuedAt?: string;
+  /** A loja tirou a nota da lista de pendências sem emitir. */
+  fiscalNoteDismissed?: boolean;
+  /** Caixa em que a venda do balcão entrou. */
+  registerSessionId?: string;
+  /** O que o gerente precisa conferir numa venda feita sem internet. */
+  reviewNote?: string;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -1005,7 +1619,8 @@ export interface PdvSalePayload {
   paymentMethod: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
   discountPercent?: number;
   issueFiscalDoc?: 'none' | '65' | '55';
-  items: Array<{ variantId: string; qty: number }>;
+  /** O preço do cupom só vale na venda feita sem internet: com internet, quem define é o servidor. */
+  items: Array<{ variantId: string; qty: number; unitPrice?: number }>;
   createdOfflineAt?: string;
 }
 
@@ -1039,6 +1654,9 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   entregue: 'Entregue',
   cancelado: 'Cancelado',
 };
+
+/** Perfis de quem trabalha na loja. */
+export const STAFF_ROLES: readonly UserRole[] = ['admin', 'manager', 'cashier', 'stockist'];
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Administrador Geral',

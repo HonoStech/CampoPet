@@ -1,9 +1,10 @@
 /** Busca das notas emitidas contra o CNPJ da loja, de hora em hora, com todas as telas fechadas. */
+import { EntitlementError } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { isInboundAutomatic, loadFiscalContext, type FiscalContext } from './fiscalContext.ts';
 import { fiscalService } from './fiscalProvider.ts';
 import { FiscalError } from './fiscalErrors.ts';
-import { captureScheduleRef, reportCaptureProblem, scheduleCapture } from './inboundNotices.ts';
+import { captureScheduleRef, describeOutage, reportCaptureProblem, scheduleCapture } from './inboundNotices.ts';
 import { logStructured } from './logger.ts';
 import { GovConnectionError } from './sefaz/transport.ts';
 
@@ -43,7 +44,11 @@ async function captureStore(storeId: string, correlationId: string): Promise<boo
     // SEFAZ fora do ar volta logo. Certificado vencido ou plano sem o módulo fiscal dependem da loja.
     const isOffline = err instanceof GovConnectionError;
     const nextAtMs = Date.now() + (isOffline ? 15 : 6 * 60) * MINUTE;
-    if (ctx && !isOffline && err instanceof FiscalError) await reportCaptureProblem(ctx, nextAtMs, err.message, correlationId);
+    let problem = '';
+    if (err instanceof EntitlementError) problem = `O módulo fiscal não está ativo no plano da loja. ${err.message}`;
+    else if (isOffline) problem = await describeOutage(storeId);
+    else if (err instanceof FiscalError) problem = err.message;
+    if (ctx && problem) await reportCaptureProblem(ctx, nextAtMs, problem, correlationId);
     else await scheduleCapture(storeId, nextAtMs);
     logStructured('warn', 'fiscal.inbound.capture_failed', correlationId, { storeId, message: err instanceof Error ? err.message : 'erro' });
     return false;

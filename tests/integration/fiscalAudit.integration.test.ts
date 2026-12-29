@@ -29,7 +29,16 @@ import {
 import { createTestPfx } from '../support/testCertificate.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encryptSecret } from '../../server/secretVault.ts';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
+import { preparePrintableXml } from '../../server/sefaz/danfe.ts';
+import { readA1Certificate } from '../../server/sefaz/certificate.ts';
+import { isOrdinaryPurchase, readDistributedDocuments } from '../../server/sefaz/inboundXml.ts';
+import { getSvcUrl } from '@brasil-fiscal/nfe';
+import { normalizeEnvelope } from '../../server/sefaz/sefazGateway.ts';
 
 type Json = Record<string, unknown>;
 
@@ -354,6 +363,16 @@ test('FIS-17: teste de conexão só informa "em operação" quando a SEFAZ confi
   };
   const online = await check('2026-12-20T10:00:00Z');
   assert.deepEqual([online.ok, online.cStat, online.sefazStatus], [true, '107', 'online']);
+  assert.deepEqual((online.services as Json[]).map((s) => [s.label, s.ok]), [['NFC-e', true], ['NF-e', true]]);
+
+  // Só a NF-e fora do ar: a tela diz qual das duas parou.
+  h.gov.handler = (request, answer) => {
+    if (request.service === 'status' && !/nfce/i.test(request.host)) throw connectionLost(false);
+    return answer();
+  };
+  const partial = await check('2026-12-20T10:30:00Z');
+  assert.deepEqual([partial.ok, partial.sefazStatus], [false, 'offline']);
+  assert.deepEqual((partial.services as Json[]).map((s) => [s.label, s.ok]), [['NFC-e', true], ['NF-e', false]]);
 
   h.gov.handler = () => soapReply('NFeStatusServico4', '<retConsStatServ><cStat>108</cStat><xMotivo>Servico Paralisado Momentaneamente</xMotivo></retConsStatServ>');
   const paused = await check('2026-12-20T11:00:00Z');
@@ -573,13 +592,23 @@ test('FIS-30: em 2027 a nota do regime regular usa a CBS oficial; a partir da co
     assert.deepEqual(contributions, isCollected ? ['08', '08'] : ['01', '01'], day);
 
     const product = num('vProd');
-    assert.equal(num('vBC', readXmlBlock(line, 'ICMS')), product);
+    const icmsBlock = readXmlBlock(line, 'ICMS');
+    const icmsBase = num('vBC', icmsBlock);
+    const icmsValue = num('vICMS', icmsBlock);
     const taxes = r2(num('vIBSUF') + num('vIBSMun') + num('vCBS'));
     if (isCollected) {
-      const taxable = r2(product - r2(product * 0.18));
+      assert.equal(product, 276.63);
+      assert.equal(icmsBase, 300, 'a partir de 01/03/2027 IBS e CBS entram na base do ICMS por padrão');
+      assert.equal(icmsValue, 54);
+      const taxable = r2(product - icmsValue);
+      assert.equal(taxable, 222.63);
       assert.equal(num('vBC', readXmlBlock(line, 'IBSCBS')), taxable);
+      assert.equal(taxes, 23.37);
       assert.equal(taxes, r2(2 * r2(taxable * 0.0005) + r2(taxable * 0.104)));
-    } else assert.equal(product, 300, 'antes da cobrança o tributo só é informado');
+    } else {
+      assert.equal(product, 300, 'antes da cobrança o tributo só é informado');
+      assert.equal(icmsBase, product);
+    }
     const total = r2(product + (isCollected ? taxes : 0));
     assert.ok(total <= 300 && total >= 299.98, `total da nota ${total}`);
     assert.deepEqual([sentTag('tPag', 'pag'), Number(sentTag('vPag', 'pag')), docOf(res).totalBrl], ['17', 300, 300]);
@@ -697,8 +726,8 @@ test('FIS-36: notas recebidas — cursor, resumo, compra antiga fora do estoque,
   assert.equal(second.json?.integratedNotesCount, 1, 'resumo entra quando o XML é liberado');
   assert.ok(cursors().slice(1).every((c) => c >= 7), 'a consulta continua do cursor guardado');
 
-  const manual = await post('/inbound/auto-integrate', { targetAccessKey: antiga.accessKey });
-  assert.equal(manual.json?.integratedNotesCount, 1, 'a compra antiga entra quando o lojista pede');
+  const manual = await h.request('POST', `/api/${S}/stock/purchases`, { token: admin, body: { accessKey: antiga.accessKey } });
+  assert.equal(manual.status, 201, 'a compra antiga entra quando o lojista pede');
   assert.equal(lots().length, 3);
   assert.ok(!lots().includes(cancelada.accessKey), 'nota cancelada pelo fornecedor não dá entrada');
 });
@@ -1283,4 +1312,632 @@ test('FIS-62: com o plano encerrado, a loja vê, baixa, cancela e conclui as not
   assert.equal(docOf(await nfce({ clientTransactionId: 'fis62b' })).status, 'authorized', 'a que já saiu é transmitida');
   const canceled = await post(`/documents/${issued.id}/cancel`, { reason: 'Venda desfeita a pedido do cliente' });
   assert.equal(docOf(canceled)?.status ?? canceled.json?.status, 'canceled', canceled.text);
+});
+
+test('FIS-67: exclusão de IBS/CBS da base do ICMS em 2027 aplica processo no fisco e é espelhada na devolução da venda', async (t) => {
+  at(t, '2027-03-02T15:00:00Z');
+  const proc = '0000000-00.2026.8.26.0000';
+  await setFiscal({
+    taxRegime: 'regime_regular',
+    crt: '3',
+    taxSetup: {
+      version: 1,
+      cnpj: SYNTHETIC_STORE_1_CNPJ,
+      uf: 'SP',
+      regime: 'regime_regular',
+      confirmedAt: '2027-03-01T12:00:00.000Z',
+      confirmedByName: 'Dono',
+      reviewBy: '2027-09-01',
+      hash: 'test-hash',
+      profit: 'presumido',
+      icmsPercent: 18,
+      groups: {},
+      ncmRules: [],
+      newProducts: { active: false },
+      excludeIbsCbsFromIcmsBase: true,
+      icmsBaseProcessNumber: proc,
+    },
+  });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, pisPercent: 1.65, cofinsPercent: 7.6, ...TAXES });
+  const sale = await nfce({ clientTransactionId: 'fis67-sale', items: [item({ qty: 2 })] });
+  assert.equal(sale.status, 201, sale.text);
+  const [saleLine] = readXmlItems(h.gov.lastNote);
+  const num = (name: string, from = saleLine) => Number(readXmlTag(from, name));
+  assert.equal(num('vProd'), 276.22);
+  assert.equal(num('vBC', readXmlBlock(saleLine, 'ICMS')), 276.22);
+  assert.equal(num('vICMS', readXmlBlock(saleLine, 'ICMS')), 49.72);
+  assert.equal(num('vBC', readXmlBlock(saleLine, 'IBSCBS')), 226.5);
+  assert.ok(sentTag('infAdFisco').includes(proc), `infAdFisco deveria citar ${proc}: ${sentTag('infAdFisco')}`);
+
+  // Loja volta ao padrão (IBS/CBS na base), mas a devolução da venda anterior espelha a venda original.
+  await h.db.doc(`${S}/settings/fiscal`).update({ 'taxSetup.excludeIbsCbsFromIcmsBase': false, 'taxSetup.icmsBaseProcessNumber': '' });
+  const saleDoc = docOf(sale);
+  const ret = await nfe({
+    clientTransactionId: 'fis67-ret',
+    isReturn: true,
+    referenceAccessKey: String(saleDoc.accessKey),
+    items: [item({ qty: 2, originalItemNumber: 1, icmsPercent: 18, ...TAXES })],
+  });
+  assert.equal(ret.status, 201, ret.text);
+  const [retLine] = readXmlItems(h.gov.lastNote);
+  assert.equal(num('vProd', retLine), 276.22);
+  assert.equal(num('vBC', readXmlBlock(retLine, 'ICMS')), 276.22);
+  assert.equal(num('vICMS', readXmlBlock(retLine, 'ICMS')), 49.72);
+  assert.equal(num('vBC', readXmlBlock(retLine, 'IBSCBS')), 226.5);
+});
+
+test('FIS-68: devolução ao fornecedor em 2027 não remove IBS/CBS duas vezes e espelha a base do ICMS do XML da compra', async (t) => {
+  at(t, '2027-03-05T15:00:00Z');
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const build2027PurchaseXml = (params: {
+    accessKey: string;
+    number: number;
+    vProd: string;
+    vBC: string;
+    vICMS: string;
+    vIbsBc: string;
+    vIBS: string;
+    vCBS: string;
+    vNFTot: string;
+  }) =>
+    `<?xml version="1.0" encoding="UTF-8"?><nfeProc versao="4.00"><NFe><infNFe Id="NFe${params.accessKey}" versao="4.00">` +
+    `<ide><cUF>35</cUF><mod>55</mod><serie>1</serie><nNF>${params.number}</nNF><dhEmi>2027-03-02T10:00:00-03:00</dhEmi></ide>` +
+    `<emit><CNPJ>${VALID_CNPJ}</CNPJ><xNome>Fornecedor 2027 Ltda</xNome>` +
+    `<enderEmit><xLgr>Rua B</xLgr><nro>5</nro><xBairro>Industrial</xBairro><cMun>3550308</cMun><xMun>São Paulo</xMun><UF>SP</UF><CEP>01001000</CEP></enderEmit><IE>123456789</IE></emit>` +
+    `<dest><CNPJ>${SYNTHETIC_STORE_1_CNPJ}</CNPJ><xNome>CampoPet Loja Alpha</xNome></dest>` +
+    `<det nItem="1"><prod><cProd>R1</cProd><xProd>Ração 2027</xProd><NCM>23091000</NCM><CFOP>5102</CFOP><uCom>UN</uCom><qCom>1</qCom><vUnCom>${params.vProd}</vUnCom><vProd>${params.vProd}</vProd></prod>` +
+    `<imposto><ICMS><ICMS00><orig>0</orig><CST>00</CST><vBC>${params.vBC}</vBC><pICMS>12.0000</pICMS><vICMS>${params.vICMS}</vICMS></ICMS00></ICMS>` +
+    `<PIS><PISNT><CST>08</CST></PISNT></PIS><COFINS><COFINSNT><CST>08</CST></COFINSNT></COFINS>` +
+    `<IBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><vBC>${params.vIbsBc}</vBC>` +
+    `<gIBSUF><pIBSUF>0.0500</pIBSUF><vIBSUF>0.05</vIBSUF></gIBSUF>` +
+    `<gIBSMun><pIBSMun>0.0500</pIBSMun><vIBSMun>0.05</vIBSMun></gIBSMun><vIBS>${params.vIBS}</vIBS>` +
+    `<gCBS><pCBS>10.4000</pCBS><vCBS>${params.vCBS}</vCBS></gCBS></gIBSCBS></IBSCBS></imposto></det>` +
+    `<total><ICMSTot><vNF>${params.vProd}</vNF></ICMSTot><vNFTot>${params.vNFTot}</vNFTot></total>` +
+    `</infNFe></NFe></nfeProc>`;
+
+  // Caso A: fornecedor incluiu IBS/CBS na base do ICMS (referência SEFA-PR/Caneva).
+  const keyIn = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7201, yymm: '2703' });
+  const xmlIn = build2027PurchaseXml({
+    accessKey: keyIn,
+    number: 7201,
+    vProd: '115.07',
+    vBC: '125.57',
+    vICMS: '15.07',
+    vIbsBc: '100.00',
+    vIBS: '0.10',
+    vCBS: '10.40',
+    vNFTot: '125.57',
+  });
+  await h.db.doc(`${S}/fiscalInbound/n7201`).set({ id: 'n7201', accessKey: keyIn, issuedAt: '2027-03-02', xmlContent: xmlIn, manifestStatus: 'confirmacao' });
+  const srcIn = (await h.request('GET', `${API}/return-source/${keyIn}`, { token: admin })).json?.source as Json;
+  const origIn = (srcIn.items as Json[])[0];
+  assert.deepEqual([origIn.unitPrice, origIn.icmsPercent, origIn.ibsCbsClass], [115.07, 12, '000001']);
+  const retIn = await nfe({
+    clientTransactionId: 'fis68-in',
+    customerName: 'Fornecedor 2027 Ltda',
+    customerDocument: VALID_CNPJ,
+    customerAddress: srcIn.partyAddress,
+    customerUf: 'SP',
+    customerStateRegistration: srcIn.partyStateRegistration,
+    isReturn: true,
+    referenceAccessKey: keyIn,
+    items: [{ ...origIn, cfop: '', qty: 1, originalItemNumber: 1 }],
+  });
+  assert.equal(retIn.status, 201, retIn.text);
+  const [lineIn] = readXmlItems(h.gov.lastNote);
+  const num = (name: string, from: string) => Number(readXmlTag(from, name));
+  assert.equal(num('vProd', lineIn), 115.07);
+  assert.equal(num('vBC', readXmlBlock(lineIn, 'ICMS')), 125.57);
+  assert.equal(num('vICMS', readXmlBlock(lineIn, 'ICMS')), 15.07);
+  assert.equal(num('vBC', readXmlBlock(lineIn, 'IBSCBS')), 100);
+  assert.equal(num('vItem', lineIn), 125.57);
+
+  // Caso B: fornecedor excluiu IBS/CBS da base do ICMS.
+  const keyOut = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7202, yymm: '2703' });
+  const xmlOut = build2027PurchaseXml({
+    accessKey: keyOut,
+    number: 7202,
+    vProd: '114.95',
+    vBC: '114.95',
+    vICMS: '13.79',
+    vIbsBc: '101.16',
+    vIBS: '0.10',
+    vCBS: '10.52',
+    vNFTot: '125.57',
+  });
+  await h.db.doc(`${S}/fiscalInbound/n7202`).set({ id: 'n7202', accessKey: keyOut, issuedAt: '2027-03-02', xmlContent: xmlOut, manifestStatus: 'confirmacao' });
+  const srcOut = (await h.request('GET', `${API}/return-source/${keyOut}`, { token: admin })).json?.source as Json;
+  const origOut = (srcOut.items as Json[])[0];
+  const retOut = await nfe({
+    clientTransactionId: 'fis68-out',
+    customerName: 'Fornecedor 2027 Ltda',
+    customerDocument: VALID_CNPJ,
+    customerAddress: srcOut.partyAddress,
+    customerUf: 'SP',
+    customerStateRegistration: srcOut.partyStateRegistration,
+    isReturn: true,
+    referenceAccessKey: keyOut,
+    items: [{ ...origOut, cfop: '', qty: 1, originalItemNumber: 1 }],
+  });
+  assert.equal(retOut.status, 201, retOut.text);
+  const [lineOut] = readXmlItems(h.gov.lastNote);
+  assert.equal(num('vProd', lineOut), 114.95);
+  assert.equal(num('vBC', readXmlBlock(lineOut, 'ICMS')), 114.95);
+  assert.equal(num('vICMS', readXmlBlock(lineOut, 'ICMS')), 13.79);
+  assert.equal(num('vBC', readXmlBlock(lineOut, 'IBSCBS')), 101.16);
+  assert.equal(num('vItem', lineOut), 125.57);
+});
+
+// ----------------------------------------------------------------------------
+// Conferência do fiscal tributário
+// ----------------------------------------------------------------------------
+
+const REGULAR = { taxRegime: 'regime_regular', crt: '3' };
+const OTHER_STATE = { customerUf: 'MG', customerAddress: UBERLANDIA };
+
+test('FIS-69: a devolução do cliente repete a nota original mesmo se a tabela de impostos mudou depois', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const xampu = { productId: 'prod_racao_01', name: 'Xampu', ncm: '33079000', unit: 'UN', qty: 1, unitPrice: 100 };
+  const sold = docOf(await nfce({ clientTransactionId: 'fis69', items: [{ ...xampu, csosn: '00', icmsPercent: 18, ...TAXES }] }));
+  const { suggestTaxSetup } = await import('../../src/lib/itemTaxes.ts');
+  await setFiscal({ taxSetup: { ...suggestTaxSetup(), profit: 'real', icmsPercent: 20, fcpPercent: 2, version: 1, cnpj: SYNTHETIC_STORE_1_CNPJ, uf: 'SP', regime: 'regime_regular', confirmedAt: '2026-12-10T00:00:00Z', confirmedByName: 'M', reviewBy: '2027-06-01', hash: 'h' } });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ taxByTable: true, ncm: '33079000' });
+  // A tela não decide o imposto: mesmo enviado errado, vale o que a nota original guardou.
+  const res = await nfe({ clientTransactionId: 'fis69d', customerUf: 'SP', isReturn: true, referenceAccessKey: sold.accessKey, items: [{ ...xampu, csosn: '00', icmsPercent: 7, pisCofins: 'aliquota_zero', originalItemNumber: 1 }] });
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(['CST', 'pICMS', 'pFCP'].map((tag) => sentTag(tag, 'ICMS')), ['00', '18.0000', '']);
+  assert.deepEqual([sentTag('CST', 'PIS'), Number(sentTag('pPIS', 'PIS')), Number(sentTag('pCOFINS', 'COFINS'))], ['01', 0.65, 3]);
+});
+
+test('FIS-70: venda feita no Simples não é devolvida com imposto depois da troca de regime', async (t) => {
+  at(t, ANO_TESTE);
+  const sold = docOf(await nfce({ clientTransactionId: 'fis70' }));
+  await setFiscal(REGULAR);
+  const res = await nfe({ clientTransactionId: 'fis70d', customerUf: 'SP', isReturn: true, referenceAccessKey: sold.accessKey, items: [item({ icmsPercent: 18, ...TAXES, originalItemNumber: 1 })] });
+  assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_RETURN_REGIME_CHANGED'], res.text);
+  assert.equal(sentCount(), 1);
+});
+
+test('FIS-71: devolução de compra: no Simples o ICMS volta destacado com CSOSN 900; com ST ou IPI o sistema recusa', async () => {
+  const arrive = async (number: number, change: (xml: string) => string = (xml) => xml) => {
+    const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number });
+    const xml = buildSupplierNfeXml({ accessKey: key, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number, items: [{ code: 'A', name: 'Ração Lote Ruim', ncm: '23091000', cfop: '5102', qty: 2, unitPrice: 50, icmsPct: 18 }] });
+    await h.db.doc(`${S}/fiscalInbound/n${number}`).set({ id: `n${number}`, accessKey: key, issuedAt: '2026-10-15', xmlContent: change(xml), manifestStatus: 'confirmacao' });
+    const [original] = ((await h.request('GET', `${API}/return-source/${key}`, { token: admin })).json?.source as { items: Json[] }).items;
+    const res = await nfe({ clientTransactionId: `fis71_${number}`, customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerUf: 'SP', customerStateRegistration: '123456789', isReturn: true, referenceAccessKey: key, items: [{ ...original, cfop: '', qty: 1, originalItemNumber: 1 }] });
+    return { original, res };
+  };
+  const { res } = await arrive(7201);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(['CSOSN', 'vBC', 'pICMS', 'vICMS'].map((tag) => sentTag(tag, 'ICMS')), ['900', '50.00', '18.0000', '9.00']);
+  assert.deepEqual([sentTag('CFOP'), sentTag('vBC', 'ICMSTot'), sentTag('vICMS', 'ICMSTot')], ['5202', '50.00', '9.00']);
+
+  const withSt = await arrive(7202, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMS10><orig>2</orig><CST>10</CST><pICMS>18.00</pICMS><vICMSST>7.20</vICMSST></ICMS10>'));
+  assert.match(String(withSt.original.blockedReason), /ICMS-ST/);
+  assert.deepEqual([withSt.res.status, withSt.res.json?.error], [422, 'FISCAL_RETURN_TAX_NOT_SUPPORTED']);
+  const withIpi = await arrive(7203, (xml) => xml.replace('<PIS>', '<IPI><cEnq>999</cEnq><IPITrib><CST>50</CST><vIPI>10.00</vIPI></IPITrib></IPI><PIS>'));
+  assert.match(String(withIpi.res.json?.message), /IPI/);
+  assert.equal(sentCount(), 1);
+
+  // Regime regular devolvendo a fornecedor do Simples, que não destaca o ICMS: nenhuma alíquota é inventada.
+  await setFiscal(REGULAR);
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18 });
+  const fromSimples = await arrive(7204, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMSSN102><orig>0</orig><CSOSN>102</CSOSN></ICMSSN102>'));
+  assert.match(String(fromSimples.res.json?.message), /não inventa a alíquota/);
+});
+
+test('FIS-72: no regime regular, ICMS-ST pago aqui não cobre venda para outro estado', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const items = [item({ csosn: '60', cest: '2200100', ...TAXES })];
+  for (const [id, customerStateRegistration] of [['fis72a', ''], ['fis72b', '0623079040081']]) {
+    const res = await nfe({ clientTransactionId: id, ...OTHER_STATE, customerStateRegistration, items });
+    assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_ST_OTHER_STATE'], res.text);
+  }
+  assert.equal((await nfe({ clientTransactionId: 'fis72c', customerUf: 'SP', items })).status, 201);
+});
+
+test('FIS-73: CSOSN que só vale no Simples não vira venda sem ICMS no regime regular', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  for (const csosn of ['103', '400']) {
+    const res = await nfce({ clientTransactionId: `fis73_${csosn}`, items: [item({ csosn, ...TAXES })] });
+    assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_CSOSN_OF_SIMPLES'], res.text);
+  }
+  assert.equal(sentCount(), 0);
+});
+
+test('FIS-74: a partir da cobrança, insumo agropecuário para quem tem inscrição estadual não sai com IBS e CBS a mais', async (t) => {
+  await setFiscal(REGULAR);
+  await h.db.doc(`${S}/settings/main`).set({ ibsRatePercent: 0.1, cbsRatePercent: 10.4 }, { merge: true });
+  const items = [item({ csosn: '00', icmsPercent: 18, ibsCbsClass: '200038', ncm: '31052000' })];
+  const sell = (id: string, customerStateRegistration = '') => nfe({ clientTransactionId: id, customerUf: 'SP', customerStateRegistration, items });
+  at(t, '2027-02-10T15:00:00Z');
+  const before = await sell('fis74a', '110042490114');
+  assert.equal(before.status, 201, before.text);
+  t.mock.timers.setTime(Date.parse('2027-03-02T15:00:00Z'));
+  const blocked = await sell('fis74b', '110042490114');
+  assert.deepEqual([blocked.status, blocked.json?.error], [422, 'FISCAL_DEFERRAL_NOT_SUPPORTED'], blocked.text);
+  const consumer = await sell('fis74c');
+  assert.equal(consumer.status, 201, consumer.text);
+});
+
+test('FIS-75: em 2027 vPag acompanha vNFTot (evita rejeição 866) e DANFE usa vNFTot sem troco falso e sem deslocar fuso horário', async (t) => {
+  at(t, '2027-03-05T01:30:00Z'); // 2027-03-04 22:30:00-03:00 em Brasília
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '00', icmsPercent: 18, ...TAXES });
+  // R$ 13,47 (ICMS 18%, IBS 0.1%, CBS 10.4%) arredonda vNFTot para R$ 13,45 — vPag deve bater com vNFTot.
+  const res = await nfce({
+    clientTransactionId: 'fis75-1347',
+    paymentMethod: 'pix',
+    items: [item({ unitPrice: 13.47 })],
+  });
+  assert.equal(res.status, 201, res.text);
+  const xml = h.gov.lastNote;
+  const vNFTot = Number(readXmlTag(xml, 'vNFTot'));
+  const vPag = Number(readXmlTag(xml, 'vPag'));
+  assert.equal(vNFTot, 13.45);
+  assert.equal(vPag, vNFTot, 'vPag não pode ultrapassar vNFTot sem vTroco (rejeição 866)');
+
+  // Cópia de impressão do DANFE mantém hora local de Brasília e alinha vNF a vNFTot (sem mudar XML salvo).
+  const printable = preparePrintableXml(xml, false);
+  assert.equal(readXmlTag(readXmlBlock(printable, 'ICMSTot'), 'vNF'), '13.45');
+  assert.match(readXmlTag(printable, 'dhEmi'), /^2027-03-04T22:30:00$/);
+  assert.match(readXmlTag(xml, 'dhEmi'), /^2027-03-04T22:30:00-03:00$/);
+});
+
+test('FIS-76: Simples Nacional em 2027 informa a parte de IBS e a de CBS do DAS, sem os totais do regime regular (1118)', async (t) => {
+  at(t, '2027-03-05T15:00:00Z');
+  await setFiscal({ taxRegime: 'simples_nacional', crt: '1', simplesRates: { ibs: 0.0129, cbs: 1.1612 } });
+  const sell = async (clientTransactionId: string, ibsCbsClass: string) => {
+    const res = await nfce({ clientTransactionId, items: [item({ unitPrice: 1000, csosn: '102', ibsCbsClass })] });
+    assert.equal(res.status, 201, res.text);
+    return h.gov.lastNote;
+  };
+  const xml = await sell('fis76-sn2027', '000001');
+  const [line] = readXmlItems(xml);
+  const itemIbsCbs = readXmlBlock(line, 'IBSCBS');
+  const totIbsCbs = readXmlBlock(xml, 'IBSCBSTot');
+
+  assert.deepEqual([readXmlTag(itemIbsCbs, 'CST'), readXmlTag(itemIbsCbs, 'cClassTrib')], ['000', '000001']);
+  // O Anexo XVIII da LC 214/2025 já reparte IBS no DAS de 2027 e 2028: a nota não pode omitir.
+  assert.deepEqual([readXmlTag(itemIbsCbs, 'pIBSSN'), readXmlTag(itemIbsCbs, 'vIBSSN')], ['0.0129', '0.13']);
+  assert.deepEqual([readXmlTag(itemIbsCbs, 'pCBSSN'), readXmlTag(itemIbsCbs, 'vCBSSN')], ['1.1612', '11.61']);
+  assert.equal(itemIbsCbs.includes('<gIBSCBS>'), false);
+  assert.equal(totIbsCbs.includes('<gIBS>'), false, 'IBSCBSTot não pode carregar gIBS zerado do regime regular (rejeição 1118)');
+  assert.equal(totIbsCbs.includes('<gCBS>'), false, 'IBSCBSTot não pode carregar gCBS zerado do regime regular (rejeição 1118)');
+  assert.deepEqual([readXmlTag(totIbsCbs, 'vIBSSN'), readXmlTag(totIbsCbs, 'vCBSSN')], ['0.13', '11.61']);
+
+  // Na cópia de impressão, gTribSN não gera tabela RTC zerada.
+  const printable = preparePrintableXml(xml, false);
+  assert.equal(printable.includes('<IBSCBSTot>'), false);
+
+  // O item com redução leva o código da própria tabela, igual ao de qualquer emitente.
+  const reduced = readXmlBlock(readXmlItems(await sell('fis76-red', '200038'))[0], 'IBSCBS');
+  assert.deepEqual([readXmlTag(reduced, 'CST'), readXmlTag(reduced, 'cClassTrib')], ['200', '200038']);
+});
+
+test('FIS-77: bloqueia CST/CSOSN proibidos na NFC-e/MEI/não contribuinte (782/383/600/382), impede cBenef em CST 00 (931) e rejeita UF divergente (773/774)', async () => {
+  // MEI na NFC-e não aceita CSOSN 400 ou 900 (rejeição 782).
+  await setFiscal({ taxRegime: 'mei', crt: '4' });
+  const mei900 = await nfce({ clientTransactionId: 'fis77-mei', items: [item({ csosn: '900' })] });
+  assert.deepEqual([mei900.status, mei900.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+
+  // Simples Nacional com CSOSN 101 na NFC-e (rejeição 383) ou NF-e para não contribuinte (rejeição 600).
+  await setFiscal({ taxRegime: 'simples_nacional', crt: '1' });
+  const sn101Nfce = await nfce({ clientTransactionId: 'fis77-101a', items: [item({ csosn: '101' })] });
+  assert.deepEqual([sn101Nfce.status, sn101Nfce.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+  const sn101Nfe = await nfe({
+    clientTransactionId: 'fis77-101b',
+    customerUf: 'SP',
+    customerAddress: SYNTHETIC_ADDRESS,
+    items: [item({ csosn: '101' })],
+  });
+  assert.deepEqual([sn101Nfe.status, sn101Nfe.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+
+  // Regime Regular: CST 50/51 proibidos na NFC-e (rejeição 382) e cBenef não sai em CST 00 (rejeição 931).
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, ...TAXES });
+  const reg51 = await nfce({ clientTransactionId: 'fis77-51', items: [item({ csosn: '51', icmsPercent: 18, ...TAXES })] });
+  assert.deepEqual([reg51.status, reg51.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+
+  const reg00 = await nfce({
+    clientTransactionId: 'fis77-cbenef00',
+    items: [item({ csosn: '00', icmsPercent: 18, cBenef: 'SP020410', ...TAXES })],
+  });
+  assert.equal(reg00.status, 201, reg00.text);
+  assert.equal(h.gov.lastNote.includes('<cBenef>'), false, 'cBenef não deve sair em CST 00 (rejeição 931)');
+
+  // NF-e de entrega com UF informada divergente da UF do endereço é recusada (rejeições 773/774).
+  const mismatch = await nfe({
+    clientTransactionId: 'fis77-uf',
+    isDelivery: true,
+    customerUf: 'MG',
+    customerAddress: SYNTHETIC_ADDRESS, // SP
+    items: [item({ csosn: '00', icmsPercent: 18, ...TAXES })],
+  });
+  assert.deepEqual([mismatch.status, mismatch.json?.error], [400, 'FISCAL_RECIPIENT_UF_MISMATCH']);
+});
+
+test('FIS-78: SVC-AN usa o endereço unificado sefazvirtual.fazenda.gov.br, SOAP sem prefixo é aceito e inboundXml ignora retTransp e decodifica entidades numéricas', () => {
+  // O governo desligou svc.fazenda.gov.br (homologação em 16/07/2024, produção em 11/02/2025) e unificou o SVC-AN no endereço do SVAN.
+  assert.equal(new URL(getSvcUrl('SP', 'producao', 'NFeAutorizacao', 'SVC-AN')).host, 'www.sefazvirtual.fazenda.gov.br');
+  assert.equal(new URL(getSvcUrl('SP', 'homologacao', 'NFeAutorizacao', 'SVC-AN')).host, 'hom.sefazvirtual.fazenda.gov.br');
+  // Envelope SOAP 1.2 sem prefixo de namespace é normalizado.
+  assert.match(normalizeEnvelope('<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope"><Body><ok/></Body></Envelope>'), /<soap:Body><ok\/><\/soap:Body>/);
+
+  // isOrdinaryPurchase exige CFOP dentro de <prod> e ignora <retTransp><CFOP>5353</CFOP></retTransp>.
+  assert.equal(isOrdinaryPurchase('<NFe><ide><tpNF>1</tpNF><finNFe>1</finNFe></ide></NFe>'), false, 'sem CFOP não é compra comum');
+  assert.equal(
+    isOrdinaryPurchase(
+      '<NFe><ide><tpNF>1</tpNF><finNFe>1</finNFe></ide><det nItem="1"><prod><CFOP>5102</CFOP></prod></det><transp><retTransp><CFOP>5353</CFOP></retTransp></transp></NFe>',
+    ),
+    true,
+  );
+  // Entidades numéricas em xNome são decodificadas corretamente.
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7801 });
+  const { documents } = readDistributedDocuments(
+    [{ nsu: '000000000000001', schema: 'resNFe_v1.01', xml: `<resNFe><chNFe>${key}</chNFe><CNPJ>${VALID_CNPJ}</CNPJ><xNome>D&#39;Avila &amp; Cia &#x27;Pet&#x27;</xNome><dhEmi>2026-12-20T10:00:00-03:00</dhEmi><vNF>100.00</vNF></resNFe>` }],
+    SYNTHETIC_STORE_1_CNPJ,
+  );
+  assert.equal(documents[0]?.issuerName, "D'Avila & Cia 'Pet'");
+});
+
+test('FIS-79: certificado A1 OpenSSL 3 (PBES2) com senha acentuada funciona, Uso Denegado preserva nfeProc e cancelamento 155 gera procEventoNFe', async () => {
+  // 1. PFX gerado no OpenSSL 3 (PBES2) com senha acentuada (UTF-8) e senha errada classificada como FISCAL_CERTIFICATE_PASSWORD.
+  const dir = mkdtempSync(join(tmpdir(), 'campopet-pfx-'));
+  try {
+    const base = readA1Certificate(createTestPfx({ cnpj: SYNTHETIC_STORE_1_CNPJ, password: SYNTHETIC_PFX_PASSWORD }), SYNTHETIC_PFX_PASSWORD);
+    const keyPath = join(dir, 'key.pem');
+    const certPath = join(dir, 'cert.pem');
+    const pfxPath = join(dir, 'modern.pfx');
+    writeFileSync(keyPath, base.privateKeyPem);
+    writeFileSync(certPath, base.certPem);
+    execFileSync('openssl', ['pkcs12', '-export', '-inkey', keyPath, '-in', certPath, '-out', pfxPath, '-passout', 'env:PASS'], {
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', PASS: 'Ação123!' },
+    });
+    const pfx = readFileSync(pfxPath);
+    const opened = readA1Certificate(pfx, 'Ação123!');
+    assert.equal(opened.cnpj, SYNTHETIC_STORE_1_CNPJ);
+    assert.throws(() => readA1Certificate(pfx, 'SenhaErrada!'), (err: { code?: string }) => err.code === 'FISCAL_CERTIFICATE_PASSWORD');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 2. Uso Denegado (cStat 302) guarda o nfeProc protocolado para guarda legal.
+  reject('302', 'Uso Denegado: Irregularidade fiscal do destinatário');
+  const denied = await nfe({ clientTransactionId: 'fis79-denegada', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS });
+  const deniedDoc = docOf(denied);
+  assert.deepEqual([deniedDoc.status, deniedDoc.sefazCode], ['rejected', '302']);
+  const storedDenied = (await h.db.doc(`${S}/fiscalDocuments/${deniedDoc.id}`).get()).data() as Json;
+  assert.match(String(storedDenied.xmlContent || ''), /<nfeProc\b.*<protNFe\b/s, 'Uso Denegado precisa preservar nfeProc');
+
+  // 3. Cancelamento aceito fora do prazo (cStat 155) monta <procEventoNFe> completo.
+  goOnline();
+  const okNote = docOf(await nfe({ clientTransactionId: 'fis79-cancel155', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  assert.equal(okNote.status, 'authorized');
+  h.gov.handler = (request, answer) => {
+    const reply = answer();
+    if (request.service !== 'evento') return reply;
+    const updated = reply.body
+      .toString('utf8')
+      .replace(/<cStat>135<\/cStat>/g, '<cStat>155</cStat>')
+      .replace(/Evento registrado e vinculado a NF-e/g, 'Cancelamento homologado fora de prazo');
+    return { ...reply, body: Buffer.from(updated, 'utf8') };
+  };
+  const canceled = await post(`/documents/${okNote.id}/cancel`, { reason: 'Cancelamento fora de prazo autorizado pela SEFAZ' });
+  assert.equal(canceled.status, 200, canceled.text);
+  const storedCanceled = (await h.db.doc(`${S}/fiscalDocuments/${okNote.id}`).get()).data() as Json;
+  assert.match(String(storedCanceled.cancellationXml || ''), /<procEventoNFe\b.*<evento\b.*<retEvento\b/s);
+});
+
+test('FIS-80: NF-e no balcão para consumidor que mora em outro estado continua sendo operação interna', async () => {
+  const customerAddress = { ...SYNTHETIC_ADDRESS, uf: 'MG', cidade: 'Belo Horizonte', codigoMunicipio: '3106200', cep: '30110000' };
+  // A emissão automática e a fila não informam a UF da operação quando o cliente não tem inscrição estadual.
+  const inStore = await nfe({ clientTransactionId: 'fis80-balcao', customerAddress });
+  assert.equal(inStore.status, 201, inStore.text);
+  assert.deepEqual([sentTag('idDest'), sentTag('indPres'), sentTag('CFOP')], ['1', '1', '5102']);
+
+  const delivered = await nfe({ clientTransactionId: 'fis80-entrega', isDelivery: true, customerUf: 'MG', customerAddress });
+  assert.equal(delivered.status, 201, delivered.text);
+  assert.deepEqual([sentTag('idDest'), sentTag('indPres'), sentTag('CFOP')], ['2', '9', '6108']);
+});
+
+test('FIS-81: contingência offline preserva XML após retentativa falha, pedido gravado impede adulteração e CC-e 573 não duplica histórico', async () => {
+  // 1. NFC-e offline (tpEmis=9) preserva contingency e signedXml mesmo se a retentativa falhar sem rede (DANFE segue imprimível).
+  goOffline(['autorizacao', 'consulta'], false);
+  const offlineRes = await nfce({ clientTransactionId: 'fis81-off' });
+  assert.equal(offlineRes.status, 201, offlineRes.text);
+  const offDoc = docOf(offlineRes);
+  assert.deepEqual([offDoc.status, offDoc.contingency], ['pending_contingency', 9]);
+  const offXml = String((read(`fiscalDocuments/${offDoc.id}`) as Json).xmlContent || '');
+  assert.match(offXml, /<tpEmis>9<\/tpEmis>/);
+
+  // Retentativa ainda sem rede falha com 503, mas NÃO apaga contingency=9 nem xmlContent.
+  const retryFail = await nfce({ clientTransactionId: 'fis81-off' });
+  assert.equal(retryFail.status, 503, retryFail.text);
+  const afterRetry = read(`fiscalDocuments/${offDoc.id}`) as Json;
+  assert.equal(afterRetry.contingency, 9);
+  assert.equal(afterRetry.accessKey, offDoc.accessKey);
+  assert.equal(afterRetry.xmlContent, offXml);
+  const pdf = await h.request('GET', `${API}/documents/${offDoc.id}/pdf`, { token: admin });
+  assert.equal(pdf.status, 200, 'DANFE da NFC-e offline continua imprimível após falha na retentativa');
+
+  // 2. Pedido já salvo com itens: o servidor ignora itens e desconto adulterados enviados no corpo HTTP.
+  goOnline();
+  await h.db.doc(`${S}/orders/ped81`).set({
+    orderNumber: 'PED-81',
+    status: 'entregue',
+    itemsPayload: JSON.stringify([
+      { productId: 'prod_racao_01', variantId: 'var_racao_01', productName: 'Ração Premium', label: '15kg', qty: 1, unitPrice: 150 },
+    ]),
+    subtotalBrl: 150,
+    discountBrl: 0,
+    totalBrl: 150,
+  });
+  const tampered = await post('/nfce/emit', {
+    orderOrSaleId: 'ped81',
+    paymentMethod: 'pix',
+    discountBrl: 149,
+    items: [item({ unitPrice: 0.01 })],
+  });
+  assert.equal(tampered.status, 201, tampered.text);
+  assert.deepEqual([sentTag('vProd', 'ICMSTot'), sentTag('vDesc', 'ICMSTot'), sentTag('vNF', 'ICMSTot')], ['150.00', '0.00', '150.00']);
+
+  // 3. CC-e repetida após 573 não cria entrada duplicada no histórico quando a sequência já foi gravada.
+  const okNfe = docOf(await nfe({ clientTransactionId: 'fis81-cce', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  const cceText = 'Correcao de endereco de entrega sem alteracao de valor';
+  await h.db.doc(`${S}/fiscalDocuments/${okNfe.id}`).update({
+    cceHistory: [{ seq: 1, text: cceText, protocol: '135260000000001', createdAt: '2026-12-20T10:00:00Z' }],
+    pendingCorrections: [{ seq: 1, text: cceText }],
+  });
+  refuseEvents('573', 'Duplicidade de Evento');
+  const retryCce = await post(`/nfe/${okNfe.id}/cce`, { text: cceText });
+  assert.equal(retryCce.status, 200, retryCce.text);
+  assert.equal(retryCce.json?.protocol, '135260000000001');
+  const storedNfe = read(`fiscalDocuments/${okNfe.id}`) as Json;
+  assert.equal((storedNfe.cceHistory as Json[]).length, 1, 'histórico de CC-e não duplica a mesma sequência');
+});
+
+test('FIS-82: gerente não rebaixa produção para teste, downloadXml serve denegada/inutilizada, justificativas sanitizadas e idempotência de eventos', async () => {
+  // 1. Apenas proprietário (admin) pode sair de produção; número acima de 999.999.999 é recusado.
+  await setFiscal({ environment: 'producao' });
+  const mgrDowngrade = await h.request('PUT', `${API}/config`, { token: SYNTHETIC_TOKENS.managerS1, body: { environment: 'homologacao' } });
+  assert.deepEqual([mgrDowngrade.status, mgrDowngrade.json?.error], [403, 'FISCAL_PRODUCTION_OWNER_ONLY']);
+  const tooHigh = await h.request('PUT', `${API}/config`, { token: admin, body: { nfceNextNumber: 1_000_000_000 } });
+  assert.deepEqual([tooHigh.status, tooHigh.json?.error], [400, 'FISCAL_NUMBER_INVALID']);
+  const ownerDowngrade = await h.request('PUT', `${API}/config`, { token: admin, body: { environment: 'homologacao' } });
+  assert.equal(ownerDowngrade.status, 200, ownerDowngrade.text);
+
+  // 2. downloadXml libera XML de Uso Denegado (nfeProc) e de inutilização (status inutilized).
+  reject('302', 'Uso Denegado');
+  const denied = docOf(await nfe({ clientTransactionId: 'fis82-denegada', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  const deniedXmlRes = await h.request('GET', `${API}/documents/${denied.id}/xml`, { token: admin });
+  assert.equal(deniedXmlRes.status, 200, deniedXmlRes.text);
+  assert.match(deniedXmlRes.text, /<nfeProc\b/);
+
+  goOnline();
+  await setFiscal({ uf: 'MG', cityCode: '3106200' });
+  const inut = await post('/inutilize', { model: '55', serie: '001', startNumber: 50, endNumber: 52, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.equal(inut.status, 200, inut.text);
+  const inutXmlRes = await h.request('GET', `${API}/documents/${String(inut.json?.docId)}/xml`, { token: admin });
+  assert.equal(inutXmlRes.status, 200, inutXmlRes.text);
+  assert.match(inutXmlRes.text, /InutNFe|retInutNFe/);
+  await setFiscal({ uf: 'SP', cityCode: '3550308' });
+
+  // 3. Justificativas validadas após officialText() (emojis removidos) + desconhecimento curto + chave DV inválida + manifestação repetida no-op.
+  const okNote = docOf(await nfe({ clientTransactionId: 'fis82-ok', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  const shortEmojiCancel = await post(`/documents/${okNote.id}/cancel`, { reason: '12345678901234🎉🎉🎉' });
+  assert.deepEqual([shortEmojiCancel.status, shortEmojiCancel.json?.error], [400, 'FISCAL_CANCEL_REASON_TOO_SHORT']);
+  const shortEmojiCce = await post(`/nfe/${okNote.id}/cce`, { text: '12345678901234🎉🎉🎉' });
+  assert.deepEqual([shortEmojiCce.status, shortEmojiCce.json?.error], [400, 'FISCAL_CCE_TOO_SHORT']);
+
+  const badKey = `${makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8201 }).slice(0, 43)}9`;
+  const validKey = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8202 });
+  const badKeyRes = await post(`/inbound/${badKey === validKey ? `${validKey.slice(0, 43)}0` : badKey}/manifest`, { eventType: 'ciencia' });
+  assert.equal(badKeyRes.status, 400);
+
+  await h.db.doc(`${S}/fiscalInbound/n82`).set({ id: 'n82', accessKey: validKey, manifestStatus: 'pendente', issuedAt: '2026-12-20' });
+  const shortDesc = await post(`/inbound/${validKey}/manifest`, { eventType: 'desconhecimento', justification: 'curta' });
+  assert.deepEqual([shortDesc.status, shortDesc.json?.error], [400, 'FISCAL_MANIFEST_JUSTIFICATION_INVALID']);
+  const firstConfirm = await post(`/inbound/${validKey}/manifest`, { eventType: 'confirmacao' });
+  assert.equal(firstConfirm.status, 200, firstConfirm.text);
+  const callsBefore = h.gov.calls.length;
+  const repeatConfirm = await post(`/inbound/${validKey}/manifest`, { eventType: 'confirmacao' });
+  assert.equal(repeatConfirm.status, 200, repeatConfirm.text);
+  assert.equal(h.gov.calls.length, callsBefore, 'repetição do mesmo evento não chama a SEFAZ de novo');
+  assert.equal(repeatConfirm.json?.protocol, firstConfirm.json?.protocol);
+});
+
+test('FIS-83: inutilização valida série/limite/sentNotes, devolução isola ambiente e preserva cBenef/pisCofins, e jobs/run lê jobId direto', async () => {
+  // 1. Inutilização recusa série inválida e número > 999.999.999; bloqueia número presente em lock.sentNotes.
+  const badSerie = await post('/inutilize', { model: '65', serie: 'abc', startNumber: 10, endNumber: 12, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.deepEqual([badSerie.status, badSerie.json?.error], [400, 'FISCAL_SERIE_INVALID']);
+  const badEnd = await post('/inutilize', { model: '65', serie: '001', startNumber: 10, endNumber: 1_000_000_000, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.equal(badEnd.status, 400);
+
+  const sentKey = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', serie: '001', number: 77 });
+  await h.db.doc(`${S}/fiscalEmissionLocks/lock_fis83`).set({
+    model: '65',
+    environment: 'homologacao',
+    serie: '001',
+    allocatedNumber: 78,
+    state: 'failed_recoverable',
+    sentNotes: [{ accessKey: sentKey, signedXml: '<NFe/>', issuedAt: new Date().toISOString() }],
+  });
+  const blockedSent = await post('/inutilize', { model: '65', serie: '001', startNumber: 75, endNumber: 77, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.deepEqual([blockedSent.status, blockedSent.json?.error], [409, 'FISCAL_NUMBER_RANGE_OVERLAP']);
+
+  // 2. getReturnSource isola ambiente e parsePurchaseForReturn preserva cBenef e pisCofins (04 -> monofasico).
+  const sold = docOf(await nfe({ clientTransactionId: 'fis83-sale', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  // Simula uma devolução gravada no outro ambiente (production) com a mesma chave: não pode abater saldo em homologacao.
+  await h.db.doc(`${S}/fiscalDocuments/ret_prod_other`).set({
+    id: 'ret_prod_other',
+    isReturn: true,
+    status: 'authorized',
+    environment: 'production',
+    referenceAccessKey: sold.accessKey,
+    items: [{ itemNumber: 1, originalItemNumber: 1, qty: 1 }],
+  });
+  const srcHomolog = await h.request('GET', `${API}/return-source/${sold.id}`, { token: admin });
+  assert.equal(srcHomolog.status, 200, srcHomolog.text);
+  assert.equal(((srcHomolog.json?.source as Json).items as Json[])[0].availableQty, 1);
+
+  await setFiscal({ environment: 'producao' });
+  const crossEnv = await h.request('GET', `${API}/return-source/${sold.id}`, { token: admin });
+  assert.deepEqual([crossEnv.status, crossEnv.json?.error], [409, 'FISCAL_ENVIRONMENT_MISMATCH']);
+  await setFiscal({ environment: 'homologacao' });
+
+  // Compra com PIS/COFINS CST 04 (monofásico) e cBenef no XML do fornecedor.
+  const purchaseKey = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8301 });
+  const baseXml = buildSupplierNfeXml({
+    accessKey: purchaseKey,
+    supplierCnpj: VALID_CNPJ,
+    supplierName: 'Distribuidora Pet',
+    destCnpj: SYNTHETIC_STORE_1_CNPJ,
+    items: [{ code: 'P1', name: 'Vacina Monofasica', ncm: '30023090', cfop: '5102', unit: 'UN', qty: 2, unitPrice: 50 }],
+  });
+  const purchaseXml = baseXml
+    .replace('<cProd>P1</cProd>', '<cProd>P1</cProd><cBenef>SP000001</cBenef>')
+    .replace(/<PIS>[\s\S]*?<\/PIS>/, '<PIS><PISNT><CST>04</CST></PISNT></PIS>')
+    .replace(/<COFINS>[\s\S]*?<\/COFINS>/, '<COFINS><COFINSNT><CST>04</CST></COFINSNT></COFINS>');
+  await h.db.doc(`${S}/fiscalInbound/inb83`).set({
+    id: 'inb83',
+    accessKey: purchaseKey,
+    xmlContent: purchaseXml,
+    manifestStatus: 'ciencia',
+    issuedAt: '2026-12-20',
+  });
+  const purchaseSrc = await h.request('GET', `${API}/return-source/${purchaseKey}`, { token: admin });
+  assert.equal(purchaseSrc.status, 200, purchaseSrc.text);
+  const [purchaseItem] = ((purchaseSrc.json?.source as Json).items as Json[]);
+  assert.deepEqual([purchaseItem.cBenef, purchaseItem.pisCofins], ['SP000001', 'monofasico']);
+
+  // 3. POST /fiscal/jobs/run bloqueia jobId de outra loja (404) e jobId com barra (404).
+  await h.db.doc('fiscalJobs/other_store__ord1').set({ storeId: 'store_other', orderId: 'ord1', status: 'waiting' });
+  const crossJob = await post('/jobs/run', { jobId: 'other_store__ord1' });
+  assert.deepEqual([crossJob.status, crossJob.json?.error], [404, 'FISCAL_JOB_NOT_FOUND']);
+  const slashJob = await post('/jobs/run', { jobId: 'a/b' });
+  assert.deepEqual([slashJob.status, slashJob.json?.error], [404, 'FISCAL_JOB_NOT_FOUND']);
+});
+
+test('FIS-84: devolução de compra leva o cBenef do fornecedor do mesmo estado, e não o de outro estado (rejeição 946)', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const giveBack = async (number: number, ufCode: string, uf: string, cBenef: string) => {
+    const key = makeValidAccessKey({ ufCode, cnpj14: VALID_CNPJ, model: '55', number });
+    const xml = buildSupplierNfeXml({ accessKey: key, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number, items: [{ code: 'A', name: 'Ração Reduzida', ncm: '23099010', cfop: uf === 'SP' ? '5102' : '6102', qty: 2, unitPrice: 50, icmsPct: 12 }] })
+      .replace('<ICMS00><CST>00</CST><pICMS>12.00</pICMS></ICMS00>', '<ICMS20><orig>0</orig><CST>20</CST><pRedBC>60.00</pRedBC><pICMS>12.00</pICMS></ICMS20>')
+      .replace('</imposto>', '<IBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><gIBSUF><pIBSUF>0.1000</pIBSUF></gIBSUF><gIBSMun><pIBSMun>0.0000</pIBSMun></gIBSMun><gCBS><pCBS>0.9000</pCBS></gCBS></gIBSCBS></IBSCBS></imposto>')
+      .replace('<cProd>A</cProd>', `<cProd>A</cProd><cBenef>${cBenef}</cBenef>`);
+    await h.db.doc(`${S}/fiscalInbound/n${number}`).set({ id: `n${number}`, accessKey: key, issuedAt: '2026-10-15', xmlContent: xml, manifestStatus: 'confirmacao' });
+    const [original] = ((await h.request('GET', `${API}/return-source/${key}`, { token: admin })).json?.source as { items: Json[] }).items;
+    const address = uf === 'SP' ? SYNTHETIC_ADDRESS : { ...SYNTHETIC_ADDRESS, codigoMunicipio: '4106902', cidade: 'Curitiba', uf, cep: '80010000' };
+    const res = await nfe({ clientTransactionId: `fis84_${number}`, customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerUf: uf, customerAddress: address, customerStateRegistration: '123456789', isReturn: true, referenceAccessKey: key, items: [{ ...original, cfop: '', qty: 1, originalItemNumber: 1 }] });
+    assert.equal(res.status, 201, res.text);
+    return [sentTag('CST', 'ICMS'), sentTag('cBenef')];
+  };
+  assert.deepEqual(await giveBack(8401, '35', 'SP', 'SP802001'), ['20', 'SP802001']);
+  assert.deepEqual(await giveBack(8402, '41', 'PR', 'PR820001'), ['20', '']);
 });

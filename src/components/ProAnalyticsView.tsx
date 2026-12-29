@@ -16,14 +16,11 @@ import {
   type OrgBillingOverviewResponse,
 } from '../lib/apiClient.ts';
 import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
+import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
-import { calculateAbcCurve, daysUntil, formatBRL, todayIsoDate } from '../lib/utils.ts';
-import type {
-  Product,
-  ProductBatch,
-  ProductVariant,
-  StockTransfer,
-} from '../types/domain.ts';
+import { calculateAbcCurve, daysUntil, formatBRL, formatQty, parseDecimalInput, todayIsoDate } from '../lib/utils.ts';
+import type { Product, ProductBatch, ProductVariant, StockTransfer, TaxAudit } from '../types/domain.ts';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface ProAnalyticsViewProps {
   storeId: string;
@@ -60,29 +57,17 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
   const [branchCnpj, setBranchCnpj] = useState('');
 
   const [transferTargetId, setTransferTargetId] = useState('');
-  const [transferVariantId, setTransferVariantId] = useState(variants[0]?.id || '');
-  const [transferQty, setTransferQty] = useState('2');
+  const [transferVariantId, setTransferVariantId] = useState('');
+  const [transferQty, setTransferQty] = useState('');
 
-  const [auditResult, setAuditResult] = useState<{
-    auditedProductsCount: number;
-    monofasicoCount: number;
-    findings: Array<{
-      productId: string;
-      productName: string;
-      ncm: string;
-      cfop: string;
-      severity: 'alerta' | 'info';
-      finding: string;
-      monofasicoEligible: boolean;
-    }>;
-  } | null>(null);
-
+  const [auditResult, setAuditResult] = useState<TaxAudit | null>(null);
+  const [shownFindings, setShownFindings] = useState(LIST_STEP);
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const abcRows = useMemo(() => calculateAbcCurve(variants).slice(0, 12), [variants]);
+  const abcRows = useMemo(() => calculateAbcCurve(variants, batches).slice(0, 12), [variants, batches]);
 
   const expiryLosses = useMemo(() => {
     const today = todayIsoDate();
@@ -131,7 +116,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
       setBranchName('');
       setBranchCity(EMPTY_CITY);
       setBranchCnpj('');
-      setFeedback(`Filial "${res.store.name}" criada e vinculada à organização.`);
+      setFeedback(`Filial "${res.store.name}" criada. Para entrar nela, escolha a loja no alto da tela.`);
       await onRefresh();
     } catch (err) {
       if (err instanceof ApiEntitlementError) onEntitlementError(err);
@@ -144,6 +129,11 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!transferTargetId || !transferVariantId) return;
+    const quantity = parseDecimalInput(transferQty);
+    if (!quantity) {
+      setErrorMsg('Informe a quantidade que vai para a outra loja.');
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -151,8 +141,9 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
         sourceStoreId: storeId,
         targetStoreId: transferTargetId,
         variantId: transferVariantId,
-        quantity: Math.max(0.1, Number(transferQty) || 1),
+        quantity,
       });
+      setTransferQty('');
       setFeedback('Transferência de saldo entre as lojas concluída.');
       await onRefresh();
     } catch (err) {
@@ -167,8 +158,8 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await fetchProTaxAuditViaServer(storeId);
-      setAuditResult(res);
+      setAuditResult(await fetchProTaxAuditViaServer(storeId));
+      setShownFindings(LIST_STEP);
     } catch (err) {
       if (err instanceof ApiEntitlementError) onEntitlementError(err);
       else setErrorMsg(classifyError(err).userMessage);
@@ -286,9 +277,17 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
               </p>
             ) : (
               <form onSubmit={handleTransfer} className="space-y-2.5">
-                <div className="grid gap-2 sm:grid-cols-3">
+                <SearchPicker
+                  {...VARIANT_SEARCH}
+                  label="Produto"
+                  items={variants}
+                  value={transferVariantId}
+                  onChange={setTransferVariantId}
+                />
+                <div className="grid gap-2 sm:grid-cols-2">
                   <select
                     required
+                    aria-label="Loja de destino"
                     value={transferTargetId}
                     onChange={(e) => setTransferTargetId(e.target.value)}
                     className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
@@ -300,22 +299,12 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
                       </option>
                     ))}
                   </select>
-                  <select
-                    required
-                    value={transferVariantId}
-                    onChange={(e) => setTransferVariantId(e.target.value)}
-                    className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                  >
-                    {variants.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.productName} ({v.label}) · {v.stockQty}
-                      </option>
-                    ))}
-                  </select>
                   <input
-                    type="number"
-                    min="0.1"
-                    step="0.1"
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="Quantidade"
+                    required
+                    aria-label="Quantidade"
                     value={transferQty}
                     onChange={(e) => setTransferQty(e.target.value)}
                     className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
@@ -323,8 +312,8 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
                 </div>
                 <button
                   type="submit"
-                  disabled={busy}
-                  className="rounded-lg bg-[#3D4C20] px-4 py-1.5 text-xs font-semibold text-[#FFFDF7] cursor-pointer"
+                  disabled={busy || !transferVariantId}
+                  className="rounded-lg bg-[#3D4C20] px-4 py-1.5 text-xs font-semibold text-[#FFFDF7] disabled:opacity-50 cursor-pointer"
                 >
                   Transferir
                 </button>
@@ -338,7 +327,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
                 </p>
                 {stockTransfers.slice(0, 5).map((t) => (
                   <p key={t.id} className="text-[#2C3618] dark:text-[#F4F1E6]">
-                    {t.quantity}x {t.productName} · {t.sourceStoreName} → {t.targetStoreName}
+                    {formatQty(t.quantity)}x {t.productName} · {t.sourceStoreName} → {t.targetStoreName}
                   </p>
                 ))}
               </div>
@@ -354,10 +343,10 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
             <div>
               <h2 className="flex items-center gap-2 text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
                 <ShieldAlert className="h-4 w-4 text-[#964427] dark:text-[#F0997B]" />
-                Auditoria Tributária (NCM, CEST, CFOP &amp; PIS/COFINS Monofásico)
+                Conferência dos impostos do catálogo
               </h2>
               <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Identifica produtos veterinários e rações elegíveis à redução de PIS/COFINS ou com divergência fiscal.
+                Mostra o que impede a nota de cada produto e o que vale perguntar ao contador. Não substitui o contador.
               </p>
             </div>
             <button
@@ -366,20 +355,25 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
               onClick={() => void handleRunTaxAudit()}
               className="rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
             >
-              {busy ? 'Auditando catálogo...' : 'Executar Auditoria Fiscal'}
+              {busy ? 'Conferindo...' : 'Conferir impostos'}
             </button>
           </div>
 
           {auditResult && (
             <div className="space-y-2 border-t border-[#DFD6BE] pt-3 text-xs dark:border-[#323A27]">
               <p className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                {auditResult.auditedProductsCount} itens analisados ·{' '}
-                {auditResult.monofasicoCount} itens elegíveis ao regime Monofásico PIS/COFINS.
+                {auditResult.auditedProductsCount} produtos conferidos, {auditResult.monofasicoCount} com PIS e COFINS já pagos na indústria (monofásico).
+                {auditResult.findings.length === 0 && !auditResult.problem && ' Nenhum problema encontrado.'}
               </p>
+              {auditResult.problem && (
+                <p role="alert" className="font-semibold text-[#964427] dark:text-[#F0997B]">
+                  {auditResult.problem}
+                </p>
+              )}
               <div className="space-y-1.5">
-                {auditResult.findings.map((f, idx) => (
+                {auditResult.findings.slice(0, shownFindings).map((f) => (
                   <div
-                    key={`${f.productId}-${idx}`}
+                    key={`${f.productId}:${f.finding}`}
                     className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 dark:border-[#323A27] dark:bg-[#141710]"
                   >
                     <span
@@ -389,12 +383,13 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
                           : 'text-[#3D4C20] dark:text-[#A9BD78]'
                       }`}
                     >
-                      [{f.severity.toUpperCase()}] {f.productName} (NCM {f.ncm || '—'})
+                      {f.severity === 'alerta' ? 'Corrigir' : 'Conferir'}: {f.productName} ({f.ncm ? `NCM ${f.ncm}` : 'sem NCM'})
                     </span>
                     <p className="text-[#4E5C2E] dark:text-[#B4BEA3]">{f.finding}</p>
                   </div>
                 ))}
               </div>
+              <ShowMore total={auditResult.findings.length} shown={shownFindings} onMore={setShownFindings} />
             </div>
           )}
         </div>

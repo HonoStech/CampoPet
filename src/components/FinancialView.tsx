@@ -14,13 +14,15 @@ import {
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
-import type { Customer, FinancialEntry } from '../types/domain.ts';
+import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { SettleEntryDialog } from './SettleEntryDialog.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface FinancialViewProps {
   storeId: string;
   entries: FinancialEntry[];
   customers: Customer[];
-  feedAlertDaysBefore: number;
   hasCrediarioFeature?: boolean;
   hasFinancialFeature: boolean;
   onUpgradeClick: () => void;
@@ -47,12 +49,15 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   );
   const [description, setDescription] = useState('');
   const [counterpartyName, setCounterpartyName] = useState('');
-  const [amountStr, setAmountStr] = useState('150.00');
+  const [customerId, setCustomerId] = useState('');
+  const [settling, setSettling] = useState<FinancialEntry | null>(null);
+  const [amountStr, setAmountStr] = useState('');
   const [dueDate, setDueDate] = useState(todayIsoDate());
   const [category, setCategory] = useState('Caderneta / Crediário');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [shownCount, setShownCount] = useState(LIST_STEP);
 
   useEffect(() => {
     if (!hasFinancialFeature) {
@@ -85,16 +90,17 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
 
   const repurchaseCandidates = useMemo(() => {
     const today = todayIsoDate();
+    const openDebts = new Map<string, number>();
+    for (const e of entries) {
+      if (e.customerId && e.status !== 'pago') openDebts.set(e.customerId, (openDebts.get(e.customerId) ?? 0) + e.amountBrl);
+    }
     return customers
       .filter((c) => !c.anonymized && Boolean(c.whatsapp))
       .map((c) => {
         const daysSince = c.lastPurchaseAt
           ? Math.max(0, -daysUntil(c.lastPurchaseAt, today))
           : 30;
-        const openDebt = entries
-          .filter((e) => e.customerId === c.id && e.status !== 'pago')
-          .reduce((sum, e) => sum + e.amountBrl, 0);
-        return { customer: c, daysSince, openDebt };
+        return { customer: c, daysSince, openDebt: openDebts.get(c.id) ?? 0 };
       })
       .filter((item) => item.daysSince >= 20 || item.openDebt > 0)
       .sort((a, b) => b.daysSince - a.daysSince);
@@ -130,6 +136,18 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     return e.type === tab;
   });
 
+  const openCreate = () => {
+    if (!hasFinancialFeature) setEntryType('crediario');
+    setDescription('');
+    setCounterpartyName('');
+    setCustomerId('');
+    setAmountStr('');
+    setDueDate(todayIsoDate());
+    setCategory('Caderneta / Crediário');
+    setErrorMsg(null);
+    setModalOpen(true);
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -140,19 +158,23 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         setErrorMsg('Informe um valor maior que zero, no formato 1.250,00.');
         return;
       }
+      const customer = entryType === 'crediario' ? customers.find((c) => c.id === customerId) : undefined;
+      if (entryType === 'crediario' && !customer) {
+        setErrorMsg('Escolha o cliente da caderneta.');
+        return;
+      }
       await createFinancialEntryViaServer({
         storeId,
+        ...(customer ? { customerId: customer.id } : {}),
         type: entryType,
         category: category.trim() || 'Operacional',
         description: description.trim(),
-        counterpartyName: counterpartyName.trim() || 'Diversos',
+        counterpartyName: customer?.name || counterpartyName.trim() || 'Diversos',
         paymentMethod: entryType === 'crediario' ? 'crediario' : 'pix',
         amountBrl,
         dueDate,
       });
       setModalOpen(false);
-      setDescription('');
-      setCounterpartyName('');
       setFeedback('Lançamento financeiro registrado.');
       await onRefresh();
     } catch (err) {
@@ -163,12 +185,13 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     }
   };
 
-  const handleSettle = async (entryId: string) => {
+  const handleSettle = async (entry: FinancialEntry, payment: SettlePayment) => {
     setBusy(true);
     setErrorMsg(null);
     try {
-      await settleFinancialEntryViaServer(entryId, storeId);
-      setFeedback('Título quitado e refletido no fluxo de caixa.');
+      await settleFinancialEntryViaServer(entry.id, storeId, payment);
+      setSettling(null);
+      setFeedback(payment.paymentMethod === 'dinheiro' && entry.type !== 'pagar' && !payment.isOutsideRegister ? 'Baixa feita, e o dinheiro entrou no caixa.' : 'Baixa feita.');
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -195,10 +218,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => {
-            setEntryType(hasFinancialFeature ? entryType : 'crediario');
-            setModalOpen(true);
-          }}
+          onClick={openCreate}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -279,6 +299,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 return;
               }
               setTab(item.id);
+              setShownCount(LIST_STEP);
             }}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold cursor-pointer ${
               tab === item.id
@@ -311,7 +332,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             </p>
           ) : (
             <div className="space-y-2">
-              {repurchaseCandidates.map(({ customer, daysSince, openDebt }) => (
+              {repurchaseCandidates.slice(0, shownCount).map(({ customer, daysSince, openDebt }) => (
                 <div
                   key={customer.id}
                   className="flex flex-col gap-2 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 sm:flex-row sm:items-center sm:justify-between dark:border-[#323A27] dark:bg-[#141710]"
@@ -335,6 +356,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   </div>
                 </div>
               ))}
+              <ShowMore total={repurchaseCandidates.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>
@@ -358,7 +380,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleEntries.map((entry) => (
+                  {visibleEntries.slice(0, shownCount).map((entry) => (
                     <tr
                       key={entry.id}
                       className="border-b border-[#DFD6BE]/60 dark:border-[#323A27]/60"
@@ -400,7 +422,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => void handleSettle(entry.id)}
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setSettling(entry);
+                            }}
                             className="inline-flex items-center gap-1 rounded-md border border-[#3D4C20]/35 px-2.5 py-1 text-[11px] font-semibold text-[#3D4C20] hover:bg-[#EBF0DB] dark:border-[#A9BD78]/40 dark:text-[#A9BD78] cursor-pointer"
                           >
                             <DollarSign className="h-3 w-3" />
@@ -412,9 +437,21 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   ))}
                 </tbody>
               </table>
+              <ShowMore total={visibleEntries.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>
+      )}
+
+      {settling && (
+        <SettleEntryDialog
+          storeId={storeId}
+          entry={settling}
+          busy={busy}
+          errorMsg={errorMsg}
+          onConfirm={(payment) => void handleSettle(settling, payment)}
+          onClose={() => setSettling(null)}
+        />
       )}
 
       {modalOpen && (
@@ -478,19 +515,24 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
               />
             </div>
+            {entryType === 'crediario' && (
+              <SearchPicker {...CUSTOMER_SEARCH} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
+            )}
             <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Cliente / Fornecedor
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={counterpartyName}
-                  onChange={(e) => setCounterpartyName(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                />
-              </div>
+              {entryType !== 'crediario' && (
+                <div>
+                  <label className="block text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    Cliente / Fornecedor
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={counterpartyName}
+                    onChange={(e) => setCounterpartyName(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                  />
+                </div>
+              )}
               <div>
                 <label className="block text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                   Valor (R$)
@@ -498,6 +540,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 <input
                   type="text"
                   required
+                  inputMode="decimal"
+                  placeholder="0,00"
                   value={amountStr}
                   onChange={(e) => setAmountStr(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
@@ -515,6 +559,11 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
               />
             </div>
+            {errorMsg && (
+              <p role="alert" className="text-xs font-medium text-[#964427] dark:text-[#F0997B]">
+                {errorMsg}
+              </p>
+            )}
             <button
               type="submit"
               disabled={busy}

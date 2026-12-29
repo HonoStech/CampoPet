@@ -53,7 +53,7 @@ export async function findSchemaErrors(xml: string, schemaName: string): Promise
 const FIELD_NAMES: Record<string, string> = {
   NCM: 'NCM do produto', CFOP: 'CFOP do produto', CEST: 'CEST do produto', cEAN: 'código de barras do produto',
   xProd: 'nome do produto', uCom: 'unidade do produto', IE: 'inscrição estadual', CNPJ: 'CNPJ', CPF: 'CPF',
-  CEP: 'CEP', cMun: 'município', xBairro: 'bairro', xLgr: 'logradouro', nro: 'número do endereço', fone: 'telefone',
+  CEP: 'CEP', cMun: 'município', xBairro: 'bairro', xLgr: 'rua', nro: 'número do endereço', fone: 'telefone',
   xNome: 'nome ou razão social', serie: 'série', nNF: 'número da nota', cClassTrib: 'classificação IBS/CBS',
   xJust: 'justificativa', xCorrecao: 'texto da correção', infRespTec: 'dados do responsável técnico',
 };

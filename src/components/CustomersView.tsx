@@ -22,7 +22,8 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
 import { maskDocument } from '../lib/masking.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import {
@@ -30,6 +31,7 @@ import {
   formatDateBR,
   lookupCep,
   makeSafeId,
+  textFilter,
   todayIsoDate,
   validateCpfOrCnpjFormat,
 } from '../lib/utils.ts';
@@ -41,6 +43,8 @@ import type {
   RuralProperty,
   UserRole,
 } from '../types/domain.ts';
+import { CUSTOMER_SEARCH } from './SearchPicker.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface CustomersViewProps {
   storeId: string;
@@ -106,6 +110,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | PersonType>('ALL');
+  const [shownCount, setShownCount] = useState(LIST_STEP);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [animals, setAnimals] = useState<CustomerAnimal[]>([]);
   const [properties, setProperties] = useState<RuralProperty[]>([]);
@@ -117,6 +122,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [customerForm, setCustomerForm] = useState(EMPTY_CUSTOMER_FORM);
   const [cepLoading, setCepLoading] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [showAnimalForm, setShowAnimalForm] = useState(false);
@@ -128,20 +134,14 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const canManageCreditAndLgpd =
     effectiveRole === 'admin' || effectiveRole === 'manager';
 
-  const filteredCustomers = customers.filter((c) => {
-    if (filterType !== 'ALL' && c.personType !== filterType) return false;
-    const q = searchTerm.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      c.name.toLowerCase().includes(q) ||
-      c.document.toLowerCase().includes(q) ||
-      c.whatsapp.toLowerCase().includes(q) ||
-      c.city.toLowerCase().includes(q)
-    );
-  });
+  const matches = textFilter(searchTerm);
+  const filteredCustomers = customers.filter(
+    (c) => (filterType === 'ALL' || c.personType === filterType) && matches(c.name, ...CUSTOMER_SEARCH.wordsOf(c)),
+  );
 
   const loadCustomerDetails = async (customer: Customer) => {
     const reqId = ++detailsReqIdRef.current;
+    setDetailError(null);
     setSelectedCustomer(customer);
     setLoadingDetails(true);
     try {
@@ -182,11 +182,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       );
     } catch (err) {
       if (detailsReqIdRef.current !== reqId) return;
-      handleFirestoreError(
-        err,
-        OperationType.LIST,
-        `customers/${customer.id}/details`,
-      );
+      setDetailError(classifyError(err).userMessage);
     } finally {
       if (detailsReqIdRef.current === reqId) {
         setLoadingDetails(false);
@@ -371,11 +367,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       setShowCustomerModal(false);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(
-        err,
-        editingCustomerId ? OperationType.UPDATE : OperationType.CREATE,
-        'customers',
-      );
+      setFormError(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -411,11 +403,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       setShowAnimalForm(false);
       await loadCustomerDetails(selectedCustomer);
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.CREATE,
-        `customers/${selectedCustomer.id}/animals`,
-      );
+      setDetailError(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -429,11 +417,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       );
       await loadCustomerDetails(selectedCustomer);
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.DELETE,
-        `customers/${selectedCustomer.id}/animals/${animalId}`,
-      );
+      setDetailError(classifyError(err).userMessage);
     }
   };
 
@@ -461,11 +445,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       setShowPropertyForm(false);
       await loadCustomerDetails(selectedCustomer);
     } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.CREATE,
-        `customers/${selectedCustomer.id}/ruralProperties`,
-      );
+      setDetailError(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -491,6 +471,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
   const handleAnonymizeCustomerLgpd = async (c: Customer) => {
     if (!canManageCreditAndLgpd) return;
+    setDetailError(null);
     try {
       await updateDoc(doc(db, 'stores', storeId, 'customers', c.id), {
         name: `Cliente Anonimizado ${c.id.slice(-4)}`,
@@ -512,12 +493,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       });
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `customers/${c.id}`);
+      setDetailError(classifyError(err).userMessage);
     }
   };
 
   return (
-    <div className="space-y-6">
+    <div className="light-only space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
@@ -547,7 +528,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setShownCount(LIST_STEP);
+            }}
             placeholder="Buscar por nome, CPF/CNPJ, WhatsApp ou cidade..."
             className="w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] py-2.5 pl-9 pr-3 text-sm text-[#2C3618] placeholder:text-[#687745] focus:border-[#3D4C20] focus:outline-none"
           />
@@ -563,7 +547,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
             <button
               key={tab.id}
               type="button"
-              onClick={() => setFilterType(tab.id as 'ALL' | PersonType)}
+              onClick={() => {
+                setFilterType(tab.id as 'ALL' | PersonType);
+                setShownCount(LIST_STEP);
+              }}
               className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 filterType === tab.id
                   ? 'bg-[#FFFDF7] text-[#2C3618] shadow-xs'
@@ -600,7 +587,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFD6BE]">
-                  {filteredCustomers.map((c) => {
+                  {filteredCustomers.slice(0, shownCount).map((c) => {
                     const isSelected = selectedCustomer?.id === c.id;
                     return (
                       <tr
@@ -657,6 +644,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   })}
                 </tbody>
               </table>
+              <ShowMore total={filteredCustomers.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>
@@ -697,6 +685,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   </button>
                 )}
               </div>
+              {detailError && (
+                <p role="alert" className="rounded-lg border border-[#B55835]/40 bg-[#F8E9DF] px-3.5 py-2.5 text-xs font-medium text-[#964427]">
+                  {detailError}
+                </p>
+              )}
 
               <div className="space-y-1.5 text-xs text-[#4E5C2E]">
                 <p className="flex items-center gap-1.5 text-[#2C3618]">

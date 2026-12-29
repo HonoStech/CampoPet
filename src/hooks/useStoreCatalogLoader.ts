@@ -1,14 +1,5 @@
-import { useCallback, useRef, useState } from 'react';
-import {
-  collection,
-  doc,
-  limit,
-  orderBy,
-  query,
-  startAfter,
-  where,
-  type QueryDocumentSnapshot,
-} from 'firebase/firestore';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { collection, doc, limit, orderBy, query, where, type Timestamp } from 'firebase/firestore';
 import type { AdminSection } from '../components/DashboardHome.tsx';
 import {
   getOrLoadStoreCatalog,
@@ -23,48 +14,43 @@ import {
   trackedGetDoc,
   trackedGetDocs,
 } from '../lib/queryMetrics.ts';
-import type {
-  AuditLog,
-  CatalogCategory,
-  ControlledDispensing,
-  Customer,
-  CustomerAnimal,
-  FinancialEntry,
-  FiscalDocument,
-  Product,
-  ProductBatch,
-  ProductVariant,
-  RecurringSubscription,
-  RegisterSession,
-  StockMovement,
-  StockTransfer,
-  StoreInvite,
-  StoreMainSettings,
-  StoreOrder,
-  StoreTenant,
-  UserProfile,
-  UserRole,
+import { clearStoreLists, readStoreList } from '../lib/storeLists.ts';
+import {
+  STAFF_ROLES,
+  type AuditLog,
+  type CatalogCategory,
+  type ControlledDispensing,
+  type Customer,
+  type CustomerAnimal,
+  type FinancialEntry,
+  type FiscalDocument,
+  type Product,
+  type ProductBatch,
+  type ProductVariant,
+  type RecurringSubscription,
+  type RegisterSession,
+  type StockMovement,
+  type StockTransfer,
+  type StoreInvite,
+  type StoreMainSettings,
+  type StoreOrder,
+  type StoreTenant,
+  type UserProfile,
+  type UserRole,
 } from '../types/domain.ts';
 
 interface UseStoreCatalogLoaderOptions {
-  demoMode: 'none' | 'presenter' | 'readonly_preview' | 'customer_demo';
-  activeStoreId: string;
   orgIdFallback: string;
   refreshOrgBilling: (storeId: string) => Promise<void>;
   setCustomerOrders: React.Dispatch<React.SetStateAction<StoreOrder[]>>;
-  onActionError: (msg: string) => void;
 }
 
-const CATALOG_PAGE_SIZE = 24;
-const VARIANT_IN_CHUNK_SIZE = 10;
+const byText = <T,>(textOf: (item: T) => string) => (a: T, b: T) => textOf(a).localeCompare(textOf(b), 'pt-BR');
 
 export function useStoreCatalogLoader({
-  demoMode,
-  activeStoreId,
   orgIdFallback,
   refreshOrgBilling,
   setCustomerOrders,
-  onActionError,
 }: UseStoreCatalogLoaderOptions) {
   const [loadingData, setLoadingData] = useState(false);
   const [needsSeed, setNeedsSeed] = useState(false);
@@ -90,22 +76,28 @@ export function useStoreCatalogLoader({
   const [financialEntries, setFinancialEntries] = useState<FinancialEntry[]>([]);
   const [stockTransfers, setStockTransfers] = useState<StockTransfer[]>([]);
 
-  const [hasMoreCatalog, setHasMoreCatalog] = useState(false);
-  const [loadingMoreCatalog, setLoadingMoreCatalog] = useState(false);
+  /** Data da cópia deste aparelho que está na tela. Vazio quando os dados vieram do servidor. */
   const [offlineSnapshotAt, setOfflineSnapshotAt] = useState<string | null>(null);
-  const lastProductDocRef = useRef<QueryDocumentSnapshot | null>(null);
   const loadedSectionsRef = useRef<Set<string>>(new Set());
   const activeContextKeyRef = useRef<string>('');
+  // Em uma ref, a resposta da cobrança não muda as funções de leitura, e a loja não é lida outra vez.
+  const orgIdRef = useRef(orgIdFallback);
+  useEffect(() => {
+    orgIdRef.current = orgIdFallback;
+  }, [orgIdFallback]);
 
   const resetLoadedSections = useCallback(() => {
     loadedSectionsRef.current.clear();
   }, []);
 
+  /** A resposta de uma loja que já não é a da tela não pode aparecer na outra. */
+  const isActiveStore = (storeId: string) => activeContextKeyRef.current === storeId;
+
   const clearWorkspaceState = useCallback(() => {
     loadedSectionsRef.current.clear();
     activeContextKeyRef.current = '';
-    lastProductDocRef.current = null;
     invalidateStoreCatalogCache();
+    clearStoreLists();
     setCurrentStore(null);
     setMainSettings(null);
     setCategories([]);
@@ -124,9 +116,9 @@ export function useStoreCatalogLoader({
     setFiscalDocuments([]);
     setFinancialEntries([]);
     setStockTransfers([]);
-    setHasMoreCatalog(false);
     setNeedsSeed(false);
     setOfflineSnapshotAt(null);
+    setLoadingData(false);
   }, []);
 
   const fetchCatalogBundleSingleFlight = useCallback(
@@ -134,7 +126,7 @@ export function useStoreCatalogLoader({
       const result = await getOrLoadStoreCatalog(
         storeId,
         async () => {
-          const [storeSnap, mainSnap, catSnap, prodSnap, varSnap] = await Promise.all([
+          const [storeSnap, mainSnap, catSnap, allProducts, allVariants] = await Promise.all([
             trackedGetDoc(doc(db, 'stores', storeId), {
               module: moduleName,
               logicalPath: 'stores/{storeId}',
@@ -147,62 +139,22 @@ export function useStoreCatalogLoader({
               query(
                 collection(db, 'stores', storeId, 'catalogCategories'),
                 orderBy('sortOrder'),
-                limit(20),
               ),
               {
                 module: moduleName,
                 logicalPath: 'stores/{storeId}/catalogCategories',
               },
             ),
-            trackedGetDocs(
-              query(
-                collection(db, 'stores', storeId, 'products'),
-                orderBy('name'),
-                limit(CATALOG_PAGE_SIZE),
-              ),
-              {
-                module: moduleName,
-                logicalPath: 'stores/{storeId}/products',
-              },
-            ),
-            trackedGetDocs(
-              query(
-                collection(db, 'stores', storeId, 'productVariants'),
-                orderBy('productName'),
-                limit(48),
-              ),
-              {
-                module: moduleName,
-                logicalPath: 'stores/{storeId}/productVariants',
-              },
-            ),
+            readStoreList<Product>(storeId, 'products'),
+            readStoreList<ProductVariant>(storeId, 'productVariants'),
           ]);
 
-          const resolvedStore = storeSnap.exists()
-            ? ({ id: storeSnap.id, ...storeSnap.data() } as StoreTenant)
-            : null;
-          const resolvedMainSettings = mainSnap.exists()
-            ? (mainSnap.data() as StoreMainSettings)
-            : null;
-          const resolvedCategories = catSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as CatalogCategory,
-          );
-          const resolvedProducts = prodSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as Product,
-          );
-          const resolvedVariants = varSnap.docs.map(
-            (d) => ({ id: d.id, ...d.data() }) as ProductVariant,
-          );
-
-          lastProductDocRef.current = prodSnap.docs[prodSnap.docs.length - 1] || null;
-          setHasMoreCatalog(prodSnap.docs.length === CATALOG_PAGE_SIZE);
-
           return {
-            store: resolvedStore,
-            mainSettings: resolvedMainSettings,
-            categories: resolvedCategories,
-            products: resolvedProducts,
-            variants: resolvedVariants,
+            store: storeSnap.exists() ? ({ id: storeSnap.id, ...storeSnap.data() } as StoreTenant) : null,
+            mainSettings: mainSnap.exists() ? (mainSnap.data() as StoreMainSettings) : null,
+            categories: catSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as CatalogCategory),
+            products: allProducts.sort(byText((p) => p.name)),
+            variants: allVariants.sort(byText((v) => v.productName)),
           };
         },
         { forceRefresh },
@@ -334,14 +286,20 @@ export function useStoreCatalogLoader({
       orgIdHint?: string,
     ) => {
       if (!storeId) return;
-      const cacheKey = `${storeId}:${targetSection}`;
+      // O painel mostra as mesmas movimentações da tela de estoque.
+      const cacheKey = `${storeId}:${targetSection === 'dashboard' ? 'stock' : targetSection}`;
       if (!force && loadedSectionsRef.current.has(cacheKey)) {
         recordCacheHit(`section_${targetSection}`);
         return;
       }
+      const show = (apply?: () => void) => {
+        if (!isActiveStore(storeId)) return;
+        apply?.();
+        loadedSectionsRef.current.add(cacheKey);
+      };
 
       try {
-        if (targetSection === 'stock') {
+        if (targetSection === 'stock' || targetSection === 'dashboard') {
           const movSnap = await trackedGetDocs(
             query(
               collection(db, 'stores', storeId, 'stockMovements'),
@@ -353,26 +311,17 @@ export function useStoreCatalogLoader({
               logicalPath: 'stores/{storeId}/stockMovements',
             },
           );
-          setMovements(
-            movSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StockMovement),
-          );
-          loadedSectionsRef.current.add(cacheKey);
+          show(() => setMovements(movSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StockMovement)));
         } else if (targetSection === 'pdv') {
-          const regSnap = await trackedGetDocs(
-            query(
-              collection(db, 'stores', storeId, 'registerSessions'),
-              orderBy('openedAt', 'desc'),
-              limit(15),
-            ),
-            {
-              module: 'pdv',
-              logicalPath: 'stores/{storeId}/registerSessions',
-            },
-          );
-          setRegisterSessions(
-            regSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as RegisterSession),
-          );
-          loadedSectionsRef.current.add(cacheKey);
+          const sessions = collection(db, 'stores', storeId, 'registerSessions');
+          const metric = { module: 'pdv', logicalPath: 'stores/{storeId}/registerSessions' };
+          // Um caixa esquecido aberto há dias também precisa aparecer, senão ninguém consegue fechá-lo.
+          const [recent, open] = await Promise.all([
+            trackedGetDocs(query(sessions, orderBy('openedAt', 'desc'), limit(15)), metric),
+            trackedGetDocs(query(sessions, where('status', '==', 'open')), metric),
+          ]);
+          const byId = new Map([...recent.docs, ...open.docs].map((d) => [d.id, { id: d.id, ...d.data() } as RegisterSession]));
+          show(() => setRegisterSessions([...byId.values()]));
         } else if (targetSection === 'fiscal') {
           const fiscSnap = await trackedGetDocs(
             query(
@@ -385,31 +334,15 @@ export function useStoreCatalogLoader({
               logicalPath: 'stores/{storeId}/fiscalDocuments',
             },
           );
-          setFiscalDocuments(
-            fiscSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as FiscalDocument),
-          );
-          if (!readOnlyPreview) {
-            void refreshOrgBilling(storeId);
-          }
-          loadedSectionsRef.current.add(cacheKey);
+          show(() => {
+            setFiscalDocuments(fiscSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as FiscalDocument));
+            if (!readOnlyPreview) void refreshOrgBilling(storeId);
+          });
         } else if (targetSection === 'financial') {
-          const finSnap = await trackedGetDocs(
-            query(
-              collection(db, 'stores', storeId, 'financialEntries'),
-              orderBy('dueDate', 'desc'),
-              limit(40),
-            ),
-            {
-              module: 'financial',
-              logicalPath: 'stores/{storeId}/financialEntries',
-            },
-          );
-          setFinancialEntries(
-            finSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as FinancialEntry),
-          );
-          loadedSectionsRef.current.add(cacheKey);
+          const entries = await readStoreList<FinancialEntry>(storeId, 'financialEntries');
+          show(() => setFinancialEntries(entries.sort((a, b) => b.dueDate.localeCompare(a.dueDate))));
         } else if (targetSection === 'pro') {
-          const effectiveOrgId = orgIdHint || orgIdFallback || '';
+          const effectiveOrgId = orgIdHint || orgIdRef.current;
           if (effectiveOrgId) {
             const trSnap = await trackedGetDocs(
               query(
@@ -422,55 +355,40 @@ export function useStoreCatalogLoader({
                 logicalPath: 'organizations/{orgId}/stockTransfers',
               },
             );
-            setStockTransfers(
-              trSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StockTransfer),
-            );
+            show(() => setStockTransfers(trSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StockTransfer)));
           }
-          if (!readOnlyPreview) {
-            void refreshOrgBilling(storeId);
-          }
-          loadedSectionsRef.current.add(cacheKey);
+          show(() => {
+            if (!readOnlyPreview) void refreshOrgBilling(storeId);
+          });
         } else if (targetSection === 'billing') {
           if (!readOnlyPreview) {
             await refreshOrgBilling(storeId);
           }
-          loadedSectionsRef.current.add(cacheKey);
+          show();
         } else if (targetSection === 'controlled') {
-          const ctrlSnap = await trackedGetDocs(
-            query(
-              collection(db, 'stores', storeId, 'controlledDispensing'),
-              orderBy('createdAt', 'desc'),
-              limit(25),
-            ),
-            {
-              module: 'controlled',
-              logicalPath: 'stores/{storeId}/controlledDispensing',
-            },
-          );
-          setControlledRecords(
-            ctrlSnap.docs.map(
-              (d) => ({ id: d.id, ...d.data() }) as ControlledDispensing,
-            ),
-          );
-          loadedSectionsRef.current.add(cacheKey);
+          const records = await readStoreList<ControlledDispensing>(storeId, 'controlledDispensing');
+          const madeAt = (record: ControlledDispensing) => (record.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
+          show(() => setControlledRecords(records.sort((a, b) => madeAt(b) - madeAt(a))));
         } else if (targetSection === 'settings') {
           if (!readOnlyPreview && (role === 'admin' || role === 'manager')) {
             const usersSnap = await trackedGetDocs(
+              // Sem o perfil na consulta, as regras negam a lista inteira.
               query(
                 collection(db, 'users'),
                 where('storeId', '==', storeId),
-                limit(30),
+                where('role', 'in', STAFF_ROLES),
               ),
               {
                 module: 'settings',
                 logicalPath: 'users',
               },
             );
-            setUsersList(
-              usersSnap.docs
-                .map((d) => ({ id: d.id, ...d.data() }) as UserProfile)
-                .filter((u) => u.role !== 'super_admin')
-                .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+            show(() =>
+              setUsersList(
+                usersSnap.docs
+                  .map((d) => ({ id: d.id, ...d.data() }) as UserProfile)
+                  .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+              ),
             );
           } else {
             setUsersList([]);
@@ -493,7 +411,7 @@ export function useStoreCatalogLoader({
                 query(
                   collection(db, 'storeInvites'),
                   where('storeId', '==', storeId),
-                  limit(30),
+                  limit(200),
                 ),
                 {
                   module: 'settings',
@@ -501,19 +419,18 @@ export function useStoreCatalogLoader({
                 },
               ),
             ]);
-            setAuditLogs(
-              auditSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog),
-            );
-            setStoreInvites(
-              invitesSnap.docs
-                .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
-                .sort((a, b) => a.email.localeCompare(b.email)),
-            );
+            show(() => {
+              setAuditLogs(auditSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog));
+              setStoreInvites(
+                invitesSnap.docs
+                  .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
+                  .sort((a, b) => a.email.localeCompare(b.email)),
+              );
+            });
           } else {
             setAuditLogs([]);
             setStoreInvites([]);
           }
-          loadedSectionsRef.current.add(cacheKey);
         }
       } catch (err) {
         handleFirestoreError(
@@ -523,7 +440,7 @@ export function useStoreCatalogLoader({
         );
       }
     },
-    [orgIdFallback, refreshOrgBilling],
+    [refreshOrgBilling],
   );
 
   const loadStoreWorkspaceData = useCallback(
@@ -543,18 +460,21 @@ export function useStoreCatalogLoader({
         return;
       }
 
-      if (activeContextKeyRef.current !== storeId || options?.forceRefresh) {
+      // Atualizar a mesma loja não fecha a tela aberta: a mensagem, o cupom e o formulário continuam nela.
+      const isUpdate = Boolean(options?.forceRefresh) && isActiveStore(storeId);
+      if (!isActiveStore(storeId) || options?.forceRefresh) {
         loadedSectionsRef.current.clear();
         activeContextKeyRef.current = storeId;
       }
 
-      setLoadingData(true);
+      if (!isUpdate) setLoadingData(true);
       try {
         const bundle = await fetchCatalogBundleSingleFlight(
           storeId,
           Boolean(options?.forceRefresh),
           'workspaceCore',
         );
+        if (!isActiveStore(storeId)) return;
 
         const storeData = bundle.store;
         if (!storeData) {
@@ -576,37 +496,13 @@ export function useStoreCatalogLoader({
         const seeded = bundle.categories.length > 0 ? true : await isDatabaseSeeded(storeId);
         setNeedsSeed(!seeded);
 
-        const [batchSnap, custSnap] = await Promise.all([
-          trackedGetDocs(
-            query(
-              collection(db, 'stores', storeId, 'batches'),
-              orderBy('expiresAt'),
-              limit(25),
-            ),
-            {
-              module: 'workspaceCore',
-              logicalPath: 'stores/{storeId}/batches',
-            },
-          ),
-          trackedGetDocs(
-            query(
-              collection(db, 'stores', storeId, 'customers'),
-              orderBy('name'),
-              limit(25),
-            ),
-            {
-              module: 'workspaceCore',
-              logicalPath: 'stores/{storeId}/customers',
-            },
-          ),
+        const [loadedBatches, loadedCusts] = await Promise.all([
+          readStoreList<ProductBatch>(storeId, 'batches'),
+          readStoreList<Customer>(storeId, 'customers'),
         ]);
-
-        const loadedBatches = batchSnap.docs.map(
-          (d) => ({ id: d.id, ...d.data() }) as ProductBatch,
-        );
-        const loadedCusts = custSnap.docs.map(
-          (d) => ({ id: d.id, ...d.data() }) as Customer,
-        );
+        if (!isActiveStore(storeId)) return;
+        loadedBatches.sort(byText((b) => b.expiresAt));
+        loadedCusts.sort(byText((c) => c.name));
 
         setMainSettings(bundle.mainSettings);
         setCategories(bundle.categories);
@@ -629,118 +525,39 @@ export function useStoreCatalogLoader({
           void refreshOrgBilling(storeId);
         }
 
-        const target = options?.initialSection || 'dashboard';
-        if (
-          target === 'stock' ||
-          target === 'controlled' ||
-          target === 'settings' ||
-          target === 'pdv' ||
-          target === 'fiscal' ||
-          target === 'financial' ||
-          target === 'pro' ||
-          target === 'billing'
-        ) {
-          await loadSectionOnDemand(
-            target,
-            storeId,
-            role,
-            Boolean(options?.readOnlyPreview),
-            Boolean(options?.forceRefresh),
-            storeData.organizationId,
-          );
-        }
+        await loadSectionOnDemand(
+          options?.initialSection || 'dashboard',
+          storeId,
+          role,
+          Boolean(options?.readOnlyPreview),
+          Boolean(options?.forceRefresh),
+          storeData.organizationId,
+        );
       } catch (err) {
-        const offlineFallback = await resolveOfflineWorkspaceFallback(storeId);
-        if (offlineFallback) {
-          setProducts(offlineFallback.snapshot.products);
-          setVariants(offlineFallback.snapshot.variants);
-          setBatches(offlineFallback.snapshot.batches);
-          setCustomers(offlineFallback.snapshot.customers);
-          setOfflineSnapshotAt(offlineFallback.updatedAtIso);
-          setCurrentStore((prev) =>
-            prev && prev.id === storeId
-              ? prev
-              : ({
-                  id: storeId,
-                  name: 'Loja (modo offline)',
-                  cityUf: '',
-                  status: 'active',
-                } as StoreTenant),
+        // Só sem conexão a cópia do aparelho entra no lugar. Quem perdeu o acesso à loja não a vê.
+        const offlineCopy = classifyError(err).category === 'network' ? await resolveOfflineWorkspaceFallback(storeId) : null;
+        if (offlineCopy) {
+          setProducts(offlineCopy.snapshot.products);
+          setVariants(offlineCopy.snapshot.variants);
+          setBatches(offlineCopy.snapshot.batches);
+          setCustomers(offlineCopy.snapshot.customers);
+          setOfflineSnapshotAt(offlineCopy.updatedAtIso);
+          setCurrentStore((shown) =>
+            shown?.id === storeId
+              ? shown
+              : ({ id: storeId, name: 'Loja (modo offline)', cityUf: '', status: 'active' } as StoreTenant),
           );
           return;
         }
+        // A loja suspensa não deixa ler os dados dela. O plano vem do servidor, para quem administra pagar e voltar a usar.
+        if (role === 'admin') await refreshOrgBilling(storeId);
         handleFirestoreError(err, OperationType.LIST, `stores/${storeId}`);
       } finally {
-        setLoadingData(false);
+        if (isActiveStore(storeId)) setLoadingData(false);
       }
     },
     [fetchCatalogBundleSingleFlight, loadSectionOnDemand, refreshOrgBilling],
   );
-
-  const handleLoadMoreCatalog = useCallback(async () => {
-    const targetStoreId = demoMode === 'customer_demo' ? currentStore?.id || activeStoreId : activeStoreId;
-    if (!targetStoreId || !lastProductDocRef.current) return;
-    setLoadingMoreCatalog(true);
-    try {
-      const nextSnap = await trackedGetDocs(
-        query(
-          collection(db, 'stores', targetStoreId, 'products'),
-          orderBy('name'),
-          startAfter(lastProductDocRef.current),
-          limit(CATALOG_PAGE_SIZE),
-        ),
-        {
-          module: 'catalogPagination',
-          logicalPath: 'stores/{storeId}/products',
-        },
-      );
-      const moreProducts = nextSnap.docs.map(
-        (d) => ({ id: d.id, ...d.data() }) as Product,
-      );
-
-      // Fetch variants matching the newly loaded product page (chunked in <= 10 IDs for Firestore 'in' limit).
-      const fetchedVariants: ProductVariant[] = [];
-      const newProductIds = moreProducts.map((p) => p.id);
-      for (let i = 0; i < newProductIds.length; i += VARIANT_IN_CHUNK_SIZE) {
-        const chunk = newProductIds.slice(i, i + VARIANT_IN_CHUNK_SIZE);
-        const varSnap = await trackedGetDocs(
-          query(
-            collection(db, 'stores', targetStoreId, 'productVariants'),
-            where('productId', 'in', chunk),
-            limit(50),
-          ),
-          {
-            module: 'catalogPagination',
-            logicalPath: 'stores/{storeId}/productVariants',
-          },
-        );
-        for (const d of varSnap.docs) {
-          fetchedVariants.push({ id: d.id, ...d.data() } as ProductVariant);
-        }
-      }
-
-      setProducts((prev) => {
-        const map = new Map(prev.map((p) => [p.id, p]));
-        for (const p of moreProducts) map.set(p.id, p);
-        return Array.from(map.values());
-      });
-      if (fetchedVariants.length > 0) {
-        setVariants((prev) => {
-          const map = new Map(prev.map((v) => [v.id, v]));
-          for (const v of fetchedVariants) map.set(v.id, v);
-          return Array.from(map.values());
-        });
-      }
-
-      lastProductDocRef.current = nextSnap.docs[nextSnap.docs.length - 1] || null;
-      setHasMoreCatalog(nextSnap.docs.length === CATALOG_PAGE_SIZE);
-    } catch (err) {
-      const classified = classifyError(err);
-      onActionError(classified.userMessage);
-    } finally {
-      setLoadingMoreCatalog(false);
-    }
-  }, [activeStoreId, currentStore?.id, demoMode, onActionError]);
 
   return {
     loadingData,
@@ -766,13 +583,10 @@ export function useStoreCatalogLoader({
     fiscalDocuments,
     financialEntries,
     stockTransfers,
-    hasMoreCatalog,
-    loadingMoreCatalog,
     offlineSnapshotAt,
     loadCustomerDemoData,
     loadSectionOnDemand,
     loadStoreWorkspaceData,
-    handleLoadMoreCatalog,
     resetLoadedSections,
     clearWorkspaceState,
   };

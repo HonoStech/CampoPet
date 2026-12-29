@@ -131,17 +131,6 @@ service cloud.firestore {
       return isVerifiedUser() && isDemoStore(storeId);
     }
 
-    function hasValidInviteForAuth(d) {
-      return isValidId(d.inviteId)
-        && exists(/databases/$(database)/documents/storeInvites/$(d.inviteId))
-        && get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.active == true
-        && (!('expiresAt' in get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data) || get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.expiresAt > request.time)
-        && get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.email == authEmailLower()
-        && d.role == get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.role
-        && d.storeId == get(/databases/$(database)/documents/storeInvites/$(d.inviteId)).data.storeId
-        && d.active == true;
-    }
-
     function strRange(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
@@ -169,13 +158,15 @@ service cloud.firestore {
           'contactPhone', 'maxUsers', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'organizationId', 'name', 'cityUf', 'status', 'plan', 'ownerName', 'ownerEmail',
+          // As filiais abertas por uma versão antiga guardam o próprio 'id'.
+          'id', 'organizationId', 'name', 'cityUf', 'status', 'plan', 'ownerName', 'ownerEmail',
           'contactPhone', 'maxUsers', 'cnpj', 'stateRegistration', 'taxRegime',
           'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt', 'notaasCompanyId',
           'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber',
-          'isDemo', 'createdByUid', 'createdAt', 'updatedAt'
+          'isDemo', 'suspensionReason', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && (!('organizationId' in d) || strRange(d.organizationId, 0, 128))
+        && (!('suspensionReason' in d) || strRange(d.suspensionReason, 0, 500))
         && strRange(d.name, 2, 120)
         && strRange(d.cityUf, 2, 80)
         && d.status in ['active', 'trial', 'suspended']
@@ -206,12 +197,14 @@ service cloud.firestore {
           'email', 'storeId', 'storeName', 'role', 'active', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'email', 'organizationId', 'storeId', 'storeName', 'role', 'active', 'expiresAt', 'createdByUid', 'createdAt', 'updatedAt'
+          'email', 'organizationId', 'storeId', 'storeName', 'role', 'active', 'expiresAt', 'acceptedByUid', 'acceptedAt', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && strRange(d.email, 3, 160)
         && d.email == d.email.lower()
         && (!('organizationId' in d) || strRange(d.organizationId, 0, 128))
         && (!('expiresAt' in d) || d.expiresAt is timestamp)
+        && (!('acceptedByUid' in d) || strRange(d.acceptedByUid, 1, 128))
+        && (!('acceptedAt' in d) || d.acceptedAt is timestamp)
         && isValidId(d.storeId)
         && strRange(d.storeName, 2, 120)
         && d.role in ['admin', 'manager', 'cashier', 'stockist', 'customer']
@@ -299,7 +292,8 @@ service cloud.firestore {
           'brand', 'supplier', 'description', 'indication', 'imageUrl', 'restrictionType',
           'ncm', 'cest', 'cfop', 'csosn', 'origin', 'unit', 'gtin', 'ibsCbsClass',
           'monofasicoPisCofins', 'taxArea', 'icmsPercent', 'pisPercent', 'cofinsPercent',
-          'ibsPercent', 'cbsPercent', 'active', 'createdAt', 'updatedAt'
+          'ibsPercent', 'cbsPercent', 'taxByTable', 'taxChoice', 'stPaid', 'stPaidFrom',
+          'active', 'createdAt', 'updatedAt'
         ])
         && strRange(d.name, 2, 140)
         && strRange(d.sku, 1, 40)
@@ -328,6 +322,7 @@ service cloud.firestore {
         && (!('cofinsPercent' in d) || numBounded(d.cofinsPercent, 100))
         && (!('ibsPercent' in d) || numBounded(d.ibsPercent, 100))
         && (!('cbsPercent' in d) || numBounded(d.cbsPercent, 100))
+        && (!('taxByTable' in d) || d.taxByTable is bool)
         && d.active is bool
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -664,10 +659,11 @@ service cloud.firestore {
       allow list: if isSuperAdmin();
       allow write: if false;
 
+      // O plano traz quanto a empresa paga: caixa e estoquista recebem do servidor só o que precisam.
       match /subscriptions/{subId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          isSameOrganization(orgId) ||
+          (isSameOrganization(orgId) && userDoc().role in ['admin', 'manager']) ||
           (orgId == 'org_demo_campopet' && isVerifiedUser())
         );
         allow write: if false;
@@ -708,6 +704,7 @@ service cloud.firestore {
       }
     }
 
+    // A loja convida, aceita e muda a equipe pelo servidor, que confere o limite do plano e usa cada convite uma vez.
     match /storeInvites/{inviteId} {
       allow get: if isValidId(inviteId) && (
         isSuperAdmin() ||
@@ -723,7 +720,7 @@ service cloud.firestore {
         && incoming().createdByUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isSuperAdmin() || isStoreAdmin(incoming().storeId));
+        && isSuperAdmin();
       allow update: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
         && incoming().storeId == existing().storeId
@@ -731,8 +728,8 @@ service cloud.firestore {
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isSuperAdmin() || isStoreAdmin(existing().storeId));
-      allow delete: if isValidId(inviteId) && (isSuperAdmin() || isStoreAdmin(existing().storeId));
+        && isSuperAdmin();
+      allow delete: if isValidId(inviteId) && isSuperAdmin();
     }
 
     match /users/{userId} {
@@ -750,7 +747,6 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (hasSuperAdminClaim() && isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
-          (isOwner(userId) && incoming().uid == request.auth.uid && hasValidInviteForAuth(incoming())) ||
           (isOwner(userId) && incoming().uid == request.auth.uid && incoming().email.lower() == authEmailLower() && incoming().role == 'customer' && incoming().storeId == '' && incoming().inviteId == '' && incoming().active == true)
         );
       allow update: if isValidId(userId)
@@ -762,8 +758,6 @@ service cloud.firestore {
         && (
           (hasSuperAdminClaim() && isOwner(userId) && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
           (isSuperAdmin() && existing().role != 'super_admin' && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
-          (existing().storeId != '' && existing().role != 'super_admin' && isStoreAdmin(existing().storeId) && incoming().storeId == existing().storeId && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
-          (isOwner(userId) && existing().role == 'customer' && hasValidInviteForAuth(incoming())) ||
           (isOwner(userId) && incoming().role == existing().role && incoming().storeId == existing().storeId && incoming().inviteId == existing().inviteId && incoming().active == existing().active && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );
       allow delete: if false;
@@ -774,7 +768,7 @@ service cloud.firestore {
       allow get: if isValidId(storeId) && (
         isSuperAdmin() ||
         (isVerifiedUser() && storeId == 'demo_campopet' && resource.data.get('isDemo', false) == true) ||
-        hasStoreAccess(storeId)
+        isStoreStaff(storeId)
       );
       allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'admin' && userOrgId() != '' && resource.data.get('organizationId', '') == userOrgId());
       allow create: if isValidId(storeId)
@@ -881,6 +875,17 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Versões da tabela de impostos: o servidor grava e ninguém altera.
+      match /taxSetupVersions/{versionId} {
+        allow get, list: if isValidId(storeId) && isStoreManagerOrAdmin(storeId);
+        allow write: if false;
+      }
+
+      // Produto do fornecedor já ligado ao produto da loja.
+      match /supplierItems/{linkId} {
+        allow read, write: if false;
+      }
+
       match /serviceInvoices/{invoiceId} {
         allow read, write: if false;
       }
@@ -916,6 +921,8 @@ service cloud.firestore {
         allow create: if isValidId(storeId) && isValidId(productId)
           && isStoreManagerOrAdmin(storeId)
           && isValidProduct(incoming())
+          // O ajuste de imposto e o ICMS-ST já pago só o servidor escreve, com registro de quem mudou.
+          && !incoming().keys().hasAny(['taxChoice', 'stPaid', 'stPaidFrom'])
           && (
             exists(/databases/$(database)/documents/stores/$(storeId)/catalogCategories/$(incoming().categoryId)) ||
             existsAfter(/databases/$(database)/documents/stores/$(storeId)/catalogCategories/$(incoming().categoryId))
@@ -925,6 +932,7 @@ service cloud.firestore {
         allow update: if isValidId(storeId) && isValidId(productId)
           && isStoreManagerOrAdmin(storeId)
           && isValidProduct(incoming())
+          && !incoming().diff(existing()).affectedKeys().hasAny(['taxByTable', 'taxChoice', 'stPaid', 'stPaidFrom'])
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time;
         allow delete: if isValidId(storeId) && isValidId(productId) && isStoreAdmin(storeId);
@@ -949,7 +957,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             isStoreManagerOrAdmin(storeId) ||
-            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'manualEntry', 'excludeFromFiscal', 'updatedAt']))
+            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'costPrice', 'marginPercent', 'manualEntry', 'excludeFromFiscal', 'updatedAt']))
           );
         allow delete: if isValidId(storeId) && isValidId(variantId) && isStoreAdmin(storeId);
       }

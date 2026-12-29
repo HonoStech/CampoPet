@@ -31,9 +31,9 @@ export const AutomationTermModal: React.FC<AutomationTermModalProps> = ({ term, 
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={title}>
       <form
         onSubmit={submit}
-        className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 text-sm text-[#2C3618] dark:text-[#F4F1E6]"
+        className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-5 text-base text-[#2C3618] dark:text-[#F4F1E6]"
       >
-        <h2 className="text-base font-bold">{title}</h2>
+        <h2 className="text-lg font-bold">{title}</h2>
         {term.paragraphs.map((paragraph) => (
           <p key={paragraph}>{paragraph}</p>
         ))}
@@ -52,7 +52,7 @@ export const AutomationTermModal: React.FC<AutomationTermModalProps> = ({ term, 
           Seu nome completo
           <input type="text" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} className={FIELD} />
         </label>
-        <p className="text-xs">Guardamos este texto, seu nome, seu e-mail, a data e o endereço de internet usado no aceite.</p>
+        <p>Guardamos este texto, seu nome, seu e-mail, a data, o endereço de internet e o navegador usados no aceite.</p>
         {errorMsg && (
           <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
             {errorMsg}

@@ -40,6 +40,10 @@ export interface ZipEntryInput {
   modifiedAt?: Date;
 }
 
+/** Nota de homologação não tem valor fiscal: no pacote do contador ela vai em pasta separada das de verdade. */
+export const xmlFolder = (environment: string | undefined) =>
+  environment === 'homologation' || environment === 'simulator' ? 'notas-de-teste-sem-valor/' : '';
+
 export function buildZipBuffer(entries: ZipEntryInput[]): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];

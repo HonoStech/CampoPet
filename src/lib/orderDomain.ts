@@ -3,8 +3,10 @@ import type {
   OrderStatus,
   Product,
   ProductVariant,
+  StoreOrder,
   UserRole,
 } from '../types/domain.ts';
+import { needsRecipe } from './controlledSale.ts';
 
 export interface RequestedOrderItemInput {
   variantId: string;
@@ -36,12 +38,13 @@ export function roundBrl(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+/** Balança pesa em gramas: com 2 casas, o saldo a granel se afastaria do real. */
 export function roundQty(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  return Math.round((value + Number.EPSILON) * 1000) / 1000;
 }
 
 export function formatKgSafe(qty: number): string {
-  return `${qty.toFixed(2).replace(/\.00$/, '').replace('.', ',')} kg`;
+  return `${roundQty(qty).toLocaleString('pt-BR', { maximumFractionDigits: 3 })} kg`;
 }
 
 /** Desconto da vitrine para Pix e para compra recorrente enquanto a loja não define o dela. */
@@ -143,11 +146,7 @@ export function normalizeAndValidateOrderItems(
       );
     }
 
-    if (
-      product.restrictionType === 'controle_especial' ||
-      product.restrictionType === 'prescricao_veterinaria' ||
-      product.restrictionType === 'agrotoxico'
-    ) {
+    if (needsRecipe(product.restrictionType)) {
       throw new OrderValidationError(
         'RESTRICTED_PRODUCT',
         `O item "${product.name}" exige retenção presencial de receita e não pode ser comprado on-line.`,
@@ -261,17 +260,27 @@ export function getAllowedNextStatusesForStaff(
   }
 }
 
+export const isCounterSale = (order: Pick<StoreOrder, 'orderNumber'>) => order.orderNumber.startsWith('PDV-');
+
 export function canTransitionOrderStatus(params: {
   actorRole: UserRole;
   isOrderOwner: boolean;
   currentStatus: OrderStatus;
   nextStatus: OrderStatus;
   fulfillmentType: 'entrega' | 'retirada';
+  /** Venda do balcão já nasce entregue: desfazê-la é com o gerente. */
+  isCounterSale?: boolean;
 }): { allowed: boolean; reason?: string } {
-  const { actorRole, isOrderOwner, currentStatus, nextStatus, fulfillmentType } = params;
+  const { actorRole, isOrderOwner, currentStatus, nextStatus, fulfillmentType, isCounterSale } = params;
 
   if (currentStatus === nextStatus) {
     return { allowed: false, reason: 'O pedido já se encontra neste status.' };
+  }
+
+  if (isCounterSale && currentStatus === 'entregue' && nextStatus === 'cancelado') {
+    return actorRole === 'admin' || actorRole === 'manager'
+      ? { allowed: true }
+      : { allowed: false, reason: 'Peça ao gerente ou ao proprietário para desfazer esta venda.' };
   }
 
   if (actorRole === 'admin' || actorRole === 'manager' || actorRole === 'cashier') {

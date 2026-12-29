@@ -2,7 +2,7 @@ import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_UNLOCKED_PLAN } from './plans.ts';
 import type {
   AddonId,
   FeatureKey,
-  OrganizationSubscription,
+  PlanSituation,
   PlanId,
   QuotaKey,
   UsageMeters,
@@ -39,11 +39,11 @@ const DAY_MS = 86_400_000;
 /** Fim do dia no horário de Brasília (UTC-3). */
 const endOfDayMs = (isoDate: string) => new Date(`${isoDate.slice(0, 10)}T23:59:59-03:00`).getTime();
 
-export function isTrialExpired(sub: OrganizationSubscription, nowMs = Date.now()): boolean {
+export function isTrialExpired(sub: PlanSituation, nowMs = Date.now()): boolean {
   return sub.status === 'trialing' && Boolean(sub.trialEndsAt) && nowMs > endOfDayMs(sub.trialEndsAt);
 }
 
-export function getTrialDaysRemaining(sub: OrganizationSubscription, nowMs = Date.now()): number {
+export function getTrialDaysRemaining(sub: PlanSituation, nowMs = Date.now()): number {
   if (sub.status !== 'trialing' || !sub.trialEndsAt) return 0;
   const endsMs = endOfDayMs(sub.trialEndsAt);
   if (!Number.isFinite(endsMs)) return 0;
@@ -55,11 +55,11 @@ export const SUBSCRIPTION_GRACE_DAYS = 5;
 
 export type SubscriptionPeriodState = 'current' | 'grace' | 'expired';
 
-const endOfPeriodMs = (sub: OrganizationSubscription) => endOfDayMs(String(sub.currentPeriodEnd || ''));
+const endOfPeriodMs = (sub: PlanSituation) => endOfDayMs(String(sub.currentPeriodEnd || ''));
 
 /** Situação do período pago. Teste grátis, demonstração e plano sem cobrança registrada seguem como 'current'. */
 export function getSubscriptionPeriodState(
-  sub: OrganizationSubscription,
+  sub: PlanSituation,
   nowMs = Date.now(),
 ): SubscriptionPeriodState {
   if (!sub.expirationEnforced || (sub.status !== 'active' && sub.status !== 'past_due')) return 'current';
@@ -69,12 +69,12 @@ export function getSubscriptionPeriodState(
 }
 
 /** Dias inteiros até o vencimento; negativo quando já venceu. */
-export function getDaysUntilPeriodEnd(sub: OrganizationSubscription, nowMs = Date.now()): number {
+export function getDaysUntilPeriodEnd(sub: PlanSituation, nowMs = Date.now()): number {
   const endsMs = endOfPeriodMs(sub);
   return Number.isFinite(endsMs) ? Math.floor((endsMs - nowMs) / DAY_MS) : Number.POSITIVE_INFINITY;
 }
 
-type PlanOfSubscription = Pick<OrganizationSubscription, 'planId' | 'status' | 'addons'>;
+type PlanOfSubscription = Pick<PlanSituation, 'planId' | 'status' | 'addons'>;
 
 export function resolveEffectivePlanId(sub: PlanOfSubscription): PlanId {
   if (sub.status === 'trialing') {
@@ -161,7 +161,7 @@ function findAddonForFeature(feature: FeatureKey, currentPlanId: PlanId): AddonI
 }
 
 export function checkEntitlement(
-  subscription: OrganizationSubscription,
+  subscription: PlanSituation,
   usage: UsageMeters,
   request: EntitlementCheckRequest,
   nowMs = Date.now(),
@@ -176,7 +176,7 @@ export function checkEntitlement(
       allowed: false,
       code: 'SUBSCRIPTION_INACTIVE',
       reason:
-        'Sua assinatura ou período de teste expirou. Regularize em "Meu Plano e Faturamento" para continuar.',
+        'Sua assinatura ou período de teste expirou. Regularize em "Meu Plano & Uso" para continuar.',
       upgradePlanId: subscription.planId,
     };
   }
@@ -189,7 +189,7 @@ export function checkEntitlement(
     return {
       allowed: false,
       code: 'FEATURE_NOT_INCLUDED',
-      reason: `Recurso disponível a partir do plano ${PLAN_CATALOG[upgradePlanId].name}${addonId ? ` ou via add-on ${ADDON_CATALOG[addonId].name}` : ''}.`,
+      reason: `Recurso disponível a partir do plano ${PLAN_CATALOG[upgradePlanId].name}${addonId ? ` ou com o adicional ${ADDON_CATALOG[addonId].name}` : ''}.`,
       upgradePlanId,
       addonId,
     };
@@ -211,7 +211,7 @@ export function checkEntitlement(
     } else if (request.quota === 'activeUsers') {
       current = usage.activeUsersCount;
       limit = quotas.maxUsers;
-      label = 'usuários ativos';
+      label = 'pessoas com acesso, contando os convites em aberto';
     } else if (request.quota === 'activeStores') {
       current = usage.activeStoresCount;
       limit = quotas.maxStores;

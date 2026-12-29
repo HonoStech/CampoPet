@@ -4,6 +4,7 @@ import {
   getSvcUrl,
   ibgeToUf,
   NFeCore,
+  protocolarEvento,
   protocolarNFe,
   SefazRejectError,
   soapAction,
@@ -35,6 +36,7 @@ import { officialText } from './officialText.ts';
 import {
   AUTHORIZED_CODES,
   CANCELED_CODES,
+  DENIED_CODES,
   EVENT_CODES,
   isServiceUnavailable,
   SefazRejection,
@@ -57,7 +59,8 @@ export function hasInutilization(uf: string): boolean {
   return !UFS_SEM_INUTILIZACAO.has(uf);
 }
 
-const HOUR_MS = 60 * 60 * 1000;
+/** 1 hora + 1 minuto de margem contra diferença de relógio com o Ambiente Nacional (evita cStat 656). */
+const DIST_COOLDOWN_MS = 61 * 60 * 1000;
 /** Páginas de 50 notas por consulta; o que passar disso vem na próxima. */
 
 /** Texto digitado pelo lojista em um evento. A biblioteca o coloca no XML como veio. */
@@ -66,8 +69,8 @@ const eventText = (value: string): string =>
 
 const readTag = (xml: string, tag: string) => xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1]?.trim() || '';
 
-/** Cada autorizador usa um prefixo diferente no envelope SOAP; a biblioteca só conhece três. */
-const normalizeEnvelope = (xml: string) => xml.replace(/<(\/?)[\w.-]+:(Envelope|Header|Body)\b/g, '<$1soap:$2');
+/** Cada autorizador usa um prefixo diferente no envelope SOAP (ou nenhum); a biblioteca só conhece três. */
+export const normalizeEnvelope = (xml: string) => xml.replace(/<(\/?)(?:[\w.-]+:)?(Envelope|Header|Body)\b/g, '<$1soap:$2');
 
 export interface SefazGatewayConfig {
   issuer: FiscalIssuer;
@@ -77,6 +80,7 @@ export interface SefazGatewayConfig {
 
 interface Exchange {
   sent: boolean;
+  requestXml: string;
   responseXml: string;
 }
 
@@ -121,7 +125,7 @@ export class SefazGateway implements FiscalGateway {
   private async call<T>(run: (api: NFeCore, exchange: Exchange) => Promise<T>, adapt = (xml: string) => xml): Promise<T> {
     const certificate = this.certificate();
     const transport = sefazTransport(certificate);
-    const exchange: Exchange = { sent: false, responseXml: '' };
+    const exchange: Exchange = { sent: false, requestXml: '', responseXml: '' };
     const api = NFeCore.create({
       pfx: Buffer.alloc(0),
       senha: '',
@@ -130,7 +134,9 @@ export class SefazGateway implements FiscalGateway {
       certificate: toCertificateProvider(certificate),
       transport: {
         send: async (request) => {
-          const response = await transport.send({ ...request, xml: adapt(request.xml) });
+          const xml = adapt(request.xml);
+          exchange.requestXml = xml;
+          const response = await transport.send({ ...request, xml });
           exchange.sent = true;
           exchange.responseXml = normalizeEnvelope(response.xml);
           return { ...response, xml: exchange.responseXml };
@@ -223,7 +229,9 @@ export class SefazGateway implements FiscalGateway {
     if (isServiceUnavailable(code)) throw this.unavailable(code, message);
     // Erro interno da SEFAZ: não diz se a nota foi gravada.
     if (code === '999') throw new GovConnectionError(`Falha interna da SEFAZ: ${message}`, true);
-    return { ...result, status: 'rejected', xmlContent: '' };
+    // Uso denegado (110/205/301/302/303): guarda o nfeProc protocolado (Ajuste SINIEF 07/05, Cláusula 10ª).
+    const deniedXml = DENIED_CODES.has(code) && protocolXml ? protocolarNFe(signedXml, protocolXml) : '';
+    return { ...result, status: 'rejected', xmlContent: deniedXml };
   }
 
   async query(accessKey: string, signedXml?: string): Promise<RemoteNote | null> {
@@ -281,7 +289,9 @@ export class SefazGateway implements FiscalGateway {
       } catch (err) {
         if (!(err instanceof SefazRejectError) || !EVENT_CODES.has(err.cStat)) throw err;
         const answer = readAnswer();
-        return { protocol: readTag(answer, 'nProt'), sefazCode: err.cStat, message: err.xMotivo, xml: answer };
+        const signedEvent = exchange.requestXml.match(/<evento\b.*?<\/evento>/s)?.[0] || '';
+        const xml = signedEvent && answer ? protocolarEvento(signedEvent, answer) : answer;
+        return { protocol: readTag(answer, 'nProt'), sefazCode: err.cStat, message: err.xMotivo, xml };
       }
     });
   }
@@ -296,7 +306,7 @@ export class SefazGateway implements FiscalGateway {
       if (err instanceof SefazRejection && err.sefazCode === '573') {
         const current = await this.query(note.accessKey);
         if (current?.status === 'canceled') {
-          return { protocol: '', sefazCode: current.sefazCode, message: current.sefazMessage, xml: '' };
+          return { protocol: current.protocol || '', sefazCode: current.sefazCode, message: current.sefazMessage, xml: '' };
         }
       }
       throw err;
@@ -363,7 +373,7 @@ export class SefazGateway implements FiscalGateway {
       maxNsu: answer.maxNSU,
       ...readDistributedDocuments([...answer.documentos], this.cnpj),
       hasMore,
-      nextAllowedAtMs: hasMore ? 0 : Date.now() + HOUR_MS,
+      nextAllowedAtMs: hasMore ? 0 : Date.now() + DIST_COOLDOWN_MS,
       blockedNsu,
     };
   }

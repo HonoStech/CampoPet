@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2026-12-v1';
+export const TERMS_VERSION = '2026-12-v3';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -13,7 +13,7 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
   bulk_fractioning:
     'Venda por peso e conversão de embalagem fechada em estoque a granel. O saldo a granel não guarda o lote nem a validade da embalagem de origem.',
   fefo_batches:
-    'Controle de lotes e validade, com aviso de vencidos e do que vence em até 30 dias. No caixa, sai primeiro o lote que vence antes, e lote vencido não é vendido. Pedidos do catálogo e transferências entre lojas baixam o saldo sem escolher o lote.',
+    'Controle de lotes e validade, com aviso de vencidos e do que vence em até 30 dias. No caixa, sai primeiro o lote que vence antes, e lote vencido não é vendido. Pedidos do catálogo baixam o saldo sem escolher o lote.',
   customers_pets:
     'Cadastro de clientes, pets (com a data da próxima vacina) e propriedades rurais, com exportação dos dados do cliente e anonimização a pedido. O sistema não envia lembretes ao cliente.',
   register_cash_control: 'Abertura, entradas e retiradas de dinheiro e fechamento de caixa, com o total vendido no turno.',
@@ -22,16 +22,16 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
   crediario_caderneta:
     'Venda fiado para cliente cadastrado, com saldo devedor e registro dos recebimentos. O sistema não envia cobrança ao cliente.',
   fiscal_nfce_nfe:
-    'Emissão de NFC-e e NF-e enviadas à SEFAZ do estado com o certificado digital A1 da loja, e de NFS-e pelo sistema nacional, onde o município aceita. Os casos que o sistema não atende estão na cláusula 14.',
+    'Emissão de NFC-e e NF-e enviadas à SEFAZ do estado com o certificado digital A1 da loja, e de NFS-e pelo sistema nacional, onde o município aceita. Os impostos de cada item saem de uma tabela que o proprietário confere e confirma na primeira configuração: os produtos cadastrados depois e os que chegam por nota de compra seguem a tabela pelo NCM. Os casos que o sistema não atende estão na cláusula 14.',
   supplier_xml_auto_import:
-    'Busca automática das NF-e emitidas contra o CNPJ da loja, com aviso, ciência, confirmação ou recusa, e entrada dos itens no estoque com custo, lote e validade, quando o fornecedor informa. Começa depois que a loja envia o certificado A1 e escolhe o ambiente de produção. A ciência e a entrada sem confirmação dependem de um aceite próprio do proprietário.',
+    'Busca automática das NF-e emitidas contra o CNPJ da loja, com aviso, ciência, confirmação ou recusa, e entrada dos itens no estoque com custo, lote e validade, quando o fornecedor informa. Se a nota deixa dúvida sobre o produto ou sobre quantas unidades vêm na embalagem, o sistema pergunta à loja antes de lançar. Produto novo fica fora da venda até a loja dar o preço, salvo se o proprietário escolher vender com a margem dele. Começa depois que a loja envia o certificado A1 e escolhe o ambiente de produção. A ciência e a entrada sem confirmação dependem de um aceite próprio do proprietário.',
   peripherals_scale_thermal:
     'Leitura de etiqueta de balança EAN-13 com o peso no código e, no Chrome ou Edge de computador, leitura de balança serial ou USB compatível. Impressão do cupom pelo navegador em bobina de 80 mm.',
   financial_module:
     'Lançamento e baixa de contas a pagar e a receber da loja, junto com o fiado do caixa. Não inclui conciliação bancária nem integração contábil.',
   predictive_repurchase: 'Lista de clientes sem compra há 20 dias ou mais, ou com fiado em aberto.',
   multi_store:
-    'Mais de uma loja da mesma empresa na mesma conta, com troca de loja sem novo login. Cada loja tem estoque, caixa, clientes e notas próprios, e os números são mostrados por loja. É possível transferir saldo de estoque entre elas; a transferência não leva lote nem validade e não emite nota.',
+    'Mais de uma loja da mesma empresa na mesma conta. O proprietário troca de loja sem novo login. Gerente, caixa e estoquista trabalham em uma loja só. Cada loja tem estoque, caixa, clientes e notas próprios, e os números são mostrados por loja. É possível transferir saldo de estoque entre elas, com o lote, a validade e o custo; a transferência não emite nota.',
   tax_audit_intelligence:
     'Conferência do cadastro fiscal dos produtos: aponta NCM ausente ou inválido e itens para revisar com o contador. Não substitui o contador.',
   advanced_reports: 'Curva ABC dos produtos pelo valor em estoque e valor perdido com lotes vencidos.',
@@ -39,8 +39,8 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
 
 /** Recursos que todo plano tem e que não dependem de uma chave no sistema. */
 export const COMMON_TERMS = [
-  'Catálogo on-line com até 100 produtos, em um endereço próprio, com pedidos feitos pelos clientes da loja.',
-  'Quatro perfis de acesso: administrador, gerente, caixa e estoquista, com permissões fixas. Não há permissão personalizada por pessoa.',
+  'Catálogo on-line em um endereço próprio, com pedidos feitos pelos clientes da loja.',
+  'Quatro perfis de acesso: proprietário (na tela, "Proprietário / Admin"), gerente, caixa e estoquista, com permissões fixas. Não há permissão personalizada por pessoa.',
 ];
 
 /** Trechos que limitam direitos ou geram cobrança saem em destaque, como pede o Código de Defesa do Consumidor (art. 54, § 4º). */
@@ -76,8 +76,8 @@ Leia com atenção. Estes pontos limitam direitos ou geram cobrança:
 {{limites}}
 2.5. Adicionais contratados:
 {{adicionais}}
-2.6. Os limites de caixas, usuários e notas são da empresa inteira. Eles somam todas as lojas dela.
-2.7. Quando o plano diz "ilimitado", não há cobrança por quantidade. Existe um teto técnico de 500 usuários por empresa. Se precisar de mais, fale com a gente.
+2.6. Os limites de caixas, pessoas e notas são da empresa inteira. Eles somam todas as lojas dela. No limite de pessoas entram quem tem acesso e cada convite em aberto. Cancelar o convite ou desligar o acesso libera a vaga.
+2.7. Quando o plano diz "ilimitado", não há cobrança por quantidade. Existe um teto técnico de 500 pessoas por empresa, contando os convites em aberto. Se precisar de mais, fale com a gente.
 2.8. **O limite de notas é mensal e não acumula para o mês seguinte. Ao atingir o limite, o sistema para de emitir notas até o mês virar, ou até você mudar de plano ou contratar mais notas, quando essa opção existir para o seu plano.**
 2.9. Para usar o sistema, você precisa de internet, de um navegador atualizado e de uma conta do Google.
 2.10. Podemos melhorar telas e funções. Não retiramos item contratado durante o período já pago. Se isso for inevitável, avisamos com 30 dias de antecedência e devolvemos o valor proporcional.
@@ -143,19 +143,19 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 ## 11. Mudança de plano e adicionais
 11.1. Você pode mudar de plano ou de período quando quiser. A tela mostra o valor antes de você pagar.
 11.2. **A mudança começa um período novo na confirmação do pagamento, e o valor cobrado é o valor cheio do novo plano. Os dias já pagos que faltavam no plano anterior não são devolvidos em dinheiro: eles viram dias a mais no novo plano, na proporção dos preços.** Exemplo: 10 dias de um plano de R$ 100 por mês viram 5 dias de um plano de R$ 200 por mês.
-11.3. Se o novo plano tiver limites menores, ajuste antes o número de caixas, usuários e lojas. O que passar do limite pode ficar bloqueado. Nada é apagado por causa disso.
-11.4. Ao contratar um adicional no meio do período, você paga só a parte dos dias que faltam até o vencimento. O adicional é liberado quando o pagamento é confirmado. Na renovação seguinte, ele entra no valor do plano.
-11.5. **Ao desligar um adicional, ele sai na hora e deixa de ser cobrado na próxima renovação. Os dias já pagos dele não são devolvidos em dinheiro: eles viram dias a mais do plano, na proporção dos preços. Por isso, um adicional já desligado não entra na desistência da cláusula 7.**
+11.3. Se o novo plano tiver limite de pessoas ou de lojas menor que o uso da empresa, a tela mostra o que ajustar antes de pagar. Com menos caixas, os que já estão abertos continuam até fechar. Nada é apagado por causa da mudança. Sem o módulo fiscal, a tela de notas continua aberta só para consultar e baixar as notas da loja.
+11.4. Ao contratar um adicional no meio do período, você paga só a parte dos dias que faltam até o vencimento. O adicional é liberado quando o pagamento é confirmado. Na renovação seguinte, ele entra no valor do plano. Antes de cobrar, a tela mostra o valor de agora e o valor por mês, e pede a sua confirmação. Guardamos essa confirmação, e você pode baixar a cópia.
+11.5. **Ao desligar um adicional, ele sai na hora e deixa de ser cobrado na próxima renovação. Os dias já pagos dele não são devolvidos em dinheiro: eles viram dias a mais do plano, na proporção dos preços. Por isso, um adicional já desligado não entra na desistência da cláusula 7.** Sem o módulo fiscal, vale o fim da cláusula 11.3.
 ## 12. Contas e usuários
 12.1. O acesso é feito com conta do Google com e-mail confirmado. Cuide da sua senha e ligue a verificação em duas etapas do Google.
 12.2. O proprietário da loja convida os usuários e escolhe a função de cada um. Cada pessoa usa a própria conta.
 12.3. Retire logo o acesso de quem saiu da equipe.
-12.4. Só o proprietário pode contratar, mudar de plano e cancelar.
+12.4. Só o proprietário pode contratar, mudar de plano e cancelar. Proprietário é toda pessoa com o perfil "Proprietário / Admin". Dê esse perfil só a quem pode decidir pela empresa.
 12.5. A loja responde pelo que os usuários dela fazem no sistema. Isso não vale quando o acesso indevido acontecer por falha nossa.
 12.6. Se suspeitar de acesso indevido, avise a gente na hora.
 ## 13. Responsabilidades da loja na parte fiscal
 13.1. **A loja é responsável pelas notas que emite. O sistema monta, assina e envia a nota com os dados que a loja cadastrou.**
-13.2. **Cabe à loja informar e manter corretos o CNPJ, a inscrição estadual e o regime de impostos. Em cada produto, cabe a ela informar NCM, CEST, CFOP, origem, código de tributação e alíquotas. Confira tudo com o seu contador antes da primeira nota e sempre que a lei ou o cadastro mudar.**
+13.2. **Cabe à loja informar e manter corretos o CNPJ, a inscrição estadual, o regime de impostos e, em cada produto, o NCM e a origem. O sistema sugere os impostos dos itens em uma tabela, pelo NCM. A tabela só vale depois que o proprietário confere e confirma, e a loja pode mudar os impostos de um produto. O MEI usa uma tabela fixa, que não pede confirmação. O que for digitado no produto é responsabilidade da loja. Confira a tabela com o seu contador antes da primeira nota, quando o sistema pedir a revisão e sempre que a lei ou o cadastro mudar.**
 13.3. Os avisos e sugestões do sistema ajudam, mas não substituem o contador.
 13.4. Venda registrada não é nota emitida. A nota só vale depois de autorizada. Confira a situação de cada nota e corrija as que forem recusadas.
 13.5. Os prazos para cancelar, corrigir ou inutilizar notas são da loja.
@@ -166,22 +166,25 @@ c) o certificado e a senha ficam guardados com criptografia;
 d) **renove antes do vencimento. Com o certificado vencido, o sistema não emite notas;**
 e) o proprietário pode remover o certificado do sistema quando quiser;
 f) se suspeitar de vazamento, peça à certificadora para cancelar o certificado.
-13.7. A emissão automática de notas só é ligada com um aceite separado do proprietário, na tela fiscal.
-13.8. O sistema pode buscar as notas de compra emitidas contra o CNPJ da loja. A ciência automática dessas notas também só é ligada com um aceite separado do proprietário. **Dar ciência não é confirmar a compra. A loja precisa confirmar ou recusar cada nota no prazo da lei. Hoje são 90 dias, contados da autorização da nota. Sem resposta, o Fisco pode considerar a compra confirmada.**
+13.7. A emissão automática de notas só é ligada com um aceite separado do proprietário, no Hub Fiscal, aba "Manual ou automática". Ela vale para NFC-e e NF-e. A nota de serviço (NFS-e) é sempre manual.
+13.8. O sistema pode buscar as notas de compra emitidas contra o CNPJ da loja. A entrada automática só é ligada com um aceite separado do proprietário. Com ela, o sistema registra a ciência, lança no estoque as compras comuns sem dúvida, atualiza o custo e os dados fiscais dos produtos e cadastra os que a loja ainda não tem. Nota com dúvida espera a loja. **Dar ciência não é confirmar a compra. A loja precisa confirmar ou recusar cada nota no prazo da lei. Hoje são 90 dias, contados da autorização da nota. Sem resposta, o Fisco pode considerar a compra confirmada.**
 13.9. **Guarde também uma cópia dos arquivos XML fora do sistema. O dever de guardar é da loja, pelo prazo da lei. Em regra, são pelo menos 5 anos.**
 13.10. Nos produtos controlados, cabe à loja conferir a receita, preencher o registro e enviar os relatórios aos órgãos. O sistema não envia esses relatórios.
 13.11. Na loja virtual, cabe à loja responder por produtos, preços, estoque, entrega, troca e atendimento aos clientes dela. O dinheiro das vendas vai direto para a conta da loja na empresa de pagamento que ela contratou. Nós não recebemos esse dinheiro.
 ## 14. Limites do serviço fiscal
 14.1. A emissão de notas depende do plano, do certificado A1 válido e do credenciamento da loja nos órgãos do Fisco.
 14.2. **Hoje o sistema não faz:**
-a) **nota de venda com ICMS por substituição tributária a calcular pela loja;**
+a) **nota de venda com ICMS por substituição tributária a calcular pela loja, inclusive na venda para outro estado de produto que chegou com esse imposto já pago;**
 b) **diferença de alíquota de ICMS (DIFAL) em venda para outro estado, quando a loja é do regime normal;**
 c) **nota de empresa do Simples Nacional que passou do sublimite do estado;**
 d) **nota de serviço (NFS-e) em cidade com sistema próprio, quando a loja é do regime normal;**
 e) **nota de serviço (NFS-e) de empresa do Simples Nacional a partir de 1º de março de 2027;**
 f) **recebimento de conhecimento de transporte (CT-e) e de nota de serviço emitidos contra a loja;**
-g) **mais de uma troca na resposta dada a uma nota de compra, como confirmar, recusar e confirmar de novo.**
-14.3. Nesses casos, a loja precisa usar outro meio.
+g) **mais de uma troca na resposta dada a uma nota de compra, como confirmar, recusar e confirmar de novo;**
+h) **devolução de nota com substituição tributária destacada, IPI ou adiamento do imposto (diferimento), ou emitida quando a loja estava em outro regime de impostos;**
+i) **a partir de 1º de março de 2027, venda para produtor rural ou empresa com inscrição estadual de produto que tenha adiamento do IBS e da CBS;**
+j) **os campos do preço final ao consumidor que a Nota Técnica 2026.012 passa a exigir em 2027, até o órgão publicar o formato e nós atualizarmos o sistema.**
+14.3. Nesses casos, a loja precisa usar outro meio. Quando o sistema percebe o caso pelos dados da nota, ele recusa e diz o motivo. **Se a sua loja se encaixa em algum item desta lista, fale com o contador antes de emitir.**
 14.4. Dependemos dos sistemas da SEFAZ, da Receita Federal e das prefeituras. Se eles pararem ou mudarem as regras, a emissão pode parar até o ajuste.
 14.5. Quando a lei mudar, trabalhamos para adaptar o sistema. Se a mudança impedir o uso de item contratado, vale a cláusula 2.10.
 ## 15. Disponibilidade e suporte
@@ -221,7 +224,7 @@ d) copiar, revender, alugar ou tentar extrair o código do sistema, salvo quando
 e) enviar vírus, sobrecarregar o sistema ou coletar dados com robôs;
 f) publicar na loja virtual conteúdo ilegal ou que viole direito de alguém;
 g) cadastrar dados pessoais sem motivo permitido em lei.
-19.2. **Podemos suspender o acesso em caso de uso proibido, de risco à segurança ou de ordem de autoridade.** Explicamos o motivo e damos prazo para corrigir. Em caso urgente, suspendemos primeiro e explicamos em seguida. Você pode pedir a revisão da decisão por {{prestador_contato}}. A suspensão dura só o necessário.
+19.2. **Podemos suspender o acesso em caso de uso proibido, de risco à segurança ou de ordem de autoridade.** Explicamos o motivo e damos prazo para corrigir. O motivo e o prazo aparecem na tela do proprietário. Em caso urgente, suspendemos primeiro e explicamos em seguida. Você pode pedir a revisão da decisão por {{prestador_contato}}. A suspensão dura só o necessário.
 19.3. Qualquer pessoa pode avisar sobre conteúdo ilegal em uma loja virtual por {{prestador_contato}}. Analisamos o aviso, ouvimos a loja quando for possível e informamos a decisão.
 ## 20. Dados pessoais e sigilo
 20.1. O Anexo de Segurança e Proteção de Dados explica quais dados tratamos, para quê, com quem e por quanto tempo.
@@ -241,7 +244,7 @@ d) se encerrarmos o CampoPet, com aviso de 90 dias e devolução do que não foi
 21.5. Se você contratar de novo antes da exclusão, os dados voltam a ficar disponíveis.
 21.6. Continuam valendo depois do fim as regras sobre sigilo, dados pessoais, propriedade intelectual, responsabilidade e foro.
 ## 22. Mudança destes termos
-22.1. Podemos atualizar estes termos. Avisamos na tela e por e-mail com pelo menos 30 dias de antecedência, mostrando o que mudou.
+22.1. Podemos atualizar estes termos. A versão nova vale a partir da sua próxima compra: a tela mostra o contrato e pede um novo aceite antes do pagamento. Até lá, vale a versão que você aceitou.
 22.2. **Mudança que reduza direitos, crie cobrança ou amplie o uso de dados só vale com um novo aceite seu. Ela não atinge o período já pago.**
 22.3. Se você não aceitar, pode usar o período pago com a versão antiga ou cancelar. No cancelamento por esse motivo, devolvemos o que não foi usado.
 22.4. Mudança exigida por lei vale na data que a lei fixar.
@@ -249,7 +252,7 @@ d) se encerrarmos o CampoPet, com aviso de 90 dias e devolução do que não foi
 ## 23. Aceite eletrônico
 23.1. Você aceita este contrato marcando as caixas de confirmação e clicando em "Aceitar e ir para o pagamento", com a sua conta conectada.
 23.2. Antes de pagar, a tela mostra o resumo do pedido. Você pode voltar e corrigir.
-23.3. No aceite, gravamos o texto completo, a versão, um código que prova que o texto não mudou, a data e a hora, o endereço IP, o navegador, a conta usada, o nome e o cargo de quem aceitou e os dados da loja.
+23.3. No aceite, gravamos o texto completo, a versão, um código que prova que o texto não mudou, a data e a hora, o endereço IP com a porta, o navegador, a conta usada, o nome e o cargo de quem aceitou e os dados da loja.
 23.4. As partes aceitam esse registro como prova da contratação, como permite a Medida Provisória 2.200-2/2001, art. 10, § 2º. Você continua podendo apresentar outras provas.
 23.5. Uma cópia do contrato aceito fica disponível para você baixar e guardar. Você também pode pedir a cópia por {{prestador_contato}}.
 ## 24. Avisos
@@ -285,7 +288,7 @@ Este anexo faz parte do contrato. Ele segue a Lei Geral de Proteção de Dados (
 a) **Quem contrata:** nome, cargo, e-mail, telefone e dados da empresa. Usamos para fazer e cumprir o contrato, cobrar, emitir a nota do serviço e defender direitos. Base na LGPD: contrato, obrigação legal, defesa de direitos e interesse legítimo (art. 7º, II, V, VI e IX).
 b) **Usuários do sistema:** nome, e-mail e código da conta do Google, função e loja. Usamos para dar acesso e separar o que cada um pode fazer. Base: contrato e interesse legítimo (art. 7º, V e IX).
 c) **Registros de acesso:** data, hora e endereço IP. Guardamos porque o Marco Civil da Internet manda. Base: obrigação legal (art. 7º, II).
-d) **Aceite do contrato:** nome, cargo, conta usada, data, hora, endereço IP, navegador e texto aceito. Usamos para provar a contratação. Base: defesa de direitos (art. 7º, VI).
+d) **Aceite do contrato:** nome, cargo, conta usada, data, hora, endereço IP com a porta, navegador e texto aceito. Usamos para provar a contratação. Base: defesa de direitos (art. 7º, VI).
 e) **Cobrança:** plano, valor, situação, e-mail de quem paga e número do pagamento. Não recebemos o número do cartão. Base: contrato e obrigação legal (art. 7º, II e V).
 f) **Pedido de contato pelo site:** nome, telefone e plano de interesse. Usamos para responder ao pedido. Base: pedido feito pela própria pessoa (art. 7º, V).
 2.2. Dados em que a loja é controladora:
@@ -297,6 +300,7 @@ e) **Notas fiscais e fornecedores:** os dados que a lei exige na nota.
 f) **Certificado digital A1:** arquivo, senha, nome e CNPJ da empresa e dados do responsável que vêm dentro do certificado. Usamos só para assinar e enviar documentos da loja e para consultar notas emitidas contra o CNPJ dela.
 g) **Histórico de ações:** quem fez, qual função tinha, o que mudou e quando.
 h) **Avisos no aparelho:** o endereço técnico que o navegador cria para receber avisos, se o usuário ligar essa opção.
+i) **Equipe e contador:** o e-mail de quem a loja convida e o nome e o CRC do contador que conferiu os impostos, quando a loja informar.
 2.3. A loja define a base legal dos dados dela. Em geral, são o contrato de venda, a obrigação de emitir nota, a proteção do crédito e, para ofertas, a autorização do cliente.
 2.4. Não pedimos dados de saúde de pessoas, religião, opinião política ou biometria. **Não escreva esse tipo de dado nos campos de observação.**
 2.5. O sistema é feito para adultos que trabalham ou compram na loja. Ele não é voltado a menores de 18 anos.
@@ -328,7 +332,8 @@ d) **SEFAZ, Receita Federal e sistema nacional da nota de serviço:** recebem as
 e) **ViaCEP:** completa o endereço. Recebe o CEP digitado e, quando a busca sai do navegador, o endereço IP do aparelho.
 f) **Google Fonts:** entrega as letras usadas nas telas. Recebe o endereço IP do aparelho.
 g) **Serviços de aviso do navegador (Google, Mozilla, Apple e Microsoft):** entregam os avisos no aparelho. O conteúdo vai cifrado.
-h) **Empresas de pagamento que a loja escolher:** recebem os dados das vendas pagas por elas.
+h) **Empresas de pagamento que a loja escolher:** recebem o valor e o número do pedido e, conforme a empresa e a forma de pagamento, o nome, o e-mail, o telefone e o CPF ou CNPJ de quem compra.
+i) **Serviço de envio de e-mail, quando ligado:** recebe o nome, o telefone e o plano de interesse de quem pede contato pelo site.
 5.2. Também entregamos dados quando a lei ou uma ordem de autoridade obrigar.
 5.3. Antes de incluir outro fornecedor com acesso aos dados dos clientes da loja, avisamos com 15 dias de antecedência. Se a loja não concordar, pode cancelar e receber de volta o que não foi usado.
 5.4. Hoje não usamos ferramentas de anúncio, de medição de audiência ou de inteligência artificial com os dados da loja.
@@ -346,7 +351,7 @@ e) uma loja suspensa perde o acesso na hora.
 7.2. Certificado e chaves:
 a) o certificado A1, a senha dele e as chaves das empresas de pagamento são guardados com criptografia AES de 256 bits. O navegador não consegue ler esses dados;
 b) o sistema recusa certificado vencido ou de outra empresa;
-c) só o proprietário pode remover o certificado.
+c) o proprietário e o gerente podem enviar o certificado. Só o proprietário pode remover.
 7.3. Registros:
 a) o histórico de ações, os movimentos de estoque e os registros de produtos controlados não podem ser alterados nem apagados pelos usuários;
 b) os registros técnicos do servidor escondem e-mail, telefone, CPF, CNPJ e chaves.
@@ -358,7 +363,7 @@ c) um aviso repetido não conta duas vezes.
 a) a loja virtual não mostra custo, margem, fornecedor nem dados de clientes;
 b) limitamos consultas repetidas ao catálogo público e ao formulário de contato.
 7.6. Ferramentas de privacidade para a loja:
-a) baixar os dados de um cliente;
+a) baixar o cadastro de um cliente, com os animais e as propriedades, no botão "Exportar dados (LGPD)". As compras e as notas ficam nas telas de pedidos e de notas;
 b) tornar anônimo o cadastro de um cliente. Isso apaga nome, CPF ou CNPJ, WhatsApp, e-mail, rua, número, bairro e CEP. **Cidade, estado, inscrição estadual, vendas, notas, animais e propriedades ligados ao cadastro continuam guardados. Apague à mão o que a lei não mandar guardar.**
 7.7. Nenhuma medida elimina todo o risco. Ligue a verificação em duas etapas da sua conta do Google e mantenha os aparelhos atualizados.
 ## 8. Incidente de segurança
@@ -393,7 +398,7 @@ Uma ordem de autoridade ou um processo em andamento pode exigir guarda por mais 
 12.1. O CampoPet não usa cookies de anúncio. Para funcionar, ele guarda no navegador do aparelho:
 a) a sua sessão de login;
 b) preferências de tela;
-c) uma cópia de produtos, lotes e clientes, para o caixa funcionar sem internet;
+c) uma cópia do que cada pessoa abre no sistema, para o caixa funcionar sem internet. Entram produtos, lotes, estoque, clientes, animais, pedidos, notas, caixa, financeiro e receitas de produtos controlados. Para quem administra, entram também a equipe e o histórico de ações;
 d) as vendas que ainda não foram enviadas;
 e) o carrinho da loja virtual;
 f) arquivos do programa e imagens.

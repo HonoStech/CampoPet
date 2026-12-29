@@ -23,7 +23,7 @@ import { computeCnpjCheckDigits, formatCnpj } from '../../src/lib/fiscalIdentifi
 import { FEATURE_TERMS } from '../../server/contractTermText.ts';
 import { computeEffectiveQuotas } from '../../src/lib/entitlements.ts';
 import { ADDON_CATALOG } from '../../src/lib/plans.ts';
-import type { StoreTenant } from '../../src/types/domain.ts';
+import type { ContractAcceptance, OrganizationSubscription, StoreTenant } from '../../src/types/domain.ts';
 
 type Json = Record<string, unknown>;
 
@@ -290,6 +290,8 @@ test('CTR-05: aceite gravado com prova, link do Checkout Pro e loja criada só d
   const store = (await read(`stores/${storeId}`)) as Json;
   assert.deepEqual([store.name, store.cnpj, store.status, store.plan], ['Pet Center Prado', formatCnpj(NEW_CNPJ), 'active', 'essential']);
   assert.deepEqual(await read(`stores/${storeId}/settings/fiscal`), { uf: 'SP', cityCode: '3543402' });
+  assert.equal((await readAll(`stores/${storeId}/catalogCategories`)).length, 6, 'a loja já consegue cadastrar produto');
+  assert.deepEqual([await readAll(`stores/${storeId}/products`), await readAll(`stores/${storeId}/customers`)], [[], []]);
   const user = (await read(`users/${visitorUid}`)) as Json;
   assert.deepEqual([user.role, user.storeId, user.active], ['admin', storeId, true]);
   const sub = await subscriptionOf(organizationId);
@@ -649,7 +651,12 @@ test('CTR-20: loja suspensa por falta de pagamento contrata de novo; com o plano
   const sub = `organizations/${SYNTHETIC_ORG_1}/subscriptions/current`;
   await h.db.doc(sub).update({ expirationEnforced: true });
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ status: 'suspended' });
-  const pay = () => post('/api/billing/checkout', admin, { storeId: SYNTHETIC_STORE_1, targetPlanId: 'essential', billingCycle: 'monthly' });
+  await openContracting();
+  const pay = async () => {
+    const asked = await h.request('GET', `/api/billing/terms?storeId=${SYNTHETIC_STORE_1}&plan=${encodeSelection(ESSENTIAL)}`, { token: admin });
+    const terms = asked.json?.terms as Terms;
+    return post('/api/billing/checkout', admin, { storeId: SYNTHETIC_STORE_1, targetPlanId: 'essential', billingCycle: 'monthly', addons: {}, ...(await acceptanceOf(terms)) });
+  };
   assert.equal((await pay()).json?.error, 'STORE_SUSPENDED');
 
   await h.db.doc(sub).update({ currentPeriodEnd: '2026-01-10' });
@@ -749,6 +756,7 @@ test('CTR-23: "Já paguei, conferir" acha o pagamento sem esperar o aviso, e só
 
 const PRO: PlanSelection = { planId: 'pro', billingCycle: 'monthly', addons: {} };
 const ANNUAL: PlanSelection = { ...ESSENTIAL, billingCycle: 'annual' };
+const ANNUAL_PRO: PlanSelection = { ...PRO, billingCycle: 'annual' };
 
 /** Abre um pedido na loja que já existe, com o aceite quando o termo é novo. */
 async function order(storeId: string, selection: PlanSelection, extra: Json = {}, token = visitor) {
@@ -787,7 +795,9 @@ async function payByCard(storeId: string, selection: PlanSelection = ESSENTIAL) 
 
 /** Compra um módulo por Pix. O pagamento já sai aprovado, mas o aviso dele fica para o teste mandar. */
 async function buyAddon(storeId: string, addonId: string) {
-  const res = await post('/api/billing/addons', visitor, { storeId, addonId, delta: 1 });
+  const asked = await post('/api/billing/addons', visitor, { storeId, addonId, delta: 1 });
+  assert.equal(asked.status, 200, asked.text);
+  const res = await post('/api/billing/addons', visitor, { storeId, addonId, delta: 1, termHash: (asked.json?.terms as { hash: string }).hash });
   assert.equal(res.status, 200, res.text);
   const { id, amountBrl } = res.json?.invoice as { id: string; amountBrl: number };
   const payment = [...mp.payments.values()].find((p) => p.external_reference === id)!;
@@ -1184,9 +1194,10 @@ test('CTR-41: adicional que passou para a renovação e foi desligado não volta
   // Dois pedidos que leram a mesma assinatura desligam um caixa só.
   await switchAddon(storeId, 1);
   assert.deepEqual((await subscriptionOf(organizationId)).addons, { addon_extra_register: 2 });
-  const { changeSubscriptionAddon } = await import('../../server/saasBilling.ts');
+  const { removeAddon } = await import('../../server/saasBilling.ts');
   const store = { ...(await read(`stores/${storeId}`)), id: storeId } as unknown as StoreTenant;
-  const turnOff = () => changeSubscriptionAddon({ storeId, store, addonId: 'addon_extra_register', delta: -1, payerEmail: '', correlationId: 'corr' });
+  const subscription = (await subscriptionOf(organizationId)) as unknown as OrganizationSubscription;
+  const turnOff = () => removeAddon({ store, subscription, addonId: 'addon_extra_register', correlationId: 'corr' });
   await Promise.all([turnOff(), turnOff()]);
   assert.deepEqual((await subscriptionOf(organizationId)).addons, { addon_extra_register: 1 });
   await switchAddon(storeId, -1);
@@ -1281,4 +1292,121 @@ test('CTR-46: desistência pedida enquanto o servidor confere o pagamento não p
   assert.deepEqual(mp.refunds.map((r) => r.paymentId), [paid.id]);
   assert.equal(((await read(`organizations/${organizationId}/invoices/${renewal.id}`)) as Json).status, 'refunded');
   assert.equal((await read(`billingCharges/${renewal.id}`))?.nextCheckAt, undefined);
+});
+
+// ---------------------------------------------------------------------------- Adicional, plano menor e contratação fechada
+
+test('CTR-47: o adicional mostra o valor antes de cobrar, guarda a confirmação e dá a cópia só ao proprietário', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { contractId, organizationId, storeId } = await contractAndPay();
+  const ask = (extra: Json = {}, token = visitor) => post('/api/billing/addons', token, { storeId, addonId: 'addon_extra_register', delta: 1, ...extra });
+  const chargesBefore = mp.payments.size;
+  const asked = await ask();
+  const terms = asked.json?.terms as Terms & { confirmation: string; amountBrl: number };
+  assert.equal(asked.json?.invoice, undefined);
+  assert.match(terms.text, /Caixa/);
+  assert.ok(terms.text.includes(contractId), 'cita o contrato do plano');
+  assert.match(terms.confirmation, /R\$ 48,24 agora e R\$ 49,90 por mês/);
+  assert.deepEqual([(await ask({ termHash: 'x'.repeat(64) })).json?.error, (await ask({ termHash: terms.hash }, SYNTHETIC_TOKENS.adminS1)).status], ['TERMS_CHANGED', 403]);
+  assert.equal(mp.payments.size, chargesBefore, 'nada foi cobrado sem a confirmação');
+
+  const paid = await ask({ termHash: terms.hash });
+  assert.equal(paid.status, 200, paid.text);
+  const invoice = paid.json?.invoice as { id: string; amountBrl: number; hasAcceptance: boolean };
+  assert.deepEqual([invoice.amountBrl, invoice.hasAcceptance], [terms.amountBrl, true]);
+  const saved = (await read(`contractAcceptances/${invoice.id}`)) as Json;
+  assert.deepEqual(
+    [saved.kind, saved.termHash, saved.termText, saved.uid, saved.organizationId, saved.previousContractId, saved.chargeBrl],
+    ['addon', terms.hash, terms.text, visitorUid, organizationId, contractId, terms.amountBrl],
+  );
+  const copy = (token: string, id = invoice.id) => h.request('GET', `/api/billing/addon-orders/${id}/document?storeId=${storeId}`, { token });
+  const pdf = await copy(visitor);
+  assert.deepEqual([pdf.status, pdf.text.slice(0, 5)], [200, '%PDF-']);
+  assert.equal((await copy(SYNTHETIC_TOKENS.adminS1)).status, 403);
+  assert.equal((await copy(visitor, contractId)).status, 404, 'o contrato do plano tem o próprio endereço');
+
+  // O aceite de outra empresa não sai nem para quem é dono de uma loja.
+  await h.db.doc('contractAcceptances/inv_alheio').set({ ...saved, contractId: 'inv_alheio', organizationId: SYNTHETIC_ORG_1 });
+  assert.equal((await copy(visitor, 'inv_alheio')).status, 404);
+});
+
+test('CTR-48: com a contratação fechada, a loja que já usa o sistema também não é cobrada sem aceitar os termos', async () => {
+  const query = `storeId=${SYNTHETIC_STORE_1}&plan=${encodeSelection(ESSENTIAL)}`;
+  const asked = await h.request('GET', `/api/billing/terms?${query}`, { token: SYNTHETIC_TOKENS.adminS1 });
+  assert.deepEqual([asked.status, asked.json?.error], [503, 'CONTRACTING_NOT_CONFIGURED']);
+  const res = await post('/api/billing/checkout', SYNTHETIC_TOKENS.adminS1, {
+    storeId: SYNTHETIC_STORE_1, targetPlanId: 'essential', billingCycle: 'monthly', addons: {},
+  });
+  assert.deepEqual([res.status, res.json?.error], [503, 'CONTRACTING_NOT_CONFIGURED']);
+  assert.equal(stub.calls.length, 0);
+});
+
+test('CTR-49: plano menor que o uso da empresa é recusado antes do termo, dizendo o que ajustar', async () => {
+  await openContracting();
+  const admin = SYNTHETIC_TOKENS.adminS1;
+  const terms = (selection: PlanSelection) =>
+    h.request('GET', `/api/billing/terms?storeId=${SYNTHETIC_STORE_1}&plan=${encodeSelection(selection)}`, { token: admin });
+  const starter: PlanSelection = { planId: 'starter', billingCycle: 'monthly', addons: {} };
+  await h.db.doc('stores/filial_ctr').set({ ...((await read(`stores/${SYNTHETIC_STORE_1}`)) as Json), name: 'Filial' });
+  const refused = await terms(starter);
+  assert.deepEqual([refused.status, refused.json?.error], [409, 'PLAN_TOO_SMALL']);
+  assert.match(String(refused.json?.message), /até 2 pessoas, e a empresa tem 4.*1 loja, e a empresa tem 2/);
+  const order = await post('/api/billing/checkout', admin, { storeId: SYNTHETIC_STORE_1, targetPlanId: 'starter', billingCycle: 'monthly', addons: {} });
+  assert.equal(order.json?.error, 'PLAN_TOO_SMALL', 'o pedido direto também');
+
+  // Duas pessoas a menos e a filial fechada: cabe.
+  for (const uid of ['uid_cashier_s1', 'uid_stockist_s1']) await h.db.doc(`users/${uid}`).update({ active: false });
+  await h.db.doc('stores/filial_ctr').update({ status: 'suspended' });
+  assert.equal((await terms(starter)).status, 200);
+  assert.equal(stub.calls.length, 0);
+});
+
+test('CTR-50: pagamento recusado não cria a loja; o cliente vê a recusa e paga de novo no mesmo pedido', async () => {
+  await openContracting();
+  const contractId = String((await contract()).json?.contractId);
+  const { invoiceId, storeId } = (await read(`contracts/${contractId}`)) as { invoiceId: string; storeId: string };
+  await notice('payment', mp.pay(invoiceId, { status: 'rejected' }).id);
+  const refused = await view(contractId);
+  assert.deepEqual([refused.contract.status, (refused.payment.lastAttempt as Json).status], ['awaiting_payment', 'rejected']);
+  assert.ok(refused.payment.checkoutUrl, 'o link continua valendo');
+  assert.equal(await read(`stores/${storeId}`), undefined);
+
+  await notice('payment', mp.pay(invoiceId).id);
+  assert.equal((await view(contractId)).contract.status, 'active');
+  assert.ok(await read(`stores/${storeId}`));
+});
+
+test('CTR-51: dois cliques ao mesmo tempo abrem um só pedido, na loja nova e na renovação', async () => {
+  await openContracting();
+  const both = await Promise.all([contract(), contract()]);
+  assert.deepEqual(both.map((r) => r.status), [200, 200]);
+  assert.equal((await readAll('contracts')).length, 1);
+  assert.equal(mp.preferences.filter((p) => !p.isClosed).length, 1);
+
+  const before = mp.preferences.length;
+  const [first, second] = await Promise.all([order(SYNTHETIC_STORE_1, ANNUAL_PRO, {}, SYNTHETIC_TOKENS.adminS1), order(SYNTHETIC_STORE_1, ANNUAL_PRO, {}, SYNTHETIC_TOKENS.adminS1)]);
+  assert.equal(first.id, second.id);
+  assert.equal(mp.preferences.slice(before).filter((p) => !p.isClosed).length, 1);
+  assert.equal((await readAll(`organizations/${SYNTHETIC_ORG_1}/invoices`)).filter((i) => i.status === 'pending').length, 1);
+});
+
+test('CTR-52: na cópia em PDF, o destaque de uma cláusula continua depois da troca de página', async () => {
+  const { renderContractPdf } = await import('../../server/contractPdf.ts');
+  await openContracting();
+  const { contractId } = await contractAndPay();
+  const saved = (await read(`contractAcceptances/${contractId}`)) as unknown as ContractAcceptance;
+  const pdf = await renderContractPdf({ ...saved, termText: `**${'Este trecho limita direitos. '.repeat(300)}**`, annexText: '' });
+  const pages = [...pdf.toString('latin1').matchAll(/FlateDecode\s*>>\s*stream\n([\s\S]*?)\nendstream/g)]
+    .map(([, data]) => {
+      try {
+        return inflateSync(Buffer.from(data, 'latin1')).toString('latin1');
+      } catch {
+        return '';
+      }
+    })
+    .filter((content) => / Tf\b/.test(content));
+  const fontsOf = (content: string) => [...new Set([...content.matchAll(/\/(F\d+) 12 Tf/g)].map((m) => m[1]))];
+  assert.equal(fontsOf(pages[0]).length, 1);
+  assert.deepEqual(fontsOf(pages[1]), fontsOf(pages[0]));
 });

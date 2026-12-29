@@ -37,7 +37,8 @@ import {
 } from '../lib/apiClient.ts';
 import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
 import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
 import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
 import { BrandLogo } from './BrandLogo.tsx';
@@ -138,7 +139,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const storeUsers = usersList.filter((u) => u.role !== 'super_admin');
   const activeStoresCount = realStores.filter((s) => s.status === 'active').length;
   const trialOrSuspendedCount = realStores.filter((s) => s.status !== 'active').length;
-  const activeInvitesCount = invites.filter((i) => i.active).length;
+  const isUsedInvite = (invite: StoreInvite) => Boolean(invite.acceptedByUid) || usersList.some((u) => u.inviteId === invite.id);
+  const activeInvitesCount = invites.filter((i) => i.active && !isUsedInvite(i)).length;
 
   const filteredStores = realStores.filter((s) => {
     if (statusFilter !== 'ALL' && s.status !== statusFilter) return false;
@@ -245,7 +247,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         setInviteStoreId(storeId);
         setFeedback(
           storeForm.autoInviteOwner
-            ? `Loja "${name}" criada e convite de Administrador enviado para ${ownerEmail}.`
+            ? `Loja "${name}" criada, com o convite de administrador para ${ownerEmail}. O sistema não envia e-mail: avise a pessoa.`
             : `Loja "${name}" criada com sucesso.`,
         );
       }
@@ -253,24 +255,31 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       setShowStoreModal(false);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(
-        err,
-        editingStore ? OperationType.UPDATE : OperationType.CREATE,
-        'stores',
-      );
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
   };
 
   const handleToggleStoreStatus = async (store: StoreTenant) => {
+    setErrorMsg(null);
     setFeedback(null);
     const nextStatus: StoreStatus =
       store.status === 'suspended' ? 'active' : 'suspended';
+    // O contrato promete explicar o motivo e dar prazo (cláusula 19.2).
+    const reason =
+      nextStatus === 'suspended'
+        ? (window.prompt(`Por que suspender "${store.name}"? Escreva o motivo e o prazo para corrigir. O proprietário lê este texto.`) ?? '').trim()
+        : '';
+    if (nextStatus === 'suspended' && reason.length < 10) {
+      setErrorMsg('A loja não foi suspensa. Escreva o motivo e o prazo para corrigir.');
+      return;
+    }
     setSaving(true);
     try {
       await updateDoc(doc(db, 'stores', store.id), {
         status: nextStatus,
+        suspensionReason: reason.slice(0, 500),
         updatedAt: serverTimestamp(),
       });
       setFeedback(
@@ -280,7 +289,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}`);
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -321,13 +330,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       );
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'storeInvites');
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
   };
 
   const handleToggleInviteActive = async (inv: StoreInvite) => {
+    setErrorMsg(null);
+    setFeedback(null);
     setSaving(true);
     try {
       await updateDoc(doc(db, 'storeInvites', inv.id), {
@@ -336,7 +347,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       });
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `storeInvites/${inv.id}`);
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -348,6 +359,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   ) => {
     if (targetUser.role === 'super_admin') return;
     setSaving(true);
+    setErrorMsg(null);
     setFeedback(null);
     try {
       await updateDoc(doc(db, 'users', targetUser.id), {
@@ -359,7 +371,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       setFeedback(`Acesso de ${targetUser.displayName} atualizado.`);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${targetUser.id}`);
+      setErrorMsg(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -914,14 +926,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                           {ROLE_LABELS[inv.role]}
                         </td>
                         <td className="py-2.5 text-right">
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() => handleToggleInviteActive(inv)}
-                            className="rounded-md border border-[#DFD6BE] px-2.5 py-1 font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
-                          >
-                            {inv.active ? 'Ativo' : 'Revogado'}
-                          </button>
+                          {isUsedInvite(inv) ? (
+                            <span className="text-[#4E5C2E]">Usado</span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleToggleInviteActive(inv)}
+                              className="rounded-md border border-[#DFD6BE] px-2.5 py-1 font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+                            >
+                              {inv.active ? 'Ativo' : 'Revogado'}
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}

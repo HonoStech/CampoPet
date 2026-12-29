@@ -221,7 +221,7 @@ test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com g
 // =============================================================================
 // F04 — CFOP sempre de saída (5xxx/6xxx), nunca entrada (1xxx/2xxx/3xxx)
 // =============================================================================
-test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saída (5405/6404)', async () => {
+test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saída (5405, 6404 para empresa e 6108 para consumidor de fora)', async () => {
   // Venda interna SP -> SP (produto tem cfop='1403' no cadastro)
   const internalRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
     token: SYNTHETIC_TOKENS.cashierS1,
@@ -246,10 +246,11 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
   assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '5405');
 
   // Venda interestadual SP -> MG (NF-e 55)
-  const interRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfe/emit`, {
+  const sellToMg = (clientTransactionId: string, customerStateRegistration = '') => h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfe/emit`, {
     token: SYNTHETIC_TOKENS.adminS1,
     body: {
-      clientTransactionId: 'tx_f04_interstate',
+      clientTransactionId,
+      customerStateRegistration,
       customerName: 'Agro Minas Ltda',
       customerDocument: '45997418000153',
       customerUf: 'MG',
@@ -269,10 +270,13 @@ test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saí
       ],
     },
   });
-  assert.equal(interRes.status, 201, interRes.text);
-  // Produto com CSOSN 500 (ST) em venda interestadual deve sair como 6404 (jamais 2102)
-  assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), '6404');
-  assert.equal(readXmlTag(h.gov.lastNote, 'idDest'), '2');
+  // Produto com CSOSN 500 (ST) em venda interestadual: 6404 para contribuinte e 6108 para os outros (jamais 2102)
+  for (const [id, registration, cfop] of [['tx_f04_empresa', '0623079040081', '6404'], ['tx_f04_consumidor', '', '6108']]) {
+    const interRes = await sellToMg(id, registration);
+    assert.equal(interRes.status, 201, interRes.text);
+    assert.equal(readXmlTag(h.gov.lastNote, 'CFOP'), cfop);
+    assert.equal(readXmlTag(h.gov.lastNote, 'idDest'), '2');
+  }
 });
 
 // =============================================================================
@@ -845,7 +849,7 @@ test('F19 + F20 + F21: DistDF-e resumo sem XML, integração idempotente por cha
   assert.equal(int1.status, 200, `auto-integrate 1 falhou: ${int1.text}`);
   assert.equal(int2.status, 200, `auto-integrate 2 falhou: ${int2.text}`);
 
-  // Verifica estoque e 2 lotes FEFO distintos (F21) + CFOP de saída gravado no produto (F04)
+  // Verifica estoque e 2 lotes FEFO distintos (F21) + impostos da venda pela tabela da loja (F04)
   const variants = h.db.listEntries(`stores/${SYNTHETIC_STORE_1}/productVariants`, false);
   const vacVar = variants.find((v) => String(v.data.productName || '').includes('Vacina V10'));
   assert.ok(vacVar, 'variante Vacina V10 deve ter sido criada');
@@ -863,7 +867,7 @@ test('F19 + F20 + F21: DistDF-e resumo sem XML, integração idempotente por cha
   assert.equal(lotB?.data.expiresAt, '2027-09-30');
 
   const prod = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/products/${vacVar.data.productId}`);
-  assert.ok(String(prod?.cfop || '').startsWith('5'), `produto importado deve salvar CFOP de saída, recebeu ${prod?.cfop}`);
+  assert.deepEqual([prod?.taxByTable, prod?.ncm, prod?.cfop, prod?.active], [true, '30023090', '', false], 'o CFOP da compra (5403) não vira o da venda');
 
   // F21 extra: parser XML rejeita XXE e rejeita soma de <rastro> divergente de <qCom>
   const { parseNfeSupplierXml } = await import('../../src/lib/nfeXmlParser.ts');
@@ -973,6 +977,13 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     environment: 'homologation',
     issuedAt: '2026-10-20T17:00:00.000Z',
   });
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/inut_1`).set({
+    model: '65', serie: '1', number: 40, status: 'inutilized', totalBrl: 0, accessKey: 'INUT-65-1-40-42', provider: 'sefaz',
+    environment: 'production', xmlContent: '<ProcInutNFe/>', issuedAt: '2026-10-21T17:00:00.000Z',
+  });
+  const service = { status: 'authorized', number: 7, accessKey: 'NFSE7', xmlContent: '<NFSe/>', issuedAt: '2026-10-21T17:00:00.000Z' };
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/serviceInvoices/nfse_7`).set({ ...service, environment: 'production' });
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/serviceInvoices/nfse_7t`).set({ ...service, environment: 'homologation' });
 
   const zipRes = await h.request(
     'GET',
@@ -982,17 +993,25 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
   assert.equal(zipRes.status, 200, `ZIP mensal falhou: ${zipRes.text}`);
   const entries = parseZipEntries(zipRes.buffer);
   const xmlEntries = entries.filter((e) => e.filename.endsWith('.xml'));
-  assert.equal(xmlEntries.length, 1, 'somente doc_boundary tem XML real válido');
-  assert.ok(xmlEntries[0].filename.includes(keyBoundary));
+  // A nota de teste não tem valor fiscal: fica em pasta própria, para o contador não lançar como venda.
+  assert.deepEqual(xmlEntries.map((e) => e.filename).sort(), [
+    'inutilizacao_mod65_serie1_num40_INUT-65-1-40-42.xml',
+    'nfse_num7_NFSE7.xml',
+    `notas-de-teste-sem-valor/mod65_serie001_num101_${keyBoundary}.xml`,
+    'notas-de-teste-sem-valor/nfse_num7_NFSE7.xml',
+  ]);
+  assert.equal(xmlEntries.find((e) => e.filename.startsWith('inutilizacao_'))?.content.toString('utf8'), '<ProcInutNFe/>');
 
   const manifestEntry = entries.find((e) => e.filename === 'resumo_2026-10.json');
   assert.ok(manifestEntry, 'manifest resumo_2026-10.json deve existir');
   const manifest = JSON.parse(manifestEntry.content.toString('utf8')) as {
     totalDocumentos: number;
+    totalDeTeste: number;
     totalAusentes: number;
     ausentes: Array<{ id: string }>;
   };
-  assert.equal(manifest.totalDocumentos, 1);
+  assert.equal(manifest.totalDocumentos, 2);
+  assert.equal(manifest.totalDeTeste, 1);
   assert.equal(manifest.totalAusentes, 1);
   assert.equal(manifest.ausentes[0].id, 'doc_no_xml');
 });

@@ -7,6 +7,7 @@ import { formatBRL } from '../../lib/utils.ts';
 import type { ContractView, ServiceContract } from '../../types/domain.ts';
 import { formatDateTimeBR, saveBlob } from '../fiscal/panel.ts';
 import { CheckoutLink } from './CheckoutLink.tsx';
+import { SupportContact } from './SupportContact.tsx';
 import { ALERT, BOX, MAIN_BUTTON, NOTE, PAGE_TEXT, SIDE_BUTTON, SOFT_TEXT } from './styles.ts';
 
 interface ContractStatusProps {
@@ -168,11 +169,12 @@ export const ContractStatus: React.FC<ContractStatusProps> = ({ contractId, onNe
           {hasPendingInvite ? (
             <p className={NOTE}>
               Sua conta do Google está ligada a outra loja. Peça a quem administra essa loja para retirar o seu acesso e entre de novo: a loja nova abre
-              sozinha. Se precisar, fale com a gente.
+              sozinha.
+              <SupportContact />
             </p>
           ) : (
             <p className={NOTE}>
-              Para emitir notas, envie o certificado digital A1 na tela Fiscal e confira os dados com o contador. O prazo para desistir da compra aparece em
+              Para emitir notas, envie o certificado digital A1 no menu Fiscal (NFC-e/NF-e) e confira os dados com o contador. O prazo para desistir da compra aparece em
               Meu Plano &amp; Uso.
             </p>
           )}

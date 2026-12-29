@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { HERO_IMAGE_ASSET, resolveProductImage } from '../lib/imageAssets.ts';
+import { HERO_IMAGE_ASSET, PRODUCT_IMAGE_ASSETS, resolveProductImage } from '../lib/imageAssets.ts';
 import { OptimizedImage } from './OptimizedImage.tsx';
 import {
   doc,
@@ -42,23 +42,27 @@ import {
 import { useDynamicCheckout } from '../hooks/useDynamicCheckout.ts';
 import { DynamicCheckoutModal } from './DynamicCheckoutModal.tsx';
 import { PAYMENT_METHOD_LABELS } from '../lib/paymentProvidersCatalog.ts';
+import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { maskEmail } from '../lib/masking.ts';
+import { resolveOnlineDiscountPercent, resolveStoreDiscounts } from '../lib/orderDomain.ts';
 import {
   clearGuestCartSnapshots,
   loadGuestCartSnapshots,
   saveGuestCartSnapshots,
 } from '../lib/storeLink.ts';
+import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
+import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
+import { db } from '../lib/firebase.ts';
 import {
   addDaysIsoDate,
   formatBRL,
   formatDateBR,
   formatKg,
-  isSafeMercadoPagoCheckoutUrl,
   makeSafeId,
-  redirectToMercadoPagoCheckout,
+  textFilter,
   todayIsoDate,
 } from '../lib/utils.ts';
 import {
@@ -66,7 +70,9 @@ import {
   ORDER_STATUS_LABELS,
   type CatalogCategory,
   type CustomerAnimal,
+  type DeliveryFiscalAddress,
   type OrderLineItem,
+  type PaymentMethodKey,
   type Product,
   type ProductVariant,
   type RecurringSubscription,
@@ -80,6 +86,16 @@ interface CartItem {
   product: Product;
   qty: number;
 }
+
+const DEMO_ADDRESS: DeliveryFiscalAddress = {
+  logradouro: 'Av. Professor João Fiúsa',
+  numero: '840',
+  bairro: 'Alto da Boa Vista',
+  codigoMunicipio: '3543402',
+  cidade: 'Ribeirão Preto',
+  uf: 'SP',
+  cep: '14025-310',
+};
 
 interface CustomerStorefrontViewProps {
   storeId: string;
@@ -103,9 +119,6 @@ interface CustomerStorefrontViewProps {
   authLoading?: boolean;
   onRequestAuthForCheckout?: () => Promise<boolean>;
   resettingDemo: boolean;
-  hasMoreCatalog?: boolean;
-  loadingMoreCatalog?: boolean;
-  onLoadMoreCatalog?: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onResetDemo?: () => Promise<void>;
   onSwitchToMerchant?: () => Promise<void>;
@@ -134,9 +147,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   authLoading = false,
   onRequestAuthForCheckout,
   resettingDemo,
-  hasMoreCatalog = false,
-  loadingMoreCatalog = false,
-  onLoadMoreCatalog,
   onRefresh,
   onResetDemo,
   onSwitchToMerchant,
@@ -144,6 +154,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 }) => {
   const [section, setSection] = useState<CustomerSection>('catalog');
   const [searchTerm, setSearchTerm] = useState('');
+  const [shownCount, setShownCount] = useState(LIST_STEP);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
   const [selectedSpecies, setSelectedSpecies] = useState<string>('ALL');
 
@@ -155,19 +166,18 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [fulfillmentType, setFulfillmentType] = useState<'entrega' | 'retirada'>('entrega');
-  const [deliveryAddress, setDeliveryAddress] = useState(() =>
-    livePublicStore
-      ? ''
-      : 'Av. Professor João Fiúsa, 840 · Alto da Boa Vista · Ribeirão Preto/SP',
-  );
+  const [address, setAddress] = useState(() => (livePublicStore ? EMPTY_ADDRESS : DEMO_ADDRESS));
+  const [addressComplement, setAddressComplement] = useState('');
   const [customerPhone, setCustomerPhone] = useState(() =>
     livePublicStore ? '' : '(16) 99182-4410',
   );
   const restoredCartStoreRef = useRef<string | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<'pix' | 'cartao' | 'dinheiro'>('pix');
+  const [paymentMethod, setPaymentMethod] = useState<'pix' | 'cartao' | 'dinheiro' | 'debito' | 'boleto'>('pix');
   const dynamicCheckout = useDynamicCheckout(storeId);
   const {
     options: checkoutOptions,
+    optionsFailed: checkoutOptionsFailed,
+    reloadOptions: reloadCheckoutOptions,
     selectedMethod: dynamicMethod,
     setSelectedMethod: setDynamicMethod,
     installments: dynamicInstallments,
@@ -185,6 +195,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   useEffect(() => {
     if (dynamicMethod === 'pix') setPaymentMethod('pix');
     else if (dynamicMethod === 'pay_on_delivery') setPaymentMethod('dinheiro');
+    else if (dynamicMethod === 'debit_card') setPaymentMethod('debito');
+    else if (dynamicMethod === 'boleto') setPaymentMethod('boleto');
     else setPaymentMethod('cartao');
   }, [dynamicMethod]);
   const [makeRecurring, setMakeRecurring] = useState(false);
@@ -194,7 +206,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [consultationProduct, setConsultationProduct] = useState<Product | null>(null);
-  const [lgpdConsent, setLgpdConsent] = useState(true);
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(null);
   const [localDemoOrders, setLocalDemoOrders] = useState<StoreOrder[]>([]);
   const displayedOrders = useMemo(
@@ -204,19 +215,9 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [localSubOverrides, setLocalSubOverrides] = useState<
     Record<string, Partial<RecurringSubscription>>
   >({});
-  const [mpOrderPayloads, setMpOrderPayloads] = useState<
-    Record<
-      string,
-      {
-        checkoutMode: 'mercadopago_live' | 'sandbox_simulation';
-        paymentId?: string;
-        preferenceId?: string;
-        qrCode?: string;
-        qrCodeBase64?: string;
-        checkoutUrl?: string;
-      }
-    >
-  >({});
+  const [payerDocument, setPayerDocument] = useState('');
+  const [isDocumentChecked, setIsDocumentChecked] = useState(false);
+  const documentRef = useRef<HTMLInputElement>(null);
   const [copiedOrderPixId, setCopiedOrderPixId] = useState<string | null>(null);
   const checkoutIdempKeyRef = useRef<string>(makeSafeId('idemp'));
 
@@ -242,22 +243,22 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       : extRef.includes('::')
         ? extRef.split('::').pop() || ''
         : '';
-    const returnedOrderId = params.get('order_id') || extOrderId;
+    const returnedOrderId = params.get('pedido') || params.get('order_id') || extOrderId;
     if (mpStatus) {
       setSection('orders');
       if (returnedOrderId) setTrackedOrderId(returnedOrderId);
       setFeedback(
         mpStatus === 'approved'
-          ? 'Pagamento aprovado pelo Mercado Pago! Acompanhe o andamento abaixo.'
+          ? 'Pagamento enviado! Assim que a agência confirmar, o pedido avança automaticamente.'
           : mpStatus === 'pending' || mpStatus === 'in_process'
-            ? 'Pagamento em processamento no Mercado Pago. Assim que compensar, o pedido avançará automaticamente.'
-            : 'Pagamento não concluído no Mercado Pago. Você pode tentar novamente abaixo.',
+            ? 'Pagamento em processamento. Assim que compensar, o pedido avançará automaticamente.'
+            : 'Pagamento não concluído. Você pode tentar novamente abaixo.',
       );
       const storeParam = params.get('loja') || params.get('store');
       const cleanUrl = storeParam
         ? `/?loja=${encodeURIComponent(storeParam)}`
         : '/';
-      window.history.replaceState({}, document.title, cleanUrl);
+      window.history.replaceState(window.history.state, '', cleanUrl);
     }
   }, []);
 
@@ -316,7 +317,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   }, [products]);
 
   const filteredProducts = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const matches = textFilter(searchTerm);
     return products.filter((p) => {
       if (!p.active) return false;
       if (selectedCategoryId !== 'ALL' && p.categoryId !== selectedCategoryId) {
@@ -325,13 +326,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       if (selectedSpecies !== 'ALL' && p.subdivision !== selectedSpecies) {
         return false;
       }
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.brand.toLowerCase().includes(q) ||
-        p.subdivision.toLowerCase().includes(q) ||
-        p.categoryName.toLowerCase().includes(q)
-      );
+      return matches(p.name, p.brand, p.subdivision, p.categoryName);
     });
   }, [products, searchTerm, selectedCategoryId, selectedSpecies]);
 
@@ -383,11 +378,43 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     (sum, item) => sum + item.variant.salePrice * item.qty,
     0,
   );
-  const pixOrRecurringDiscount =
-    paymentMethod === 'pix' || makeRecurring
-      ? Number((cartSubtotal * 0.05).toFixed(2))
-      : 0;
+  const onlineDiscountPercent = resolveOnlineDiscountPercent({
+    isPix: paymentMethod === 'pix',
+    isRecurring: makeRecurring,
+    storePixDiscountPercent: checkoutOptions?.pixDiscountPercent,
+    storeRecurringDiscountPercent: checkoutOptions?.recurringDiscountPercent,
+  });
+  const { recurringDiscountPercent } = resolveStoreDiscounts(checkoutOptions);
+  const recurringPercentLabel = `${String(recurringDiscountPercent).replace('.', ',')}%`;
+  const pixOrRecurringDiscount = Number(((cartSubtotal * onlineDiscountPercent) / 100).toFixed(2));
   const cartTotal = Math.max(0, Number((cartSubtotal - pixOrRecurringDiscount).toFixed(2)));
+
+  const checkoutReady = publicDemo || Boolean(checkoutOptions);
+  const checkoutUnavailableText = checkoutOptionsFailed
+    ? 'Não foi possível carregar as formas de pagamento desta loja. Tente de novo em instantes.'
+    : 'Carregando as formas de pagamento...';
+  // Documento digitado para outro meio de pagamento e ainda incompleto não vai junto com a cobrança.
+  const validPayerDocument = isValidCpfOrCnpj(payerDocument) ? payerDocument : undefined;
+
+  const deliveryAddress = address.logradouro ? formatAddress(address, addressComplement) : '';
+  /** Nota automática na entrega: a SEFAZ exige o CPF ou CNPJ de quem recebe. */
+  const needsDeliveryDocument = !publicDemo && fulfillmentType === 'entrega' && Boolean(checkoutOptions?.requiresDeliveryDocument);
+
+  const needsPayerDocument = (method: PaymentMethodKey) =>
+    !publicDemo && Boolean(checkoutOptions?.methodsRequiringDocument?.includes(method));
+  const documentProblem = validPayerDocument
+    ? ''
+    : needsPayerDocument(dynamicMethod)
+      ? 'Informe um CPF ou CNPJ válido para gerar a cobrança.'
+      : needsDeliveryDocument
+        ? 'Informe um CPF ou CNPJ válido: ele vai na nota fiscal da entrega.'
+        : '';
+
+  const documentLabel = needsPayerDocument(dynamicMethod)
+    ? 'CPF ou CNPJ de quem paga'
+    : needsDeliveryDocument
+      ? 'CPF ou CNPJ para a nota fiscal'
+      : 'CPF ou CNPJ para a nota fiscal (opcional)';
 
   const handleTriggerCheckoutAuth = async () => {
     if (!onRequestAuthForCheckout) return;
@@ -414,6 +441,21 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       return;
     }
 
+    if (!checkoutReady) {
+      setErrorBanner(checkoutUnavailableText);
+      return;
+    }
+    if (!publicDemo && checkoutOptions?.enabledMethods.length === 0) {
+      setErrorBanner('Esta loja ainda não configurou uma forma de pagamento. Fale com o lojista para concluir a compra.');
+      return;
+    }
+    if (documentProblem) {
+      setErrorBanner(null);
+      setIsDocumentChecked(true);
+      documentRef.current?.focus();
+      return;
+    }
+
     setSaving(true);
     setFeedback(null);
     setErrorBanner(null);
@@ -436,7 +478,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
         customerName: actorName,
         customerPhone: customerPhone.trim() || '(16) 99182-4410',
         fulfillmentType,
-        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress,
         paymentMethod,
         paymentStatus: 'pending',
         status: 'aguardando_pagamento',
@@ -473,7 +515,9 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           qty: item.qty,
         })),
         fulfillmentType,
-        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress.trim(),
+        deliveryAddress: fulfillmentType === 'retirada' ? '' : deliveryAddress,
+        deliveryFiscalAddress: fulfillmentType === 'retirada' ? undefined : address,
+        customerDocument: validPayerDocument,
         customerPhone: customerPhone.trim(),
         paymentMethod,
         isRecurring: makeRecurring,
@@ -489,6 +533,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
             method: dynamicMethod,
             installments: dynamicInstallments,
             payerName: actorName,
+            payerDocument: validPayerDocument,
           },
           () => {
             void onRefresh();
@@ -531,38 +576,57 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     }
   };
 
-  const handleGenerateOrderPayment = async (
-    ord: StoreOrder,
-    method: 'pix' | 'checkout_pro',
-  ) => {
+  const resolveOrderMethodKey = (ord: StoreOrder): PaymentMethodKey | null => {
+    const wanted: PaymentMethodKey =
+      ord.paymentMethod === 'cartao'
+        ? 'credit_card'
+        : ord.paymentMethod === 'debito'
+          ? 'debit_card'
+          : ord.paymentMethod === 'boleto'
+            ? 'boleto'
+            : 'pix';
+    const available = (checkoutOptions?.enabledMethods || []).filter((m) => m !== 'pay_on_delivery');
+    return available.includes(wanted) ? wanted : available[0] || null;
+  };
+
+  const handleGenerateOrderPayment = async (ord: StoreOrder) => {
     if (publicDemo) {
       setFeedback(
-        `Simulação demonstrativa (${method === 'pix' ? 'Pix' : 'Cartão'}) para o pedido ${ord.orderNumber}. Crie uma conta para pagamentos reais.`,
+        `Simulação demonstrativa para o pedido ${ord.orderNumber}. Crie uma conta para pagamentos reais.`,
       );
+      return;
+    }
+    const method = resolveOrderMethodKey(ord);
+    setFeedback(null);
+    if (!checkoutReady) {
+      setErrorBanner(checkoutUnavailableText);
+      if (checkoutOptionsFailed) void reloadCheckoutOptions();
+      return;
+    }
+    if (!method) {
+      setErrorBanner('Esta loja não está recebendo pagamentos on-line no momento. Fale com o lojista.');
+      return;
+    }
+    if (needsPayerDocument(method) && !isValidCpfOrCnpj(payerDocument)) {
+      setErrorBanner('Informe um CPF ou CNPJ válido para gerar a cobrança.');
       return;
     }
     setSaving(true);
     setErrorBanner(null);
-    setFeedback(null);
     try {
-      const targetMethod =
-        method === 'pix'
-          ? 'pix'
-          : checkoutOptions?.enabledMethods.includes('credit_card')
-            ? 'credit_card'
-            : checkoutOptions?.enabledMethods[0] || 'pix';
       const intent = await createDynamicIntent(
         {
           orderId: ord.id,
-          method: targetMethod,
+          method,
           installments: dynamicInstallments,
           payerName: actorName,
+          payerDocument: validPayerDocument,
         },
         () => {
           void onRefresh();
         },
       );
-      setFeedback(`Cobrança gerada via ${intent.providerName} para o pedido ${ord.orderNumber}.`);
+      setFeedback(`Cobrança pronta via ${intent.providerName} para o pedido ${ord.orderNumber}.`);
       await onRefresh();
     } catch (err) {
       setErrorBanner(
@@ -585,22 +649,22 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       setFeedback(`Pagamento simulado localmente para o pedido ${ord.orderNumber}!`);
       return;
     }
+    const method = resolveOrderMethodKey(ord);
+    if (!method) return;
     setSaving(true);
     setErrorBanner(null);
     setFeedback(null);
     try {
-      const intent = await createDynamicIntent({
-        orderId: ord.id,
-        method: checkoutOptions?.enabledMethods.includes('pix') ? 'pix' : checkoutOptions?.enabledMethods[0] || 'pix',
-        payerName: actorName,
-      });
-      await simulateDynamicPaid(() => {
+      const intent = await createDynamicIntent({ orderId: ord.id, method, payerName: actorName });
+      const confirmed = await simulateDynamicPaid(() => {
         void onRefresh();
-      });
-      setFeedback(`Pagamento Sandbox confirmado via ${intent.providerName} para o pedido ${ord.orderNumber}!`);
-      await onRefresh();
+      }, intent);
+      if (confirmed) {
+        setFeedback(`Pagamento de teste confirmado via ${intent.providerName} para o pedido ${ord.orderNumber}!`);
+        await onRefresh();
+      }
     } catch (err) {
-      setErrorBanner(classifyError(err).userMessage);
+      setErrorBanner(err instanceof Error && err.message ? err.message : classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -695,7 +759,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     }
     const nextDate = String(updates.nextDeliveryDate ?? sub.nextDeliveryDate ?? '').trim();
     if (nextDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
-      setErrorBanner('Data da próxima entrega inválida (use AAAA-MM-DD).');
+      setErrorBanner('Data da próxima compra inválida (use AAAA-MM-DD).');
       return;
     }
 
@@ -711,7 +775,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       setFeedback(`Assinatura de "${sub.productName}" atualizada.`);
       await onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `stores/${storeId}/subscriptions/${sub.id}`);
+      setErrorBanner(classifyError(err).userMessage);
     } finally {
       setSaving(false);
     }
@@ -917,7 +981,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           </div>
         )}
 
-        {errorBanner && (
+        {errorBanner && !cartOpen && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-sm text-[#964427]">
             <span className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 shrink-0" />
@@ -969,7 +1033,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   Tudo para seu pet, jardim e criação com entrega na região.
                 </h1>
                 <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#4E5C2E] sm:text-base">
-                  Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e ative a entrega recorrente com 5% de desconto.
+                  Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e peça a compra recorrente{recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
                 </p>
                 <div className="mt-6 flex flex-wrap items-center gap-3">
                   <button
@@ -988,7 +1052,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-4 py-2.5 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] transition-colors cursor-pointer whitespace-nowrap"
                   >
                     {livePublicStore && demoAnimals.length === 0
-                      ? 'Compra recorrente (5% off)'
+                      ? `Compra recorrente${recurringDiscountPercent > 0 ? ` (${recurringPercentLabel} off)` : ''}`
                       : `Ver assinatura de ${primaryPet.name}`}
                   </button>
                 </div>
@@ -1080,15 +1144,13 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                  {filteredProducts.map((product, idx) => {
+                  {filteredProducts.slice(0, shownCount).map((product, idx) => {
                     const pVariants = getProductVariants(product.id);
                     const activeVariant = getActiveVariant(product.id);
-                    const isRestricted =
-                      product.restrictionType === 'controle_especial' ||
-                      product.restrictionType === 'prescricao_veterinaria' ||
-                      product.restrictionType === 'agrotoxico';
+                    const isRestricted = needsRecipe(product.restrictionType);
                     const step = activeVariant?.isBulk ? 0.5 : 1;
                     const chosenQty = getSelectedQty(product.id, activeVariant);
+                    const photo = resolveProductImage(product.imageUrl, product);
 
                     return (
                       <article
@@ -1096,35 +1158,30 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         className="flex flex-col justify-between overflow-hidden rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] transition-transform duration-150 hover:-translate-y-0.5"
                       >
                         <div>
-                          <div className="aspect-[4/3] w-full overflow-hidden bg-[#F1EBDB]">
-                            {(() => {
-                              const imgAsset = resolveProductImage(product.imageUrl, {
-                                categoryId: product.categoryId,
-                                categoryName: product.categoryName,
-                                name: product.name,
-                              });
-                              return (
-                                <OptimizedImage
-                                  src={imgAsset.src}
-                                  fallbackSrc={imgAsset.fallbackSrc}
-                                  webpSrcSet={imgAsset.webpSrcSet}
-                                  sizes={imgAsset.sizes}
-                                  alt={product.name}
-                                  width={imgAsset.width}
-                                  height={imgAsset.height}
-                                  loading={idx < 2 ? 'eager' : 'lazy'}
-                                  fetchPriority={idx === 0 ? 'high' : 'auto'}
-                                  wrapperClassName="block h-full w-full bg-[#F1EBDB]"
-                                  className="h-full w-full object-cover"
-                                  fallbackIcon={<Package className="h-8 w-8" />}
-                                />
-                              );
-                            })()}
+                          <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#F1EBDB]">
+                            <OptimizedImage
+                              src={photo.src}
+                              fallbackSrc={photo.fallbackSrc}
+                              webpSrcSet={photo.webpSrcSet}
+                              sizes={photo.sizes}
+                              alt={product.name}
+                              width={photo.width}
+                              height={photo.height}
+                              loading={idx < 2 ? 'eager' : 'lazy'}
+                              fetchPriority={idx === 0 ? 'high' : 'auto'}
+                              wrapperClassName="block h-full w-full bg-[#F1EBDB]"
+                              className="h-full w-full object-cover"
+                            />
+                            {photo.key in PRODUCT_IMAGE_ASSETS && (
+                              <span className="absolute bottom-2 right-2 rounded-md bg-[#FFFDF7]/90 px-2 py-0.5 text-[10px] font-medium text-[#4E5C2E]">
+                                Imagem ilustrativa
+                              </span>
+                            )}
                           </div>
 
                           <div className="p-5">
                             <p className="text-xs text-[#4E5C2E]">
-                              {product.categoryName} · {product.subdivision} · {product.brand}
+                              {[product.categoryName, product.subdivision, product.brand].filter(Boolean).join(' · ')}
                             </p>
                             <h2 className="mt-1.5 text-base font-semibold leading-snug text-[#2C3618]">
                               {product.name}
@@ -1264,18 +1321,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 </div>
               )}
 
-              {hasMoreCatalog && onLoadMoreCatalog && (
-                <div className="flex justify-center pt-2">
-                  <button
-                    type="button"
-                    disabled={loadingMoreCatalog}
-                    onClick={() => onLoadMoreCatalog()}
-                    className="rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-5 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-60 cursor-pointer"
-                  >
-                    {loadingMoreCatalog ? 'Carregando mais itens...' : 'Carregar mais produtos'}
-                  </button>
-                </div>
-              )}
+              <ShowMore total={filteredProducts.length} shown={shownCount} onMore={setShownCount} />
             </section>
           </div>
         )}
@@ -1427,18 +1473,13 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       <p className="text-sm text-[#2C3618]">{ord.itemsSummary}</p>
 
                       {ord.status === 'aguardando_pagamento' &&
-                        (ord.paymentMethod === 'pix' || ord.paymentMethod === 'cartao') && (() => {
-                          const mpLocal = mpOrderPayloads[ord.id];
-                          const qrCode = mpLocal?.qrCode || ord.mpQrCode;
-                          const qrBase64 = mpLocal?.qrCodeBase64 || ord.mpQrCodeBase64;
-                          const checkoutUrl = mpLocal?.checkoutUrl || ord.mpCheckoutUrl;
-                          const mpPaymentId = mpLocal?.paymentId || ord.mpPaymentId;
-                          const mpPrefId = mpLocal?.preferenceId || ord.mpPreferenceId;
-                          const isSandboxPayment =
-                            mpLocal?.checkoutMode === 'sandbox_simulation' ||
-                            String(mpPaymentId || '').startsWith('mp_sim_') ||
-                            String(mpPrefId || '').startsWith('pref_sim_') ||
-                            (!mpPaymentId && !mpPrefId);
+                        ord.paymentMethod !== 'dinheiro' && ord.paymentMethod !== 'a_prazo' && (() => {
+                          const qrCode = ord.mpQrCode;
+                          const qrImage = ord.mpQrCodeBase64;
+                          const checkoutUrl = /^https:\/\//i.test(ord.mpCheckoutUrl || '') ? ord.mpCheckoutUrl : '';
+                          // Loja real nunca mostra simulação ao cliente; o servidor também recusa.
+                          const isDemoPayment = publicDemo || Boolean(checkoutOptions?.isDemo);
+                          const methodKey = resolveOrderMethodKey(ord);
 
                           return (
                             <div className="rounded-xl border border-[#3D4C20]/30 bg-[#FAF6EC] p-4 space-y-3">
@@ -1449,17 +1490,17 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                                 <span className="text-[11px] font-medium text-[#4E5C2E]">
                                   {ord.paymentStatus === 'paid'
                                     ? 'Pagamento confirmado'
-                                    : isSandboxPayment
-                                      ? 'Ambiente Sandbox / Teste'
+                                    : isDemoPayment || checkoutOptions?.environment === 'sandbox'
+                                      ? 'Ambiente de testes'
                                       : 'Aguardando pagamento'}
                                 </span>
                               </div>
 
                               {qrCode && (
                                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
-                                  {qrBase64 && (
+                                  {qrImage && (
                                     <img
-                                      src={`data:image/png;base64,${qrBase64}`}
+                                      src={qrImage.startsWith('http') ? qrImage : `data:image/png;base64,${qrImage}`}
                                       alt={`QR Code Pix ${ord.orderNumber}`}
                                       width={112}
                                       height={112}
@@ -1487,51 +1528,44 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                               )}
 
                               <div className="flex flex-wrap items-center gap-2">
-                                {!qrCode && !checkoutUrl && (
-                                  <button
-                                    type="button"
-                                    disabled={saving}
-                                    onClick={() =>
-                                      void handleGenerateOrderPayment(
-                                        ord,
-                                        ord.paymentMethod === 'pix' ? 'pix' : 'checkout_pro',
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+                                {methodKey && needsPayerDocument(methodKey) && (
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={payerDocument}
+                                    onChange={(e) => setPayerDocument(e.target.value)}
+                                    placeholder="CPF ou CNPJ de quem paga"
+                                    aria-label="CPF ou CNPJ de quem paga"
+                                    className="w-52 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-xs text-[#2C3618]"
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => void handleGenerateOrderPayment(ord)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+                                >
+                                  {ord.paymentMethod === 'pix' ? (
+                                    <QrCode className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <CreditCard className="h-3.5 w-3.5" />
+                                  )}
+                                  {qrCode || checkoutUrl ? 'Abrir cobrança' : 'Gerar cobrança'}
+                                </button>
+
+                                {checkoutUrl && (
+                                  <a
+                                    href={checkoutUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#EBF0DB]"
                                   >
-                                    {ord.paymentMethod === 'pix' ? (
-                                      <QrCode className="h-3.5 w-3.5" />
-                                    ) : (
-                                      <CreditCard className="h-3.5 w-3.5" />
-                                    )}
-                                    {ord.paymentMethod === 'pix'
-                                      ? 'Gerar Pix Mercado Pago'
-                                      : 'Abrir Checkout Pro Mercado Pago'}
-                                  </button>
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                    Pagar em {checkoutOptions?.providerName || 'página segura'}
+                                  </a>
                                 )}
 
-                                {checkoutUrl &&
-                                  ord.paymentMethod === 'cartao' &&
-                                  !String(mpPrefId || '').startsWith('pref_sim_') &&
-                                  isSafeMercadoPagoCheckoutUrl(checkoutUrl) && (
-                                    <a
-                                      href={checkoutUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      onClick={(ev) => {
-                                        const res = redirectToMercadoPagoCheckout(checkoutUrl);
-                                        if (res === 'redirected') {
-                                          ev.preventDefault();
-                                        }
-                                      }}
-                                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28]"
-                                    >
-                                      <ExternalLink className="h-3.5 w-3.5" />
-                                      Pagar no Mercado Pago (Cartão)
-                                    </a>
-                                  )}
-
-                                {isSandboxPayment && (
+                                {isDemoPayment && (
                                   <button
                                     type="button"
                                     disabled={saving}
@@ -1539,7 +1573,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                                     className="inline-flex items-center gap-1.5 rounded-lg border border-[#3D4C20] bg-[#EBF0DB] px-3.5 py-2 text-xs font-semibold text-[#2C3618] hover:bg-[#DFE7CA] cursor-pointer"
                                   >
                                     <CheckCircle2 className="h-3.5 w-3.5 text-[#3D4C20]" />
-                                    Simular Pagamento Aprovado (Sandbox)
+                                    Simular Pagamento Aprovado (Demonstração)
                                   </button>
                                 )}
                               </div>
@@ -1671,7 +1705,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 Compra Recorrente e Previsão de Consumo
               </h1>
               <p className="mt-1 text-sm text-[#4E5C2E]">
-                Ajuste a frequência, pause ou antecipe suas entregas programadas com 5% de desconto.
+                A loja vê esta lista e combina com você cada nova compra
+                {recurringDiscountPercent > 0 ? `, com ${recurringPercentLabel} de desconto` : ''}. Nada é cobrado nem enviado sozinho.
               </p>
             </div>
 
@@ -1688,7 +1723,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       <strong>{feedDaysRemaining} dias</strong>.
                     </p>
                     <p className="text-xs text-[#4E5C2E]">
-                      O aviso de reposição e o pedido recorrente são programados para 5 dias antes de acabar.
+                      Programe a próxima compra para uns 5 dias antes de acabar.
                     </p>
                   </div>
                   <CalendarClock className="h-8 w-8 shrink-0 text-[#556B2F]" />
@@ -1735,7 +1770,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             <p className="text-xs text-[#4E5C2E]">
                               Pet: {sub.petName || primaryPet.name} ·{' '}
                               {sub.paymentMethod === 'pix_automatico'
-                                ? 'Pix Automático'
+                                ? 'Pix'
                                 : 'Cartão'}
                             </p>
                             <h2 className="mt-1 text-base font-bold text-[#2C3618]">
@@ -1764,7 +1799,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                         <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[#DFD6BE] pt-3 text-xs tabular-nums">
                           <div>
-                            <p className="text-[#4E5C2E]">Próxima entrega</p>
+                            <p className="text-[#4E5C2E]">Próxima compra</p>
                             <p className="font-semibold text-[#2C3618]">
                               {formatDateBR(sub.nextDeliveryDate)}
                             </p>
@@ -1812,7 +1847,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             }
                             className="rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
                           >
-                            Antecipar entrega
+                            Quero antes
                           </button>
                           <button
                             type="button"
@@ -1897,27 +1932,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </>
                 )}
               </div>
-
-              <div className="border-t border-[#DFD6BE] pt-4">
-                <label className="flex items-start gap-2.5 text-xs text-[#2C3618] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={lgpdConsent}
-                    onChange={(e) => {
-                      setLgpdConsent(e.target.checked);
-                      setFeedback(
-                        e.target.checked
-                          ? 'Preferência LGPD atualizada: avisos de vacina, ração e ofertas ativados.'
-                          : 'Preferência LGPD atualizada: mensagens promocionais desativadas (mantendo apenas avisos de pedido).',
-                      );
-                    }}
-                    className="mt-0.5 rounded border-[#DFD6BE]"
-                  />
-                  <span>
-                    Autorizo receber avisos da loja quando a ração estiver acabando, lembretes de vacina e ofertas (LGPD · você pode desativar quando quiser).
-                  </span>
-                </label>
-              </div>
             </div>
 
             <div className="lg:col-span-6 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 space-y-4">
@@ -1928,7 +1942,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
               {livePublicStore && demoAnimals.length === 0 ? (
                 <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-4 text-xs text-[#4E5C2E]">
-                  Nenhum animal vinculado ainda ao seu perfil nesta loja. Após o primeiro pedido, o lojista pode associar os pets para lembretes de ração e vacinas.
+                  Nenhum animal vinculado ainda ao seu perfil nesta loja. Depois do primeiro pedido, a loja pode cadastrar os seus pets, com a data da próxima vacina.
                 </div>
               ) : (
                 <>
@@ -1958,7 +1972,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   </div>
 
                   <p className="text-xs text-[#4E5C2E]">
-                    A loja envia lembretes preventivos antes da data da vacina e do término do saco de ração cadastrado para {primaryPet.name}.
+                    Confira estas datas para marcar a próxima dose e repor a ração de {primaryPet.name}.
                   </p>
                 </>
               )}
@@ -2097,14 +2111,24 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                     </div>
 
                     {fulfillmentType === 'entrega' && (
-                      <input
-                        type="text"
-                        required
-                        value={deliveryAddress}
-                        onChange={(e) => setDeliveryAddress(e.target.value)}
-                        placeholder="Endereço completo para entrega"
-                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
-                      />
+                      <>
+                        <AddressFields
+                          value={address}
+                          onChange={setAddress}
+                          required
+                          fieldClassName="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                          labelClassName="block text-[11px] text-[#4E5C2E]"
+                        />
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={addressComplement}
+                          onChange={(e) => setAddressComplement(e.target.value)}
+                          placeholder="Complemento ou ponto de referência"
+                          aria-label="Complemento ou ponto de referência"
+                          className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                        />
+                      </>
                     )}
                     <input
                       type="text"
@@ -2128,20 +2152,58 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         </span>
                       )}
                     </div>
-                    <select
-                      value={dynamicMethod}
-                      onChange={(e) => setDynamicMethod(e.target.value as typeof dynamicMethod)}
-                      className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
-                    >
-                      {(checkoutOptions?.enabledMethods || ['pix', 'pay_on_delivery']).map((m) => (
-                        <option key={m} value={m}>
-                          {PAYMENT_METHOD_LABELS[m]}
-                          {m === 'pix' && (checkoutOptions?.pixDiscountPercent || 0) > 0
-                            ? ` (${checkoutOptions?.pixDiscountPercent}% OFF)`
-                            : ''}
-                        </option>
-                      ))}
-                    </select>
+                    {checkoutReady ? (
+                      <select
+                        value={dynamicMethod}
+                        onChange={(e) => setDynamicMethod(e.target.value as typeof dynamicMethod)}
+                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                      >
+                        {(checkoutOptions?.enabledMethods || ['pix', 'pay_on_delivery']).map((m) => (
+                          <option key={m} value={m}>
+                            {PAYMENT_METHOD_LABELS[m]}
+                            {m === 'pix' && resolveStoreDiscounts(checkoutOptions).pixDiscountPercent > 0
+                              ? ` (${String(resolveStoreDiscounts(checkoutOptions).pixDiscountPercent).replace('.', ',')}% OFF)`
+                              : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#964427]" role="status">
+                        <span>{checkoutUnavailableText}</span>
+                        {checkoutOptionsFailed && (
+                          <button
+                            type="button"
+                            onClick={() => void reloadCheckoutOptions()}
+                            className="shrink-0 rounded-md border border-[#964427]/40 px-2 py-1 font-semibold cursor-pointer"
+                          >
+                            Tentar de novo
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {checkoutOptions && checkoutOptions.enabledMethods.length === 0 && (
+                      <p className="text-[11px] text-[#964427]">
+                        Esta loja ainda não configurou uma forma de pagamento.
+                      </p>
+                    )}
+                    {(needsPayerDocument(dynamicMethod) || fulfillmentType === 'entrega') && (
+                      <input
+                        ref={documentRef}
+                        type="text"
+                        inputMode="numeric"
+                        required={needsPayerDocument(dynamicMethod) || needsDeliveryDocument}
+                        value={payerDocument}
+                        onChange={(e) => setPayerDocument(e.target.value)}
+                        placeholder={documentLabel}
+                        aria-label={documentLabel}
+                        aria-invalid={isDocumentChecked && documentProblem !== ''}
+                        aria-describedby="documento-do-pedido-erro"
+                        className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs text-[#2C3618]"
+                      />
+                    )}
+                    <p id="documento-do-pedido-erro" role="alert" className="text-[11px] font-medium text-[#964427] empty:hidden">
+                      {isDocumentChecked && documentProblem}
+                    </p>
                     {dynamicMethod === 'credit_card' && (checkoutOptions?.maxInstallments || 1) > 1 && (
                       <select
                         value={dynamicInstallments}
@@ -2172,7 +2234,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         className="mt-0.5 rounded border-[#DFD6BE]"
                       />
                       <span>
-                        Ativar <strong>Compra Recorrente</strong> (5% de desconto contínuo — não cumulativo com o desconto Pix)
+                        Ativar <strong>Compra Recorrente</strong>
+                        {recurringDiscountPercent > 0
+                          ? ` (${recurringPercentLabel} de desconto, não cumulativo com o desconto Pix)`
+                          : ''}
                       </span>
                     </label>
                     {makeRecurring && (
@@ -2192,6 +2257,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                 {/* Resumo e botoes finais */}
                 <div className="border-t border-[#DFD6BE] bg-[#FAF6EC] p-5 space-y-2.5">
+                  {errorBanner && (
+                    <p role="alert" className="rounded-lg border border-[#964427]/40 bg-[#F8E9DF] px-3 py-2 text-xs font-medium text-[#964427]">
+                      {errorBanner}
+                    </p>
+                  )}
                   <div className="space-y-1 text-xs tabular-nums">
                     <div className="flex justify-between text-[#4E5C2E]">
                       <span>Subtotal estimado</span>
@@ -2201,10 +2271,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       <div className="flex justify-between text-[#3D4C20]">
                         <span>
                           {paymentMethod === 'pix' && makeRecurring
-                            ? 'Desconto 5% (Pix / Compra Recorrente)'
+                            ? 'Desconto Pix ou compra recorrente'
                             : paymentMethod === 'pix'
-                              ? 'Desconto Pix (5%)'
-                              : 'Desconto Compra Recorrente (5%)'}
+                              ? 'Desconto Pix'
+                              : 'Desconto compra recorrente'}{' '}
+                          ({String(onlineDiscountPercent).replace('.', ',')}%)
                         </span>
                         <span>-{formatBRL(pixOrRecurringDiscount)}</span>
                       </div>
@@ -2235,7 +2306,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   ) : (
                     <button
                       type="submit"
-                      disabled={saving}
+                      disabled={saving || !checkoutReady}
                       className="w-full rounded-lg bg-[#3D4C20] py-3 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 cursor-pointer"
                     >
                       {saving ? 'Validando estoque e criando pedido...' : 'Confirmar pedido no catálogo'}

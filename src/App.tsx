@@ -45,13 +45,18 @@ import { EntryModeSwitcher } from './components/EntryModeSwitcher.tsx';
 import type { StockTab } from './components/StockView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
+import { SupportContact } from './components/contracting/SupportContact.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
+import { useBrowserBack } from './hooks/useBrowserBack.ts';
 import { useOrdersListener } from './hooks/useOrdersListener.ts';
 import { useStoreCatalogLoader } from './hooks/useStoreCatalogLoader.ts';
 import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
+import { isPlanPaymentReturn, readContractingLink, worksInAStore } from './lib/contracting.ts';
 import { getTrialDaysRemaining } from './lib/entitlements.ts';
+import { formatOfflineSnapshotTimestamp } from './lib/offlineWorkspaceFallback.ts';
+import { describePlanNotice } from './lib/planNotice.ts';
 import { PLAN_CATALOG } from './lib/plans.ts';
 import { parseStoreIdFromUrl } from './lib/storeLink.ts';
 import {
@@ -98,6 +103,16 @@ const FinancialView = lazy(() =>
     default: m.FinancialView,
   })),
 );
+const FiscalAlertsBar = lazy(() =>
+  import('./components/fiscal/FiscalAlertsBar.tsx').then((m) => ({
+    default: m.FiscalAlertsBar,
+  })),
+);
+const InboundNoticePopup = lazy(() =>
+  import('./components/fiscal/InboundNoticePopup.tsx').then((m) => ({
+    default: m.InboundNoticePopup,
+  })),
+);
 const FiscalHubView = lazy(() =>
   import('./components/FiscalHubView.tsx').then((m) => ({
     default: m.FiscalHubView,
@@ -108,6 +123,11 @@ const OrdersView = lazy(() =>
 );
 const PdvPosView = lazy(() =>
   import('./components/PdvPosView.tsx').then((m) => ({ default: m.PdvPosView })),
+);
+const ContractingPage = lazy(() =>
+  import('./components/contracting/ContractingPage.tsx').then((m) => ({
+    default: m.ContractingPage,
+  })),
 );
 const PlansShowcasePage = lazy(() =>
   import('./components/PlansShowcasePage.tsx').then((m) => ({
@@ -133,6 +153,7 @@ const SuperAdminView = lazy(() =>
   })),
 );
 import {
+  acceptInviteViaServer,
   ApiEntitlementError,
   bootstrapDemoSaasViaServer,
   fetchOrgBillingOverview,
@@ -143,16 +164,16 @@ import {
 } from './lib/apiClient.ts';
 import { classifyError } from './lib/errorHandling.ts';
 import { describeFiscalOutcome } from './lib/fiscalAutomation.ts';
-import { issueOrResumeOrderNote } from './lib/fiscalEmission.ts';
+import { issueOrResumeOrderNote, type OrderNoteRecipient } from './lib/fiscalEmission.ts';
 import {
   auth,
   db,
   handleFirestoreError,
-  logOut,
+  logOut as endSession,
   OperationType,
   signInWithGoogle,
 } from './lib/firebase.ts';
-import { formatOfflineSnapshotTimestamp } from './lib/offlineWorkspaceFallback.ts';
+import { forgetPushDevice } from './lib/pushNotifications.ts';
 import type * as PublicDemoDataModule from './lib/publicDemoData.ts';
 import {
   trackedGetDoc,
@@ -172,15 +193,21 @@ import {
   type UserRole,
 } from './types/domain.ts';
 
+const PublicPageFallback = () => (
+  <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
+    <p className="text-sm font-medium text-[#4E5C2E]">Carregando…</p>
+  </div>
+);
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [simulatedRole, setSimulatedRole] = useState<UserRole | null>(null);
 
-  const [section, setSection] = useState<AdminSection>('dashboard');
+  const [isReturningToPlan] = useState(() => isPlanPaymentReturn(window.location.search));
+  const [requestedSection, setSection] = useState<AdminSection>(isReturningToPlan ? 'billing' : 'dashboard');
   const [stockTab, setStockTab] = useState<StockTab>('balances');
-  const [fiscalTab, setFiscalTab] = useState<'docs' | 'inbound' | 'onboard' | 'inutilizar'>('docs');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [loadingSuperAdmin, setLoadingSuperAdmin] = useState(false);
@@ -203,8 +230,16 @@ export default function App() {
   // Pedidos do cliente (compartilhados entre loader de demo e listener em tempo real)
   const [customerOrders, setCustomerOrders] = useState<StoreOrder[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Loja da notificação em que a pessoa tocou: a janela de notas abre nela. Vazio quando não há pedido em aberto.
+  const [inboundRequest, setInboundRequest] = useState(() =>
+    typeof window === 'undefined' ? '' : new URLSearchParams(window.location.search).get('notas') || '',
+  );
+  const [inboundRefresh, setInboundRefresh] = useState(0);
+  const [hubInboundSignal, setHubInboundSignal] = useState(0);
 
   const [showPlansInfo, setShowPlansInfo] = useState(false);
+  // Contratação de uma loja nova: aberta pela página de planos, pelo link ou na volta do pagamento.
+  const [contracting, setContracting] = useState(() => readContractingLink(window.location.search));
   const [publicDemoMode, setPublicDemoMode] = useState<'none' | 'customer' | 'pdv'>('none');
   const [publicDemoBundle, setPublicDemoBundle] = useState<typeof PublicDemoDataModule | null>(null);
   const [publicStorefrontId, setPublicStorefrontId] = useState<string | null>(() =>
@@ -225,118 +260,6 @@ export default function App() {
       cancelled = true;
     };
   }, [publicDemoMode, publicDemoBundle]);
-
-  // Navegação via History API (botão Voltar do navegador) preservando ?loja= e /loja/{id}
-  const historyInitializedRef = useRef(false);
-  const lastNavKeyRef = useRef('');
-  const popStateTargetKeyRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const navKey = JSON.stringify([
-      publicStorefrontId || null,
-      showPlansInfo,
-      publicDemoMode,
-      section,
-    ]);
-    const navState = {
-      campopetNav: true,
-      publicStorefrontId: publicStorefrontId || null,
-      showPlansInfo,
-      publicDemoMode,
-      section,
-    };
-
-    if (!historyInitializedRef.current) {
-      historyInitializedRef.current = true;
-      lastNavKeyRef.current = navKey;
-      window.history.replaceState(
-        navState,
-        document.title,
-        `${window.location.pathname}${window.location.search}${window.location.hash}`,
-      );
-      return;
-    }
-
-    if (popStateTargetKeyRef.current === navKey) {
-      popStateTargetKeyRef.current = null;
-      lastNavKeyRef.current = navKey;
-      return;
-    }
-
-    if (lastNavKeyRef.current === navKey) {
-      return;
-    }
-    lastNavKeyRef.current = navKey;
-
-    const currentUrlStoreId = parseStoreIdFromUrl(
-      window.location.search,
-      window.location.pathname,
-    );
-    let nextUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    if (publicStorefrontId) {
-      if (currentUrlStoreId !== publicStorefrontId) {
-        nextUrl = `/?loja=${encodeURIComponent(publicStorefrontId)}`;
-      }
-    } else if (currentUrlStoreId) {
-      nextUrl = '/';
-    }
-
-    window.history.pushState(navState, document.title, nextUrl);
-  }, [publicStorefrontId, showPlansInfo, publicDemoMode, section]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePopState = (event: PopStateEvent) => {
-      const urlStoreId = parseStoreIdFromUrl(
-        window.location.search,
-        window.location.pathname,
-      );
-      if (urlStoreId) {
-        const nextKey = JSON.stringify([urlStoreId, false, 'none', section]);
-        popStateTargetKeyRef.current = nextKey;
-        setPublicStorefrontId(urlStoreId);
-        setShowPlansInfo(false);
-        setPublicDemoMode('none');
-        return;
-      }
-
-      const state = event.state as {
-        campopetNav?: boolean;
-        publicStorefrontId?: string | null;
-        showPlansInfo?: boolean;
-        publicDemoMode?: 'none' | 'customer' | 'pdv';
-        section?: AdminSection;
-      } | null;
-
-      if (state?.campopetNav) {
-        const nextStoreId = state.publicStorefrontId ?? null;
-        const nextShowPlans = Boolean(state.showPlansInfo);
-        const nextPublicDemo = state.publicDemoMode || 'none';
-        const nextSection = state.section || 'dashboard';
-        popStateTargetKeyRef.current = JSON.stringify([
-          nextStoreId,
-          nextShowPlans,
-          nextPublicDemo,
-          nextSection,
-        ]);
-        setPublicStorefrontId(nextStoreId);
-        setShowPlansInfo(nextShowPlans);
-        setPublicDemoMode(nextPublicDemo);
-        setSection(nextSection);
-        return;
-      }
-
-      popStateTargetKeyRef.current = JSON.stringify([null, false, 'none', 'dashboard']);
-      setPublicStorefrontId(null);
-      setShowPlansInfo(false);
-      setPublicDemoMode('none');
-      setSection('dashboard');
-    };
-
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
-  }, [section]);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -393,6 +316,11 @@ export default function App() {
     effectiveRole === 'cashier' ||
     effectiveRole === 'stockist';
 
+  // Financeiro e Multi-Loja leem dados que as regras só abrem para a gerência e para a visita à demonstração.
+  const isManagement = effectiveRole === 'admin' || effectiveRole === 'manager' || isDemoReadonly;
+  const openableSection = (id: AdminSection): AdminSection => (isManagement || (id !== 'financial' && id !== 'pro') ? id : 'dashboard');
+  const section = openableSection(requestedSection);
+
   const handleEntitlementError = useCallback((err: ApiEntitlementError) => {
     setEntitlementModal({
       open: true,
@@ -405,11 +333,11 @@ export default function App() {
     });
   }, []);
 
-  const refreshOrgBilling = useCallback(async (storeId: string) => {
+  const refreshOrgBilling = useCallback(async (storeId: string, checkPayment = false) => {
     if (!storeId) return;
     setLoadingBilling(true);
     try {
-      const overview = await fetchOrgBillingOverview(storeId);
+      const overview = await fetchOrgBillingOverview(storeId, checkPayment);
       setOrgBilling(overview);
     } catch {
       // Silencioso em modo offline/somente leitura
@@ -448,22 +376,16 @@ export default function App() {
     fiscalDocuments,
     financialEntries,
     stockTransfers,
-    hasMoreCatalog,
-    loadingMoreCatalog,
     offlineSnapshotAt,
     loadCustomerDemoData,
     loadSectionOnDemand,
     loadStoreWorkspaceData,
-    handleLoadMoreCatalog,
     resetLoadedSections,
     clearWorkspaceState,
   } = useStoreCatalogLoader({
-    demoMode,
-    activeStoreId,
     orgIdFallback: orgBilling?.organization?.id || '',
     refreshOrgBilling,
     setCustomerOrders,
-    onActionError: setActionError,
   });
 
   const loadingData = loadingSuperAdmin || loadingWorkspaceData;
@@ -490,8 +412,9 @@ export default function App() {
     onActionError: setActionError,
   });
 
-  const loadSuperAdminData = useCallback(async () => {
-    setLoadingSuperAdmin(true);
+  const loadSuperAdminData = useCallback(async ({ isUpdate = false } = {}) => {
+    // Atualizar não fecha a tela: a mensagem do que acabou de ser feito continua nela.
+    if (!isUpdate) setLoadingSuperAdmin(true);
     try {
       const [storesSnap, invitesSnap, usersSnap] = await Promise.all([
         trackedGetDocs(query(collection(db, 'stores'), orderBy('name'), limit(50)), {
@@ -549,28 +472,36 @@ export default function App() {
 
       try {
         const emailLower = normalizeEmail(user.email || '');
-        const tokenResult = await user.getIdTokenResult().catch(() => null);
-        const hasSuperAdminClaim =
-          tokenResult?.claims?.super_admin === true && user.emailVerified;
+        const token = await user.getIdTokenResult().catch(() => null);
+        const hasSuperAdminClaim = token?.claims.super_admin === true && user.emailVerified;
 
         const userRef = doc(db, 'users', user.uid);
         const snap = await trackedGetDoc(userRef, 'authProfile');
         let profile: UserProfile;
 
-        const findActiveInvite = async (): Promise<StoreInvite | null> => {
+        // O convite vale uma vez, e quem confere é o servidor.
+        const acceptOpenInvite = async (usedInviteId: string): Promise<UserProfile | null> => {
           if (!emailLower || !user.emailVerified) return null;
           const invSnap = await trackedGetDocs(
             query(
               collection(db, 'storeInvites'),
               where('email', '==', emailLower),
+              where('active', '==', true),
               limit(10),
             ),
             'authProfile',
           );
-          const match = invSnap.docs
-            .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
-            .find((inv) => inv.active);
-          return match || null;
+          for (const invite of invSnap.docs) {
+            if (invite.get('active') !== true || invite.id === usedInviteId) continue;
+            try {
+              const accepted = (await acceptInviteViaServer(invite.id)).profile;
+              setActionError(null);
+              return accepted;
+            } catch (err) {
+              setActionError(classifyError(err).userMessage);
+            }
+          }
+          return null;
         };
 
         if (!snap.exists()) {
@@ -597,32 +528,21 @@ export default function App() {
               active: true,
             };
           } else {
-            const invite = await findActiveInvite();
-            const initialRole: UserRole = invite ? invite.role : 'customer';
-            const initialStoreId = invite ? invite.storeId : '';
-            const inviteId = invite ? invite.id : '';
-
-            await setDoc(userRef, {
-              uid: user.uid,
-              email: emailLower,
-              displayName: user.displayName || emailLower || 'Usuário',
-              role: initialRole,
-              storeId: initialStoreId,
-              inviteId,
-              active: true,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            profile = {
-              id: user.uid,
-              uid: user.uid,
-              email: emailLower,
-              displayName: user.displayName || emailLower || 'Usuário',
-              role: initialRole,
-              storeId: initialStoreId,
-              inviteId,
-              active: true,
-            };
+            const invited = await acceptOpenInvite('');
+            if (invited) profile = invited;
+            else {
+              const customer = {
+                uid: user.uid,
+                email: emailLower,
+                displayName: user.displayName || emailLower || 'Usuário',
+                role: 'customer' as const,
+                storeId: '',
+                inviteId: '',
+                active: true,
+              };
+              await setDoc(userRef, { ...customer, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+              profile = { id: user.uid, ...customer };
+            }
           }
         } else {
           const raw = snap.data() as Partial<UserProfile>;
@@ -652,24 +572,8 @@ export default function App() {
               inviteId: '',
               active: true,
             };
-          } else if (profile.role === 'customer') {
-            const invite = await findActiveInvite();
-            if (invite) {
-              await updateDoc(userRef, {
-                role: invite.role,
-                storeId: invite.storeId,
-                inviteId: invite.id,
-                active: true,
-                updatedAt: serverTimestamp(),
-              });
-              profile = {
-                ...profile,
-                role: invite.role,
-                storeId: invite.storeId,
-                inviteId: invite.id,
-                active: true,
-              };
-            }
+          } else if (profile.role === 'customer' || !profile.active) {
+            profile = (await acceptOpenInvite(profile.inviteId)) ?? profile;
           }
         }
 
@@ -680,8 +584,9 @@ export default function App() {
 
         if (profile.role === 'super_admin') {
           await loadSuperAdminData();
-        } else if (profile.storeId && profile.role !== 'customer') {
-          await loadStoreWorkspaceData(profile.storeId, profile.role);
+        } else if (profile.active && profile.storeId && profile.role !== 'customer') {
+          // A falha já foi registrada, e a tela de loja indisponível a explica.
+          await loadStoreWorkspaceData(profile.storeId, profile.role).catch(() => undefined);
         } else {
           let isDemoOpen = false;
           try {
@@ -739,17 +644,19 @@ export default function App() {
     }
     setSeeding(true);
     try {
-      const { seedStoreDatabase } = await import('./lib/seedData.ts');
-      await seedStoreDatabase(
-        activeStoreId,
-        currentStore.name,
-        currentStore.cityUf,
-        firebaseUser.uid,
-        userProfile.displayName,
-        Boolean(currentStore.isDemo),
-        userProfile.email,
-      );
-      invalidateStoreCatalogCache(activeStoreId);
+      const { createInitialCategories, seedDemoDatabase } = await import('./lib/seedData.ts');
+      if (currentStore.isDemo) {
+        await seedDemoDatabase(
+          activeStoreId,
+          currentStore.name,
+          currentStore.cityUf,
+          firebaseUser.uid,
+          userProfile.displayName,
+          userProfile.email,
+        );
+      } else {
+        await createInitialCategories(activeStoreId);
+      }
       setNeedsSeed(false);
       await refreshActiveWorkspace();
     } catch (err) {
@@ -952,27 +859,12 @@ export default function App() {
 
   const handleNavigate = (target: AdminSection, subTab?: string) => {
     setSection(target);
+    setHubInboundSignal(target === 'fiscal' && subTab === 'inbound' ? Date.now() : 0);
     if (target === 'stock' && subTab) {
       setStockTab(subTab as StockTab);
     }
-    if (
-      target === 'fiscal' &&
-      (subTab === 'docs' || subTab === 'inbound' || subTab === 'onboard' || subTab === 'inutilizar')
-    ) {
-      setFiscalTab(subTab);
-    }
     setMobileMenuOpen(false);
-    if (
-      activeStoreId &&
-      (target === 'stock' ||
-        target === 'controlled' ||
-        target === 'settings' ||
-        target === 'pdv' ||
-        target === 'fiscal' ||
-        target === 'financial' ||
-        target === 'pro' ||
-        target === 'billing')
-    ) {
+    if (activeStoreId) {
       void loadSectionOnDemand(
         target,
         activeStoreId,
@@ -984,8 +876,22 @@ export default function App() {
     }
   };
 
+  useBrowserBack(
+    { storefrontId: publicStorefrontId, contracting, plans: showPlansInfo, demo: publicDemoMode, section },
+    (screen) => {
+      setPublicStorefrontId(screen.storefrontId);
+      setContracting(screen.contracting);
+      setShowPlansInfo(screen.plans);
+      setPublicDemoMode(screen.demo);
+      const shown = { ...screen, section: openableSection(screen.section) };
+      if (shown.section !== section) handleNavigate(shown.section);
+      return shown;
+    },
+  );
+
   const handleSelectBranchStore = async (targetStoreId: string) => {
     if (!targetStoreId || targetStoreId === activeStoreId) return;
+    setInboundRequest((requested) => (requested === targetStoreId ? requested : ''));
     setSelectedBranchStoreId(targetStoreId);
     setSection('dashboard');
     await loadStoreWorkspaceData(targetStoreId, effectiveRole, {
@@ -993,6 +899,30 @@ export default function App() {
       readOnlyPreview: isDemoReadonly,
       forceRefresh: true,
     });
+  };
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; storeId?: string; open?: boolean } | null;
+      if (data?.type !== 'campopet:inbound') return;
+      if (data.open) setInboundRequest(String(data.storeId || ''));
+      else setInboundRefresh(Date.now());
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, []);
+
+  // A notificação pode ser de outra unidade da mesma empresa.
+  useEffect(() => {
+    if (!isDemoReadonly && orgBilling?.stores.some((store) => store.id === inboundRequest)) void handleSelectBranchStore(inboundRequest);
+  }, [inboundRequest, orgBilling, isDemoReadonly]);
+
+  const logOut = async () => {
+    await forgetPushDevice();
+    await endSession();
+    // Quem entrar depois neste navegador começa no painel, e não na tela da pessoa anterior.
+    setSection('dashboard');
   };
 
   const combinedStoreOrders = React.useMemo(() => {
@@ -1031,10 +961,6 @@ export default function App() {
       }
     };
 
-    const handleExitPublicStorefront = () => {
-      setPublicStorefrontId(null);
-    };
-
     return (
       <ErrorBoundary>
         <Suspense
@@ -1053,7 +979,7 @@ export default function App() {
             userProfile={userProfile}
             authLoading={storefrontAuthLoading}
             onRequestGoogleSignIn={handleRequestStorefrontGoogleSignIn}
-            onExitToApp={handleExitPublicStorefront}
+            onExitToApp={() => setPublicStorefrontId(null)}
           />
         </Suspense>
         <OfflineIndicator />
@@ -1195,28 +1121,51 @@ export default function App() {
     );
   }
 
+  // Antes da tela de login: a pessoa entra com o Google no meio da contratação sem perder o que preencheu.
+  if (contracting) {
+    const accountStoreRole = !worksInAStore(userProfile) ? null : realRole === 'admin' ? 'admin' : 'staff';
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<PublicPageFallback />}>
+          <ContractingPage
+            initialSelection={contracting.selection}
+            initialContractId={contracting.contractId}
+            accountEmail={firebaseUser && userProfile ? userProfile.email : null}
+            accountStoreRole={accountStoreRole}
+            onExit={() => {
+              setContracting(null);
+              setShowPlansInfo(true);
+            }}
+            onSignOut={logOut}
+            onEnterStore={() => window.location.replace('/')}
+          />
+        </Suspense>
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
+  const canContract = !worksInAStore(userProfile);
+  if (showPlansInfo && canContract) {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<PublicPageFallback />}>
+          <PlansShowcasePage
+            onBack={() => setShowPlansInfo(false)}
+            onContract={(selection) => setContracting({ selection, contractId: '' })}
+            onOpenPublicCustomerDemo={() => setPublicDemoMode('customer')}
+            onOpenPublicPdvDemo={() => setPublicDemoMode('pdv')}
+          />
+        </Suspense>
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
+
   if (!firebaseUser || !userProfile) {
     return (
       <ErrorBoundary>
-        {showPlansInfo ? (
-          <Suspense
-            fallback={
-              <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
-                <p className="text-sm font-medium text-[#4E5C2E]">
-                  Carregando planos...
-                </p>
-              </div>
-            }
-          >
-            <PlansShowcasePage
-              onBack={() => setShowPlansInfo(false)}
-              onOpenPublicCustomerDemo={() => setPublicDemoMode('customer')}
-              onOpenPublicPdvDemo={() => setPublicDemoMode('pdv')}
-            />
-          </Suspense>
-        ) : (
-          <LoginScreen onOpenPlansInfo={() => setShowPlansInfo(true)} />
-        )}
+        <LoginScreen onOpenPlansInfo={() => setShowPlansInfo(true)} />
         <OfflineIndicator />
       </ErrorBoundary>
     );
@@ -1263,9 +1212,6 @@ export default function App() {
               actorEmail={userProfile.email}
               isPresenter={isSuperAdmin}
               resettingDemo={resettingDemo}
-              hasMoreCatalog={hasMoreCatalog}
-              loadingMoreCatalog={loadingMoreCatalog}
-              onLoadMoreCatalog={handleLoadMoreCatalog}
               onRefresh={() =>
                 loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid, true)
               }
@@ -1373,7 +1319,7 @@ export default function App() {
                     invites={platformInvites}
                     usersList={usersList}
                     actorUid={firebaseUser.uid}
-                    onRefresh={loadSuperAdminData}
+                    onRefresh={() => loadSuperAdminData({ isUpdate: true })}
                     onOpenDemoStore={handleOpenDemoPresenter}
                     onOpenCustomerDemo={handleOpenCustomerDemo}
                     openingDemo={openingDemo}
@@ -1399,9 +1345,24 @@ export default function App() {
             </h1>
             <p className="mt-2 text-sm text-[#4E5C2E]">
               Você entrou como <strong>{userProfile.email}</strong> (perfil{' '}
-              {ROLE_LABELS[userProfile.role]}). Solicite ao Administrador Geral ou ao Administrador da sua unidade o convite para liberar o acesso à loja, ou teste agora o ambiente de demonstração.
+              {ROLE_LABELS[userProfile.role]}). Peça o convite a quem administra a loja. Se a loja ainda não usa o CampoPet, contrate um plano.
             </p>
+            {actionError && (
+              <p role="alert" className="mt-3 rounded-lg bg-[#F8E9DF] px-3 py-2 text-sm font-medium text-[#964427]">
+                {actionError}
+              </p>
+            )}
             <div className="mt-5 flex flex-col gap-2.5">
+              {canContract && (
+                <button
+                  type="button"
+                  onClick={() => setShowPlansInfo(true)}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#3D4C20] bg-[#EBF0DB] px-4 py-2.5 text-sm font-semibold text-[#2C3618] hover:bg-[#DFE7C8] cursor-pointer"
+                >
+                  <CreditCard className="h-4 w-4" />
+                  Ver planos, contratar ou acompanhar o pedido
+                </button>
+              )}
               {demoAvailable && (
                 <>
                   <button
@@ -1440,18 +1401,27 @@ export default function App() {
 
   // Bloqueio caso a unidade esteja suspensa ou nao encontrada
   if (!loadingData && (!currentStore || currentStore.status === 'suspended')) {
+    const isSuspended = currentStore?.status === 'suspended' || orgBilling?.isStoreSuspended;
+    // Suspensa por falta de pagamento, a loja paga por aqui e volta a funcionar.
+    const canPayHere = effectiveRole === 'admin' && orgBilling !== null;
     return (
       <ErrorBoundary>
-        <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAF6EC] p-6">
+        <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#FAF6EC] p-6 dark:bg-[#141710]">
           <div className="w-full max-w-md rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 text-center">
             <h1 className="text-xl font-bold text-[#964427]">
-              {currentStore?.status === 'suspended'
-                ? 'Unidade temporariamente suspensa'
-                : 'Unidade não encontrada'}
+              {isSuspended ? 'Unidade temporariamente suspensa' : 'Unidade indisponível'}
             </h1>
             <p className="mt-2 text-sm text-[#4E5C2E]">
-              O acesso da loja vinculada à conta <strong>{userProfile.email}</strong> está indisponível no momento. Entre em contato com o Administrador Geral do CampoPet.
+              O acesso da loja vinculada à conta <strong>{userProfile.email}</strong> está indisponível no momento. Entre em contato com o CampoPet.
+              {canPayHere && ' O plano continua à mão abaixo.'}
             </p>
+            {orgBilling?.suspensionReason && (
+              <p className="mt-3 whitespace-pre-line rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 text-left text-sm text-[#2C3618]">
+                <strong>Motivo:</strong> {orgBilling.suspensionReason}
+              </p>
+            )}
+            {/* A tela do plano, logo abaixo, já mostra os contatos. */}
+            {!canPayHere && <SupportContact className="mt-3 text-sm text-[#2C3618]" />}
             <button
               type="button"
               onClick={() => logOut()}
@@ -1461,11 +1431,30 @@ export default function App() {
               Sair da conta
             </button>
           </div>
+          {canPayHere && (
+            <div className="w-full max-w-6xl">
+              <Suspense fallback={null}>
+                <BillingPlanView
+                  storeId={activeStoreId}
+                  overview={orgBilling}
+                  loading={loadingBilling}
+                  isOwner
+                  isReturning={isReturningToPlan}
+                  onRefresh={(checkPayment) => refreshOrgBilling(activeStoreId, checkPayment)}
+                  onUpdated={refreshActiveWorkspace}
+                />
+              </Suspense>
+            </div>
+          )}
         </div>
         <OfflineIndicator />
       </ErrorBoundary>
     );
   }
+
+  // Quem opera o caixa só vê o aviso que já parou a loja; os de vencimento vão para quem administra.
+  const currentPlanNotice = orgBilling && !currentStore?.isDemo && section !== 'billing' ? describePlanNotice(orgBilling.subscription) : null;
+  const planNotice = currentPlanNotice?.isBlocked || effectiveRole === 'admin' || effectiveRole === 'manager' ? currentPlanNotice : null;
 
   const pendingOrdersCount = combinedStoreOrders.filter(
     (o) => o.status === 'aguardando_pagamento',
@@ -1475,12 +1464,7 @@ export default function App() {
     if (!activeStoreId || isDemoReadonly) return;
     setActionError(null);
     try {
-      await updateOrderStatusViaServer(
-        ord.id,
-        activeStoreId,
-        'em_preparo',
-        isDemoPresenter,
-      );
+      await updateOrderStatusViaServer(ord.id, activeStoreId, 'em_preparo');
       dismissOrderPopup(ord.id);
       setSection('orders');
     } catch (err) {
@@ -1506,9 +1490,8 @@ export default function App() {
   const hasProMultiStore = effectiveFeatures.includes('multi_store');
   const hasTaxAudit = effectiveFeatures.includes('tax_audit_intelligence');
   const hasAdvancedReports = effectiveFeatures.includes('advanced_reports');
-  const hasApiWebhooks = effectiveFeatures.includes('api_webhooks');
 
-  const navItems: {
+  const allSections: {
     id: AdminSection;
     label: string;
     icon: React.FC<{ className?: string }>;
@@ -1546,15 +1529,16 @@ export default function App() {
     { id: 'billing', label: 'Meu Plano & Uso', icon: CreditCard },
     { id: 'settings', label: 'Configurações', icon: Settings },
   ];
+  const navItems = allSections.filter(({ id }) => openableSection(id) === id);
 
-  const handleIssueFiscalForOrder = async (ord: StoreOrder): Promise<string | null> => {
+  const handleIssueFiscalForOrder = async (ord: StoreOrder, recipient?: OrderNoteRecipient): Promise<string | null> => {
     if (!activeStoreId || isDemoReadonly) return null;
     if (!hasFiscalFeature) {
       handleEntitlementError(
         new ApiEntitlementError({
           code: 'FEATURE_NOT_INCLUDED',
           message:
-            'Emissão de NFC-e para pedidos online requer plano Essential (ou Add-on Fiscal no Starter).',
+            'A emissão de notas para pedidos on-line faz parte do plano Essential ou do adicional fiscal.',
           correlationId: 'orders_fiscal',
           upgradePlanId: 'essential',
           addonId: 'addon_fiscal',
@@ -1563,7 +1547,7 @@ export default function App() {
       return null;
     }
     try {
-      const note = await issueOrResumeOrderNote(activeStoreId, ord);
+      const note = await issueOrResumeOrderNote(activeStoreId, ord, recipient);
       await loadSectionOnDemand(
         'fiscal',
         activeStoreId,
@@ -1670,6 +1654,7 @@ export default function App() {
                   onChange={(e) => {
                     const val = e.target.value as UserRole;
                     setSimulatedRole(val === 'admin' ? null : val);
+                    setSection('dashboard');
                   }}
                   className="mt-1 w-full rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 >
@@ -1725,7 +1710,7 @@ export default function App() {
                     value={activeStoreId}
                     onChange={(e) => void handleSelectBranchStore(e.target.value)}
                     aria-label="Selecionar unidade ou filial"
-                    className="hidden sm:block rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1 text-xs font-medium text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                    className="min-w-0 max-w-40 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1 text-xs font-medium text-[#2C3618] sm:max-w-none dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                   >
                     {orgBilling.stores.map((st) => (
                       <option key={st.id} value={st.id}>
@@ -1830,6 +1815,43 @@ export default function App() {
                 </button>
               </div>
             )}
+            {planNotice && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+              >
+                <span className="min-w-0 flex-1">{planNotice.text}</span>
+                {effectiveRole === 'admin' && (
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('billing')}
+                    className="rounded-lg bg-[#964427] px-3 py-1.5 font-semibold text-[#FFFDF7] hover:bg-[#7D381F] cursor-pointer"
+                  >
+                    Abrir Meu Plano
+                  </button>
+                )}
+              </div>
+            )}
+            {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'cashier'].includes(effectiveRole) && activeStoreId && (
+              <Suspense fallback={null}>
+                <FiscalAlertsBar storeId={activeStoreId} section={section} onOpenHub={() => handleNavigate('fiscal')} />
+              </Suspense>
+            )}
+            {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole) && activeStoreId && (
+              <Suspense fallback={null}>
+                {/* Outra loja, outra janela: resposta de uma ação da loja anterior não aparece aqui. */}
+                <InboundNoticePopup
+                  key={activeStoreId}
+                  storeId={activeStoreId}
+                  isRequested={inboundRequest === activeStoreId}
+                  onRequestHandled={() => setInboundRequest('')}
+                  refreshSignal={inboundRefresh}
+                  isCompact={section === 'pdv'}
+                  isCovered={orderPopupQueue.length > 0}
+                  onOpenHub={() => handleNavigate('fiscal', 'inbound')}
+                />
+              </Suspense>
+            )}
             {isDemoPresenter && (
               <Suspense fallback={null}>
                 <DemoPresenterStudio
@@ -1878,9 +1900,7 @@ export default function App() {
                 <div className="flex items-start gap-2.5">
                   <WifiOff className="mt-0.5 h-4 w-4 shrink-0" />
                   <div>
-                    <p className="font-bold">
-                      Modo offline — exibindo cópia salva localmente
-                    </p>
+                    <p className="font-bold">Modo offline — exibindo cópia salva localmente</p>
                     <p>
                       Não foi possível conectar ao servidor. Os dados desta loja refletem o último salvamento em{' '}
                       <strong>{formatOfflineSnapshotTimestamp(offlineSnapshotAt)}</strong>.
@@ -1890,7 +1910,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void refreshActiveWorkspace()}
-                  className="rounded-lg border border-[#B77B2F]/40 bg-[#FFFDF7] px-3 py-1.5 text-xs font-semibold text-[#6B4311] hover:bg-[#F5E9CE] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="rounded-lg border border-[#B77B2F]/40 bg-[#FFFDF7] px-3 py-1.5 text-xs font-semibold text-[#6B4311] hover:bg-[#F5E9CE] whitespace-nowrap shrink-0 cursor-pointer dark:bg-[#1D2218] dark:text-[#F0D3A0] dark:hover:bg-[#242C1B]"
                 >
                   Tentar reconectar
                 </button>
@@ -1902,10 +1922,12 @@ export default function App() {
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
                     <Sparkles className="h-4 w-4" />
-                    Unidade pronta! Carregue o catálogo inicial desta loja
+                    {currentStore?.isDemo ? 'Carregue os dados de exemplo da demonstração' : 'Comece pelas categorias da loja'}
                   </h2>
                   <p className="mt-1 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
-                    Inicializa as 6 categorias, produtos, lotes FEFO e clientes apenas dentro do estoque e ambiente isolado desta unidade.
+                    {currentStore?.isDemo
+                      ? 'Categorias, produtos, lotes e clientes fictícios, só nesta loja de demonstração.'
+                      : 'Rações, Medicamentos, Acessórios, Utensílios, Pesca e Jardinagem. Depois, cadastre os produtos em Catálogo ou dê entrada na primeira nota de compra.'}
                   </p>
                 </div>
                 <button
@@ -1915,8 +1937,10 @@ export default function App() {
                   className="rounded-lg bg-[#3D4C20] px-4 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {seeding
-                    ? 'Carregando dados...'
-                    : 'Carregar dados iniciais da loja'}
+                    ? 'Criando...'
+                    : currentStore?.isDemo
+                      ? 'Carregar dados de exemplo'
+                      : 'Criar as categorias'}
                 </button>
               </div>
             )}
@@ -1944,11 +1968,11 @@ export default function App() {
                     movements={movements}
                     pendingOrdersCount={pendingOrdersCount}
                     hasFiscalFeature={hasFiscalFeature}
-                    canManageAcceptanceMode={
-                      effectiveRole === 'admin' || effectiveRole === 'manager'
+                    arrivals={
+                      !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole)
+                        ? { isOwner: effectiveRole === 'admin', refreshSignal: inboundRefresh, onStockChanged: refreshActiveWorkspace }
+                        : undefined
                     }
-                    readOnly={isDemoReadonly}
-                    onStockUpdated={refreshActiveWorkspace}
                     onNavigate={handleNavigate}
                   />
                 )}
@@ -1972,17 +1996,7 @@ export default function App() {
                     isDemoPresenter={isDemoPresenter}
                     onEntitlementError={handleEntitlementError}
                     onNavigateToBilling={() => handleNavigate('billing')}
-                    onRefresh={async () => {
-                      await loadSectionOnDemand(
-                        'pdv',
-                        activeStoreId,
-                        effectiveRole,
-                        isDemoReadonly,
-                        true,
-                        currentStore?.organizationId,
-                      );
-                      await refreshActiveWorkspace();
-                    }}
+                    onRefresh={refreshActiveWorkspace}
                   />
                 )}
 
@@ -1992,7 +2006,7 @@ export default function App() {
                     orders={combinedStoreOrders}
                     canIssueFiscal={hasFiscalFeature}
                     readOnly={isDemoReadonly}
-                    isDemoPresenter={isDemoPresenter}
+                    canUndoSale={effectiveRole === 'admin' || effectiveRole === 'manager'}
                     hasMoreOrders={hasMoreOrders}
                     loadingMoreOrders={loadingMoreOrders}
                     onLoadMoreOrders={handleLoadMoreOrders}
@@ -2019,6 +2033,7 @@ export default function App() {
                     products={products}
                     variants={variants}
                     effectiveRole={effectiveRole}
+                    hasFiscalFeature={hasFiscalFeature}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
@@ -2056,25 +2071,16 @@ export default function App() {
                   <FiscalHubView
                     storeId={activeStoreId}
                     currentStore={currentStore}
-                    mainSettings={mainSettings}
+                    role={effectiveRole}
+                    inboundSignal={hubInboundSignal}
                     fiscalDocuments={fiscalDocuments}
+                    variants={variants}
                     usageMeters={orgBilling?.usage}
                     fiscalQuota={orgBilling?.quotas.fiscalMonthlyQuota ?? 0}
                     hasFiscalFeature={hasFiscalFeature}
-                    initialTab={fiscalTab}
                     onUpgradeClick={() => handleNavigate('billing')}
                     onEntitlementError={handleEntitlementError}
-                    onRefresh={async () => {
-                      await loadSectionOnDemand(
-                        'fiscal',
-                        activeStoreId,
-                        effectiveRole,
-                        isDemoReadonly,
-                        true,
-                        currentStore?.organizationId,
-                      );
-                      await refreshOrgBilling(activeStoreId);
-                    }}
+                    onRefresh={refreshActiveWorkspace}
                   />
                 )}
 
@@ -2083,7 +2089,6 @@ export default function App() {
                     storeId={activeStoreId}
                     entries={financialEntries}
                     customers={customers}
-                    feedAlertDaysBefore={mainSettings?.feedAlertDaysBefore ?? 7}
                     hasCrediarioFeature={hasCrediarioFeature}
                     hasFinancialFeature={hasFinancialFeature}
                     onUpgradeClick={() => handleNavigate('billing')}
@@ -2112,7 +2117,6 @@ export default function App() {
                     hasProMultiStore={hasProMultiStore}
                     hasTaxAudit={hasTaxAudit}
                     hasAdvancedReports={hasAdvancedReports}
-                    hasApiWebhooks={hasApiWebhooks}
                     onUpgradeClick={() => handleNavigate('billing')}
                     onEntitlementError={handleEntitlementError}
                     onSelectStore={(id) => void handleSelectBranchStore(id)}
@@ -2136,7 +2140,9 @@ export default function App() {
                     overview={orgBilling}
                     loading={loadingBilling}
                     isDemo={Boolean(currentStore?.isDemo)}
-                    onRefresh={() => refreshOrgBilling(activeStoreId)}
+                    isOwner={effectiveRole === 'admin'}
+                    isReturning={isReturningToPlan}
+                    onRefresh={(checkPayment) => refreshOrgBilling(activeStoreId, checkPayment)}
                     onUpdated={refreshActiveWorkspace}
                   />
                 )}
@@ -2151,7 +2157,7 @@ export default function App() {
                     storeInvites={storeInvites}
                     auditLogs={auditLogs}
                     effectiveRole={effectiveRole}
-                    maxUsersQuota={orgBilling?.quotas.maxUsers}
+                    seats={orgBilling ? { used: orgBilling.usage.activeUsersCount, limit: orgBilling.quotas.maxUsers } : undefined}
                     actorUid={firebaseUser.uid}
                     actorEmail={userProfile.email}
                     onNavigate={(target) => handleNavigate(target)}
@@ -2176,11 +2182,16 @@ export default function App() {
           addonId={entitlementModal.addonId}
           isDemo={Boolean(currentStore?.isDemo)}
           onGoToBilling={() => handleNavigate('billing')}
-          onActivateAddon={async (addonId) => {
-            await toggleAddonViaServer(activeStoreId, addonId, 1);
-            await refreshOrgBilling(activeStoreId);
-            await refreshActiveWorkspace();
-          }}
+          // Na loja real, o adicional gera um Pix: a cobrança fica em Meu Plano, onde dá para ver e pagar.
+          onActivateAddon={
+            currentStore?.isDemo
+              ? async (addonId) => {
+                  await toggleAddonViaServer(activeStoreId, addonId, 1);
+                  await refreshOrgBilling(activeStoreId);
+                  await refreshActiveWorkspace();
+                }
+              : undefined
+          }
           onSimulatePlan={
             currentStore?.isDemo
               ? async (pid) => {

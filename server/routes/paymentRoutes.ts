@@ -4,7 +4,7 @@
  */
 import { loadIssueSettings } from '../fiscalSales.ts';
 import type { Express, Response } from 'express';
-import type { PaymentMethodKey, PaymentProviderId } from '../../src/types/domain.ts';
+import type { PaymentMethodKey, PaymentProviderId, UserRole } from '../../src/types/domain.ts';
 import {
   isValidPaymentProviderId,
   PAYMENT_PROVIDERS_LIST,
@@ -22,6 +22,12 @@ function normalizeHeaders(req: RequestWithCorrelation): Record<string, string | 
   return out;
 }
 
+const PAYMENT_METHODS: ReadonlySet<string> = new Set(['pix', 'credit_card', 'debit_card', 'boleto', 'pay_on_delivery']);
+
+function isStoreStaff(role: UserRole): boolean {
+  return role === 'admin' || role === 'manager' || role === 'cashier';
+}
+
 export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
   // 1. GET /api/stores/:storeId/payments/providers — catálogo das 15 agências + config sanitizada da loja
   app.get('/api/stores/:storeId/payments/providers', async (req: RequestWithCorrelation, res: Response) => {
@@ -33,7 +39,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
+      const access = await ctx.resolveCallerAccess(decoded, storeId);
       if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager' && access.effectiveRole !== 'cashier') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
@@ -60,7 +66,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
+      const access = await ctx.resolveCallerAccess(decoded, storeId);
       if (access.effectiveRole !== 'admin') {
         res.status(403).json({
           error: 'FORBIDDEN',
@@ -127,7 +133,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
+      const access = await ctx.resolveCallerAccess(decoded, storeId);
       if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
@@ -136,6 +142,29 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       res.status(200).json({ ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'PAYMENTS_TEST_ERROR', 'Erro ao testar conexão com a agência pagadora.', correlationId);
+    }
+  });
+
+  // 3a. POST /api/stores/:storeId/payments/webhook — cadastra na agência o endereço do aviso de pagamento
+  app.post('/api/stores/:storeId/payments/webhook', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const storeId = String(req.params.storeId || '').trim();
+      if (!ctx.validIdRe.test(storeId)) {
+        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
+        return;
+      }
+      const decoded = await verifyBearerToken(req.headers.authorization);
+      const access = await ctx.resolveCallerAccess(decoded, storeId);
+      if (access.effectiveRole !== 'admin') {
+        res.status(403).json({ error: 'FORBIDDEN', correlationId });
+        return;
+      }
+      const replace = (req.body as { replace?: unknown } | undefined)?.replace === true;
+      const result = await paymentOrchestrator.registerWebhook(storeId, ctx.extractRequestOrigin(req), replace, correlationId);
+      res.status(200).json({ ok: result.status === 'registered', ...result, correlationId });
+    } catch (err) {
+      ctx.sendErrorResponse(res, err, 'PAYMENTS_WEBHOOK_REGISTER_ERROR', 'Erro ao ativar o aviso de pagamento.', correlationId);
     }
   });
 
@@ -149,7 +178,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
+      const access = await ctx.resolveCallerAccess(decoded, storeId);
       if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
@@ -170,49 +199,13 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         amountBrl,
         reference: String(body.reference || `PDV${Date.now().toString().slice(-6)}`).slice(0, 40),
         customerName: body.customerName ? String(body.customerName).slice(0, 80) : undefined,
-        customerDocument: body.customerDocument ? String(body.customerDocument).slice(0, 32) : undefined,
+        customerDocument: body.customerDocument ? String(body.customerDocument).slice(0, 20) : undefined,
         originUrl: ctx.extractRequestOrigin(req),
         correlationId,
       });
       res.status(201).json({ ok: true, intent, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'PDV_PIX_ERROR', 'Erro ao gerar cobrança Pix no PDV.', correlationId);
-    }
-  });
-
-  // 3c. POST /api/stores/:storeId/payments/webhook/register — registra webhook na agência pagadora (somente admin)
-  app.post('/api/stores/:storeId/payments/webhook/register', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const storeId = String(req.params.storeId || '').trim();
-      if (!ctx.validIdRe.test(storeId)) {
-        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
-        return;
-      }
-      const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveCallerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
-      if (access.effectiveRole !== 'admin') {
-        res.status(403).json({
-          error: 'FORBIDDEN',
-          message: 'Apenas o Proprietário / Admin pode registrar o webhook de pagamentos.',
-          correlationId,
-        });
-        return;
-      }
-      const replace = Boolean((req.body as { replace?: boolean } | undefined)?.replace);
-      const result = await paymentOrchestrator.registerWebhook(
-        storeId,
-        ctx.extractRequestOrigin(req),
-        replace,
-        correlationId,
-      );
-      res.status(200).json({
-        ok: result.status === 'registered',
-        ...result,
-        correlationId,
-      });
-    } catch (err) {
-      ctx.sendErrorResponse(res, err, 'PAYMENT_WEBHOOK_REGISTER_ERROR', 'Erro ao registrar webhook de pagamento.', correlationId);
     }
   });
 
@@ -246,18 +239,11 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveStorefrontCustomerAccess(
-        decoded.uid,
-        decoded.email,
-        decoded.email_verified,
-        storeId,
-        decoded.super_admin === true,
-      );
+      const access = await ctx.resolveStorefrontCustomerAccess(decoded, storeId);
       const body = (req.body || {}) as {
         orderId?: string;
         method?: PaymentMethodKey;
         installments?: number;
-        cardToken?: string;
         payerName?: string;
         payerDocument?: string;
       };
@@ -266,21 +252,22 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         res.status(400).json({ error: 'INVALID_ORDER_ID', correlationId });
         return;
       }
-      const isStaff =
-        access.effectiveRole === 'admin' ||
-        access.effectiveRole === 'manager' ||
-        access.effectiveRole === 'cashier';
+      const method = String(body.method || 'pix');
+      if (!PAYMENT_METHODS.has(method)) {
+        res.status(400).json({ error: 'INVALID_PAYMENT_METHOD', message: 'Forma de pagamento inválida.', correlationId });
+        return;
+      }
 
       const intent = await paymentOrchestrator.createCheckoutIntent({
         storeId,
         orderId,
-        method: body.method || 'pix',
+        method: method as PaymentMethodKey,
         installments: body.installments,
-        payerName: body.payerName || access.displayName,
+        payerName: String(body.payerName || access.displayName || '').slice(0, 120),
         payerEmail: decoded.email || 'cliente@campopet.com.br',
-        payerDocument: body.payerDocument,
+        payerDocument: body.payerDocument ? String(body.payerDocument).slice(0, 20) : undefined,
         callerUid: decoded.uid,
-        isStaff,
+        isStaff: isStoreStaff(access.effectiveRole),
         originUrl: ctx.extractRequestOrigin(req),
         correlationId,
       });
@@ -301,20 +288,10 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveStorefrontCustomerAccess(
-        decoded.uid,
-        decoded.email,
-        decoded.email_verified,
-        storeId,
-        decoded.super_admin === true,
-      );
-      const isStaff =
-        access.effectiveRole === 'admin' ||
-        access.effectiveRole === 'manager' ||
-        access.effectiveRole === 'cashier';
+      const access = await ctx.resolveStorefrontCustomerAccess(decoded, storeId);
       const status = await paymentOrchestrator.getIntentStatus(storeId, intentId, {
         uid: decoded.uid,
-        isStaff,
+        isStaff: isStoreStaff(access.effectiveRole),
       });
       res.status(200).json({ ok: true, ...status, correlationId });
     } catch (err) {
@@ -322,29 +299,25 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
     }
   });
 
-  // 6b. POST /api/public/stores/:slug/checkout/intents/:intentId/simulate-paid — restrito a demo/sandbox
+  // 6b. POST /api/public/stores/:slug/checkout/intents/:intentId/simulate-paid — restrito à demonstração e à equipe em sandbox
   app.post('/api/public/stores/:slug/checkout/intents/:intentId/simulate-paid', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.slug || '').trim();
       const intentId = String(req.params.intentId || '').trim();
       const orderId = String((req.body as { orderId?: string } | undefined)?.orderId || '').trim();
-      if (!ctx.validIdRe.test(storeId) || !ctx.validIdRe.test(orderId)) {
+      if (!ctx.validIdRe.test(storeId) || !ctx.validIdRe.test(orderId) || !ctx.validIdRe.test(intentId)) {
         res.status(400).json({ error: 'INVALID_INPUT', correlationId });
         return;
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
-      const access = await ctx.resolveStorefrontCustomerAccess(decoded.uid, decoded.email, decoded.email_verified, storeId, decoded.super_admin === true);
-      const isStaff =
-        access.effectiveRole === 'admin' ||
-        access.effectiveRole === 'manager' ||
-        access.effectiveRole === 'cashier';
+      const access = await ctx.resolveStorefrontCustomerAccess(decoded, storeId);
       const result = await paymentOrchestrator.simulateOrderPaid({
         storeId,
         orderId,
         intentId,
         callerUid: decoded.uid,
-        isStaff,
+        isStaff: isStoreStaff(access.effectiveRole),
         originUrl: ctx.extractRequestOrigin(req),
       });
       res.status(200).json({ ...result, correlationId });
@@ -369,6 +342,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         headers: normalizeHeaders(req),
         body: (req.body || {}) as Record<string, unknown>,
         query: (req.query || {}) as Record<string, unknown>,
+        rawBody: req.rawBody,
         originUrl: ctx.extractRequestOrigin(req),
         correlationId,
       });
@@ -393,6 +367,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         headers: normalizeHeaders(req),
         body: (req.body || {}) as Record<string, unknown>,
         query: (req.query || {}) as Record<string, unknown>,
+        rawBody: req.rawBody,
         originUrl: ctx.extractRequestOrigin(req),
         correlationId,
       });

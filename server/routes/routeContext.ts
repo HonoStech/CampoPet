@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import type { StoreTenant, UserRole } from '../../src/types/domain.ts';
 
 export interface RequestWithCorrelation extends Request {
@@ -24,18 +25,12 @@ export interface RouteContext {
     correlationId: string,
   ) => void;
   resolveCallerAccess: (
-    uid: string,
-    email: string | undefined,
-    emailVerified: boolean | undefined,
+    caller: DecodedIdToken,
     storeId: string,
-    isSuperAdminClaim?: boolean,
+    /** Só para ver, pagar ou cancelar o plano: a loja suspensa não usa mais nada. */
+    options?: { allowSuspended?: boolean },
   ) => Promise<CallerAccessResult>;
-  resolveStorefrontCustomerAccess: (
-    uid: string,
-    email: string | undefined,
-    emailVerified: boolean | undefined,
-    storeId: string,
-    isSuperAdminClaim?: boolean,
-  ) => Promise<CallerAccessResult>;
+  requireSuperAdmin: (authorization: string | undefined) => Promise<DecodedIdToken>;
+  resolveStorefrontCustomerAccess: (caller: DecodedIdToken, storeId: string) => Promise<CallerAccessResult>;
   invalidatePublicCatalogCache: (storeId?: string) => void;
 }

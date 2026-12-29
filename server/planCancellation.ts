@@ -106,7 +106,7 @@ export async function requestWithdrawal(params: {
         'WITHDRAWAL_NOT_ALLOWED',
         saved.status === 'paid' && saved.paidAt && isoToday() > withdrawalDeadline(saved.paidAt)
           ? `O prazo para desistir desta compra terminou em ${br(withdrawalDeadline(saved.paidAt))}.`
-          : 'Não dá para desistir desta cobrança pela tela. Fale com a gente.',
+          : 'Não dá para desistir desta cobrança pela tela. Fale com o CampoPet: os contatos estão em Meu Plano & Uso.',
       );
     }
     const withdrawal = { requestedAt: new Date().toISOString(), uid: params.uid, name: params.name.slice(0, 120) };

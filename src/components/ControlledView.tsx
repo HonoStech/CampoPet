@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { doc, serverTimestamp } from 'firebase/firestore';
+import React, { useEffect, useState } from 'react';
+import { collection, doc, query, serverTimestamp, where } from 'firebase/firestore';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,8 +8,12 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
-import { trackedRunTransaction } from '../lib/queryMetrics.ts';
+import { needsRecipe, recipeLots } from '../lib/controlledSale.ts';
+import { classifyError } from '../lib/errorHandling.ts';
+import { db } from '../lib/firebase.ts';
+import { trackedGetDocs, trackedRunTransaction } from '../lib/queryMetrics.ts';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import {
   calculateRecipeExpiry,
   describeBatchExpiry,
@@ -17,7 +21,6 @@ import {
   isBatchExpired,
   makeSafeId,
   sanitizeCsvCell,
-  sortBatchesFefo,
   todayIsoDate,
 } from '../lib/utils.ts';
 import {
@@ -54,16 +57,11 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   readOnly = false,
   onRefresh,
 }) => {
-  const restrictedProducts = products.filter(
-    (p) =>
-      p.restrictionType === 'controle_especial' ||
-      p.restrictionType === 'prescricao_veterinaria' ||
-      p.restrictionType === 'agrotoxico',
-  );
+  const restrictedProducts = products.filter((p) => needsRecipe(p.restrictionType));
 
-  const [productId, setProductId] = useState(restrictedProducts[0]?.id || '');
+  const [productId, setProductId] = useState('');
   const [batchId, setBatchId] = useState('');
-  const [customerId, setCustomerId] = useState(customers[0]?.id || '');
+  const [customerId, setCustomerId] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [sipeagroNumber, setSipeagroNumber] = useState('');
   const [recipeNumber, setRecipeNumber] = useState('');
@@ -72,19 +70,35 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   const [professionalName, setProfessionalName] = useState('');
   const [professionalRegistry, setProfessionalRegistry] = useState('');
 
+  /** A venda no caixa já baixa o estoque: sem esta resposta, a receita baixaria de novo. */
+  const [soldAtCounter, setSoldAtCounter] = useState<boolean | null>(null);
+  const isSold = soldAtCounter === true;
+  /** Lotes do produto vendido, inclusive os zerados: as listas da loja só trazem lote com saldo. */
+  const [soldLots, setSoldLots] = useState<ProductBatch[]>([]);
+
+  useEffect(() => {
+    if (!isSold || !productId) return;
+    let isCurrent = true;
+    setSoldLots([]);
+    trackedGetDocs(query(collection(db, 'stores', storeId, 'batches'), where('productId', '==', productId)), {
+      module: 'ControlledView',
+      logicalPath: 'stores/{storeId}/batches',
+    }).then(
+      (snap) => isCurrent && setSoldLots(snap.docs.map((d) => ({ ...(d.data() as ProductBatch), id: d.id }))),
+      (err) => isCurrent && setErrorMsg(classifyError(err).userMessage),
+    );
+    return () => {
+      isCurrent = false;
+    };
+  }, [storeId, productId, isSold]);
+
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [shownCount, setShownCount] = useState(LIST_STEP);
 
   const selectedProduct = restrictedProducts.find((p) => p.id === productId);
-  const availableBatches = sortBatchesFefo(
-    batches.filter(
-      (b) =>
-        b.productId === productId &&
-        b.quantity > 0 &&
-        !isBatchExpired(b.expiresAt),
-    ),
-  );
+  const availableBatches = recipeLots(isSold ? soldLots : batches, productId, isSold);
   const recipeExpiresAt = calculateRecipeExpiry(recipeIssuedAt, continuousUse);
 
   const handleRegisterDispensing = async (e: React.FormEvent) => {
@@ -96,14 +110,20 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
     const prod = selectedProduct;
     const customer = customers.find((c) => c.id === customerId);
     const chosenBatch =
-      availableBatches.find((b) => b.id === batchId) || availableBatches[0];
+      availableBatches.find((b) => b.id === batchId) || (isSold ? undefined : availableBatches[0]);
 
     if (!prod || !customer) {
       setErrorMsg('Selecione o produto controlado e o comprador.');
       return;
     }
+    if (soldAtCounter === null) {
+      setErrorMsg('Diga se esta venda já passou pelo caixa.');
+      return;
+    }
     if (!chosenBatch) {
-      setErrorMsg('Não há lote válido (não vencido) com saldo para este item.');
+      setErrorMsg(
+        isSold ? 'Escolha o lote que saiu na venda.' : 'Não há lote válido (não vencido) com saldo para este item.',
+      );
       return;
     }
     if (isBatchExpired(recipeExpiresAt)) {
@@ -127,7 +147,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
     }
 
     const qty = Math.max(1, Number(quantity) || 1);
-    if (chosenBatch.quantity < qty) {
+    if (!isSold && chosenBatch.quantity < qty) {
       setErrorMsg(`Saldo insuficiente no lote ${chosenBatch.batchCode}.`);
       return;
     }
@@ -143,10 +163,10 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             throw new Error(`Lote ${chosenBatch.batchCode} não encontrado.`);
           }
           const freshBatch = freshBatchSnap.data() as ProductBatch;
-          if (isBatchExpired(freshBatch.expiresAt)) {
+          if (!isSold && isBatchExpired(freshBatch.expiresAt)) {
             throw new Error(`Bloqueado: o lote ${freshBatch.batchCode} está vencido.`);
           }
-          if ((Number(freshBatch.quantity) || 0) < qty) {
+          if (!isSold && (Number(freshBatch.quantity) || 0) < qty) {
             throw new Error(
               `Saldo insuficiente no lote ${freshBatch.batchCode}. Disponível: ${freshBatch.quantity}.`,
             );
@@ -164,10 +184,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             productName: prod.name,
             batchCode: freshBatch.batchCode,
             quantity: qty,
-            restrictionType: prod.restrictionType as
-              | 'controle_especial'
-              | 'prescricao_veterinaria'
-              | 'agrotoxico',
+            restrictionType: prod.restrictionType,
             sipeagroNumber: sipeagroNumber.trim().slice(0, 60),
             recipeNumber: recipeNumber.trim().slice(0, 60),
             continuousUse,
@@ -181,6 +198,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             actorUid,
             createdAt: serverTimestamp(),
           });
+          if (isSold) return { batchCode: freshBatch.batchCode };
 
           tx.update(batchRef, {
             quantity: nextBatchQty,
@@ -224,17 +242,29 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       );
 
       invalidateStoreCatalogCache(storeId);
+      // A próxima retenção é de outra receita: o comprador e o profissional desta não podem ir junto.
+      setProductId('');
+      setBatchId('');
+      setCustomerId('');
+      setQuantity(1);
       setSipeagroNumber('');
       setRecipeNumber('');
+      setContinuousUse(false);
+      setSoldAtCounter(null);
+      setRecipeIssuedAt(todayIsoDate());
+      setProfessionalName('');
+      setProfessionalRegistry('');
       setFeedback(
-        `Retenção registrada e saldo do lote ${result.batchCode} atualizado.`,
+        isSold
+          ? `Receita registrada no lote ${result.batchCode}. O estoque não mudou: a venda no caixa já deu a baixa.`
+          : `Retenção registrada e saldo do lote ${result.batchCode} atualizado.`,
       );
       await onRefresh();
     } catch (err) {
       if (err instanceof Error && (err.message.includes('Saldo insuficiente') || err.message.includes('vencido') || err.message.includes('não encontrado'))) {
         setErrorMsg(err.message);
       } else {
-        handleFirestoreError(err, OperationType.WRITE, 'controlledDispensing');
+        setErrorMsg(classifyError(err).userMessage);
       }
     } finally {
       setSaving(false);
@@ -286,7 +316,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="light-only space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
@@ -340,23 +370,17 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
           </h2>
 
           <div>
-            <label className="block text-xs font-medium text-[#4E5C2E]">
-              Produto restrito *
-            </label>
-            <select
+            <SearchPicker
+              label="Produto restrito *"
+              placeholder="Nome do produto"
+              items={restrictedProducts}
+              textOf={(p) => p.name}
               value={productId}
-              onChange={(e) => {
-                setProductId(e.target.value);
+              onChange={(id) => {
+                setProductId(id);
                 setBatchId('');
               }}
-              className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-            >
-              {restrictedProducts.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            />
             {selectedProduct && (
               <p className="mt-1 text-xs text-[#964427]">
                 {RESTRICTION_LABELS[selectedProduct.restrictionType]}
@@ -364,24 +388,59 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             )}
           </div>
 
+          <fieldset>
+            <legend className="text-xs font-medium text-[#4E5C2E]">Esta venda já passou pelo caixa? *</legend>
+            <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {[
+                { value: true, label: 'Sim', detail: 'O estoque já foi baixado na venda.' },
+                { value: false, label: 'Não', detail: 'Baixar do lote agora.' },
+              ].map(({ value, label, detail }) => (
+                <label
+                  key={label}
+                  className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs text-[#2C3618]"
+                >
+                  <input
+                    type="radio"
+                    name="sold-at-counter"
+                    required
+                    checked={soldAtCounter === value}
+                    onChange={() => {
+                      setSoldAtCounter(value);
+                      setBatchId('');
+                    }}
+                    className="mt-0.5 h-4 w-4 accent-[#3D4C20]"
+                  />
+                  <span>
+                    <span className="block font-semibold">{label}</span>
+                    <span className="text-[#4E5C2E]">{detail}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-[#4E5C2E]">
-                Lote válido (FEFO) *
+              <label htmlFor="recipe-lot" className="block text-xs font-medium text-[#4E5C2E]">
+                {isSold ? 'Lote que saiu na venda *' : 'Lote, o que vence antes primeiro *'}
               </label>
               <select
-                value={batchId || availableBatches[0]?.id || ''}
+                id="recipe-lot"
+                value={batchId || (isSold ? '' : availableBatches[0]?.id) || ''}
                 onChange={(e) => setBatchId(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-2 text-xs text-[#2C3618]"
               >
                 {availableBatches.length === 0 ? (
                   <option value="">Sem lote disponível</option>
                 ) : (
-                  availableBatches.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.batchCode} (Saldo {b.quantity} · {describeBatchExpiry(b.expiresAt)})
-                    </option>
-                  ))
+                  <>
+                    {isSold && <option value="">Escolha o lote</option>}
+                    {availableBatches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.batchCode} (Saldo {b.quantity} · {describeBatchExpiry(b.expiresAt)})
+                      </option>
+                    ))}
+                  </>
                 )}
               </select>
             </div>
@@ -399,22 +458,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-[#4E5C2E]">
-              Comprador *
-            </label>
-            <select
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618]"
-            >
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.document || 'Sem doc.'})
-                </option>
-              ))}
-            </select>
-          </div>
+          <SearchPicker {...CUSTOMER_SEARCH} label="Comprador *" items={customers} value={customerId} onChange={setCustomerId} />
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -507,7 +551,9 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
               ? 'Disponível apenas para equipe autenticada'
               : saving
                 ? 'Registrando...'
-                : 'Registrar receita e baixar lote'}
+                : isSold
+                  ? 'Registrar receita'
+                  : 'Registrar receita e baixar lote'}
           </button>
         </form>
 
@@ -532,7 +578,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DFD6BE]">
-                  {records.map((r) => (
+                  {records.slice(0, shownCount).map((r) => (
                     <tr key={r.id}>
                       <td className="py-3 pr-3">
                         <p className="font-medium text-[#2C3618]">
@@ -565,6 +611,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                   ))}
                 </tbody>
               </table>
+              <ShowMore total={records.length} shown={shownCount} onMore={setShownCount} />
             </div>
           )}
         </div>

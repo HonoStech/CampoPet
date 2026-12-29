@@ -1,11 +1,34 @@
 import { isValidNfeAccessKey, normalizeCnpj, normalizeNfeAccessKey } from './fiscalIdentifiers.ts';
 
 export const MAX_NFE_XML_BYTES = 2 * 1024 * 1024; // 2 MB
+/** Limites do leiaute da NF-e 4.00. */
+const MAX_ITEMS = 990;
+const MAX_LOTS_PER_ITEM = 500;
 
 export interface ParsedNfeBatch {
   batchCode: string;
   expiresAt: string;
   quantity: number;
+}
+
+/** Impostos como o fornecedor destacou. Servem ao custo e à prova da ST; nunca vão direto para a venda. */
+export interface ParsedNfeItemTaxes {
+  origin: string;
+  /** CST (regime regular) ou CSOSN (Simples) do ICMS. */
+  situation: string;
+  icmsPercent: number;
+  icmsBrl: number;
+  /** Crédito que o fornecedor do Simples repassa. */
+  simplesCreditBrl: number;
+  /** ICMS-ST cobrado nesta nota, com o fundo de pobreza. */
+  icmsStBrl: number;
+  /** ICMS desonerado que o fornecedor tirou do total da nota: a loja não pagou este valor. */
+  icmsReliefBrl: number;
+  ipiBrl: number;
+  importBrl: number;
+  pisCofinsSituation: string;
+  ibsCbsBrl: number;
+  ibsCbsClass: string;
 }
 
 export interface ParsedNfeItem {
@@ -14,12 +37,23 @@ export interface ParsedNfeItem {
   gtin: string;
   name: string;
   ncm: string;
+  cest: string;
   cfop: string;
   unit: string;
   quantity: number;
-  unitCost: number;
-  freightBrl: number;
+  unitPrice: number;
+  /** Valor dos produtos antes de desconto, frete e impostos por fora. */
+  totalBrl: number;
   discountBrl: number;
+  freightBrl: number;
+  insuranceBrl: number;
+  otherBrl: number;
+  /** Menor unidade de venda, quando a nota vem em caixa. */
+  unitGtin: string;
+  unitName: string;
+  unitQuantity: number;
+  countsInTotal: boolean;
+  taxes: ParsedNfeItemTaxes;
   batchCode: string;
   expiresAt: string;
   batches: ParsedNfeBatch[];
@@ -33,46 +67,49 @@ export interface ParsedNfeDocument {
   supplierCnpj: string;
   supplierUf?: string;
   destinationCnpj?: string;
+  /** Total da nota sem e com IBS e CBS por fora. */
+  totalsBrl: number[];
+  /** O arquivo traz o protocolo com que a SEFAZ autorizou esta nota. */
+  isAuthorized: boolean;
   items: ParsedNfeItem[];
 }
 
-function roundMoney(value: number): number {
-  return Math.round((value + Number.EPSILON) * 10000) / 10000;
+const round4 = (value: number) => Math.round((value + Number.EPSILON) * 10000) / 10000;
+
+const ENTITIES: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+const decodeXmlEntities = (text: string) =>
+  text.replace(/&(?:#(\d{1,6})|#x([\da-f]{1,5})|(lt|gt|quot|apos|amp));/gi, (_, decimal?: string, hex?: string, name?: string) =>
+    name ? ENTITIES[name.toLowerCase()] : String.fromCodePoint(Number(decimal ?? `0x${hex}`)),
+  );
+
+interface XmlNode {
+  all(tag: string): XmlNode[];
+  text(tag: string): string;
+  attr(name: string): string;
 }
 
-function roundQty4(value: number): number {
-  return Math.round((value + Number.EPSILON) * 10000) / 10000;
-}
-
-function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
-function getTagTextDom(parent: Element | Document, tagName: string): string {
-  const el = parent.getElementsByTagName(tagName)[0];
-  return el?.textContent?.trim() ?? '';
-}
-
-function extractFirstTag(xml: string, tagName: string): string {
-  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)</${tagName}>`, 'i');
-  const m = xml.match(re);
-  return m ? decodeXmlEntities(m[1].trim()) : '';
-}
-
-function extractAllBlocks(xml: string, tagName: string): Array<{ attrs: string; body: string }> {
-  const re = new RegExp(`<${tagName}(\\s[^>]*)?>([\\s\\S]*?)</${tagName}>`, 'gi');
-  const out: Array<{ attrs: string; body: string }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml)) !== null) {
-    out.push({ attrs: m[1] || '', body: m[2] || '' });
+/** Leitura sem voltar atrás: um arquivo malformado ou feito para isso não pode prender o servidor. */
+function* elements(xml: string, tag: string): Generator<{ attrs: string; body: string }> {
+  const open = new RegExp(`<${tag}(\\s[^<>]*)?>`, 'g');
+  const close = `</${tag}>`;
+  for (let start = open.exec(xml); start; start = open.exec(xml)) {
+    const attrs = start[1] ?? '';
+    if (attrs.endsWith('/')) continue;
+    const end = xml.indexOf(close, open.lastIndex);
+    if (end < 0) return;
+    yield { attrs, body: xml.slice(open.lastIndex, end) };
+    open.lastIndex = end + close.length;
   }
-  return out;
 }
+
+const xmlNode = (attrs: string, body: string): XmlNode => ({
+  all: (tag) => [...elements(body, tag)].map((found) => xmlNode(found.attrs, found.body)),
+  text: (tag) => {
+    for (const found of elements(body, tag)) return decodeXmlEntities(found.body.trim());
+    return '';
+  },
+  attr: (name) => new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`).exec(attrs)?.[1] ?? '',
+});
 
 function assertSafeXmlEnvelope(xmlString: string): void {
   if (!xmlString || typeof xmlString !== 'string' || !xmlString.trim().startsWith('<')) {
@@ -109,109 +146,101 @@ function parseNfeKeyAndValidate(rawId: string): string {
   return nfeKey;
 }
 
-function buildParsedItem(params: {
-  itemNumber: string;
-  supplierCode: string;
-  gtinRaw: string;
-  name: string;
-  ncm: string;
-  cfop: string;
-  unit: string;
-  quantity: number;
-  vProd: number;
-  vUnCom: number;
-  vFrete: number;
-  vDesc: number;
-  nfeNumber: string;
-  idx: number;
-  rastros: Array<{ nLote: string; dVal: string; qLote: number; hasQLote: boolean }>;
-}): ParsedNfeItem {
-  if (!params.name || !params.name.trim()) {
-    throw new Error(`Item #${params.idx + 1} sem descrição (<xProd>).`);
-  }
-  if (!Number.isFinite(params.quantity) || params.quantity <= 0) {
-    throw new Error(`Item #${params.idx + 1} (${params.name}) possui quantidade inválida (<qCom>).`);
-  }
-  if (!Number.isFinite(params.vUnCom) || params.vUnCom < 0 || !Number.isFinite(params.vProd) || params.vProd < 0) {
-    throw new Error(`Item #${params.idx + 1} (${params.name}) possui valor unitário/total negativo ou inválido.`);
-  }
+const EMPTY = xmlNode('', '');
+const amount = (node: XmlNode, tag: string) => Number.parseFloat(node.text(tag) || '0') || 0;
+const barcode = (raw: string) => (/^\d+$/.test(raw) ? raw : '');
 
-  const gtin = params.gtinRaw === 'SEM GTIN' ? '' : params.gtinRaw;
-  const effectiveTotal =
-    params.vProd > 0
-      ? params.vProd + params.vFrete - params.vDesc
-      : params.quantity * params.vUnCom + params.vFrete - params.vDesc;
-  const unitCost =
-    params.quantity > 0
-      ? roundMoney(Math.max(0, effectiveTotal / params.quantity))
-      : roundMoney(Math.max(0, params.vUnCom));
-
-  let batches: ParsedNfeBatch[];
-  if (params.rastros.length > 0) {
-    batches = params.rastros.map((r, rIdx) => {
-      if (r.hasQLote && (!Number.isFinite(r.qLote) || r.qLote <= 0)) {
-        throw new Error(
-          `Item #${params.idx + 1} (${params.name}): lote "${r.nLote || rIdx + 1}" possui quantidade (<qLote>) inválida.`,
-        );
-      }
-      if (r.dVal && !/^\d{4}-\d{2}-\d{2}/.test(r.dVal)) {
-        throw new Error(
-          `Item #${params.idx + 1} (${params.name}): data de validade (<dVal>) inválida no lote "${r.nLote || rIdx + 1}".`,
-        );
-      }
-      const batchQty =
-        r.qLote > 0
-          ? roundQty4(r.qLote)
-          : params.rastros.length === 1
-            ? roundQty4(params.quantity)
-            : 0;
-      return {
-        batchCode: r.nLote || `XML-${params.nfeNumber || '01'}-${params.idx + 1}-${rIdx + 1}`,
-        expiresAt: r.dVal ? r.dVal.slice(0, 10) : '',
-        quantity: batchQty,
-      };
-    });
-
-    // F21: Validação rigorosa de soma dos lotes <rastro> contra quantidade do item <qCom>
-    const anyQLoteProvided = params.rastros.some((r) => r.hasQLote);
-    if (params.rastros.length > 1) {
-      const missingQty = batches.some((b) => b.quantity <= 0);
-      if (missingQty) {
-        throw new Error(
-          `Item #${params.idx + 1} (${params.name}): múltiplos blocos <rastro> exigem <qLote> positivo em todos os lotes.`,
-        );
-      }
-    }
-    if (anyQLoteProvided || params.rastros.length > 1) {
-      const sumBatches = roundQty4(batches.reduce((acc, b) => acc + b.quantity, 0));
-      if (Math.abs(sumBatches - roundQty4(params.quantity)) > 0.005) {
-        throw new Error(
-          `Item #${params.idx + 1} (${params.name}): soma das quantidades dos lotes <rastro> (${sumBatches}) diverge da quantidade do item (${params.quantity}).`,
-        );
-      }
-    }
-  } else {
-    batches = [
-      {
-        batchCode: `XML-${params.nfeNumber || '01'}-${params.idx + 1}`,
-        expiresAt: '',
-        quantity: roundQty4(params.quantity),
-      },
-    ];
-  }
-
+function readTaxes(det: XmlNode): ParsedNfeItemTaxes {
+  const group = (tag: string) => det.all(tag)[0] ?? EMPTY;
+  const icms = group('ICMS');
+  const ibsCbs = group('IBSCBS');
   return {
-    itemNumber: params.itemNumber,
-    supplierCode: params.supplierCode,
-    gtin,
-    name: params.name,
-    ncm: params.ncm,
-    cfop: params.cfop,
-    unit: params.unit || 'UN',
-    quantity: roundQty4(params.quantity),
-    unitCost,
-    freightBrl: roundMoney(params.vFrete),
-    discountBrl: roundMoney(params.vDesc),
+    origin: icms.text('orig') || '0',
+    situation: icms.text('CSOSN') || icms.text('CST'),
+    icmsPercent: amount(icms, 'pICMS'),
+    icmsBrl: amount(icms, 'vICMS'),
+    simplesCreditBrl: amount(icms, 'vCredICMSSN'),
+    icmsStBrl: round4(amount(icms, 'vICMSST') + amount(icms, 'vFCPST')),
+    icmsReliefBrl: icms.text('indDeduzDeson') === '1' ? amount(icms, 'vICMSDeson') : 0,
+    ipiBrl: amount(group('IPI'), 'vIPI'),
+    importBrl: amount(group('II'), 'vII'),
+    pisCofinsSituation: group('PIS').text('CST'),
+    ibsCbsBrl: round4(amount(ibsCbs, 'vIBS') + amount(ibsCbs, 'vCBS')),
+    ibsCbsClass: ibsCbs.text('cClassTrib'),
+  };
+}
+
+const isClose = (a: number, b: number) => Math.abs(a - b) <= 0.005;
+
+function readBatches(prod: XmlNode, name: string, quantity: number, nfeNumber: string, idx: number): ParsedNfeBatch[] {
+  const where = `Item #${idx + 1} (${name})`;
+  const fallbackCode = `XML-${nfeNumber || '01'}-${idx + 1}`;
+  const lots = prod.all('rastro');
+  if (lots.length > MAX_LOTS_PER_ITEM) throw new Error(`${where}: uma NF-e aceita até ${MAX_LOTS_PER_ITEM} lotes por item.`);
+  if (lots.length === 0) return [{ batchCode: fallbackCode, expiresAt: '', quantity: round4(quantity) }];
+
+  const batches = lots.map((lot, lotIdx) => {
+    const batchCode = lot.text('nLote') || `${fallbackCode}-${lotIdx + 1}`;
+    const rawQty = lot.text('qLote');
+    const expiresAt = lot.text('dVal').slice(0, 10);
+    if (!rawQty && lots.length > 1) {
+      throw new Error(`${where}: múltiplos blocos <rastro> exigem <qLote> positivo em todos os lotes.`);
+    }
+    if (rawQty && !(Number.parseFloat(rawQty) > 0)) {
+      throw new Error(`${where}: lote "${batchCode}" possui quantidade (<qLote>) inválida.`);
+    }
+    if (expiresAt && !/^\d{4}-\d{2}-\d{2}$/.test(expiresAt)) {
+      throw new Error(`${where}: data de validade (<dVal>) inválida no lote "${batchCode}".`);
+    }
+    return { batchCode, expiresAt, quantity: rawQty ? Number.parseFloat(rawQty) : quantity };
+  });
+  // O fornecedor pode contar o lote na menor unidade, e não em caixas.
+  const sum = batches.reduce((total, lot) => total + lot.quantity, 0);
+  const unitQuantity = amount(prod, 'qTrib');
+  const scale = isClose(sum, quantity) ? 1 : isClose(sum, unitQuantity) ? quantity / unitQuantity : 0;
+  if (!scale) {
+    throw new Error(`${where}: soma das quantidades dos lotes <rastro> (${round4(sum)}) diverge da quantidade do item (${quantity}).`);
+  }
+  // Sem arredondar: 8 de 24 unidades de uma caixa é um terço dela, e só volta a ser 8 com todas as casas.
+  return batches.map((lot) => ({ ...lot, quantity: lot.quantity * scale }));
+}
+
+function readItem(det: XmlNode, idx: number, nfeNumber: string): ParsedNfeItem {
+  const prod = det.all('prod')[0];
+  if (!prod) throw new Error(`Item #${idx + 1} sem bloco <prod>.`);
+  const name = prod.text('xProd');
+  const quantity = Number.parseFloat(prod.text('qCom') || '0');
+  const unitPrice = Number.parseFloat(prod.text('vUnCom') || '0');
+  const goodsBrl = Number.parseFloat(prod.text('vProd') || '0');
+  if (!name) throw new Error(`Item #${idx + 1} sem descrição (<xProd>).`);
+  if (!Number.isFinite(quantity) || quantity <= 0) {
+    throw new Error(`Item #${idx + 1} (${name}) possui quantidade inválida (<qCom>).`);
+  }
+  if (!Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(goodsBrl) || goodsBrl < 0) {
+    throw new Error(`Item #${idx + 1} (${name}) possui valor unitário/total negativo ou inválido.`);
+  }
+  const batches = readBatches(prod, name, quantity, nfeNumber, idx);
+  return {
+    itemNumber: det.attr('nItem') || String(idx + 1),
+    supplierCode: prod.text('cProd'),
+    gtin: barcode(prod.text('cEAN')),
+    name,
+    ncm: prod.text('NCM'),
+    cest: prod.text('CEST'),
+    cfop: prod.text('CFOP'),
+    unit: prod.text('uCom') || 'UN',
+    quantity: round4(quantity),
+    unitPrice,
+    totalBrl: goodsBrl > 0 ? goodsBrl : round4(quantity * unitPrice),
+    discountBrl: amount(prod, 'vDesc'),
+    freightBrl: amount(prod, 'vFrete'),
+    insuranceBrl: amount(prod, 'vSeg'),
+    otherBrl: amount(prod, 'vOutro'),
+    unitGtin: barcode(prod.text('cEANTrib')),
+    unitName: prod.text('uTrib'),
+    unitQuantity: amount(prod, 'qTrib'),
+    countsInTotal: prod.text('indTot') !== '0',
+    taxes: readTaxes(det),
     batchCode: batches[0].batchCode,
     expiresAt: batches[0].expiresAt,
     batches,
@@ -220,204 +249,33 @@ function buildParsedItem(params: {
 
 export function parseNfeSupplierXml(xmlString: string): ParsedNfeDocument {
   assertSafeXmlEnvelope(xmlString);
-
-  // Navegador: usa DOMParser nativo para validação rigorosa da árvore XML
-  if (typeof DOMParser !== 'undefined') {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(xmlString, 'application/xml');
-    const parseError = doc.getElementsByTagName('parsererror')[0];
-    if (parseError) {
-      throw new Error('Erro ao ler a estrutura XML da NF-e do fornecedor.');
-    }
-
-    const infNFe = doc.getElementsByTagName('infNFe')[0];
-    if (!infNFe) {
-      throw new Error('Tag <infNFe> não encontrada. Verifique se o arquivo é uma NF-e modelo 55.');
-    }
-
-    const nfeKey = parseNfeKeyAndValidate(infNFe.getAttribute('Id') ?? '');
-    const ide = doc.getElementsByTagName('ide')[0];
-    const emit = doc.getElementsByTagName('emit')[0];
-    const dest = doc.getElementsByTagName('dest')[0];
-
-    const nfeNumber = ide ? getTagTextDom(ide, 'nNF') : '';
-    const issuedAtRaw = ide ? getTagTextDom(ide, 'dhEmi') || getTagTextDom(ide, 'dEmi') : '';
-    const issuedAt = issuedAtRaw ? issuedAtRaw.slice(0, 10) : '';
-    const supplierName = emit ? getTagTextDom(emit, 'xNome') : 'Fornecedor não identificado';
-    const supplierCnpj = emit ? normalizeCnpj(getTagTextDom(emit, 'CNPJ')) : '';
-    const supplierUf = emit ? getTagTextDom(emit, 'UF').toUpperCase().slice(0, 2) : '';
-    const destinationCnpj = dest ? normalizeCnpj(getTagTextDom(dest, 'CNPJ')) : '';
-
-    const detNodes = Array.from(doc.getElementsByTagName('det'));
-    if (detNodes.length === 0) {
-      throw new Error('Nenhum item (<det>) encontrado nesta NF-e.');
-    }
-
-    const items: ParsedNfeItem[] = detNodes.map((det, idx) => {
-      const prod = det.getElementsByTagName('prod')[0];
-      if (!prod) {
-        throw new Error(`Item #${idx + 1} sem bloco <prod>.`);
-      }
-      const rastroNodes = Array.from(prod.getElementsByTagName('rastro'));
-      const rastros = rastroNodes.map((r) => {
-        const rawQLote = getTagTextDom(r, 'qLote');
-        return {
-          nLote: getTagTextDom(r, 'nLote'),
-          dVal: getTagTextDom(r, 'dVal'),
-          qLote: rawQLote ? Number.parseFloat(rawQLote) : 0,
-          hasQLote: rawQLote.length > 0,
-        };
-      });
-
-      return buildParsedItem({
-        itemNumber: det.getAttribute('nItem') ?? String(idx + 1),
-        supplierCode: getTagTextDom(prod, 'cProd'),
-        gtinRaw: getTagTextDom(prod, 'cEAN'),
-        name: getTagTextDom(prod, 'xProd'),
-        ncm: getTagTextDom(prod, 'NCM'),
-        cfop: getTagTextDom(prod, 'CFOP'),
-        unit: getTagTextDom(prod, 'uCom'),
-        quantity: Number.parseFloat(getTagTextDom(prod, 'qCom') || '0'),
-        vProd: Number.parseFloat(getTagTextDom(prod, 'vProd') || '0'),
-        vUnCom: Number.parseFloat(getTagTextDom(prod, 'vUnCom') || '0'),
-        vFrete: Number.parseFloat(getTagTextDom(prod, 'vFrete') || '0') || 0,
-        vDesc: Number.parseFloat(getTagTextDom(prod, 'vDesc') || '0') || 0,
-        nfeNumber,
-        idx,
-        rastros,
-      });
-    });
-
-    return {
-      nfeKey,
-      nfeNumber,
-      issuedAt,
-      supplierName,
-      supplierCnpj,
-      supplierUf: supplierUf || undefined,
-      destinationCnpj: destinationCnpj || undefined,
-      items,
-    };
-  }
-
-  // Fallback Node.js (servidor e testes unitários sem DOMParser global)
-  const infMatch = xmlString.match(/<infNFe([^>]*)>([\s\S]*?)<\/infNFe>/i);
-  if (!infMatch) {
+  const file = xmlNode('', xmlString);
+  const infNFe = file.all('infNFe')[0];
+  if (!infNFe) {
     throw new Error('Tag <infNFe> não encontrada. Verifique se o arquivo é uma NF-e modelo 55.');
   }
-  const idAttrMatch = infMatch[1].match(/\bId\s*=\s*["']([^"']+)["']/i);
-  const nfeKey = parseNfeKeyAndValidate(idAttrMatch?.[1] ?? '');
-
-  const infBody = infMatch[2];
-  const ideBlock = extractAllBlocks(infBody, 'ide')[0]?.body || '';
-  const emitBlock = extractAllBlocks(infBody, 'emit')[0]?.body || '';
-  const destBlock = extractAllBlocks(infBody, 'dest')[0]?.body || '';
-
-  const nfeNumber = extractFirstTag(ideBlock, 'nNF');
-  const issuedAtRaw = extractFirstTag(ideBlock, 'dhEmi') || extractFirstTag(ideBlock, 'dEmi');
-  const issuedAt = issuedAtRaw ? issuedAtRaw.slice(0, 10) : '';
-  const supplierName = extractFirstTag(emitBlock, 'xNome') || 'Fornecedor não identificado';
-  const supplierCnpj = normalizeCnpj(extractFirstTag(emitBlock, 'CNPJ'));
-  const supplierUf = extractFirstTag(emitBlock, 'UF').toUpperCase().slice(0, 2);
-  const destinationCnpj = normalizeCnpj(extractFirstTag(destBlock, 'CNPJ'));
-
-  const detBlocks = extractAllBlocks(infBody, 'det');
-  if (detBlocks.length === 0) {
+  const nfeKey = parseNfeKeyAndValidate(infNFe.attr('Id'));
+  const block = (tag: string) => infNFe.all(tag)[0] ?? EMPTY;
+  const ide = block('ide');
+  const emit = block('emit');
+  const total = block('total');
+  const nfeNumber = ide.text('nNF');
+  const details = infNFe.all('det');
+  if (details.length === 0) {
     throw new Error('Nenhum item (<det>) encontrado nesta NF-e.');
   }
-
-  const items: ParsedNfeItem[] = detBlocks.map((det, idx) => {
-    const prodBlock = extractAllBlocks(det.body, 'prod')[0]?.body;
-    if (!prodBlock) {
-      throw new Error(`Item #${idx + 1} sem bloco <prod>.`);
-    }
-    const nItemMatch = det.attrs.match(/\bnItem\s*=\s*["']([^"']+)["']/i);
-    const rastroBlocks = extractAllBlocks(prodBlock, 'rastro');
-    const rastros = rastroBlocks.map((r) => {
-      const rawQLote = extractFirstTag(r.body, 'qLote');
-      return {
-        nLote: extractFirstTag(r.body, 'nLote'),
-        dVal: extractFirstTag(r.body, 'dVal'),
-        qLote: rawQLote ? Number.parseFloat(rawQLote) : 0,
-        hasQLote: rawQLote.length > 0,
-      };
-    });
-
-    return buildParsedItem({
-      itemNumber: nItemMatch?.[1] ?? String(idx + 1),
-      supplierCode: extractFirstTag(prodBlock, 'cProd'),
-      gtinRaw: extractFirstTag(prodBlock, 'cEAN'),
-      name: extractFirstTag(prodBlock, 'xProd'),
-      ncm: extractFirstTag(prodBlock, 'NCM'),
-      cfop: extractFirstTag(prodBlock, 'CFOP'),
-      unit: extractFirstTag(prodBlock, 'uCom'),
-      quantity: Number.parseFloat(extractFirstTag(prodBlock, 'qCom') || '0'),
-      vProd: Number.parseFloat(extractFirstTag(prodBlock, 'vProd') || '0'),
-      vUnCom: Number.parseFloat(extractFirstTag(prodBlock, 'vUnCom') || '0'),
-      vFrete: Number.parseFloat(extractFirstTag(prodBlock, 'vFrete') || '0') || 0,
-      vDesc: Number.parseFloat(extractFirstTag(prodBlock, 'vDesc') || '0') || 0,
-      nfeNumber,
-      idx,
-      rastros,
-    });
-  });
-
+  if (details.length > MAX_ITEMS) throw new Error(`Uma NF-e tem no máximo ${MAX_ITEMS} itens. Confira o arquivo.`);
+  const protocol = file.all('protNFe')[0] ?? EMPTY;
   return {
     nfeKey,
     nfeNumber,
-    issuedAt,
-    supplierName,
-    supplierCnpj,
-    supplierUf: supplierUf || undefined,
-    destinationCnpj: destinationCnpj || undefined,
-    items,
+    issuedAt: (ide.text('dhEmi') || ide.text('dEmi')).slice(0, 10),
+    supplierName: emit.text('xNome') || 'Fornecedor não identificado',
+    supplierCnpj: normalizeCnpj(emit.text('CNPJ')),
+    supplierUf: emit.text('UF').toUpperCase().slice(0, 2) || undefined,
+    destinationCnpj: normalizeCnpj(block('dest').text('CNPJ')) || undefined,
+    totalsBrl: [amount(total, 'vNF'), amount(total, 'vNFTot')].filter((value) => value > 0),
+    isAuthorized: ['100', '150'].includes(protocol.text('cStat')) && protocol.text('chNFe') === nfeKey,
+    items: details.map((det, idx) => readItem(det, idx, nfeNumber)),
   };
 }
-
-export const SAMPLE_SUPPLIER_NFE_XML = `<?xml version="1.0" encoding="UTF-8"?>
-<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
-  <NFe>
-    <infNFe Id="NFe35261212345678000195550010000482911000482915" versao="4.00">
-      <ide>
-        <nNF>48291</nNF>
-        <dhEmi>2026-12-10T09:15:00-03:00</dhEmi>
-      </ide>
-      <emit>
-        <CNPJ>12345678000195</CNPJ>
-        <xNome>NutriCampo Distribuidora Agropecuaria Ltda</xNome>
-      </emit>
-      <det nItem="1">
-        <prod>
-          <cProd>RAC-AD-15</cProd>
-          <cEAN>7898123450011</cEAN>
-          <xProd>Racao CampoForte Caes Adultos Frango e Arroz 15kg</xProd>
-          <NCM>23091000</NCM>
-          <CFOP>5102</CFOP>
-          <uCom>SC</uCom>
-          <qCom>8.0000</qCom>
-          <vUnCom>118.50</vUnCom>
-          <rastro>
-            <nLote>LT2612-CA15</nLote>
-            <dVal>2027-08-20</dVal>
-          </rastro>
-        </prod>
-      </det>
-      <det nItem="2">
-        <prod>
-          <cProd>VET-VER-01</cProd>
-          <cEAN>7898123450099</cEAN>
-          <xProd>Vermifugo VetPlus Amplo Espectro 4 Comprimidos</xProd>
-          <NCM>30049099</NCM>
-          <CFOP>5102</CFOP>
-          <uCom>CX</uCom>
-          <qCom>15.0000</qCom>
-          <vUnCom>19.90</vUnCom>
-          <rastro>
-            <nLote>VP-9942A</nLote>
-            <dVal>2027-11-30</dVal>
-          </rastro>
-        </prod>
-      </det>
-    </infNFe>
-  </NFe>
-</nfeProc>`;

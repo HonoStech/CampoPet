@@ -38,16 +38,19 @@ import {
   syncPdvSaleViaServer,
 } from '../lib/apiClient.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
+import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { saveBlob } from './fiscal/panel.ts';
-import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
-import { maskDocument } from '../lib/masking.ts';
+import { countLabel, saveBlob } from './fiscal/panel.ts';
+import { PendingSalesPanel } from './PendingSalesPanel.tsx';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { allocateBatchesFEFO, roundQty3, sellableQty } from '../lib/fefoEngine.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
   buildOutboxSyncPayload,
   clearSyncedOutbox,
   enqueueOfflineTransaction,
   listOfflineOutbox,
+  removeOutboxRecord,
   updateOfflineOutboxRecord,
   type OutboxTransactionRecord,
 } from '../lib/offlineDb.ts';
@@ -66,7 +69,7 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { describeBatchExpiry, formatBRL, formatKg, makeSafeId, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
+import { describeBatchExpiry, formatBRL, formatKg, formatQty, makeSafeId, parseBrlInput, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
   FeatureKey,
@@ -164,11 +167,14 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const effectiveOnline = isOnline && !simulatedOffline;
   const [outbox, setOutbox] = useState<OutboxTransactionRecord[]>([]);
   const [syncingOutbox, setSyncingOutbox] = useState(false);
+  const [isOutboxOpen, setIsOutboxOpen] = useState(false);
   const [selectedRegisterId, setSelectedRegisterId] = useState<string>('');
 
   const [searchInput, setSearchInput] = useState('');
   const [scaleBanner, setScaleBanner] = useState<string | null>(null);
   const [cart, setCart] = useState<PdvCartLine[]>([]);
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [paymentMethod, setPaymentMethod] =
     useState<PdvSalePayload['paymentMethod']>('pix');
@@ -235,7 +241,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [cashBusy, setCashBusy] = useState(false);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const customerSelectRef = useRef<HTMLSelectElement | null>(null);
   const discountInputRef = useRef<HTMLInputElement | null>(null);
   const manualWeightRef = useRef<HTMLInputElement | null>(null);
   const lastAddedVariantRef = useRef<string | null>(null);
@@ -342,6 +347,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     return map;
   }, [products]);
 
+  const recipeItems = cart.flatMap((line) => {
+    const product = productMap.get(line.variant.productId);
+    return product && needsRecipe(product.restrictionType) ? [product.name] : [];
+  });
+
   const loadOutbox = useCallback(async () => {
     if (!storeId || publicDemo) return;
     const list = await listOfflineOutbox(storeId);
@@ -380,7 +390,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       try {
         await updateOfflineOutboxRecord(rec.clientTransactionId, { status: 'syncing' });
         const synced = await syncPdvSaleViaServer(payload);
-        for (const warning of [synced.fiscalWarning, synced.creditWarning]) {
+        for (const warning of [synced.fiscalWarning, synced.saleWarning]) {
           if (warning) syncWarnings.push(`${synced.order.orderNumber}: ${warning}`);
         }
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
@@ -392,7 +402,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       } catch (err) {
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
           status: 'error',
-          lastError: err instanceof Error ? err.message : 'Falha na sincronização',
+          lastError: classifyError(err).userMessage,
         });
       }
     }
@@ -402,7 +412,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     setSyncingOutbox(false);
     if (syncedCount > 0) {
       setFeedback(
-        `${syncedCount} venda(s) offline sincronizada(s) com o servidor e estoque FEFO atualizado.`,
+        `${countLabel(syncedCount, 'venda enviada', 'vendas enviadas')}: estoque e caixa atualizados.`,
       );
       if (syncWarnings.length > 0) setErrorMsg(syncWarnings.join(' '));
       await onRefresh();
@@ -435,15 +445,27 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
   const today = todayIsoDate();
 
+  /** Lote vencido não sai pelo caixa. O servidor confere de novo. */
+  const expiryProblem = useCallback(
+    (variant: ProductVariant, qty: number): string | null => {
+      const lots = batches.filter((b) => b.variantId === variant.id);
+      const sellable = sellableQty(variant.stockQty, lots, today);
+      if (qty <= sellable || qty > variant.stockQty) return null;
+      return `Só há ${formatQty(sellable)} de ${variant.productName} dentro da validade. Dê baixa no lote vencido em Estoque & Lotes.`;
+    },
+    [batches, today],
+  );
+
   const addVariantToCart = useCallback(
     (variant: ProductVariant, customQty?: number) => {
       setErrorMsg(null);
       const step = customQty ?? (variant.isBulk ? 0.5 : 1);
       const fefo = allocateBatchesFEFO(batches, variant.id, step, today);
-      if (fefo.allocatedQty <= 0 && fefo.expiredBlockedQty > 0) {
-        setErrorMsg(
-          `Lotes disponíveis de ${variant.productName} estão vencidos e bloqueados pelo controle FEFO.`,
-        );
+      // O leitor da balança guarda esta função ao conectar: o cupom vem da referência, que está sempre atual.
+      const inCart = cartRef.current.find((l) => l.variant.id === variant.id)?.qty ?? 0;
+      const expiry = expiryProblem(variant, roundQty3(inCart + step));
+      if (expiry) {
+        setErrorMsg(expiry);
         return;
       }
       const firstBatch = fefo.allocations[0];
@@ -472,7 +494,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       });
       lastAddedVariantRef.current = variant.id;
     },
-    [batches, today],
+    [batches, expiryProblem, today],
   );
 
   const handleScaleReading = useCallback(
@@ -782,19 +804,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
   };
 
-  const filteredVariants = useMemo(() => {
-    const q = searchInput.trim().toLowerCase();
-    const active = variants.filter((v) => v.active);
-    if (!q) return active.slice(0, 24);
-    return active
-      .filter(
-        (v) =>
-          v.productName.toLowerCase().includes(q) ||
-          v.label.toLowerCase().includes(q) ||
-          v.sku.toLowerCase().includes(q) ||
-          (v.barcode || '').toLowerCase().includes(q),
-      )
-      .slice(0, 24);
+  const { filteredVariants, offSaleVariant } = useMemo(() => {
+    const matches = textFilter(searchInput);
+    const found = variants.filter((v) => matches(v.productName, v.label, v.sku, v.barcode || ''));
+    const onSale = found.filter((v) => v.active);
+    return { filteredVariants: onSale.slice(0, 24), offSaleVariant: onSale.length === 0 ? found[0] : undefined };
   }, [searchInput, variants]);
 
   const nonFiscalVariantIds = useMemo(() => {
@@ -934,6 +948,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
   };
 
+  /** A próxima venda começa sem nada desta: cliente, desconto, pagamento e nota. */
+  const startNextSale = useCallback(() => {
+    setCart([]);
+    setSelectedCustomerId('');
+    setPaymentMethod('pix');
+    setDiscountPercent(0);
+    setCashReceived('');
+    setFiscalMode(isNoteAutomatic ? '65' : 'none');
+  }, [isNoteAutomatic]);
+
   const handleFinalizeSale = useCallback(async () => {
     if (readOnly) {
       setErrorMsg('Modo demonstração somente leitura: vendas no PDV desabilitadas.');
@@ -982,7 +1006,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       paymentMethod,
       discountPercent: Math.max(0, Math.min(30, Number(discountPercent || 0))),
       issueFiscalDoc: effectiveOnline ? fiscalMode : 'none',
-      items: cart.map((l) => ({ variantId: l.variant.id, qty: l.qty })),
+      items: cart.map((l) => ({ variantId: l.variant.id, qty: l.qty, unitPrice: l.unitPrice })),
       createdOfflineAt: !effectiveOnline ? new Date().toISOString() : undefined,
     };
 
@@ -1030,19 +1054,15 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       });
       await loadOutbox();
       setReceipt(buildLocalReceipt(undefined, null, undefined, true));
-      setCart([]);
-      setCashReceived('');
-      setDiscountPercent(0);
+      startNextSale();
       setFeedback(
-        'Sem conexão no momento: venda salva com segurança no cache local (IndexedDB) e será sincronizada ao reconectar.',
+        'Sem internet: a venda ficou guardada neste aparelho e será enviada quando a conexão voltar.',
       );
     };
 
     if (publicDemo) {
       setReceipt(buildLocalReceipt(undefined, null, 'Cupom gerado em modo demonstração local.', false));
-      setCart([]);
-      setCashReceived('');
-      setDiscountPercent(0);
+      startNextSale();
       setFeedback(
         `Venda demonstrativa finalizada (${formatBRL(totals.totalBrl)}). Crie sua conta para emitir NFC-e e gravar no estoque real.`,
       );
@@ -1059,13 +1079,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     try {
       const res = await syncPdvSaleViaServer(payload);
       setReceipt(
-        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning || res.creditWarning, false),
+        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning, false),
       );
-      setCart([]);
-      setCashReceived('');
-      setDiscountPercent(0);
+      startNextSale();
       setFeedback(
-        `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa FEFO automática.`,
+        `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa automática no lote que vence primeiro.`,
       );
       await onRefresh();
     } catch (err) {
@@ -1099,6 +1117,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     publicDemo,
     readOnly,
     selectedCustomer,
+    startNextSale,
     storeId,
     totals,
     typedDocument,
@@ -1149,6 +1168,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     const normalized = selectedCartLine.variant.isBulk
       ? Math.max(0.05, roundQty3(parsed))
       : Math.max(1, Math.round(parsed));
+    const expiry = expiryProblem(selectedCartLine.variant, normalized);
+    if (expiry) {
+      setErrorMsg(expiry);
+      return;
+    }
     setCart((prev) =>
       prev.map((l) =>
         l.variant.id === selectedCartLine.variant.id ? { ...l, qty: normalized } : l,
@@ -1229,9 +1253,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
         registerName: registerNameInput.trim() || 'Caixa 01 · Balcão',
         openingFloatBrl,
       });
-      setCashModalOpen(false);
+      // Só dá para vender quando a tela recebe o turno novo. Até lá, a janela mostra que está abrindo.
+      await onRefresh().finally(() => setCashModalOpen(false));
       setFeedback('Caixa aberto com sucesso.');
-      await onRefresh();
     } catch (err) {
       if (err instanceof ApiEntitlementError) {
         setCashModalOpen(false);
@@ -1285,13 +1309,18 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
         setErrorMsg('Valor contado inválido. Use o formato 1.250,00.');
         return;
       }
-      await closeRegisterSessionViaServer(activeSession.id, {
+      const { session } = await closeRegisterSessionViaServer(activeSession.id, {
         storeId,
         closingCountedBrl: counted,
         note: `Conferência de fechamento por ${actorName}`,
       });
       setCashModalOpen(false);
-      setFeedback('Turno de caixa fechado e conferido.');
+      const difference = session.differenceBrl ?? 0;
+      setFeedback(
+        difference === 0
+          ? 'Caixa fechado: o valor contado bateu.'
+          : `Caixa fechado: ${difference < 0 ? 'faltaram' : 'sobraram'} ${formatBRL(Math.abs(difference))}. Esperado ${formatBRL(session.expectedCashBrl)}, contado ${formatBRL(counted)}.`,
+      );
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -1350,16 +1379,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   {outbox.length > 0 && (
                     <button
                       type="button"
-                      disabled={!effectiveOnline || syncingOutbox}
-                      onClick={() => void syncOutboxNow()}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#F0997B]/50 bg-[#964427] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      aria-expanded={isOutboxOpen}
+                      onClick={() => setIsOutboxOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#F0997B]/50 bg-[#964427] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] cursor-pointer whitespace-nowrap"
                     >
                       {syncingOutbox ? (
                         <RefreshCw className="h-3 w-3 animate-spin" />
                       ) : (
                         <CloudOff className="h-3 w-3" />
                       )}
-                      Sync ({outbox.length})
+                      Vendas a enviar ({outbox.length})
                     </button>
                   )}
 
@@ -1473,6 +1502,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 </span>
               </div>
             </div>
+
+            {isOutboxOpen && outbox.length > 0 && (
+              <PendingSalesPanel
+                sales={outbox}
+                canSend={effectiveOnline}
+                isSending={syncingOutbox}
+                onSend={() => void syncOutboxNow()}
+                onDiscard={(id) => void removeOutboxRecord(id).then(loadOutbox)}
+              />
+            )}
 
             {/* Área Central do Balcão */}
             <div className="flex-1 flex flex-col gap-3 p-4 sm:p-5 overflow-y-auto max-h-[540px]">
@@ -1591,41 +1630,43 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                     Nota: {activeFiscalLabel}
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={readOnly}
-                    onClick={() => {
-                      if (!hasScaleFeature) {
-                        onEntitlementError(
-                          new ApiEntitlementError({
-                            code: 'FEATURE_NOT_INCLUDED',
-                            message:
-                              'Integração com etiquetas EAN-13 de balanças etiquetadoras está inclusa a partir do plano Essential.',
-                            correlationId: 'pdv_scale_demo_btn',
-                            upgradePlanId: 'essential',
-                          }),
-                        );
-                        return;
-                      }
-                      const scaleCode = '2000000025009';
-                      const parsed = parseScaleBarcodeEan13(scaleCode, variants);
-                      if (parsed?.matchedVariant) {
-                        addVariantToCart(parsed.matchedVariant, parsed.weightKg);
-                        setScaleBanner(
-                          `Etiqueta EAN-13 (${scaleCode}) lida: ${parsed.matchedVariant.productName} · ${formatKg(parsed.weightKg)}`,
-                        );
-                      } else {
-                        setScaleBanner(
-                          'Nenhum item a granel com código de balança encontrado nesta unidade.',
-                        );
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
-                    title="Testa leitura de etiqueta EAN-13 de balança (2,500 kg)"
-                  >
-                    <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
-                    EAN-13 2,5 kg
-                  </button>
+                  {(isDemoPresenter || publicDemo) && (
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      onClick={() => {
+                        if (!hasScaleFeature) {
+                          onEntitlementError(
+                            new ApiEntitlementError({
+                              code: 'FEATURE_NOT_INCLUDED',
+                              message:
+                                'Integração com etiquetas EAN-13 de balanças etiquetadoras está inclusa a partir do plano Essential.',
+                              correlationId: 'pdv_scale_demo_btn',
+                              upgradePlanId: 'essential',
+                            }),
+                          );
+                          return;
+                        }
+                        const scaleCode = '2000000025009';
+                        const parsed = parseScaleBarcodeEan13(scaleCode, variants);
+                        if (parsed?.matchedVariant) {
+                          addVariantToCart(parsed.matchedVariant, parsed.weightKg);
+                          setScaleBanner(
+                            `Etiqueta EAN-13 (${scaleCode}) lida: ${parsed.matchedVariant.productName} · ${formatKg(parsed.weightKg)}`,
+                          );
+                        } else {
+                          setScaleBanner(
+                            'Nenhum item a granel com código de balança encontrado nesta unidade.',
+                          );
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-[11px] font-semibold text-[#2C3618] hover:bg-[#EBF0DB] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6] cursor-pointer whitespace-nowrap"
+                      title="Testa leitura de etiqueta EAN-13 de balança (2,500 kg)"
+                    >
+                      <Scale className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9BD78]" />
+                      EAN-13 2,5 kg
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1969,7 +2010,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
                   {filteredVariants.length === 0 ? (
                     <div className="col-span-full rounded-xl border border-dashed border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-xs text-[#4E5C2E] dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#B4BEA3]">
-                      Nenhum produto encontrado para &ldquo;{searchInput}&rdquo;. Limpe a busca ou tente outro código.
+                      {offSaleVariant
+                        ? `${offSaleVariant.productName} está fora da venda${offSaleVariant.salePrice > 0 ? '' : ', porque ainda não tem preço'}. O gerente ou o proprietário resolve em Catálogo.`
+                        : `Nenhum produto encontrado para “${searchInput}”. Limpe a busca ou tente outro código.`}
                     </div>
                   ) : (
                     filteredVariants.map((variant) => {
@@ -2172,6 +2215,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 )}
               </div>
             </div>
+
+            {recipeItems.length > 0 && (
+              <p
+                role="status"
+                className="border-b border-[#B55835]/30 bg-[#F8E9DF] px-3 py-2 text-xs text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+              >
+                <strong>Exige receita:</strong> {[...new Set(recipeItems)].join(', ')}. Confira a receita antes de vender. Depois,
+                registre em Controle Especial e responda que a venda já passou pelo caixa.
+              </p>
+            )}
 
             {/* Tabela de Itens no estilo Cupom Frente de Caixa */}
             <div className="flex-1 overflow-y-auto min-h-[260px] max-h-[420px]">
@@ -2431,22 +2484,14 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Cliente / CPF na nota
-                </label>
-                <select
-                  ref={customerSelectRef}
+                <SearchPicker
+                  {...CUSTOMER_SEARCH}
+                  label="Cliente / CPF na nota"
+                  items={customers}
                   value={selectedCustomerId}
-                  onChange={(e) => setSelectedCustomerId(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                >
-                  <option value="">Consumidor Final (sem cadastro)</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} {c.document ? `(${maskDocument(c.document)})` : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setSelectedCustomerId}
+                  emptyText="Consumidor Final (sem cadastro)"
+                />
               </div>
 
               <div>

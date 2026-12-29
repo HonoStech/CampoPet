@@ -10,18 +10,24 @@ const fontFile = (name: string) => createRequire(import.meta.url).resolve(`dejav
 const REGULAR = fontFile('DejaVuSansCondensed');
 const BOLD = fontFile('DejaVuSansCondensed-Bold');
 
+/** Espaço para um título e o começo do texto dele: título não fica sozinho no fim da página. */
+const TITLE_ROOM = 70;
+
+/** Corpo 12 ou maior: exigência do Código de Defesa do Consumidor (art. 54, § 3º) para contrato de adesão. */
 const STYLE: Record<LegalLine['kind'], { size: number; gap: number; indent: number }> = {
-  title: { size: 15, gap: 8, indent: 0 },
-  heading: { size: 11, gap: 4, indent: 0 },
-  paragraph: { size: 9.5, gap: 4, indent: 0 },
-  item: { size: 9.5, gap: 3, indent: 14 },
+  title: { size: 16, gap: 8, indent: 0 },
+  heading: { size: 13, gap: 4, indent: 0 },
+  paragraph: { size: 12, gap: 5, indent: 0 },
+  item: { size: 12, gap: 4, indent: 14 },
 };
+
+const documentName = (a: ContractAcceptance) => `${a.kind === 'addon' ? 'Adicional' : 'Contrato'} ${a.contractId}`;
 
 function receiptText(a: ContractAcceptance): string {
   const acceptedAt = new Date(a.acceptedAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
   return [
     '# Comprovante de aceite',
-    `Contrato ${a.contractId}, aceito em ${acceptedAt} (horário de Brasília).`,
+    `${documentName(a)}, aceito em ${acceptedAt} (horário de Brasília).`,
     '## Empresa',
     `- Razão social: ${a.company.legalName}`,
     `- Nome da loja: ${a.company.storeName}`,
@@ -39,7 +45,7 @@ function receiptText(a: ContractAcceptance): string {
     '## Integridade do texto',
     `- Versão: ${a.termVersion}`,
     `- Código SHA-256 do texto aceito: ${a.termHash}`,
-    ...(a.previousContractId ? [`- Contrato anterior: ${a.previousContractId}`] : []),
+    ...(a.previousContractId ? [`- ${a.kind === 'addon' ? 'Contrato do plano' : 'Contrato anterior'}: ${a.previousContractId}`] : []),
   ].join('\n');
 }
 
@@ -50,8 +56,10 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     bufferPages: true,
     lang: 'pt-BR',
     font: REGULAR,
-    info: { Title: `Contrato CampoPet ${acceptance.contractId}` },
+    info: { Title: `CampoPet: ${documentName(acceptance)}` },
   });
+  // Com a fonte nas opções, cada página nova voltaria para ela no meio de um trecho em destaque.
+  pdf.options.font = undefined;
   const chunks: Buffer[] = [];
   const done = new Promise<Buffer>((resolve, reject) => {
     pdf.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -63,6 +71,7 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     for (const { kind, spans } of parseLegalText(text)) {
       const { size, gap, indent } = STYLE[kind];
       const isTitle = kind === 'title' || kind === 'heading';
+      if (isTitle && pdf.y > pdf.page.maxY() - TITLE_ROOM) pdf.addPage();
       if (isTitle) pdf.moveDown(0.4);
       pdf.fontSize(size);
       spans.forEach(({ text: part, strong }, i) => {
@@ -74,8 +83,10 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     }
   };
   write(acceptance.termText);
-  pdf.addPage();
-  write(acceptance.annexText);
+  if (acceptance.annexText) {
+    pdf.addPage();
+    write(acceptance.annexText);
+  }
   pdf.addPage();
   write(receiptText(acceptance));
 
@@ -85,7 +96,7 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     // O rodapé fica abaixo da margem: sem zerá-la, o texto abriria outra página.
     pdf.page.margins.bottom = 0;
     pdf.font(REGULAR).fontSize(7.5).fillColor('#555555');
-    pdf.text(`Contrato ${acceptance.contractId} · página ${i + 1} de ${count}`, 56, pdf.page.height - 36, { width: pdf.page.width - 112, align: 'center' });
+    pdf.text(`${documentName(acceptance)} · página ${i + 1} de ${count}`, 56, pdf.page.height - 36, { width: pdf.page.width - 112, align: 'center' });
   }
   pdf.end();
   return done;

@@ -17,9 +17,10 @@ interface PushToggleProps {
   storeId: string;
   /** Na janela de aviso, só aparece quando falta ligar as notificações neste aparelho. */
   isBrief?: boolean;
+  onChanged?: () => void;
 }
 
-export const PushToggle: React.FC<PushToggleProps> = ({ storeId, isBrief = false }) => {
+export const PushToggle: React.FC<PushToggleProps> = ({ storeId, isBrief = false, onChanged }) => {
   const [state, setState] = useState<PushState | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -51,11 +52,13 @@ export const PushToggle: React.FC<PushToggleProps> = ({ storeId, isBrief = false
   const turnOn = async () => {
     const next = await turnOnPush(storeId);
     setState(next);
+    if (next === 'on') onChanged?.();
     return '';
   };
   const turnOff = async () => {
     await turnOffPush(storeId);
     setState('off');
+    onChanged?.();
     return 'Notificações desligadas neste aparelho.';
   };
   const test = async () => {

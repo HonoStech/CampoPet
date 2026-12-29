@@ -74,6 +74,13 @@ export function allocateBatchesFEFO(
   };
 }
 
+/** Quanto do saldo pode sair da loja: os lotes dentro da validade e o que não está em lote nenhum. `lots` são só os do produto. */
+export function sellableQty(stockQty: number, lots: Array<Pick<ProductBatch, 'quantity' | 'expiresAt' | 'status'>>, todayIso: string): number {
+  const inLots = lots.reduce((sum, lot) => sum + Math.max(0, lot.quantity), 0);
+  const expired = lots.reduce((sum, lot) => sum + (lot.expiresAt < todayIso || lot.status === 'vencido' ? Math.max(0, lot.quantity) : 0), 0);
+  return roundQty3(Math.max(0, Math.min(stockQty, inLots - expired + Math.max(0, stockQty - inLots))));
+}
+
 /**
  * Calcula conversao automatica de saco fechado (ex.: 25 kg) para estoque fracionado a granel (kg/g).
  */

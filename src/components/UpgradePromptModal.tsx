@@ -53,7 +53,7 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
       await onActivateAddon(addon.id);
       onClose();
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Não foi possível ativar o add-on.');
+      setErrMsg(err instanceof Error ? err.message : 'Não foi possível ativar o adicional.');
     } finally {
       setBusy(false);
     }
@@ -110,7 +110,7 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
         {pct !== null && current !== undefined && limit !== undefined && (
           <div className="mt-4 rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 dark:border-[#323A27] dark:bg-[#141710]">
             <div className="flex items-center justify-between text-xs font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-              <span>Uso atual da franquia</span>
+              <span>Uso atual do plano</span>
               <span className="tabular-nums font-bold">
                 {current} / {limit} ({pct}%)
               </span>
@@ -179,7 +179,7 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
             }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
           >
-            Fazer upgrade no Meu Plano
+            Ver em Meu Plano &amp; Uso
             <ArrowUpRight className="h-3.5 w-3.5" />
           </button>
         </div>
