@@ -172,7 +172,7 @@ test('A4 Passo 1: claim super_admin exige email_verified=true e libera acesso se
     } as unknown as DecodedIdToken,
     'tok-legacy-email-no-claim': {
       uid: 'uid_legacy_no_claim',
-      email: 'aourui098@gmail.com',
+      email: 'antigo.admin@empresa-teste.example',
       email_verified: true,
     } as unknown as DecodedIdToken,
   };
