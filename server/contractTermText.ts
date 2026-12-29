@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2026-12-v3';
+export const TERMS_VERSION = '2026-12-v4';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -197,7 +197,7 @@ j) **os campos do preço final ao consumidor que a Nota Técnica 2026.012 passa 
 16.1. O caixa pode registrar vendas sem internet. Elas ficam guardadas no aparelho e são enviadas quando a internet volta.
 16.2. **Se o aparelho for perdido, formatado ou tiver os dados do navegador apagados antes do envio, as vendas que estavam só nele se perdem.**
 16.3. Sem internet no aparelho, a nota só é emitida depois que a venda chega ao sistema. Se a SEFAZ estiver fora do ar, a nota pode sair em contingência, quando a regra do estado permitir, e ser enviada depois.
-16.4. Use só aparelhos de confiança. Parte dos dados fica guardada no navegador, mesmo depois de sair da conta.
+16.4. Use só aparelhos de confiança e saia da conta ao terminar. Enquanto a conta está aberta, parte dos dados fica guardada no navegador. As vendas que ainda não foram enviadas continuam no aparelho mesmo depois de sair.
 ## 17. Nossa responsabilidade e o limite dela
 17.1. Respondemos por entregar o que foi contratado, por corrigir as falhas do sistema e pelos danos que causarmos ao descumprir este contrato ou a lei.
 17.2. Não respondemos por dano causado apenas por:
@@ -275,7 +275,7 @@ Este anexo faz parte do contrato. Ele segue a Lei Geral de Proteção de Dados (
 - Nós decidimos só sobre os dados da sua conta, da cobrança e do aceite.
 - Não vendemos dados e não usamos dados para anúncios.
 - O certificado A1 fica guardado com criptografia.
-- **Parte dos dados fica no navegador do aparelho, mesmo depois de sair da conta.**
+- **Enquanto a conta está aberta, parte dos dados fica no navegador do aparelho. Ao sair da conta, a cópia é apagada e ficam só as vendas ainda não enviadas.**
 - Se houver um incidente com dados da loja, avisamos o proprietário em até 2 dias úteis depois de confirmar.
 ## 1. Quem decide sobre cada dado
 1.1. A loja é a controladora dos dados dos clientes, dos animais, das propriedades rurais, das receitas, dos fornecedores e das vendas dela. Controladora é quem decide para que o dado é usado.
@@ -330,10 +330,9 @@ b) **Hospedagem do servidor:** computador na nuvem que executa o CampoPet. O nom
 c) **Mercado Pago:** pagamento do plano. Recebe o e-mail de quem paga, o valor e a descrição do pedido.
 d) **SEFAZ, Receita Federal e sistema nacional da nota de serviço:** recebem as notas, as consultas e as respostas sobre compras.
 e) **ViaCEP:** completa o endereço. Recebe o CEP digitado e, quando a busca sai do navegador, o endereço IP do aparelho.
-f) **Google Fonts:** entrega as letras usadas nas telas. Recebe o endereço IP do aparelho.
-g) **Serviços de aviso do navegador (Google, Mozilla, Apple e Microsoft):** entregam os avisos no aparelho. O conteúdo vai cifrado.
-h) **Empresas de pagamento que a loja escolher:** recebem o valor e o número do pedido e, conforme a empresa e a forma de pagamento, o nome, o e-mail, o telefone e o CPF ou CNPJ de quem compra.
-i) **Serviço de envio de e-mail, quando ligado:** recebe o nome, o telefone e o plano de interesse de quem pede contato pelo site.
+f) **Serviços de aviso do navegador (Google, Mozilla, Apple e Microsoft):** entregam os avisos no aparelho. O conteúdo vai cifrado.
+g) **Empresas de pagamento que a loja escolher:** recebem o valor e o número do pedido e, conforme a empresa e a forma de pagamento, o nome, o e-mail, o telefone e o CPF ou CNPJ de quem compra.
+h) **Serviço de envio de e-mail, quando ligado:** recebe o nome, o telefone e o plano de interesse de quem pede contato pelo site.
 5.2. Também entregamos dados quando a lei ou uma ordem de autoridade obrigar.
 5.3. Antes de incluir outro fornecedor com acesso aos dados dos clientes da loja, avisamos com 15 dias de antecedência. Se a loja não concordar, pode cancelar e receber de volta o que não foi usado.
 5.4. Hoje não usamos ferramentas de anúncio, de medição de audiência ou de inteligência artificial com os dados da loja.
@@ -402,7 +401,7 @@ c) uma cópia do que cada pessoa abre no sistema, para o caixa funcionar sem int
 d) as vendas que ainda não foram enviadas;
 e) o carrinho da loja virtual;
 f) arquivos do programa e imagens.
-12.2. **Sair da conta não apaga essa cópia. Se o aparelho for compartilhado, vendido ou descartado, confira se as vendas foram enviadas e apague os dados do site nas configurações do navegador.**
+12.2. **O botão Sair apaga a cópia da letra "c". Fechar o navegador sem sair não apaga. Se você sair sem internet, com mudanças ainda não enviadas, a cópia pode continuar no aparelho até a próxima saída com internet. As vendas não enviadas ficam até o envio. Se o aparelho for compartilhado, vendido ou descartado, confira se as vendas foram enviadas e apague os dados do site nas configurações do navegador.**
 12.3. O login do Google e a página do Mercado Pago podem usar cookies próprios, pelas regras deles.
 ## 13. Prestação de contas
 13.1. A loja pode pedir informações para conferir se cumprimos este anexo. Respondemos em até 15 dias.
