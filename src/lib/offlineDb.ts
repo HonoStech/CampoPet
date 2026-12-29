@@ -136,6 +136,24 @@ export async function getOfflineStoreSnapshot(
   }
 }
 
+/** Quem sai da conta não deixa clientes e produtos no computador. As vendas ainda não enviadas ficam. */
+export async function clearOfflineSnapshots(): Promise<void> {
+  memorySnapshots.clear();
+  if (!hasIndexedDb()) return;
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, 'readwrite');
+      tx.objectStore(SNAPSHOT_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Sem acesso ao banco do navegador, também não há cópia para ler.
+  }
+}
+
 export async function enqueueOfflineTransaction(
   record: OutboxTransactionRecord,
 ): Promise<void> {

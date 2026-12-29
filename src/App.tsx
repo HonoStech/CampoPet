@@ -55,6 +55,7 @@ import { useStoreCatalogLoader } from './hooks/useStoreCatalogLoader.ts';
 import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
 import { isPlanPaymentReturn, readContractingLink, worksInAStore } from './lib/contracting.ts';
 import { getTrialDaysRemaining } from './lib/entitlements.ts';
+import { clearOfflineSnapshots } from './lib/offlineDb.ts';
 import { formatOfflineSnapshotTimestamp } from './lib/offlineWorkspaceFallback.ts';
 import { describePlanNotice } from './lib/planNotice.ts';
 import { PLAN_CATALOG } from './lib/plans.ts';
@@ -241,6 +242,8 @@ export default function App() {
   const [showPlansInfo, setShowPlansInfo] = useState(false);
   // Contratação de uma loja nova: aberta pela página de planos, pelo link ou na volta do pagamento.
   const [contracting, setContracting] = useState(() => readContractingLink(window.location.search));
+  const isContracting = useRef(false);
+  isContracting.current = contracting !== null;
   const [publicDemoMode, setPublicDemoMode] = useState<'none' | 'customer' | 'pdv'>('none');
   const [publicDemoBundle, setPublicDemoBundle] = useState<typeof PublicDemoDataModule | null>(null);
   const [publicStorefrontId, setPublicStorefrontId] = useState<string | null>(() =>
@@ -451,8 +454,10 @@ export default function App() {
   }, [setUsersList]);
 
   useEffect(() => {
+    let wasSignedIn = false;
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
+      if (user) wasSignedIn = true;
       if (!user) {
         // Clear all tenant state and caches on logout to prevent cross-user/cross-store flashes.
         setUserProfile(null);
@@ -468,6 +473,12 @@ export default function App() {
         clearOrdersState();
         clearWorkspaceState();
         setAuthReady(true);
+        if (wasSignedIn) {
+          wasSignedIn = false;
+          await clearOfflineSnapshots();
+          // Recomeçar tira da memória o que era da conta. Na contratação, a pessoa só troca de conta e continua o que preencheu.
+          if (!isContracting.current) window.location.reload();
+        }
         return;
       }
 
