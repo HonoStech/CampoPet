@@ -304,7 +304,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     );
   });
 
-  it('POSITIVO: cliente pode ler o próprio pedido e cancelar somente em aguardando_pagamento', async () => {
+  it('cliente lê o próprio pedido, e cancela só pelo servidor, que devolve o estoque', async () => {
     const cust1 = testEnv
       .authenticatedContext('cust_uid_1', {
         email: 'cliente1@campopet.com.br',
@@ -313,12 +313,24 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       .firestore();
 
     await assertSucceeds(getDoc(doc(cust1, 'stores', 'store_a', 'orders', 'ord_wait')));
-    await assertSucceeds(
+    await assertFails(
       updateDoc(doc(cust1, 'stores', 'store_a', 'orders', 'ord_wait'), {
         status: 'cancelado',
         updatedAt: serverTimestamp(),
       }),
     );
+  });
+
+  it('NEGATIVO: equipe não grava pedido direto no banco, nem já pago; só a loja de demonstração recebe os de exemplo', async () => {
+    const adminA = testEnv.authenticatedContext('admin_a', { email: 'admin@alpha.com', email_verified: true }).firestore();
+    const superAdmin = testEnv
+      .authenticatedContext('super_1', { email: 'superadmin@campopet.example', email_verified: true, super_admin: true })
+      .firestore();
+    const order = { ...makeBaseOrder({}), createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+    // Cancelado depois, um pedido inventado devolveria ao estoque o que nunca saiu dele.
+    await assertFails(setDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_direto'), order));
+    await assertFails(setDoc(doc(adminA, 'stores', 'store_a', 'orders', 'ord_pago'), { ...order, status: 'entregue', paymentStatus: 'paid' }));
+    await assertSucceeds(setDoc(doc(superAdmin, 'stores', 'demo_campopet', 'orders', 'ord_exemplo'), order));
   });
 
   it('NEGATIVO: equipe não muda o pedido direto no banco, só pelo servidor', async () => {
