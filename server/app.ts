@@ -5,12 +5,13 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { FieldValue, type Transaction } from 'firebase-admin/firestore';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
-import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
+import { allocateBatchesFEFO, roundQty3, sellableQty } from '../src/lib/fefoEngine.ts';
 import {
   canTransitionOrderStatus,
+  isCounterSale,
   normalizeAndValidateOrderItems,
   OrderValidationError,
   resolveStoreDiscounts,
@@ -20,7 +21,7 @@ import {
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
-import { formatBRL } from '../src/lib/utils.ts';
+import { formatBRL, formatDateBR, formatQty } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
@@ -52,6 +53,7 @@ import {
   invalidateOrganizationEntitlementCache,
 } from './entitlementGuard.ts';
 import { flushAccessLogs, recordAccess } from './accessLog.ts';
+import { moveRegisterCash, pickRegister, prepareCounterUndo, readCustomerCredit, readOpenRegisters, withMovement } from './counterSale.ts';
 import { listContracts } from './contracting.ts';
 import {
   adminDb,
@@ -125,13 +127,13 @@ const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const VALID_IDEMPOTENCY_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const DEFAULT_CONTACT_EMAIL = 'erik.honorato_rod@outlook.com';
 
-function todayIsoSaoPaulo(): string {
+function todayIsoSaoPaulo(date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Sao_Paulo',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(new Date());
+  }).format(date);
 }
 
 function addDaysIso(iso: string, days: number): string {
@@ -153,26 +155,20 @@ function parseMoneyInput(raw: unknown): number | null {
   return Number.isFinite(value) && Math.abs(value) <= 10_000_000 ? roundBrl(value) : null;
 }
 
-/** Cliente e soma do que ele ainda deve no crediário. Só lê, para poder ser chamada antes das gravações da transação. */
-async function readCustomerCredit(tx: Transaction, storeId: string, customerId: string) {
-  const customerRef = adminDb.doc(`stores/${storeId}/customers/${customerId}`);
-  const [customerSnap, entriesSnap] = await Promise.all([
-    tx.get(customerRef),
-    tx.get(adminDb.collection(`stores/${storeId}/financialEntries`).where('customerId', '==', customerId)),
-  ]);
-  const openBrl = entriesSnap.docs
-    .map((d) => d.data() as FinancialEntry)
-    .filter((e) => e.type === 'crediario' && e.status !== 'pago')
-    .reduce((sum, e) => roundBrl(sum + Number(e.amountBrl || 0)), 0);
-  return {
-    customerRef,
-    customer: customerSnap.exists ? (customerSnap.data() as Partial<Customer>) : null,
-    openBrl,
-  };
+/** Venda guardada sem internet vale com a data do cupom por este prazo. */
+const OFFLINE_SALE_DAYS = 30;
+
+/** Quando a venda aconteceu, se foi feita sem internet. O relógio do aparelho pode estar adiantado. */
+function offlineSaleTime(raw: unknown): Date | null {
+  const time = typeof raw === 'string' ? Date.parse(raw) : NaN;
+  if (Number.isNaN(time)) return null;
+  const now = Date.now();
+  return new Date(now - time > OFFLINE_SALE_DAYS * 86_400_000 ? now : Math.min(time, now));
 }
 
 const PDV_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const;
 const FINANCIAL_PAYMENT_METHODS = [...PDV_PAYMENT_METHODS, 'boleto'] as const;
+const SETTLE_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'boleto'] as const;
 const ONLINE_PAYMENT_METHODS = ['pix', 'cartao', 'dinheiro', 'debito', 'boleto'] as const;
 
 function sendErrorResponse(
@@ -333,7 +329,20 @@ async function restoreOrderStockInTx(
   const variantRefs = lineItems.map((l) =>
     adminDb.doc(`stores/${storeId}/productVariants/${l.variantId}`),
   );
-  const variantSnaps = await tx.getAll(...variantRefs);
+  const lots = lineItems.flatMap((line) => line.lots ?? []);
+  const [variantSnaps, lotSnaps] = await Promise.all([
+    tx.getAll(...variantRefs),
+    lots.length > 0 ? tx.getAll(...lots.map((lot) => adminDb.doc(`stores/${storeId}/batches/${lot.batchId}`))) : [],
+  ]);
+  lotSnaps.forEach((snap, idx) => {
+    if (!snap.exists) return;
+    const lot = snap.data() as ProductBatch;
+    tx.update(snap.ref, {
+      quantity: roundQty3(Number(lot.quantity || 0) + lots[idx].qty),
+      status: lot.status === 'esgotado' ? 'ativo' : lot.status,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  });
 
   variantSnaps.forEach((snap, idx) => {
     if (!snap.exists) return;
@@ -1447,7 +1456,7 @@ export function createApiApp(): express.Express {
             actorName: access.displayName,
             createdAtIso: new Date().toISOString(),
           };
-          const movements = [...(cur.movements || []), movement];
+          const movements = withMovement(cur.movements, movement);
           tx.update(ref, {
             expectedCashBrl,
             movements,
@@ -1514,7 +1523,7 @@ export function createApiApp(): express.Express {
             actorName: access.displayName,
             createdAtIso: nowIso,
           };
-          const movements = [...(cur.movements || []), closeMove];
+          const movements = withMovement(cur.movements, closeMove);
           tx.update(ref, {
             status: 'closed',
             closingCountedBrl,
@@ -1560,7 +1569,7 @@ export function createApiApp(): express.Express {
         paymentMethod?: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
         discountPercent?: number;
         issueFiscalDoc?: 'none' | '65' | '55';
-        items?: RequestedOrderItemInput[];
+        items?: Array<RequestedOrderItemInput & { unitPrice?: number }>;
         createdOfflineAt?: string;
       };
 
@@ -1645,7 +1654,10 @@ export function createApiApp(): express.Express {
       const requestedModel = body.issueFiscalDoc === '55' || body.issueFiscalDoc === '65' ? body.issueFiscalDoc : null;
       const issueModel = requestedModel || (isAutomaticIssue ? '65' : null);
 
-      const today = todayIsoSaoPaulo();
+      // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
+      const soldAt = offlineSaleTime(body.createdOfflineAt);
+      const isOfflineReplay = soldAt !== null;
+      const today = soldAt ? todayIsoSaoPaulo(soldAt) : todayIsoSaoPaulo();
       const idempRef = adminDb.doc(
         `stores/${storeId}/idempotencyKeys/pdv_${clientTransactionId}`,
       );
@@ -1686,9 +1698,8 @@ export function createApiApp(): express.Express {
           );
         }
 
-        const credit = paymentMethod === 'crediario' ? await readCustomerCredit(tx, storeId, customerId) : null;
-        // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
-        const isOfflineReplay = Boolean(body.createdOfflineAt);
+        const credit = paymentMethod === 'crediario' ? await readCustomerCredit(adminDb, tx, storeId, customerId) : null;
+        const reviews: string[] = [];
         if (credit && !credit.customer && !isOfflineReplay) {
           throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente do crediário não encontrado no cadastro.', 422);
         }
@@ -1742,19 +1753,28 @@ export function createApiApp(): express.Express {
 
         for (const [vid, qty] of qtyMap.entries()) {
           const v = variantsById.get(vid)!;
-          if (!v.active) {
+          const name = `${v.productName} (${v.label})`;
+          if (!v.active && !isOfflineReplay) {
             throw new OrderValidationError('VARIANT_INACTIVE', `${v.productName} inativo.`, 422);
           }
           const available = roundQty3(v.stockQty - (v.reservedQty || 0));
-          if (qty > available) {
-            throw new OrderValidationError(
-              'INSUFFICIENT_STOCK',
-              `Estoque insuficiente para ${v.productName} (${v.label}): disponível ${available}.`,
-              409,
-            );
-          }
-
           const fefo = allocateBatchesFEFO(allBatches, vid, qty, today);
+          const sellable = sellableQty(v.stockQty, allBatches.filter((b) => b.variantId === vid), today);
+          if (qty > available) {
+            if (!isOfflineReplay) {
+              throw new OrderValidationError('INSUFFICIENT_STOCK', `Estoque insuficiente para ${name}: disponível ${formatQty(available)}.`, 409);
+            }
+            reviews.push(`${name}: saíram ${formatQty(qty)} e o sistema só tinha ${formatQty(available)}.`);
+          } else if (qty > sellable) {
+            if (!isOfflineReplay) {
+              throw new OrderValidationError(
+                'EXPIRED_STOCK',
+                `Só há ${formatQty(sellable)} de ${name} dentro da validade. Dê baixa no lote vencido em Estoque & Lotes.`,
+                409,
+              );
+            }
+            reviews.push(`${name}: só havia ${formatQty(sellable)} dentro da validade.`);
+          }
           let hasManualNonFiscalBatch = false;
           for (const alloc of fefo.allocations) {
             const allocatedBatch = batchById.get(alloc.batchId);
@@ -1784,17 +1804,21 @@ export function createApiApp(): express.Express {
             batchId: firstAlloc?.batchId || '',
             batchCode: firstAlloc?.batchCode || '',
             movementType: 'venda_pdv',
-            quantityDelta: -qty,
+            quantityDelta: roundQty3(nextStock - v.stockQty),
             previousQty: v.stockQty,
             newQty: nextStock,
-            reason: `Venda PDV (${paymentMethod})${firstAlloc ? ` · Lote FEFO ${firstAlloc.batchCode}` : ''}`.slice(0, 240),
+            reason: `Venda PDV (${paymentMethod})${firstAlloc ? ` · Lote FEFO ${firstAlloc.batchCode}` : ''}${isOfflineReplay ? ` · feita sem internet em ${formatDateBR(today)}` : ''}`.slice(0, 240),
             nfeKey: '',
             actorUid: decoded.uid,
             actorName: access.displayName.slice(0, 120),
             createdAt: FieldValue.serverTimestamp(),
           });
 
-          const unitPrice = roundBrl(v.salePrice);
+          const priceNow = roundBrl(v.salePrice);
+          // O cliente já pagou o preço do cupom.
+          const paidPrice = isOfflineReplay ? parseMoneyInput(items.find((item) => String(item.variantId).trim() === vid)?.unitPrice) : null;
+          const unitPrice = paidPrice !== null && paidPrice > 0 ? paidPrice : priceNow;
+          if (unitPrice !== priceNow) reviews.push(`${name}: cobrado ${formatBRL(unitPrice)}, e o preço no sistema é ${formatBRL(priceNow)}.`);
           subtotalBrl = roundBrl(subtotalBrl + roundBrl(unitPrice * qty));
           lineItems.push({
             variantId: vid,
@@ -1805,12 +1829,12 @@ export function createApiApp(): express.Express {
             unitPrice,
             isBulk: Boolean(v.isBulk),
             excludeFromFiscal: Boolean(v.excludeFromFiscal) || hasManualNonFiscalBatch,
+            ...(fefo.allocations.length > 0 ? { lots: fefo.allocations.map((a) => ({ batchId: a.batchId, qty: a.deductedQty })) } : {}),
           });
         }
 
         const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
         const totalBrl = roundBrl(Math.max(0, subtotalBrl - discountBrl));
-        let creditWarning: string | undefined;
         const creditLimit = Number(credit?.customer?.creditLimit) || 0;
         if (credit && creditLimit > 0 && roundBrl(credit.openBrl + totalBrl) > creditLimit) {
           const available = roundBrl(Math.max(0, creditLimit - credit.openBrl));
@@ -1822,7 +1846,7 @@ export function createApiApp(): express.Express {
               422,
             );
           }
-          creditWarning = `Venda feita sem internet passou do limite de crédito do cliente (${detail}, venda ${formatBRL(totalBrl)}).`;
+          reviews.push(`Passou do limite de crédito do cliente (${detail}, venda ${formatBRL(totalBrl)}).`);
         }
         if (credit?.customer) {
           tx.update(credit.customerRef, {
@@ -1830,6 +1854,7 @@ export function createApiApp(): express.Express {
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
+        const reviewNote = reviews.length > 0 ? `Venda feita sem internet. ${reviews.join(' ')}`.slice(0, 900) : '';
         const orderId = makeServerId('pdv');
         const orderNumber = makeOrderNumber('PDV', today);
         const itemsSummary = lineItems
@@ -1853,6 +1878,8 @@ export function createApiApp(): express.Express {
           ...(isNoteForOther ? { noteRecipientName: 'Consumidor Final' } : {}),
           fulfillmentType: 'retirada',
           deliveryAddress: `PDV Balcão · ${reg.registerName}`,
+          registerSessionId,
+          ...(reviewNote ? { reviewNote } : {}),
           paymentMethod: orderPayMethod,
           paymentStatus: paymentMethod === 'crediario' ? 'pending' : 'paid',
           idempotencyKey: clientTransactionId,
@@ -1882,14 +1909,14 @@ export function createApiApp(): express.Express {
           note: `Venda ${orderNumber} (${paymentMethod})`,
           actorUid: decoded.uid,
           actorName: access.displayName,
-          createdAtIso: new Date().toISOString(),
+          createdAtIso: (soldAt ?? new Date()).toISOString(),
         };
         const expectedCashDelta = paymentMethod === 'dinheiro' ? totalBrl : 0;
         tx.update(regRef, {
           expectedCashBrl: roundBrl((reg.expectedCashBrl || 0) + expectedCashDelta),
           totalSalesBrl: roundBrl((reg.totalSalesBrl || 0) + totalBrl),
           salesCount: Number(reg.salesCount || 0) + 1,
-          movements: [...(reg.movements || []).slice(-60), regMov],
+          movements: withMovement(reg.movements, regMov),
           updatedAt: FieldValue.serverTimestamp(),
         });
 
@@ -1925,6 +1952,19 @@ export function createApiApp(): express.Express {
           createdAt: FieldValue.serverTimestamp(),
         });
 
+        if (reviewNote) {
+          tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
+            action: 'OFFLINE_SALE_TO_REVIEW',
+            entityType: 'orders',
+            entityId: orderId,
+            summary: `${orderNumber}: ${reviewNote}`.slice(0, 1000),
+            actorUid: decoded.uid,
+            actorEmail: (decoded.email || '').slice(0, 160),
+            actorRole: access.effectiveRole,
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+
         const queued = issueModel
           ? queueSaleIssue(tx, {
               storeId,
@@ -1945,7 +1985,6 @@ export function createApiApp(): express.Express {
           idempotentReplay: false,
           order: { id: orderId, ...orderDoc },
           fiscalNotice: queued?.notice || '',
-          creditWarning,
         };
       });
 
@@ -1988,7 +2027,7 @@ export function createApiApp(): express.Express {
         fiscalDoc,
         fiscalWarning,
         fiscalPending: isFiscalPending,
-        ...(txRes.creditWarning ? { creditWarning: txRes.creditWarning } : {}),
+        ...(txRes.order?.reviewNote ? { saleWarning: txRes.order.reviewNote } : {}),
         correlationId,
       });
     } catch (err) {
@@ -2295,6 +2334,7 @@ export function createApiApp(): express.Express {
           currentStatus: order.status,
           nextStatus,
           fulfillmentType: order.fulfillmentType,
+          isCounterSale: isCounterSale(order),
         });
         if (!check.allowed) {
           const err = new Error(check.reason || 'Transição de status não permitida.');
@@ -2307,6 +2347,16 @@ export function createApiApp(): express.Express {
           nextStatus === 'cancelado' && hasOpenNote(tx, storeId, orderId),
         ]);
         const note = noteSnap?.exists ? { id: noteSnap.id, ...(noteSnap.data() as Omit<FiscalDocument, 'id'>) } : null;
+        const undo =
+          nextStatus === 'cancelado' && isCounterSale(order)
+            ? await prepareCounterUndo(adminDb, tx, {
+                storeId,
+                orderId,
+                order,
+                registerSessionId: typeof body.registerSessionId === 'string' ? body.registerSessionId : undefined,
+                actor: { uid: decoded.uid, name: displayName },
+              })
+            : null;
 
         if (nextStatus === 'cancelado' && !order.stockRestored) {
           await restoreOrderStockInTx(
@@ -2319,6 +2369,7 @@ export function createApiApp(): express.Express {
             'Estorno por cancelamento de pedido',
           );
         }
+        undo?.apply();
 
         tx.update(orderRef, {
           status: nextStatus,
@@ -2331,7 +2382,11 @@ export function createApiApp(): express.Express {
                 mpQrCode: '',
                 mpQrCodeBase64: '',
                 mpCheckoutUrl: '',
-                ...(order.paymentStatus === 'paid' ? { mpPaymentStatusDetail: 'refund_required' } : {}),
+                ...(undo?.isRefunded
+                  ? { paymentStatus: 'refunded' }
+                  : order.paymentStatus === 'paid'
+                    ? { mpPaymentStatusDetail: 'refund_required' }
+                    : {}),
               }
             : {}),
           updatedAt: FieldValue.serverTimestamp(),
@@ -2383,6 +2438,7 @@ export function createApiApp(): express.Express {
           isNoteQueued: Boolean(queued?.isQueued),
           isNoteStillValid,
           fiscalNotice: queued?.notice || '',
+          ...(undo ? { moneyMessage: undo.message } : {}),
         };
       });
 
@@ -2456,6 +2512,10 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      if (body.customerId && !VALID_ID_RE.test(String(body.customerId))) {
+        res.status(400).json({ error: 'INVALID_CUSTOMER', message: 'Cliente inválido.', correlationId });
+        return;
+      }
       const entryId = makeServerId('fin');
       const entry: FinancialEntry = {
         id: entryId,
@@ -2475,10 +2535,19 @@ export function createApiApp(): express.Express {
         ...(body.status === 'pago' ? { paidAt: todayIsoSaoPaulo() } : {}),
         createdByUid: decoded.uid,
       };
-      await adminDb.doc(`stores/${storeId}/financialEntries/${entryId}`).set({
-        ...entry,
-        createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
+      await adminDb.runTransaction(async (tx) => {
+        const credit = entry.type === 'crediario' && entry.customerId ? await readCustomerCredit(adminDb, tx, storeId, entry.customerId) : null;
+        if (credit && !credit.customer) {
+          throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente não encontrado no cadastro.', 422);
+        }
+        if (credit && entry.status !== 'pago') {
+          tx.update(credit.customerRef, { creditBalance: roundBrl(credit.openBrl + entry.amountBrl), updatedAt: FieldValue.serverTimestamp() });
+        }
+        tx.set(adminDb.doc(`stores/${storeId}/financialEntries/${entryId}`), {
+          ...entry,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
       });
       res.status(201).json({ ok: true, entry, correlationId });
     } catch (err) {
@@ -2498,6 +2567,12 @@ export function createApiApp(): express.Express {
           res.status(400).json({ error: 'INVALID_INPUT', correlationId });
           return;
         }
+        const paidWith = SETTLE_PAYMENT_METHODS.find((method) => method === req.body?.paymentMethod);
+        if (!paidWith) {
+          res.status(400).json({ error: 'INVALID_PAYMENT_METHOD', message: 'Informe como a conta foi paga.', correlationId });
+          return;
+        }
+        const isOutsideRegister = req.body?.isOutsideRegister === true;
         const access = await resolveCallerAccess(decoded, storeId);
         if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
@@ -2528,10 +2603,23 @@ export function createApiApp(): express.Express {
           const saleSnap = saleRef ? await tx.get(saleRef) : null;
           const credit =
             fresh.type === 'crediario' && VALID_ID_RE.test(fresh.customerId || '')
-              ? await readCustomerCredit(tx, storeId, String(fresh.customerId))
+              ? await readCustomerCredit(adminDb, tx, storeId, String(fresh.customerId))
               : null;
+          // Dinheiro recebido entra na gaveta; o que a loja paga pode ter saído de outro lugar, e a retirada é a sangria.
+          const isIntoRegister = paidWith === 'dinheiro' && fresh.type !== 'pagar' && !isOutsideRegister;
+          const register = isIntoRegister ? pickRegister(await readOpenRegisters(adminDb, tx, storeId), [String(req.body?.registerSessionId || '')]) : null;
+          if (register) {
+            moveRegisterCash(tx, register, {
+              type: 'recebimento',
+              amountBrl: roundBrl(fresh.amountBrl),
+              paymentMethod: 'dinheiro',
+              note: `Recebido de ${fresh.counterpartyName}: ${fresh.description}`,
+              actor: { uid: decoded.uid, name: access.displayName },
+            });
+          }
           tx.update(entryRef, {
             status: 'pago',
+            paymentMethod: paidWith,
             paidAt: todayIsoSaoPaulo(),
             updatedAt: FieldValue.serverTimestamp(),
           });

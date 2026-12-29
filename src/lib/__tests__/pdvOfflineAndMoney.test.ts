@@ -37,10 +37,11 @@ test('venda offline entra no caixa aberto e leva a nota escolhida pelo operador'
     issueFiscalDoc: 'none',
     items: [{ variantId: 'v1', qty: 1 }],
   };
-  const record = { payload, contingencyFiscalModel: '65' as const };
+  const record = { payload, contingencyFiscalModel: '65' as const, createdAtIso: '2026-12-20T13:00:00.000Z' };
   const sent = buildOutboxSyncPayload(record, ['reg_b'], 'reg_b');
   assert.equal(sent?.registerSessionId, 'reg_b');
   assert.equal(sent?.issueFiscalDoc, '65');
+  assert.equal(sent?.createdOfflineAt, record.createdAtIso, 'conexão que caiu no meio do envio também é venda sem internet');
   assert.equal(sent?.clientTransactionId, payload.clientTransactionId);
 
   const sameShift = { ...record, payload: { ...payload, registerSessionId: 'reg_a' } };

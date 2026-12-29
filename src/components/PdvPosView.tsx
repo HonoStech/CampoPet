@@ -39,15 +39,17 @@ import {
 } from '../lib/apiClient.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { saveBlob } from './fiscal/panel.ts';
+import { countLabel, saveBlob } from './fiscal/panel.ts';
+import { PendingSalesPanel } from './PendingSalesPanel.tsx';
 import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
-import { allocateBatchesFEFO, roundQty3 } from '../lib/fefoEngine.ts';
+import { allocateBatchesFEFO, roundQty3, sellableQty } from '../lib/fefoEngine.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
   buildOutboxSyncPayload,
   clearSyncedOutbox,
   enqueueOfflineTransaction,
   listOfflineOutbox,
+  removeOutboxRecord,
   updateOfflineOutboxRecord,
   type OutboxTransactionRecord,
 } from '../lib/offlineDb.ts';
@@ -66,7 +68,7 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { describeBatchExpiry, formatBRL, formatKg, makeSafeId, parseBrlInput, textFilter, todayIsoDate } from '../lib/utils.ts';
+import { describeBatchExpiry, formatBRL, formatKg, formatQty, makeSafeId, parseBrlInput, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
   FeatureKey,
@@ -164,11 +166,14 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const effectiveOnline = isOnline && !simulatedOffline;
   const [outbox, setOutbox] = useState<OutboxTransactionRecord[]>([]);
   const [syncingOutbox, setSyncingOutbox] = useState(false);
+  const [isOutboxOpen, setIsOutboxOpen] = useState(false);
   const [selectedRegisterId, setSelectedRegisterId] = useState<string>('');
 
   const [searchInput, setSearchInput] = useState('');
   const [scaleBanner, setScaleBanner] = useState<string | null>(null);
   const [cart, setCart] = useState<PdvCartLine[]>([]);
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [paymentMethod, setPaymentMethod] =
     useState<PdvSalePayload['paymentMethod']>('pix');
@@ -379,7 +384,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       try {
         await updateOfflineOutboxRecord(rec.clientTransactionId, { status: 'syncing' });
         const synced = await syncPdvSaleViaServer(payload);
-        for (const warning of [synced.fiscalWarning, synced.creditWarning]) {
+        for (const warning of [synced.fiscalWarning, synced.saleWarning]) {
           if (warning) syncWarnings.push(`${synced.order.orderNumber}: ${warning}`);
         }
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
@@ -391,7 +396,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       } catch (err) {
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
           status: 'error',
-          lastError: err instanceof Error ? err.message : 'Falha na sincronização',
+          lastError: classifyError(err).userMessage,
         });
       }
     }
@@ -401,7 +406,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     setSyncingOutbox(false);
     if (syncedCount > 0) {
       setFeedback(
-        `${syncedCount} venda(s) offline sincronizada(s) com o servidor e estoque FEFO atualizado.`,
+        `${countLabel(syncedCount, 'venda enviada', 'vendas enviadas')}: estoque e caixa atualizados.`,
       );
       if (syncWarnings.length > 0) setErrorMsg(syncWarnings.join(' '));
       await onRefresh();
@@ -434,15 +439,27 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
   const today = todayIsoDate();
 
+  /** Lote vencido não sai pelo caixa. O servidor confere de novo. */
+  const expiryProblem = useCallback(
+    (variant: ProductVariant, qty: number): string | null => {
+      const lots = batches.filter((b) => b.variantId === variant.id);
+      const sellable = sellableQty(variant.stockQty, lots, today);
+      if (qty <= sellable || qty > variant.stockQty) return null;
+      return `Só há ${formatQty(sellable)} de ${variant.productName} dentro da validade. Dê baixa no lote vencido em Estoque & Lotes.`;
+    },
+    [batches, today],
+  );
+
   const addVariantToCart = useCallback(
     (variant: ProductVariant, customQty?: number) => {
       setErrorMsg(null);
       const step = customQty ?? (variant.isBulk ? 0.5 : 1);
       const fefo = allocateBatchesFEFO(batches, variant.id, step, today);
-      if (fefo.allocatedQty <= 0 && fefo.expiredBlockedQty > 0) {
-        setErrorMsg(
-          `Lotes disponíveis de ${variant.productName} estão vencidos e bloqueados pelo controle FEFO.`,
-        );
+      // O leitor da balança guarda esta função ao conectar: o cupom vem da referência, que está sempre atual.
+      const inCart = cartRef.current.find((l) => l.variant.id === variant.id)?.qty ?? 0;
+      const expiry = expiryProblem(variant, roundQty3(inCart + step));
+      if (expiry) {
+        setErrorMsg(expiry);
         return;
       }
       const firstBatch = fefo.allocations[0];
@@ -471,7 +488,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       });
       lastAddedVariantRef.current = variant.id;
     },
-    [batches, today],
+    [batches, expiryProblem, today],
   );
 
   const handleScaleReading = useCallback(
@@ -983,7 +1000,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       paymentMethod,
       discountPercent: Math.max(0, Math.min(30, Number(discountPercent || 0))),
       issueFiscalDoc: effectiveOnline ? fiscalMode : 'none',
-      items: cart.map((l) => ({ variantId: l.variant.id, qty: l.qty })),
+      items: cart.map((l) => ({ variantId: l.variant.id, qty: l.qty, unitPrice: l.unitPrice })),
       createdOfflineAt: !effectiveOnline ? new Date().toISOString() : undefined,
     };
 
@@ -1033,7 +1050,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setReceipt(buildLocalReceipt(undefined, null, undefined, true));
       startNextSale();
       setFeedback(
-        'Sem conexão no momento: venda salva com segurança no cache local (IndexedDB) e será sincronizada ao reconectar.',
+        'Sem internet: a venda ficou guardada neste aparelho e será enviada quando a conexão voltar.',
       );
     };
 
@@ -1056,7 +1073,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     try {
       const res = await syncPdvSaleViaServer(payload);
       setReceipt(
-        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning || res.creditWarning, false),
+        buildLocalReceipt(res.order, res.fiscalDoc, res.fiscalWarning, false),
       );
       startNextSale();
       setFeedback(
@@ -1145,6 +1162,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     const normalized = selectedCartLine.variant.isBulk
       ? Math.max(0.05, roundQty3(parsed))
       : Math.max(1, Math.round(parsed));
+    const expiry = expiryProblem(selectedCartLine.variant, normalized);
+    if (expiry) {
+      setErrorMsg(expiry);
+      return;
+    }
     setCart((prev) =>
       prev.map((l) =>
         l.variant.id === selectedCartLine.variant.id ? { ...l, qty: normalized } : l,
@@ -1281,13 +1303,18 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
         setErrorMsg('Valor contado inválido. Use o formato 1.250,00.');
         return;
       }
-      await closeRegisterSessionViaServer(activeSession.id, {
+      const { session } = await closeRegisterSessionViaServer(activeSession.id, {
         storeId,
         closingCountedBrl: counted,
         note: `Conferência de fechamento por ${actorName}`,
       });
       setCashModalOpen(false);
-      setFeedback('Turno de caixa fechado e conferido.');
+      const difference = session.differenceBrl ?? 0;
+      setFeedback(
+        difference === 0
+          ? 'Caixa fechado: o valor contado bateu.'
+          : `Caixa fechado: ${difference < 0 ? 'faltaram' : 'sobraram'} ${formatBRL(Math.abs(difference))}. Esperado ${formatBRL(session.expectedCashBrl)}, contado ${formatBRL(counted)}.`,
+      );
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -1346,16 +1373,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   {outbox.length > 0 && (
                     <button
                       type="button"
-                      disabled={!effectiveOnline || syncingOutbox}
-                      onClick={() => void syncOutboxNow()}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#F0997B]/50 bg-[#964427] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      aria-expanded={isOutboxOpen}
+                      onClick={() => setIsOutboxOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#F0997B]/50 bg-[#964427] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF7] cursor-pointer whitespace-nowrap"
                     >
                       {syncingOutbox ? (
                         <RefreshCw className="h-3 w-3 animate-spin" />
                       ) : (
                         <CloudOff className="h-3 w-3" />
                       )}
-                      Sync ({outbox.length})
+                      Vendas a enviar ({outbox.length})
                     </button>
                   )}
 
@@ -1469,6 +1496,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 </span>
               </div>
             </div>
+
+            {isOutboxOpen && outbox.length > 0 && (
+              <PendingSalesPanel
+                sales={outbox}
+                canSend={effectiveOnline}
+                isSending={syncingOutbox}
+                onSend={() => void syncOutboxNow()}
+                onDiscard={(id) => void removeOutboxRecord(id).then(loadOutbox)}
+              />
+            )}
 
             {/* Área Central do Balcão */}
             <div className="flex-1 flex flex-col gap-3 p-4 sm:p-5 overflow-y-auto max-h-[540px]">

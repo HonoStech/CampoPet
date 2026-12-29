@@ -1,6 +1,6 @@
 /** Transferência de saldo entre lojas da mesma empresa. Leva o lote que vence antes, com validade e custo. Não emite nota. */
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
-import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
+import { allocateBatchesFEFO, roundQty3, sellableQty } from '../src/lib/fefoEngine.ts';
 import { OrderValidationError } from '../src/lib/orderDomain.ts';
 import { formatQty, NO_EXPIRY_DATE, todayIsoDate } from '../src/lib/utils.ts';
 import type { Product, ProductBatch, ProductVariant, StockMovement, StockTransfer, StoreTenant } from '../src/types/domain.ts';
@@ -58,11 +58,11 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
     }
 
     const picked = allocateBatchesFEFO(lots, variantId, quantity, todayIsoDate());
-    const withoutLot = roundQty3(variant.stockQty - lots.reduce((sum, lot) => sum + Math.max(0, lot.quantity), 0));
-    if (picked.remainingUnallocated > Math.max(0, withoutLot)) {
+    const movable = sellableQty(variant.stockQty, lots, todayIsoDate());
+    if (quantity > movable) {
       throw new OrderValidationError(
         'EXPIRED_STOCK',
-        `Parte do saldo de ${variant.productName} (${variant.label}) está em lote vencido, que não é transferido. Dê baixa nele em Estoque & Lotes. Dá para transferir ${formatQty(roundQty3(picked.allocatedQty + Math.max(0, withoutLot)))}.`,
+        `Parte do saldo de ${variant.productName} (${variant.label}) está em lote vencido, que não é transferido. Dê baixa nele em Estoque & Lotes. Dá para transferir ${formatQty(movable)}.`,
         409,
       );
     }

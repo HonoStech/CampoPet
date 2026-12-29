@@ -482,7 +482,7 @@ export type FiscalEnvironment = 'homologacao' | 'producao';
 
 export interface RegisterCashMovement {
   id: string;
-  type: 'abertura' | 'sangria' | 'suprimento' | 'venda' | 'fechamento';
+  type: 'abertura' | 'sangria' | 'suprimento' | 'venda' | 'recebimento' | 'estorno' | 'fechamento';
   amountBrl: number;
   paymentMethod?: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
   note: string;
@@ -1252,6 +1252,13 @@ export interface FinancialEntry {
   updatedAt?: unknown;
 }
 
+/** Como uma conta foi paga e, se foi em dinheiro, em qual caixa ele entrou. */
+export type SettlePayment = {
+  paymentMethod: Exclude<FinancialEntry['paymentMethod'], 'crediario'>;
+  registerSessionId?: string;
+  isOutsideRegister?: boolean;
+};
+
 export interface StockTransfer {
   id: string;
   organizationId: string;
@@ -1498,6 +1505,8 @@ export interface OrderLineItem {
   unitPrice: number;
   isBulk: boolean;
   excludeFromFiscal?: boolean;
+  /** Lotes de onde a venda do balcão saiu, para voltarem a eles se ela for desfeita. */
+  lots?: Array<{ batchId: string; qty: number }>;
 }
 
 export type PaymentStatus =
@@ -1561,6 +1570,10 @@ export interface StoreOrder {
   fiscalQueuedAt?: string;
   /** A loja tirou a nota da lista de pendências sem emitir. */
   fiscalNoteDismissed?: boolean;
+  /** Caixa em que a venda do balcão entrou. */
+  registerSessionId?: string;
+  /** O que o gerente precisa conferir numa venda feita sem internet. */
+  reviewNote?: string;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -1576,7 +1589,8 @@ export interface PdvSalePayload {
   paymentMethod: 'dinheiro' | 'pix' | 'debito' | 'credito' | 'crediario';
   discountPercent?: number;
   issueFiscalDoc?: 'none' | '65' | '55';
-  items: Array<{ variantId: string; qty: number }>;
+  /** O preço do cupom só vale na venda feita sem internet: com internet, quem define é o servidor. */
+  items: Array<{ variantId: string; qty: number; unitPrice?: number }>;
   createdOfflineAt?: string;
 }
 

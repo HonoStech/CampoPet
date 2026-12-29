@@ -1994,6 +1994,7 @@ export default function App() {
                     orders={combinedStoreOrders}
                     canIssueFiscal={hasFiscalFeature}
                     readOnly={isDemoReadonly}
+                    canUndoSale={effectiveRole === 'admin' || effectiveRole === 'manager'}
                     hasMoreOrders={hasMoreOrders}
                     loadingMoreOrders={loadingMoreOrders}
                     onLoadMoreOrders={handleLoadMoreOrders}

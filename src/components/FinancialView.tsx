@@ -14,7 +14,9 @@ import {
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
-import type { Customer, FinancialEntry } from '../types/domain.ts';
+import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { SettleEntryDialog } from './SettleEntryDialog.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface FinancialViewProps {
@@ -47,6 +49,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   );
   const [description, setDescription] = useState('');
   const [counterpartyName, setCounterpartyName] = useState('');
+  const [customerId, setCustomerId] = useState('');
+  const [settling, setSettling] = useState<FinancialEntry | null>(null);
   const [amountStr, setAmountStr] = useState('');
   const [dueDate, setDueDate] = useState(todayIsoDate());
   const [category, setCategory] = useState('Caderneta / Crediário');
@@ -136,6 +140,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     if (!hasFinancialFeature) setEntryType('crediario');
     setDescription('');
     setCounterpartyName('');
+    setCustomerId('');
     setAmountStr('');
     setDueDate(todayIsoDate());
     setCategory('Caderneta / Crediário');
@@ -153,12 +158,18 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         setErrorMsg('Informe um valor maior que zero, no formato 1.250,00.');
         return;
       }
+      const customer = entryType === 'crediario' ? customers.find((c) => c.id === customerId) : undefined;
+      if (entryType === 'crediario' && !customer) {
+        setErrorMsg('Escolha o cliente da caderneta.');
+        return;
+      }
       await createFinancialEntryViaServer({
         storeId,
+        ...(customer ? { customerId: customer.id } : {}),
         type: entryType,
         category: category.trim() || 'Operacional',
         description: description.trim(),
-        counterpartyName: counterpartyName.trim() || 'Diversos',
+        counterpartyName: customer?.name || counterpartyName.trim() || 'Diversos',
         paymentMethod: entryType === 'crediario' ? 'crediario' : 'pix',
         amountBrl,
         dueDate,
@@ -174,12 +185,13 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     }
   };
 
-  const handleSettle = async (entryId: string) => {
+  const handleSettle = async (entry: FinancialEntry, payment: SettlePayment) => {
     setBusy(true);
     setErrorMsg(null);
     try {
-      await settleFinancialEntryViaServer(entryId, storeId);
-      setFeedback('Título quitado e refletido no fluxo de caixa.');
+      await settleFinancialEntryViaServer(entry.id, storeId, payment);
+      setSettling(null);
+      setFeedback(payment.paymentMethod === 'dinheiro' && entry.type !== 'pagar' && !payment.isOutsideRegister ? 'Baixa feita, e o dinheiro entrou no caixa.' : 'Baixa feita.');
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -410,7 +422,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => void handleSettle(entry.id)}
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setSettling(entry);
+                            }}
                             className="inline-flex items-center gap-1 rounded-md border border-[#3D4C20]/35 px-2.5 py-1 text-[11px] font-semibold text-[#3D4C20] hover:bg-[#EBF0DB] dark:border-[#A9BD78]/40 dark:text-[#A9BD78] cursor-pointer"
                           >
                             <DollarSign className="h-3 w-3" />
@@ -426,6 +441,17 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {settling && (
+        <SettleEntryDialog
+          storeId={storeId}
+          entry={settling}
+          busy={busy}
+          errorMsg={errorMsg}
+          onConfirm={(payment) => void handleSettle(settling, payment)}
+          onClose={() => setSettling(null)}
+        />
       )}
 
       {modalOpen && (
@@ -489,19 +515,24 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
               />
             </div>
+            {entryType === 'crediario' && (
+              <SearchPicker {...CUSTOMER_SEARCH} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
+            )}
             <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Cliente / Fornecedor
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={counterpartyName}
-                  onChange={(e) => setCounterpartyName(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                />
-              </div>
+              {entryType !== 'crediario' && (
+                <div>
+                  <label className="block text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    Cliente / Fornecedor
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={counterpartyName}
+                    onChange={(e) => setCounterpartyName(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
+                  />
+                </div>
+              )}
               <div>
                 <label className="block text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                   Valor (R$)

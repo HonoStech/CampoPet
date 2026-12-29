@@ -41,6 +41,7 @@ import type {
   PurchaseAnswer,
   PurchasePreview,
   RegisterSession,
+  SettlePayment,
   SanitizedFiscalConfigDTO,
   SanitizedPaymentConfigDTO,
   ServiceContract,
@@ -253,12 +254,14 @@ export function updateOrderStatusViaServer(
   orderId: string,
   storeId: string,
   nextStatus: OrderStatus,
-): Promise<{ ok: boolean; status: OrderStatus; fiscalMessage?: string; correlationId: string }> {
+  /** Caixa de onde sai o dinheiro, ao desfazer uma venda do balcão. */
+  registerSessionId?: string,
+): Promise<{ ok: boolean; status: OrderStatus; fiscalMessage?: string; moneyMessage?: string; correlationId: string }> {
   return apiFetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
     method: 'POST',
     // Com a emissão automática ligada, a saída do pedido também emite a nota.
     timeoutMs: FISCAL_TIMEOUT_MS,
-    body: { storeId, nextStatus },
+    body: { storeId, nextStatus, registerSessionId },
   });
 }
 
@@ -566,8 +569,8 @@ export function syncPdvSaleViaServer(payload: PdvSalePayload): Promise<{
   fiscalWarning?: string;
   /** A nota ainda está na fila de envio. */
   fiscalPending?: boolean;
-  /** Venda feita sem internet que passou do limite de crédito do cliente. */
-  creditWarning?: string;
+  /** O que o gerente precisa conferir numa venda feita sem internet. */
+  saleWarning?: string;
 }> {
   return apiFetch('/api/pdv/sync-sale', {
     method: 'POST',
@@ -607,10 +610,11 @@ export function createFinancialEntryViaServer(
 export function settleFinancialEntryViaServer(
   entryId: string,
   storeId: string,
+  payment: SettlePayment,
 ): Promise<{ ok: boolean; entryId: string; status: 'pago' }> {
   return apiFetch(`/api/financial/entries/${encodeURIComponent(entryId)}/settle`, {
     method: 'POST',
-    body: { storeId },
+    body: { storeId, ...payment },
   });
 }
 

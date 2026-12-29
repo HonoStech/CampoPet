@@ -14,6 +14,7 @@ import {
 import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { needsRecipientReview, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
+import { isCounterSale as isCounterOrder } from '../lib/orderDomain.ts';
 import { formatBRL, formatDateBR, formatKg, textFilter } from '../lib/utils.ts';
 import {
   ORDER_STATUS_LABELS,
@@ -22,13 +23,17 @@ import {
   type OrderStatus,
   type StoreOrder,
 } from '../types/domain.ts';
+import { WARNING } from './fiscal/panel.ts';
 import { OrderNoteModal } from './OrderNoteModal.tsx';
+import { RegisterSelect } from './RegisterSelect.tsx';
 
 interface OrdersViewProps {
   storeId: string;
   orders: StoreOrder[];
   canIssueFiscal?: boolean;
   readOnly?: boolean;
+  /** Proprietário e gerente desfazem venda do balcão. */
+  canUndoSale?: boolean;
   hasMoreOrders?: boolean;
   loadingMoreOrders?: boolean;
   onLoadMoreOrders?: () => Promise<void>;
@@ -75,6 +80,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   canIssueFiscal = false,
   readOnly = false,
+  canUndoSale = false,
   hasMoreOrders = false,
   loadingMoreOrders = false,
   onLoadMoreOrders,
@@ -85,6 +91,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [cancelConfirmId, setCancelConfirmId] = useState<string | null>(null);
+  /** Caixa de onde sai o dinheiro da venda desfeita. */
+  const [refundRegisterId, setRefundRegisterId] = useState('');
   /** Pedido de entrega à espera do CPF e do endereço para a nota. */
   const [noteOrder, setNoteOrder] = useState<StoreOrder | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -118,10 +126,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setFeedback(null);
     setErrorMsg(null);
     try {
-      const { fiscalMessage } = await updateOrderStatusViaServer(order.id, storeId, nextStatus);
+      const { fiscalMessage, moneyMessage } = await updateOrderStatusViaServer(order.id, storeId, nextStatus, refundRegisterId || undefined);
       setCancelConfirmId(null);
-      const outcome =
-        nextStatus === 'cancelado' && order.paymentStatus === 'paid'
+      const outcome = moneyMessage
+        ? `Venda ${order.orderNumber} desfeita. ${moneyMessage}`
+        : nextStatus === 'cancelado' && order.paymentStatus === 'paid'
           ? `Pedido ${order.orderNumber} cancelado. O pagamento de ${formatBRL(order.totalBrl)} não volta sozinho: devolva o valor ao cliente.`
           : `Pedido ${order.orderNumber} atualizado para "${ORDER_STATUS_LABELS[nextStatus]}".`;
       setFeedback([outcome, fiscalMessage].filter(Boolean).join(' '));
@@ -310,6 +319,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             const lines = parseLineItems(ord.itemsPayload);
             const busy = updatingId === ord.id;
             const isConfirmingCancel = cancelConfirmId === ord.id;
+            const isCounterSale = isCounterOrder(ord);
 
             return (
               <article
@@ -418,6 +428,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   <p className="text-sm text-[#2C3618] dark:text-[#F4F1E6]">{ord.itemsSummary}</p>
                 )}
 
+                {ord.reviewNote && <p className={WARNING}>Confira: {ord.reviewNote}</p>}
+
                 {/* Controles de status e fiscal */}
                 {!readOnly &&
                   ord.status !== 'cancelado' && (
@@ -501,26 +513,32 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         )}
                       </div>
 
-                      {ord.status !== 'entregue' && (
+                      {(ord.status !== 'entregue' || (canUndoSale && isCounterSale)) && (
                         !isConfirmingCancel ? (
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => setCancelConfirmId(ord.id)}
+                            onClick={() => {
+                              setRefundRegisterId('');
+                              setCancelConfirmId(ord.id);
+                            }}
                             className="inline-flex items-center gap-1 rounded-lg border border-[#B55835]/30 bg-[#F8E9DF] dark:bg-[#341E17] px-3 py-1.5 text-xs font-medium text-[#964427] dark:text-[#F2A990] cursor-pointer whitespace-nowrap"
                           >
                             <XCircle className="h-3.5 w-3.5" />
-                            Cancelar pedido
+                            {isCounterSale ? 'Desfazer venda' : 'Cancelar pedido'}
                           </button>
                         ) : (
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-end gap-2">
+                            {isCounterSale && ord.paymentStatus === 'paid' && ['dinheiro', 'a_prazo'].includes(ord.paymentMethod) && (
+                              <RegisterSelect storeId={storeId} label="Devolver o dinheiro pelo caixa" value={refundRegisterId} onChange={setRefundRegisterId} />
+                            )}
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => handleUpdateStatus(ord, 'cancelado')}
                               className="rounded-lg bg-[#964427] px-3 py-1.5 text-xs font-semibold text-[#FFFDF7] cursor-pointer whitespace-nowrap"
                             >
-                              Confirmar cancelamento
+                              {isCounterSale ? 'Desfazer: estoque e dinheiro voltam' : 'Confirmar cancelamento'}
                             </button>
                             <button
                               type="button"

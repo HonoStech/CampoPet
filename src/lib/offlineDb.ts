@@ -34,7 +34,7 @@ export interface OfflineStoreSnapshot {
  * A nota escolhida pelo operador é pedida só no envio, porque sem conexão ela não pode ser emitida.
  */
 export function buildOutboxSyncPayload(
-  record: Pick<OutboxTransactionRecord, 'payload' | 'contingencyFiscalModel'>,
+  record: Pick<OutboxTransactionRecord, 'payload' | 'contingencyFiscalModel' | 'createdAtIso'>,
   openSessionIds: string[],
   activeSessionId: string | undefined,
 ): PdvSalePayload | null {
@@ -42,7 +42,8 @@ export function buildOutboxSyncPayload(
     ? record.payload.registerSessionId
     : activeSessionId;
   if (!registerSessionId) return null;
-  return { ...record.payload, registerSessionId, issueFiscalDoc: record.contingencyFiscalModel };
+  // A conexão pode ter caído no meio do envio: também aí o cliente já levou a compra e pagou o preço do cupom.
+  return { ...record.payload, registerSessionId, issueFiscalDoc: record.contingencyFiscalModel, createdOfflineAt: record.createdAtIso };
 }
 
 const DB_NAME = 'campopet_offline_db';
@@ -190,6 +191,19 @@ export async function updateOfflineOutboxRecord(
   } catch {
     // ignore
   }
+}
+
+export async function removeOutboxRecord(clientTransactionId: string): Promise<void> {
+  memoryOutbox.delete(clientTransactionId);
+  if (!hasIndexedDb()) return;
+  const db = await openOfflineDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(OUTBOX_STORE, 'readwrite');
+    tx.objectStore(OUTBOX_STORE).delete(clientTransactionId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
 }
 
 export async function clearSyncedOutbox(storeId: string): Promise<void> {
