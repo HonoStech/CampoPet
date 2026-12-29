@@ -110,7 +110,9 @@ export function readA1Certificate(pfx: Buffer, password: string): A1Certificate 
     certs = all(forge.pki.oids.certBag).flatMap((b) => (b.cert ? [b.cert] : []));
   } catch (forgeErr) {
     const forgeMessage = forgeErr instanceof Error ? forgeErr.message : '';
-    const canTryOpenssl = /failed to decrypt|unsupported|pbe|oid/i.test(forgeMessage);
+    // Com senha acentuada, a biblioteca erra a chave do formato novo e pode "decifrar" lixo: o erro dela varia de
+    // arquivo para arquivo. Só a senha recusada pela conferência do arquivo é resposta certa.
+    const canTryOpenssl = !/mac could not be verified/i.test(forgeMessage);
     let finalMessage = forgeMessage;
     if (canTryOpenssl) {
       try {
