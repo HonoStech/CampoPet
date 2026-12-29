@@ -21,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- 29/12, PR nº 7: certificado A1 correto recusado quando a senha tem acento (`server/sefaz/certificate.ts`, FIS-91).
 
 ## O que falta no código
 
