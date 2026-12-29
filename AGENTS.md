@@ -21,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- Claude Code (29/12/2026): branch `claude/revisao-pr5-179856925531114`, que desfaz a cópia antiga do `main` (`565e7aa`) e traz as correções da revisão do PR nº 5. Espera a junção ao `main`.
+(nada em andamento)
 
 ## O que falta no código
 
