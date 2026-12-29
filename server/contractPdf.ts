@@ -10,6 +10,9 @@ const fontFile = (name: string) => createRequire(import.meta.url).resolve(`dejav
 const REGULAR = fontFile('DejaVuSansCondensed');
 const BOLD = fontFile('DejaVuSansCondensed-Bold');
 
+/** Espaço para um título e o começo do texto dele: título não fica sozinho no fim da página. */
+const TITLE_ROOM = 70;
+
 /** Corpo 12 ou maior: exigência do Código de Defesa do Consumidor (art. 54, § 3º) para contrato de adesão. */
 const STYLE: Record<LegalLine['kind'], { size: number; gap: number; indent: number }> = {
   title: { size: 16, gap: 8, indent: 0 },
@@ -55,6 +58,8 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     font: REGULAR,
     info: { Title: `CampoPet: ${documentName(acceptance)}` },
   });
+  // Com a fonte nas opções, cada página nova voltaria para ela no meio de um trecho em destaque.
+  pdf.options.font = undefined;
   const chunks: Buffer[] = [];
   const done = new Promise<Buffer>((resolve, reject) => {
     pdf.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -66,6 +71,7 @@ export function renderContractPdf(acceptance: ContractAcceptance): Promise<Buffe
     for (const { kind, spans } of parseLegalText(text)) {
       const { size, gap, indent } = STYLE[kind];
       const isTitle = kind === 'title' || kind === 'heading';
+      if (isTitle && pdf.y > pdf.page.maxY() - TITLE_ROOM) pdf.addPage();
       if (isTitle) pdf.moveDown(0.4);
       pdf.fontSize(size);
       spans.forEach(({ text: part, strong }, i) => {

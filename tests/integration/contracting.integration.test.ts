@@ -23,7 +23,7 @@ import { computeCnpjCheckDigits, formatCnpj } from '../../src/lib/fiscalIdentifi
 import { FEATURE_TERMS } from '../../server/contractTermText.ts';
 import { computeEffectiveQuotas } from '../../src/lib/entitlements.ts';
 import { ADDON_CATALOG } from '../../src/lib/plans.ts';
-import type { OrganizationSubscription, StoreTenant } from '../../src/types/domain.ts';
+import type { ContractAcceptance, OrganizationSubscription, StoreTenant } from '../../src/types/domain.ts';
 
 type Json = Record<string, unknown>;
 
@@ -1389,4 +1389,24 @@ test('CTR-51: dois cliques ao mesmo tempo abrem um só pedido, na loja nova e na
   assert.equal(first.id, second.id);
   assert.equal(mp.preferences.slice(before).filter((p) => !p.isClosed).length, 1);
   assert.equal((await readAll(`organizations/${SYNTHETIC_ORG_1}/invoices`)).filter((i) => i.status === 'pending').length, 1);
+});
+
+test('CTR-52: na cópia em PDF, o destaque de uma cláusula continua depois da troca de página', async () => {
+  const { renderContractPdf } = await import('../../server/contractPdf.ts');
+  await openContracting();
+  const { contractId } = await contractAndPay();
+  const saved = (await read(`contractAcceptances/${contractId}`)) as unknown as ContractAcceptance;
+  const pdf = await renderContractPdf({ ...saved, termText: `**${'Este trecho limita direitos. '.repeat(300)}**`, annexText: '' });
+  const pages = [...pdf.toString('latin1').matchAll(/FlateDecode\s*>>\s*stream\n([\s\S]*?)\nendstream/g)]
+    .map(([, data]) => {
+      try {
+        return inflateSync(Buffer.from(data, 'latin1')).toString('latin1');
+      } catch {
+        return '';
+      }
+    })
+    .filter((content) => / Tf\b/.test(content));
+  const fontsOf = (content: string) => [...new Set([...content.matchAll(/\/(F\d+) 12 Tf/g)].map((m) => m[1]))];
+  assert.equal(fontsOf(pages[0]).length, 1);
+  assert.deepEqual(fontsOf(pages[1]), fontsOf(pages[0]));
 });

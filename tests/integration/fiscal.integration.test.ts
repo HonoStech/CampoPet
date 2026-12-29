@@ -979,8 +979,11 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
   });
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/inut_1`).set({
     model: '65', serie: '1', number: 40, status: 'inutilized', totalBrl: 0, accessKey: 'INUT-65-1-40-42', provider: 'sefaz',
-    environment: 'homologation', xmlContent: '<ProcInutNFe/>', issuedAt: '2026-10-21T17:00:00.000Z',
+    environment: 'production', xmlContent: '<ProcInutNFe/>', issuedAt: '2026-10-21T17:00:00.000Z',
   });
+  const service = { status: 'authorized', number: 7, accessKey: 'NFSE7', xmlContent: '<NFSe/>', issuedAt: '2026-10-21T17:00:00.000Z' };
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/serviceInvoices/nfse_7`).set({ ...service, environment: 'production' });
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/serviceInvoices/nfse_7t`).set({ ...service, environment: 'homologation' });
 
   const zipRes = await h.request(
     'GET',
@@ -990,18 +993,25 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
   assert.equal(zipRes.status, 200, `ZIP mensal falhou: ${zipRes.text}`);
   const entries = parseZipEntries(zipRes.buffer);
   const xmlEntries = entries.filter((e) => e.filename.endsWith('.xml'));
-  assert.equal(xmlEntries.length, 2, 'só a nota da virada do mês e a faixa inutilizada têm XML');
-  assert.ok(xmlEntries.some((e) => e.filename.includes(keyBoundary)));
+  // A nota de teste não tem valor fiscal: fica em pasta própria, para o contador não lançar como venda.
+  assert.deepEqual(xmlEntries.map((e) => e.filename).sort(), [
+    'inutilizacao_mod65_serie1_num40_INUT-65-1-40-42.xml',
+    'nfse_num7_NFSE7.xml',
+    `notas-de-teste-sem-valor/mod65_serie001_num101_${keyBoundary}.xml`,
+    'notas-de-teste-sem-valor/nfse_num7_NFSE7.xml',
+  ]);
   assert.equal(xmlEntries.find((e) => e.filename.startsWith('inutilizacao_'))?.content.toString('utf8'), '<ProcInutNFe/>');
 
   const manifestEntry = entries.find((e) => e.filename === 'resumo_2026-10.json');
   assert.ok(manifestEntry, 'manifest resumo_2026-10.json deve existir');
   const manifest = JSON.parse(manifestEntry.content.toString('utf8')) as {
     totalDocumentos: number;
+    totalDeTeste: number;
     totalAusentes: number;
     ausentes: Array<{ id: string }>;
   };
   assert.equal(manifest.totalDocumentos, 2);
+  assert.equal(manifest.totalDeTeste, 1);
   assert.equal(manifest.totalAusentes, 1);
   assert.equal(manifest.ausentes[0].id, 'doc_no_xml');
 });

@@ -17,6 +17,7 @@ import { officialText, plainQuotes } from './sefaz/officialText.ts';
 import { assertCertificateBelongsToStore, assertCertificateInForce, toCertificateProvider } from './sefaz/certificate.ts';
 import { GovConnectionError, nfseTransport } from './sefaz/transport.ts';
 import { stripUndefined } from './stripUndefined.ts';
+import { xmlFolder } from './zipBuilder.ts';
 
 const SERIE = '1';
 const CITY_RULES_TTL_MS = 24 * 60 * 60_000;
@@ -441,10 +442,13 @@ export async function listServiceInvoiceXmls(
   return snap.docs
     .map((d) => d.data() as StoredServiceInvoice)
     .filter((n) => n.xmlContent && isInMonth(n.issuedAt))
-    .flatMap((n) => [
-      { name: `nfse_num${n.number}_${n.accessKey}.xml`, content: n.xmlContent || '' },
-      ...(n.cancellationXml ? [{ name: `nfse_num${n.number}_${n.accessKey}_cancelamento.xml`, content: n.cancellationXml }] : []),
-    ]);
+    .flatMap((n) => {
+      const base = `${xmlFolder(n.environment)}nfse_num${n.number}_${n.accessKey}`;
+      return [
+        { name: `${base}.xml`, content: n.xmlContent || '' },
+        ...(n.cancellationXml ? [{ name: `${base}_cancelamento.xml`, content: n.cancellationXml }] : []),
+      ];
+    });
 }
 
 export const serviceInvoiceSummary = (invoice: ServiceInvoice) =>

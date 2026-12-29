@@ -109,7 +109,7 @@ import { renderDanfe } from './sefaz/danfe.ts';
 import { FINAL_ACKNOWLEDGE_CODES, mapSefazRejection, SefazRejection, SPENT_NUMBER_CODES } from './sefaz/rejections.ts';
 import { GovConnectionError } from './sefaz/transport.ts';
 import { stripUndefined } from './stripUndefined.ts';
-import { buildZipBuffer } from './zipBuilder.ts';
+import { buildZipBuffer, xmlFolder } from './zipBuilder.ts';
 
 /**
  * Módulo fiscal no plano, exigido para configurar, emitir e buscar. Nota já emitida é da loja: ver, baixar, cancelar e
@@ -3243,7 +3243,7 @@ export class FiscalService {
 
       exportedDocs.push(doc);
       const safeKey = String(doc.accessKey || doc.id).replace(/[^a-zA-Z0-9_-]/g, '');
-      const filename = `${doc.status === 'inutilized' ? 'inutilizacao_' : ''}mod${doc.model}_serie${String(doc.serie || '001').replace(/\D/g, '')}_num${doc.number}_${safeKey}.xml`;
+      const filename = `${xmlFolder(doc.environment)}${doc.status === 'inutilized' ? 'inutilizacao_' : ''}mod${doc.model}_serie${String(doc.serie || '001').replace(/\D/g, '')}_num${doc.number}_${safeKey}.xml`;
       entries.push({ name: filename, content: xml });
       // Cancelamento e carta de correção são arquivos próprios, que o contador também precisa guardar.
       const base = filename.slice(0, -'.xml'.length);
@@ -3264,6 +3264,7 @@ export class FiscalService {
       liberadoEm: availability.availableFromIso,
       geradoEm: new Date().toISOString(),
       totalDocumentos: exportedDocs.length,
+      totalDeTeste: exportedDocs.filter((d) => xmlFolder(d.environment)).length,
       totalElegiveis: eligibleDocs.length,
       totalAusentes: missingXmlDocs.length,
       totalIgnoradosPorStatus: skippedStatusDocs.length,
@@ -3273,6 +3274,7 @@ export class FiscalService {
         serie: d.serie,
         number: d.number,
         status: d.status,
+        ambiente: d.environment,
         accessKey: d.accessKey,
         issuedAt: d.issuedAt,
         totalBrl: d.totalBrl,

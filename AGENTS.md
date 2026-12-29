@@ -20,7 +20,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- Claude, 29/12: correções da conferência dos fiscais. Arquivos: `server/app.ts` (venda, caixa, filiais), `server/inboundEntry.ts`, `server/stockTransfer.ts`, `server/storeTeam.ts`, `server/emissionTaxes.ts`, `server/contractTermText.ts`, `src/components/` (`CatalogView`, `StockView`, `PdvPosView`, `FinancialView`, `DashboardHome`, `contracting/`), `src/lib/purchaseItem.ts`, `src/lib/nfeXmlParser.ts`, `src/lib/taxTable.ts`.
+(nada em andamento)
 
 ## Decisões já tomadas
 
