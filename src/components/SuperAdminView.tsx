@@ -112,7 +112,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
 
   // Aba CampoPet: contatos comerciais + reset de chaves de API
   const [leads, setLeads] = useState<PlatformContactLead[]>([]);
-  const [contactEmail, setContactEmail] = useState('erik.honorato_rod@outlook.com');
+  const [contactEmail, setContactEmail] = useState('');
   const [loadingLeads, setLoadingLeads] = useState(false);
   const [leadsLoaded, setLeadsLoaded] = useState(false);
   const [updatingLeadId, setUpdatingLeadId] = useState<string | null>(null);
@@ -390,7 +390,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     try {
       const res = await fetchSuperAdminLeads();
       setLeads(res.leads);
-      if (res.contactEmail) setContactEmail(res.contactEmail);
+      setContactEmail(res.contactEmail);
       setLeadsLoaded(true);
     } catch (err) {
       setErrorMsg(
@@ -1049,8 +1049,14 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                   Solicitações de Contato &amp; Interesse nos Planos
                 </h2>
                 <p className="mt-0.5 text-xs text-[#4E5C2E]">
-                  Contatos enviados pela página &ldquo;Saiba mais&rdquo; da tela de login. E-mail de destino configurado:{' '}
-                  <strong className="text-[#2C3618]">{contactEmail}</strong>.
+                  Contatos enviados pela página &ldquo;Saiba mais&rdquo; da tela de login.{' '}
+                  {contactEmail ? (
+                    <>
+                      E-mail de destino: <strong className="text-[#2C3618]">{contactEmail}</strong>.
+                    </>
+                  ) : (
+                    'Nenhum e-mail de destino configurado: os contatos ficam só nesta lista.'
+                  )}
                 </p>
               </div>
               <button

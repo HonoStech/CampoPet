@@ -20,6 +20,7 @@ import {
   type RequestedOrderItemInput,
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
+import { sortNewestOrders } from '../src/lib/utils.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
 import { formatBRL, formatDateBR, formatQty } from '../src/lib/utils.ts';
 import type {
@@ -125,7 +126,45 @@ interface RequestWithCorrelation extends Request {
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const VALID_IDEMPOTENCY_RE = /^[a-zA-Z0-9_-]{8,128}$/;
-const DEFAULT_CONTACT_EMAIL = 'erik.honorato_rod@outlook.com';
+
+/** Quem recebe os contatos da página de planos. Só o administrador geral vê; vazio quando não foi configurado. */
+const contactDestination = () => (process.env.CAMPOPET_CONTACT_EMAIL || '').trim().toLowerCase();
+
+/** O que o cliente vê do próprio pedido: lote, conferência e dados da nota são da loja. */
+function orderForCustomer(id: string, order: Omit<StoreOrder, 'id'>): StoreOrder {
+  const items = parseOrderLineItems(order.itemsPayload).map(({ variantId, productId, productName, label, qty, unitPrice, isBulk }) => ({
+    variantId, productId, productName, label, qty, unitPrice, isBulk,
+  }));
+  return {
+    id,
+    orderNumber: order.orderNumber,
+    customerUid: order.customerUid,
+    customerName: order.customerName,
+    customerPhone: order.customerPhone,
+    fulfillmentType: order.fulfillmentType,
+    deliveryAddress: order.deliveryAddress,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    mpCheckoutUrl: order.mpCheckoutUrl,
+    mpQrCode: order.mpQrCode,
+    mpQrCodeBase64: order.mpQrCodeBase64,
+    status: order.status,
+    itemsSummary: order.itemsSummary,
+    itemsPayload: JSON.stringify(items),
+    itemCount: order.itemCount,
+    subtotalBrl: order.subtotalBrl,
+    discountBrl: order.discountBrl,
+    totalBrl: order.totalBrl,
+    isRecurring: order.isRecurring,
+    frequencyDays: order.frequencyDays,
+    isDemoShowcase: order.isDemoShowcase,
+    orderDate: order.orderDate,
+  };
+}
+
+/** Sem índice composto, a consulta não vem em ordem: lê bastante e mostra os mais novos. */
+const MY_ORDERS_READ = 300;
+const MY_ORDERS_SHOWN = 30;
 
 function todayIsoSaoPaulo(date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -823,7 +862,7 @@ export function createApiApp(): express.Express {
           return;
         }
         const access = await resolveCallerAccess(decoded, storeId);
-        if (!access.store.isDemo) {
+        if (!access.store.isDemo || access.effectiveRole !== 'admin') {
           res.status(403).json({
             error: 'FORBIDDEN',
             message: 'A troca livre de plano existe apenas na loja de demonstração.',
@@ -978,14 +1017,10 @@ export function createApiApp(): express.Express {
               await batchWrite.commit();
             }
 
-            const activeStoresSnap = await adminDb
-              .collection('stores')
-              .where('organizationId', '==', organization.id)
-              .where('status', '!=', 'suspended')
-              .get();
+            const activeStores = await countActiveStores(organization.id);
             await adminDb.doc(`organizations/${organization.id}/usageMeters/current`).set(
               {
-                activeStoresCount: Math.max(2, activeStoresSnap.size),
+                activeStoresCount: Math.max(2, activeStores),
                 updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true },
@@ -997,14 +1032,10 @@ export function createApiApp(): express.Express {
                 updatedAt: FieldValue.serverTimestamp(),
               });
             }
-            const activeStoresSnap = await adminDb
-              .collection('stores')
-              .where('organizationId', '==', organization.id)
-              .where('status', '!=', 'suspended')
-              .get();
+            const activeStores = await countActiveStores(organization.id);
             await adminDb.doc(`organizations/${organization.id}/usageMeters/current`).set(
               {
-                activeStoresCount: Math.max(1, activeStoresSnap.size),
+                activeStoresCount: Math.max(1, activeStores),
                 updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true },
@@ -1025,6 +1056,11 @@ export function createApiApp(): express.Express {
       }
     },
   );
+
+  async function countActiveStores(organizationId: string): Promise<number> {
+    const { docs } = await adminDb.collection('stores').where('organizationId', '==', organizationId).get();
+    return docs.filter((doc) => doc.data().status !== 'suspended').length;
+  }
 
   async function seedDemoSaasWorkspaceOnServer(
     storeId: string,
@@ -2020,10 +2056,19 @@ export function createApiApp(): express.Express {
   });
 
   // 5. Pedidos do Catalogo Digital (transacional + idempotente no servidor)
+  // Pedido sem pagamento já separa o estoque, e qualquer conta do Google abre um.
+  const ordersPerAccount = createBoundedRateLimiter({ windowMs: 60 * 60 * 1000, maxPerWindow: 30 });
+
   app.post('/api/orders', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const decoded = await verifyBearerToken(req.headers.authorization);
+      const rate = ordersPerAccount.checkAndRecord(decoded.uid);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({ error: 'RATE_LIMITED', message: 'Muitos pedidos em pouco tempo. Aguarde alguns minutos e tente de novo.', correlationId });
+        return;
+      }
       const body = (req.body || {}) as Record<string, unknown>;
 
       const storeId = typeof body.storeId === 'string' ? body.storeId.trim() : '';
@@ -2903,15 +2948,16 @@ export function createApiApp(): express.Express {
       const snap = await adminDb
         .collection(`stores/${storeId}/orders`)
         .where('customerUid', '==', decoded.uid)
-        .limit(30)
+        .limit(MY_ORDERS_READ)
         .get();
-      const orders = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<StoreOrder, 'id'>) }))
-        .sort(
-          (a, b) =>
-            (b.orderDate || '').localeCompare(a.orderDate || '') ||
-            (b.orderNumber || '').localeCompare(a.orderNumber || ''),
-        );
+      const orders = sortNewestOrders(
+        snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<StoreOrder, 'id'>) }))
+          // A venda do balcão sem cliente leva a conta de quem estava no caixa.
+          .filter((order) => !isCounterSale(order)),
+      )
+        .slice(0, MY_ORDERS_SHOWN)
+        .map(({ id, ...order }) => orderForCustomer(id, order));
       res.status(200).json({ ok: true, orders, correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'MY_ORDERS_ERROR', 'Erro ao consultar seus pedidos.', correlationId);
@@ -2958,18 +3004,13 @@ export function createApiApp(): express.Express {
         website?: unknown;
       };
 
-      const destinationEmail = (
-        process.env.CAMPOPET_CONTACT_EMAIL || DEFAULT_CONTACT_EMAIL
-      )
-        .trim()
-        .toLowerCase();
+      const destinationEmail = contactDestination();
 
       // Honeypot anti-spam: responde 200 silenciosamente sem gravar
       if (typeof body.website === 'string' && body.website.trim().length > 0) {
         res.status(200).json({
           ok: true,
           leadId: makeServerId('lead'),
-          destinationEmail,
           emailDelivered: false,
           correlationId,
         });
@@ -3014,7 +3055,7 @@ export function createApiApp(): express.Express {
                 headers: { 'Content-Type': 'application/json' },
                 signal: controller.signal,
                 body: JSON.stringify({
-                  to: destinationEmail,
+                  ...(destinationEmail ? { to: destinationEmail } : {}),
                   subject: `Novo interesse CampoPet — Plano ${interestedPlan.toUpperCase()}`,
                   leadId,
                   fullName,
@@ -3053,7 +3094,6 @@ export function createApiApp(): express.Express {
       res.status(200).json({
         ok: true,
         leadId,
-        destinationEmail,
         emailDelivered,
         correlationId,
       });
@@ -3090,7 +3130,7 @@ export function createApiApp(): express.Express {
           fullName: String(d.fullName || ''),
           phone: String(d.phone || ''),
           interestedPlan: String(d.interestedPlan || 'indeciso'),
-          destinationEmail: String(d.destinationEmail || DEFAULT_CONTACT_EMAIL),
+          destinationEmail: String(d.destinationEmail || ''),
           emailDelivered: Boolean(d.emailDelivered),
           status: String(d.status || 'novo'),
           createdAtIso,
@@ -3100,11 +3140,7 @@ export function createApiApp(): express.Express {
       res.status(200).json({
         ok: true,
         leads,
-        contactEmail: (
-          process.env.CAMPOPET_CONTACT_EMAIL || DEFAULT_CONTACT_EMAIL
-        )
-          .trim()
-          .toLowerCase(),
+        contactEmail: contactDestination(),
         correlationId,
       });
     } catch (err) {

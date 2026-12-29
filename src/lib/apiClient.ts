@@ -679,7 +679,6 @@ export async function submitPlatformContactLead(payload: {
 }): Promise<{
   ok: boolean;
   leadId: string;
-  destinationEmail: string;
   emailDelivered: boolean;
 }> {
   const res = await fetch('/api/public/contact-lead', {
@@ -690,7 +689,6 @@ export async function submitPlatformContactLead(payload: {
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     leadId?: string;
-    destinationEmail?: string;
     emailDelivered?: boolean;
     message?: string;
   };
@@ -700,7 +698,6 @@ export async function submitPlatformContactLead(payload: {
   return {
     ok: true,
     leadId: data.leadId || '',
-    destinationEmail: data.destinationEmail || 'erik.honorato_rod@outlook.com',
     emailDelivered: Boolean(data.emailDelivered),
   };
 }
