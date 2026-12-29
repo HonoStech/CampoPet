@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeCollectedItemTaxes,
+  effectiveIbsCbsRate,
   ibsCbsReductionPercent,
   isTaxCollected,
   officialIbsCbsRates,
+  percentOf,
   resolveTaxDate,
   splitTaxIncludedItems,
   type TaxIncludedItem,
@@ -22,8 +25,8 @@ const item = (grossCents: number, extra: Partial<TaxIncludedItem> = {}): TaxIncl
   ...extra,
 });
 
-/** Conta independente, na ordem descrita pela NT: ICMS sai da base e cada tributo é arredondado. */
-function noteTotal(base: number, icms: number, reduction: number): number {
+/** Conta independente sem IBS/CBS na base do ICMS (opção de exclusão / liminar). */
+function noteTotalExcluded(base: number, icms: number, reduction: number): number {
   const r2 = (n: number) => Math.round((n + 1e-9) * 100) / 100;
   const value = base / 100;
   const taxable = r2(value - r2((value * icms) / 100));
@@ -54,18 +57,65 @@ test('a alíquota oficial do ano substitui a do cadastro; 0,9% não vale depois 
   assert.equal(of(2028, 10.7)?.pCBS, 10.7);
 });
 
-test('o preço de prateleira vira produto + IBS/CBS sem passar do valor pago', () => {
+test('em 2027 o IBS e a CBS entram na base do ICMS por padrão (referência SEFA-PR/Caneva e R$ 300 a 18%)', () => {
+  const [sefaPr] = splitTaxIncludedItems([item(12_557, { icmsPercent: 12 })]);
+  assert.deepEqual([sefaPr.productCents, sefaPr.totalCents], [11_507, 12_557]);
+  const taxesPr = computeCollectedItemTaxes(sefaPr.baseCents, { icmsPercent: 12, reductionPercent: 0, rates: R2027 });
+  assert.deepEqual(
+    [taxesPr.icms.baseCents, taxesPr.icms.icmsCents, taxesPr.ibsCbsBaseCents, taxesPr.ibsStateCents, taxesPr.ibsCityCents, taxesPr.cbsCents, taxesPr.totalCents],
+    [12_557, 1_507, 10_000, 5, 5, 1_040, 12_557],
+  );
+
+  const [sale300] = splitTaxIncludedItems([item(30_000, { icmsPercent: 18 })]);
+  assert.deepEqual([sale300.productCents, sale300.totalCents], [27_663, 30_000]);
+  const taxes300 = computeCollectedItemTaxes(sale300.baseCents, { icmsPercent: 18, reductionPercent: 0, rates: R2027 });
+  assert.deepEqual(
+    [taxes300.icms.baseCents, taxes300.icms.icmsCents, taxes300.ibsCbsBaseCents, taxes300.totalCents],
+    [30_000, 5_400, 22_263, 30_000],
+  );
+});
+
+test('CST 20 com redução de base e FCP aplica a redução sobre a base com IBS e CBS (Parecer SEFAZ-ES 770/2026)', () => {
+  const rule = { icmsPercent: 20, icmsReductionPercent: 60, fcpPercent: 2, reductionPercent: 0, rates: R2027 };
+  const [split] = splitTaxIncludedItems([item(20_000, rule)]);
+  const taxes = computeCollectedItemTaxes(split.baseCents, rule);
+  assert.equal(taxes.totalCents, split.totalCents);
+  assert.ok(split.totalCents <= 20_000 && 20_000 - split.totalCents <= 1);
+  assert.equal(taxes.icms.baseCents, percentOf(split.baseCents + taxes.ibsCbsCents, 40));
+  assert.equal(taxes.icms.icmsCents, percentOf(taxes.icms.baseCents, 20));
+  assert.equal(taxes.icms.fcpCents, percentOf(taxes.icms.baseCents, 2));
+  assert.equal(taxes.ibsCbsBaseCents, split.baseCents - taxes.icms.icmsCents - taxes.icms.fcpCents);
+});
+
+test('o preço de prateleira vira produto + IBS/CBS sem passar do valor pago (com e sem inclusão na base do ICMS)', () => {
   const [plain] = splitTaxIncludedItems([item(11_050)]);
   assert.deepEqual([plain.productCents, plain.totalCents], [10_000, 11_050]);
-  const [reduced] = splitTaxIncludedItems([item(10_000, { reductionPercent: 60, icmsPercent: 18 })]);
-  assert.equal(noteTotal(reduced.baseCents, 18, 60), reduced.totalCents);
+  const [reducedExcluded] = splitTaxIncludedItems([item(10_000, { reductionPercent: 60, icmsPercent: 18, excludeIbsCbsFromIcmsBase: true })]);
+  assert.equal(noteTotalExcluded(reducedExcluded.baseCents, 18, 60), reducedExcluded.totalCents);
 
-  for (const icms of [0, 12, 18, 20.5]) {
-    for (const reduction of [0, 60]) {
-      for (let price = 1; price <= 30_000; price += 37) {
-        const [r] = splitTaxIncludedItems([item(price, { icmsPercent: icms, reductionPercent: reduction })]);
-        assert.equal(r.totalCents, noteTotal(r.baseCents, icms, reduction), `${price}/${icms}/${reduction}`);
-        assert.ok(r.totalCents <= price && price - r.totalCents <= 2, `${price}: ${r.totalCents}`);
+  for (const excludeIbsCbsFromIcmsBase of [false, true]) {
+    for (const icms of [0, 12, 18, 20.5]) {
+      for (const reduction of [0, 60]) {
+        const effIbs = effectiveIbsCbsRate(0.05, reduction);
+        const effCbs = effectiveIbsCbsRate(10.4, reduction);
+        for (let price = 1; price <= 30_000; price += 37) {
+          const rule = { icmsPercent: icms, reductionPercent: reduction, rates: R2027, excludeIbsCbsFromIcmsBase };
+          const [r] = splitTaxIncludedItems([item(price, rule)]);
+          const t = computeCollectedItemTaxes(r.baseCents, rule);
+          assert.equal(r.totalCents, t.totalCents, `${price}/${icms}/${reduction}/${excludeIbsCbsFromIcmsBase}`);
+          assert.equal(t.icms.icmsCents, percentOf(t.icms.baseCents, icms));
+          assert.equal(t.ibsCbsBaseCents, r.baseCents - t.icms.icmsCents - t.icms.fcpCents);
+          assert.equal(t.ibsStateCents, percentOf(t.ibsCbsBaseCents, effIbs));
+          assert.equal(t.ibsCityCents, percentOf(t.ibsCbsBaseCents, effIbs));
+          assert.equal(t.cbsCents, percentOf(t.ibsCbsBaseCents, effCbs));
+          if (excludeIbsCbsFromIcmsBase) {
+            assert.equal(t.icms.baseCents, r.baseCents);
+            assert.equal(r.totalCents, noteTotalExcluded(r.baseCents, icms, reduction));
+          } else {
+            assert.ok(Math.abs(t.icms.baseCents - r.totalCents) <= 1, `${price}: base ${t.icms.baseCents} vs total ${r.totalCents}`);
+          }
+          assert.ok(r.totalCents <= price && price - r.totalCents <= 2, `${price}: ${r.totalCents}`);
+        }
       }
     }
   }

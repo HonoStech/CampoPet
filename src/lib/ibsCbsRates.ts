@@ -67,6 +67,8 @@ export interface TaxIncludedItem {
   reductionPercent: number;
   /** As mesmas alíquotas do destaque do item: sem alíquota oficial no ano, cada produto pode ter a sua. */
   rates: Required<IbsCbsRates>;
+  /** Quando true (ex.: decisão judicial), o IBS e a CBS não entram na base de cálculo do ICMS. */
+  excludeIbsCbsFromIcmsBase?: boolean;
 }
 
 export interface TaxExclusiveItem {
@@ -82,12 +84,82 @@ export interface TaxExclusiveItem {
 
 export const percentOf = (cents: number, percent: number) => Math.round((cents * Math.round(percent * 10_000)) / 1_000_000);
 
+export const effectiveIbsCbsRate = (percent: number, reductionPercent: number) =>
+  Math.round(percent * (1 - reductionPercent / 100) * 10_000) / 10_000;
+
 type IcmsRule = Pick<TaxIncludedItem, 'icmsPercent' | 'icmsReductionPercent' | 'fcpPercent'>;
 
 /** ICMS do item como a nota destaca: a redução sai da base e o fundo de pobreza (FCP) usa a mesma base. */
 export function computeIcms(cents: number, rule: IcmsRule): { baseCents: number; icmsCents: number; fcpCents: number } {
   const baseCents = rule.icmsReductionPercent ? percentOf(cents, 100 - rule.icmsReductionPercent) : cents;
   return { baseCents, icmsCents: percentOf(baseCents, rule.icmsPercent), fcpCents: percentOf(baseCents, rule.fcpPercent ?? 0) };
+}
+
+export interface CollectedItemTaxesRule {
+  icmsPercent: number;
+  icmsReductionPercent?: number;
+  fcpPercent?: number;
+  reductionPercent: number;
+  rates: Required<IbsCbsRates>;
+  excludeIbsCbsFromIcmsBase?: boolean;
+}
+
+export interface CollectedItemTaxes {
+  icms: { baseCents: number; icmsCents: number; fcpCents: number };
+  ibsCbsBaseCents: number;
+  ibsStateCents: number;
+  ibsCityCents: number;
+  cbsCents: number;
+  ibsCbsCents: number;
+  totalCents: number;
+}
+
+/**
+ * Calcula ICMS/FCP e IBS/CBS a partir de `baseCents` (`vProd - vDesc + vFrete + vOutro`, já com ICMS por dentro e sem IBS/CBS).
+ * Por padrão (posição das SEFAZ estaduais a partir de 01/03/2027), IBS e CBS entram na base do ICMS; a loja pode optar
+ * por excluí-los na tabela de impostos (ex.: decisão judicial).
+ */
+export function computeCollectedItemTaxes(baseCents: number, rule: CollectedItemTaxesRule): CollectedItemTaxes {
+  const eff: [number, number, number] = [
+    effectiveIbsCbsRate(rule.rates.ibsState, rule.reductionPercent),
+    effectiveIbsCbsRate(rule.rates.ibsCity, rule.reductionPercent),
+    effectiveIbsCbsRate(rule.rates.cbs, rule.reductionPercent),
+  ];
+  const ibsFor = (net: number) => {
+    const ibsCbsBaseCents = Math.max(0, net);
+    const ibsStateCents = percentOf(ibsCbsBaseCents, eff[0]);
+    const ibsCityCents = percentOf(ibsCbsBaseCents, eff[1]);
+    const cbsCents = percentOf(ibsCbsBaseCents, eff[2]);
+    return {
+      ibsCbsBaseCents,
+      ibsStateCents,
+      ibsCityCents,
+      cbsCents,
+      ibsCbsCents: ibsStateCents + ibsCityCents + cbsCents,
+    };
+  };
+
+  if (rule.excludeIbsCbsFromIcmsBase) {
+    const icms = computeIcms(baseCents, rule);
+    const ibs = ibsFor(baseCents - icms.icmsCents - icms.fcpCents);
+    return { icms, ...ibs, totalCents: baseCents + ibs.ibsCbsCents };
+  }
+
+  const sIcms = ((rule.icmsPercent + (rule.fcpPercent ?? 0)) / 100) * (1 - (rule.icmsReductionPercent ?? 0) / 100);
+  const sIbs = (eff[0] + eff[1] + eff[2]) / 100;
+  const icmsEst = Math.round((baseCents * sIcms * (1 + sIbs)) / (1 + sIcms * sIbs));
+  const evalAt = (k: number) => {
+    const icms = computeIcms(baseCents + k, rule);
+    const ibs = ibsFor(baseCents - icms.icmsCents - icms.fcpCents);
+    return { k, gap: Math.abs(ibs.ibsCbsCents - k), result: { icms, ...ibs, totalCents: baseCents + ibs.ibsCbsCents } };
+  };
+  const first = evalAt(ibsFor(baseCents - icmsEst).ibsCbsCents);
+  if (first.gap === 0) return first.result;
+  const second = evalAt(first.result.ibsCbsCents);
+  if (second.gap === 0) return second.result;
+  const mid = evalAt(Math.round((first.k + second.k) / 2));
+  const best = [second, mid, first].reduce((acc, cur) => (cur.gap < acc.gap ? cur : acc));
+  return best.result;
 }
 
 /**
@@ -98,14 +170,14 @@ export function computeIcms(cents: number, rule: IcmsRule): { baseCents: number;
 export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveItem[] {
   const work = items.map((it) => {
     const target = it.grossCents - it.discountCents + it.freightCents + it.additionsCents;
-    const keep = 1 - it.reductionPercent / 100;
-    const effective = [it.rates.ibsState, it.rates.ibsCity, it.rates.cbs].map((p) => p * keep);
-    const totalFor = (base: number) => {
-      const { icmsCents, fcpCents } = computeIcms(base, it);
-      return base + effective.reduce((sum, p) => sum + percentOf(base - icmsCents - fcpCents, p), 0);
-    };
-    const icmsShare = ((it.icmsPercent + (it.fcpPercent ?? 0)) / 100) * (1 - (it.icmsReductionPercent ?? 0) / 100);
-    const factor = 1 + (1 - icmsShare) * (effective.reduce((a, b) => a + b, 0) / 100);
+    const effSum =
+      effectiveIbsCbsRate(it.rates.ibsState, it.reductionPercent) +
+      effectiveIbsCbsRate(it.rates.ibsCity, it.reductionPercent) +
+      effectiveIbsCbsRate(it.rates.cbs, it.reductionPercent);
+    const totalFor = (base: number) => computeCollectedItemTaxes(base, it).totalCents;
+    const sIcms = ((it.icmsPercent + (it.fcpPercent ?? 0)) / 100) * (1 - (it.icmsReductionPercent ?? 0) / 100);
+    const sIbs = effSum / 100;
+    const factor = it.excludeIbsCbsFromIcmsBase ? 1 + (1 - sIcms) * sIbs : (1 + sIbs) / (1 + sIcms * sIbs);
     let base = Math.round(target / factor);
     while (totalFor(base) > target) base -= 1;
     while (totalFor(base + 1) <= target) base += 1;

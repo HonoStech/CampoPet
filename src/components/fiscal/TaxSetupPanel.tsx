@@ -17,6 +17,14 @@ const TableAnswers: React.FC<{ setup: TaxSetup }> = ({ setup }) => (
   <details>
     <summary className={SUMMARY}>Ver a tabela</summary>
     <ul className="mt-2 divide-y divide-[#DFD6BE]/70 text-xs dark:divide-[#323A27]">
+      {setup.regime === 'regime_regular' && (
+        <li className="py-1.5">
+          <span className="font-medium">Base do ICMS (a partir de 01/03/2027)</span>:{' '}
+          {setup.excludeIbsCbsFromIcmsBase
+            ? `exclui IBS e CBS${setup.icmsBaseProcessNumber ? ` · processo ${setup.icmsBaseProcessNumber}` : ''}`
+            : 'inclui IBS e CBS (padrão das SEFAZ estaduais)'}
+        </li>
+      )}
       {TAX_GROUP_KEYS.map((key) => (
         <li key={key} className="py-1.5">
           <span className="font-medium">{TAX_GROUPS[key].label}</span>: {describeChoice(setup.groups[key], setup.regime)}
@@ -37,7 +45,9 @@ const LawChanges: React.FC<{ store: TaxSetupStatus['store'] }> = ({ store }) => 
     <summary className={SUMMARY}>O que muda em 2027</summary>
     <ul className="mt-2 list-disc space-y-1 pl-4 text-xs">
       {store.regime === 'regime_regular' ? (
-        <li>01/03/2027: acabam o PIS e a COFINS e começa a cobrança do IBS e da CBS. O sistema troca sozinho, pela data da nota.</li>
+        <li>
+          01/03/2027: acabam o PIS e a COFINS e começa a cobrança do IBS e da CBS por fora do produto. Por padrão, IBS e CBS entram na base do ICMS (entendimento das SEFAZ estaduais); se a loja tiver decisão judicial para excluí-los, ajuste em "Mudar a tabela".
+        </li>
       ) : (
         <li>01/03/2027: a nota do Simples passa a informar o IBS e a CBS que já estão no DAS. Peça ao contador os dois percentuais e escreva em "Empresa e certificado".</li>
       )}

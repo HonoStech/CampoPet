@@ -203,4 +203,29 @@ test('a primeira configuração só passa com todas as respostas do regime', () 
   assert.match(cleanTaxSetupDraft({ ...answers, accountantName: 'Ana' }, 'simples_nacional').problems.join(' '), /CRC/);
   // No Simples, alíquota e lucro digitados por engano não entram na tabela.
   assert.equal(cleanTaxSetupDraft({ ...answers, icmsPercent: 18, profit: 'real' }, 'simples_nacional').draft.icmsPercent, undefined);
+  assert.equal(
+    cleanTaxSetupDraft({ ...answers, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: '1005586-56.2026.8.26.0562' }, 'simples_nacional')
+      .draft.excludeIbsCbsFromIcmsBase,
+    undefined,
+  );
+  // No regime regular, exclusão da base do ICMS em 2027 é opcional e valida o processo quando informado.
+  const regularBase = { ...answers, profit: 'presumido', icmsPercent: 18 };
+  assert.equal(cleanTaxSetupDraft(regularBase, 'regime_regular').draft.excludeIbsCbsFromIcmsBase, undefined);
+  const optOut = cleanTaxSetupDraft(
+    { ...regularBase, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: ' 1005586-56.2026.8.26.0562 ' },
+    'regime_regular',
+  );
+  assert.deepEqual(optOut.problems, []);
+  assert.equal(optOut.draft.excludeIbsCbsFromIcmsBase, true);
+  assert.equal(optOut.draft.icmsBaseProcessNumber, '1005586-56.2026.8.26.0562');
+  const badProc = cleanTaxSetupDraft(
+    { ...regularBase, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: '12' },
+    'regime_regular',
+  );
+  assert.match(badProc.problems.join(' '), /processo/);
+  const badChars = cleanTaxSetupDraft(
+    { ...regularBase, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: 'proc <script>' },
+    'regime_regular',
+  );
+  assert.match(badChars.problems.join(' '), /processo/);
 });

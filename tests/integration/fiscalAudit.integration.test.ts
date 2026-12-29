@@ -573,13 +573,23 @@ test('FIS-30: em 2027 a nota do regime regular usa a CBS oficial; a partir da co
     assert.deepEqual(contributions, isCollected ? ['08', '08'] : ['01', '01'], day);
 
     const product = num('vProd');
-    assert.equal(num('vBC', readXmlBlock(line, 'ICMS')), product);
+    const icmsBlock = readXmlBlock(line, 'ICMS');
+    const icmsBase = num('vBC', icmsBlock);
+    const icmsValue = num('vICMS', icmsBlock);
     const taxes = r2(num('vIBSUF') + num('vIBSMun') + num('vCBS'));
     if (isCollected) {
-      const taxable = r2(product - r2(product * 0.18));
+      assert.equal(product, 276.63);
+      assert.equal(icmsBase, 300, 'a partir de 01/03/2027 IBS e CBS entram na base do ICMS por padrão');
+      assert.equal(icmsValue, 54);
+      const taxable = r2(product - icmsValue);
+      assert.equal(taxable, 222.63);
       assert.equal(num('vBC', readXmlBlock(line, 'IBSCBS')), taxable);
+      assert.equal(taxes, 23.37);
       assert.equal(taxes, r2(2 * r2(taxable * 0.0005) + r2(taxable * 0.104)));
-    } else assert.equal(product, 300, 'antes da cobrança o tributo só é informado');
+    } else {
+      assert.equal(product, 300, 'antes da cobrança o tributo só é informado');
+      assert.equal(icmsBase, product);
+    }
     const total = r2(product + (isCollected ? taxes : 0));
     assert.ok(total <= 300 && total >= 299.98, `total da nota ${total}`);
     assert.deepEqual([sentTag('tPag', 'pag'), Number(sentTag('vPag', 'pag')), docOf(res).totalBrl], ['17', 300, 300]);
@@ -1284,3 +1294,158 @@ test('FIS-62: com o plano encerrado, a loja vê, baixa, cancela e conclui as not
   const canceled = await post(`/documents/${issued.id}/cancel`, { reason: 'Venda desfeita a pedido do cliente' });
   assert.equal(docOf(canceled)?.status ?? canceled.json?.status, 'canceled', canceled.text);
 });
+
+test('FIS-67: exclusão de IBS/CBS da base do ICMS em 2027 aplica processo no fisco e é espelhada na devolução da venda', async (t) => {
+  at(t, '2027-03-02T15:00:00Z');
+  const proc = '1005586-56.2026.8.26.0562';
+  await setFiscal({
+    taxRegime: 'regime_regular',
+    crt: '3',
+    taxSetup: {
+      version: 1,
+      cnpj: SYNTHETIC_STORE_1_CNPJ,
+      uf: 'SP',
+      regime: 'regime_regular',
+      confirmedAt: '2027-03-01T12:00:00.000Z',
+      confirmedByName: 'Dono',
+      reviewBy: '2027-09-01',
+      hash: 'test-hash',
+      profit: 'presumido',
+      icmsPercent: 18,
+      groups: {},
+      ncmRules: [],
+      newProducts: { active: false },
+      excludeIbsCbsFromIcmsBase: true,
+      icmsBaseProcessNumber: proc,
+    },
+  });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, pisPercent: 1.65, cofinsPercent: 7.6, ...TAXES });
+  const sale = await nfce({ clientTransactionId: 'fis67-sale', items: [item({ qty: 2 })] });
+  assert.equal(sale.status, 201, sale.text);
+  const [saleLine] = readXmlItems(h.gov.lastNote);
+  const num = (name: string, from = saleLine) => Number(readXmlTag(from, name));
+  assert.equal(num('vProd'), 276.22);
+  assert.equal(num('vBC', readXmlBlock(saleLine, 'ICMS')), 276.22);
+  assert.equal(num('vICMS', readXmlBlock(saleLine, 'ICMS')), 49.72);
+  assert.equal(num('vBC', readXmlBlock(saleLine, 'IBSCBS')), 226.5);
+  assert.ok(sentTag('infAdFisco').includes(proc), `infAdFisco deveria citar ${proc}: ${sentTag('infAdFisco')}`);
+
+  // Loja volta ao padrão (IBS/CBS na base), mas a devolução da venda anterior espelha a venda original.
+  await h.db.doc(`${S}/settings/fiscal`).update({ 'taxSetup.excludeIbsCbsFromIcmsBase': false, 'taxSetup.icmsBaseProcessNumber': '' });
+  const saleDoc = docOf(sale);
+  const ret = await nfe({
+    clientTransactionId: 'fis67-ret',
+    isReturn: true,
+    referenceAccessKey: String(saleDoc.accessKey),
+    items: [item({ qty: 2, originalItemNumber: 1, icmsPercent: 18, ...TAXES })],
+  });
+  assert.equal(ret.status, 201, ret.text);
+  const [retLine] = readXmlItems(h.gov.lastNote);
+  assert.equal(num('vProd', retLine), 276.22);
+  assert.equal(num('vBC', readXmlBlock(retLine, 'ICMS')), 276.22);
+  assert.equal(num('vICMS', readXmlBlock(retLine, 'ICMS')), 49.72);
+  assert.equal(num('vBC', readXmlBlock(retLine, 'IBSCBS')), 226.5);
+});
+
+test('FIS-68: devolução ao fornecedor em 2027 não remove IBS/CBS duas vezes e espelha a base do ICMS do XML da compra', async (t) => {
+  at(t, '2027-03-05T15:00:00Z');
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  const build2027PurchaseXml = (params: {
+    accessKey: string;
+    number: number;
+    vProd: string;
+    vBC: string;
+    vICMS: string;
+    vIbsBc: string;
+    vIBS: string;
+    vCBS: string;
+    vNFTot: string;
+  }) =>
+    `<?xml version="1.0" encoding="UTF-8"?><nfeProc versao="4.00"><NFe><infNFe Id="NFe${params.accessKey}" versao="4.00">` +
+    `<ide><cUF>35</cUF><mod>55</mod><serie>1</serie><nNF>${params.number}</nNF><dhEmi>2027-03-02T10:00:00-03:00</dhEmi></ide>` +
+    `<emit><CNPJ>${VALID_CNPJ}</CNPJ><xNome>Fornecedor 2027 Ltda</xNome>` +
+    `<enderEmit><xLgr>Rua B</xLgr><nro>5</nro><xBairro>Industrial</xBairro><cMun>3550308</cMun><xMun>São Paulo</xMun><UF>SP</UF><CEP>01001000</CEP></enderEmit><IE>123456789</IE></emit>` +
+    `<dest><CNPJ>${SYNTHETIC_STORE_1_CNPJ}</CNPJ><xNome>CampoPet Loja Alpha</xNome></dest>` +
+    `<det nItem="1"><prod><cProd>R1</cProd><xProd>Ração 2027</xProd><NCM>23091000</NCM><CFOP>5102</CFOP><uCom>UN</uCom><qCom>1</qCom><vUnCom>${params.vProd}</vUnCom><vProd>${params.vProd}</vProd></prod>` +
+    `<imposto><ICMS><ICMS00><orig>0</orig><CST>00</CST><vBC>${params.vBC}</vBC><pICMS>12.0000</pICMS><vICMS>${params.vICMS}</vICMS></ICMS00></ICMS>` +
+    `<PIS><PISNT><CST>08</CST></PISNT></PIS><COFINS><COFINSNT><CST>08</CST></COFINSNT></COFINS>` +
+    `<IBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><vBC>${params.vIbsBc}</vBC>` +
+    `<gIBSUF><pIBSUF>0.0500</pIBSUF><vIBSUF>0.05</vIBSUF></gIBSUF>` +
+    `<gIBSMun><pIBSMun>0.0500</pIBSMun><vIBSMun>0.05</vIBSMun></gIBSMun><vIBS>${params.vIBS}</vIBS>` +
+    `<gCBS><pCBS>10.4000</pCBS><vCBS>${params.vCBS}</vCBS></gCBS></gIBSCBS></IBSCBS></imposto></det>` +
+    `<total><ICMSTot><vNF>${params.vProd}</vNF></ICMSTot><vNFTot>${params.vNFTot}</vNFTot></total>` +
+    `</infNFe></NFe></nfeProc>`;
+
+  // Caso A: fornecedor incluiu IBS/CBS na base do ICMS (referência SEFA-PR/Caneva).
+  const keyIn = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7201, yymm: '2703' });
+  const xmlIn = build2027PurchaseXml({
+    accessKey: keyIn,
+    number: 7201,
+    vProd: '115.07',
+    vBC: '125.57',
+    vICMS: '15.07',
+    vIbsBc: '100.00',
+    vIBS: '0.10',
+    vCBS: '10.40',
+    vNFTot: '125.57',
+  });
+  await h.db.doc(`${S}/fiscalInbound/n7201`).set({ id: 'n7201', accessKey: keyIn, issuedAt: '2027-03-02', xmlContent: xmlIn, manifestStatus: 'confirmacao' });
+  const srcIn = (await h.request('GET', `${API}/return-source/${keyIn}`, { token: admin })).json?.source as Json;
+  const origIn = (srcIn.items as Json[])[0];
+  assert.deepEqual([origIn.unitPrice, origIn.icmsPercent, origIn.ibsCbsClass], [115.07, 12, '000001']);
+  const retIn = await nfe({
+    clientTransactionId: 'fis68-in',
+    customerName: 'Fornecedor 2027 Ltda',
+    customerDocument: VALID_CNPJ,
+    customerAddress: srcIn.partyAddress,
+    customerUf: 'SP',
+    customerStateRegistration: srcIn.partyStateRegistration,
+    isReturn: true,
+    referenceAccessKey: keyIn,
+    items: [{ ...origIn, cfop: '', qty: 1, originalItemNumber: 1 }],
+  });
+  assert.equal(retIn.status, 201, retIn.text);
+  const [lineIn] = readXmlItems(h.gov.lastNote);
+  const num = (name: string, from: string) => Number(readXmlTag(from, name));
+  assert.equal(num('vProd', lineIn), 115.07);
+  assert.equal(num('vBC', readXmlBlock(lineIn, 'ICMS')), 125.57);
+  assert.equal(num('vICMS', readXmlBlock(lineIn, 'ICMS')), 15.07);
+  assert.equal(num('vBC', readXmlBlock(lineIn, 'IBSCBS')), 100);
+  assert.equal(num('vItem', lineIn), 125.57);
+
+  // Caso B: fornecedor excluiu IBS/CBS da base do ICMS.
+  const keyOut = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7202, yymm: '2703' });
+  const xmlOut = build2027PurchaseXml({
+    accessKey: keyOut,
+    number: 7202,
+    vProd: '114.95',
+    vBC: '114.95',
+    vICMS: '13.79',
+    vIbsBc: '101.16',
+    vIBS: '0.10',
+    vCBS: '10.52',
+    vNFTot: '125.57',
+  });
+  await h.db.doc(`${S}/fiscalInbound/n7202`).set({ id: 'n7202', accessKey: keyOut, issuedAt: '2027-03-02', xmlContent: xmlOut, manifestStatus: 'confirmacao' });
+  const srcOut = (await h.request('GET', `${API}/return-source/${keyOut}`, { token: admin })).json?.source as Json;
+  const origOut = (srcOut.items as Json[])[0];
+  const retOut = await nfe({
+    clientTransactionId: 'fis68-out',
+    customerName: 'Fornecedor 2027 Ltda',
+    customerDocument: VALID_CNPJ,
+    customerAddress: srcOut.partyAddress,
+    customerUf: 'SP',
+    customerStateRegistration: srcOut.partyStateRegistration,
+    isReturn: true,
+    referenceAccessKey: keyOut,
+    items: [{ ...origOut, cfop: '', qty: 1, originalItemNumber: 1 }],
+  });
+  assert.equal(retOut.status, 201, retOut.text);
+  const [lineOut] = readXmlItems(h.gov.lastNote);
+  assert.equal(num('vProd', lineOut), 114.95);
+  assert.equal(num('vBC', readXmlBlock(lineOut, 'ICMS')), 114.95);
+  assert.equal(num('vICMS', readXmlBlock(lineOut, 'ICMS')), 13.79);
+  assert.equal(num('vBC', readXmlBlock(lineOut, 'IBSCBS')), 101.16);
+  assert.equal(num('vItem', lineOut), 125.57);
+});
+

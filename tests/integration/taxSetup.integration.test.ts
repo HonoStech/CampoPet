@@ -366,3 +366,39 @@ test('IMP-12: ao entrar na tabela pela tela do produto, vale o ajuste enviado; s
   assert.deepEqual((await sentTaxes('xampu')).slice(0, 3), ['500', '5405', '2001700']);
   assert.deepEqual([productOf('comum').taxChoice, productOf('xampu').stPaid], [undefined, true]);
 });
+
+test('IMP-13: em 2027 o regime regular inclui IBS/CBS na base do ICMS por padrão e exige confirmação assinada para excluir', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-03-05T15:00:00Z') });
+  await goRegular();
+  await addProduct('coleira', { taxByTable: true });
+
+  // Padrão: sem opt-out, não aparece o termo de exclusão e a nota inclui IBS/CBS na base do ICMS.
+  const defaultPreview = await preview(REGULAR);
+  assert.ok(!defaultPreview.confirmations.some((c) => c.includes('excluir IBS e CBS da base de cálculo do ICMS')));
+  await configure(REGULAR);
+  const resDefault = await nfce('coleira');
+  assert.equal(resDefault.status, 201, resDefault.text);
+  assert.equal(Number(sent('vBC', 'ICMS')), 100, 'base do ICMS inclui IBS/CBS por padrão');
+  assert.equal(readXmlTag(h.gov.lastNote, 'infAdFisco'), '');
+
+  // Opt-out assinado com número de processo: exige confirmação explícita e exclui IBS/CBS da base do ICMS.
+  const proc = '1005586-56.2026.8.26.0562';
+  const optOutPatch = { ...REGULAR, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: proc };
+  const optOutPreview = await preview(optOutPatch);
+  assert.ok(
+    optOutPreview.confirmations.some((c) => c.includes('excluir IBS e CBS da base de cálculo do ICMS') && c.includes(proc)),
+    `confirmação ausente: ${optOutPreview.confirmations.join(' | ')}`,
+  );
+  await configure(optOutPatch);
+  const saved = savedSetup();
+  assert.deepEqual([saved.excludeIbsCbsFromIcmsBase, saved.icmsBaseProcessNumber], [true, proc]);
+  const version = read(`taxSetupVersions/${saved.version}`);
+  assert.ok(((version.signature as Json).confirmations as string[]).some((c) => c.includes(proc)));
+
+  const resOptOut = await nfce('coleira');
+  assert.equal(resOptOut.status, 201, resOptOut.text);
+  const vProd = Number(sent('vProd'));
+  assert.equal(Number(sent('vBC', 'ICMS')), vProd, 'com opt-out, base do ICMS não inclui IBS/CBS');
+  assert.ok(readXmlTag(h.gov.lastNote, 'infAdFisco').includes(proc));
+});
+

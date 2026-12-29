@@ -80,6 +80,12 @@ export interface FiscalEmissionInput {
   /** Nota de entrada (tpNF 0): devolução de venda da própria loja. */
   isEntry?: boolean;
   referenceAccessKey?: string;
+  /** Em 2027+, a loja optou por excluir IBS e CBS da base do ICMS (ou espelha nota original que os excluiu). */
+  excludeIbsCbsFromIcmsBase?: boolean;
+  /** Processo judicial ou administrativo citado em infAdFisco quando a loja exclui IBS e CBS da base do ICMS. */
+  icmsBaseProcessNumber?: string;
+  /** Itens já vêm sem IBS/CBS no preço unitário (ex.: devolução de compra a partir de 01/03/2027). */
+  pricesExcludeIbsCbs?: boolean;
   items: FiscalEmissionItem[];
 }
 

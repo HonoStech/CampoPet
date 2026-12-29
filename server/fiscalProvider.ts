@@ -44,7 +44,7 @@ import {
   normalizeCpfOrCnpj,
   normalizeNfeAccessKey,
 } from '../src/lib/fiscalIdentifiers.ts';
-import { officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
+import { isTaxCollected, officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
 import { maskDocument } from '../src/lib/masking.ts';
 import { parseNfeSupplierXml } from '../src/lib/nfeXmlParser.ts';
 import { resolveEmissionTaxes, type EmissionOperation } from './emissionTaxes.ts';
@@ -57,6 +57,7 @@ import {
   normalizeFiscalEnvironment,
   removeCertificate,
   saveCertificate,
+  storeTaxSetup,
   toFiscalConfigDTO,
   type FiscalContext,
   type StoredFiscalSettings,
@@ -376,9 +377,10 @@ function parsePurchaseForReturn(xml: string): {
   items: FiscalDocumentItem[];
 } {
   const parsed = parseNfeSupplierXml(xml);
-  const tag = (block: string, name: string) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(block)?.[1]?.trim() || '';
-  const rate = (block: string, name: string) => (tag(block, name) ? Number(tag(block, name)) : undefined);
-  const emit = /<emit>([\s\S]*?)<\/emit>/.exec(xml)?.[1] || '';
+  const block = (src: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(src)?.[1] || '';
+  const tag = (src: string, name: string) => new RegExp(`<${name}>([^<]*)</${name}>`).exec(src)?.[1]?.trim() || '';
+  const rate = (src: string, name: string) => (tag(src, name) ? Number(tag(src, name)) : undefined);
+  const emit = block(xml, 'emit');
   const details = [...xml.matchAll(/<det\b[^>]*>([\s\S]*?)<\/det>/g)].map((m) => m[1]);
   return {
     party: {
@@ -396,22 +398,65 @@ function parsePurchaseForReturn(xml: string): {
         cep: tag(emit, 'CEP'),
       },
     },
-    items: parsed.items.map((it, idx) =>
-      stripUndefined({
+    items: parsed.items.map((it, idx) => {
+      const det = details[idx] || '';
+      const icms = block(det, 'ICMS') || det;
+      const pis = block(det, 'PIS') || det;
+      const cofins = block(det, 'COFINS') || det;
+      const ibsCbs = block(det, 'IBSCBS');
+      const pIbsUf = rate(ibsCbs, 'pIBSUF');
+      const pIbsMun = rate(ibsCbs, 'pIBSMun');
+      const ibsPercent =
+        pIbsUf !== undefined || pIbsMun !== undefined
+          ? Math.round(((pIbsUf ?? 0) + (pIbsMun ?? 0)) * 10_000) / 10_000
+          : undefined;
+      return stripUndefined({
         itemNumber: Number(it.itemNumber) || idx + 1,
         name: it.name,
         ncm: it.ncm,
+        cest: it.cest || undefined,
+        origin: it.taxes.origin || undefined,
+        csosn: it.taxes.situation || undefined,
         unit: it.unit,
         qty: it.quantity,
         unitPrice: it.unitPrice,
         discountBrl: it.discountBrl,
-        icmsPercent: rate(details[idx] || '', 'pICMS'),
-        pisPercent: rate(details[idx] || '', 'pPIS'),
-        cofinsPercent: rate(details[idx] || '', 'pCOFINS'),
-        ibsCbsClass: tag(details[idx] || '', 'cClassTrib') || undefined,
-      }),
-    ),
+        icmsPercent: rate(icms, 'pICMS'),
+        icmsReductionPercent: rate(icms, 'pRedBC'),
+        fcpPercent: rate(icms, 'pFCP'),
+        pisPercent: rate(pis, 'pPIS'),
+        cofinsPercent: rate(cofins, 'pCOFINS'),
+        ibsPercent,
+        cbsPercent: rate(ibsCbs, 'pCBS'),
+        ibsCbsClass: it.taxes.ibsCbsClass || tag(det, 'cClassTrib') || undefined,
+      });
+    }),
   };
+}
+
+/** Confere no XML de compra (2027+) se o fornecedor excluiu IBS e CBS da base de cálculo do ICMS. */
+function didSupplierExcludeIbsCbsFromIcmsBase(xml: string): boolean {
+  const parsed = parseNfeSupplierXml(xml);
+  const block = (src: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(src)?.[1] || '';
+  const num = (src: string, name: string) => {
+    const raw = new RegExp(`<${name}>([^<]*)</${name}>`).exec(src)?.[1]?.trim();
+    return raw ? Number(raw) : 0;
+  };
+  const details = [...xml.matchAll(/<det\b[^>]*>([\s\S]*?)<\/det>/g)].map((m) => m[1]);
+  for (let idx = 0; idx < parsed.items.length; idx += 1) {
+    const it = parsed.items[idx];
+    if (!(it.taxes.ibsCbsBrl > 0)) continue;
+    const icms = block(details[idx] || '', 'ICMS');
+    const vBc = num(icms, 'vBC');
+    if (!(vBc > 0)) continue;
+    const redFactor = 1 - num(icms, 'pRedBC') / 100;
+    const goodsBase = it.totalBrl - it.discountBrl + it.freightBrl + it.insuranceBrl + it.otherBrl;
+    const expectedExcluded = goodsBase * redFactor;
+    const expectedIncluded = (goodsBase + it.taxes.ibsCbsBrl) * redFactor;
+    if (expectedIncluded - expectedExcluded <= 0.015) continue;
+    return Math.abs(vBc - expectedExcluded) < Math.abs(vBc - expectedIncluded);
+  }
+  return false;
 }
 
 /** `pedido` → `pedido-r2` → `pedido-r3`. */
@@ -1321,6 +1366,34 @@ export class FiscalService {
       return { ...it, itemTotalBrl: norm.itemTotalBrl, discountBrl: norm.itemDiscountBrl, ...(ibsCbs ? { ibsCbs } : {}) };
     });
 
+    const activeSetup = storeTaxSetup(ctx).setup;
+    let excludeIbsCbsFromIcmsBase = taxRegime === 'regime_regular' && activeSetup?.excludeIbsCbsFromIcmsBase === true;
+    let icmsBaseProcessNumber = excludeIbsCbsFromIcmsBase ? activeSetup?.icmsBaseProcessNumber : undefined;
+    let pricesExcludeIbsCbs = false;
+    if (input.isReturn && referenceAccessKey && taxRegime === 'regime_regular' && isTaxCollected(taxDate)) {
+      if (isEntry) {
+        // Devolução de venda: espelha como a venda original formou a base do ICMS.
+        const orig = await this.findDocumentRef(input.storeId, referenceAccessKey);
+        if (orig) {
+          excludeIbsCbsFromIcmsBase = orig.doc.excludeIbsCbsFromIcmsBase === true;
+          if (!excludeIbsCbsFromIcmsBase) icmsBaseProcessNumber = undefined;
+        }
+      } else {
+        // Devolução de compra: o XML do fornecedor já traz <vUnCom> sem IBS/CBS e define se incluiu na base do ICMS.
+        pricesExcludeIbsCbs = true;
+        const snap = await adminDb
+          .collection(`stores/${input.storeId}/fiscalInbound`)
+          .where('accessKey', '==', referenceAccessKey)
+          .limit(1)
+          .get();
+        const xml = snap.empty ? '' : String((snap.docs[0].data() as InboundDfeDocument).xmlContent || '');
+        if (xml) {
+          excludeIbsCbsFromIcmsBase = didSupplierExcludeIbsCbsFromIcmsBase(xml);
+          if (!excludeIbsCbsFromIcmsBase) icmsBaseProcessNumber = undefined;
+        }
+      }
+    }
+
     const emission: Omit<FiscalEmissionInput, 'serie' | 'number'> = {
       externalRef: sale.externalRef,
       model: input.model,
@@ -1342,6 +1415,9 @@ export class FiscalService {
       isReturn: input.isReturn,
       isEntry,
       referenceAccessKey,
+      ...(excludeIbsCbsFromIcmsBase ? { excludeIbsCbsFromIcmsBase: true } : {}),
+      ...(icmsBaseProcessNumber ? { icmsBaseProcessNumber } : {}),
+      ...(pricesExcludeIbsCbs ? { pricesExcludeIbsCbs: true } : {}),
       items,
     };
     // Todo dado fiscal conta como correção: ajustar só o tributo ou o cadastro da loja já permite reenviar uma nota rejeitada.
@@ -1366,6 +1442,9 @@ export class FiscalService {
       totalBrl: accounting.totalBrl,
       isReturn: input.isReturn || undefined,
       referenceAccessKey,
+      ...(taxRegime === 'regime_regular' && isTaxCollected(taxDate) && excludeIbsCbsFromIcmsBase
+        ? { excludeIbsCbsFromIcmsBase: true }
+        : {}),
       items: items.map((it, idx) => ({
         itemNumber: idx + 1,
         originalItemNumber: it.originalItemNumber,

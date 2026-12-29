@@ -37,6 +37,8 @@ interface SetupForm {
   profit: NonNullable<TaxSetupDraft['profit']> | '';
   icmsPercent: string;
   fcpPercent: string;
+  includeIbsCbsInIcmsBase: boolean;
+  icmsBaseProcessNumber: string;
   groups: Record<TaxGroupKey, GroupForm>;
   ncmRules: TaxSetupDraft['ncmRules'];
   isNewActive: boolean;
@@ -51,6 +53,8 @@ const openForm = (draft: TaxSetupDraft): SetupForm => ({
   profit: draft.profit ?? '',
   icmsPercent: percentText(draft.icmsPercent),
   fcpPercent: percentText(draft.fcpPercent),
+  includeIbsCbsInIcmsBase: !draft.excludeIbsCbsFromIcmsBase,
+  icmsBaseProcessNumber: draft.icmsBaseProcessNumber ?? '',
   groups: byGroup((key) => ({ ...icmsForm(draft.groups[key]), purpose: draft.groups[key].purpose ?? '', usesLawList: !draft.groups[key].ignorePisCofinsList })),
   ncmRules: draft.ncmRules,
   isNewActive: draft.newProducts.active,
@@ -63,6 +67,8 @@ const readForm = (form: SetupForm) => ({
   profit: form.profit || undefined,
   icmsPercent: readPercent(form.icmsPercent),
   fcpPercent: readPercent(form.fcpPercent),
+  excludeIbsCbsFromIcmsBase: !form.includeIbsCbsInIcmsBase,
+  icmsBaseProcessNumber: !form.includeIbsCbsInIcmsBase ? form.icmsBaseProcessNumber : undefined,
   groups: byGroup((key) => {
     const { purpose, usesLawList, ...icms } = form.groups[key];
     return { ...readIcms(icms), purpose: purpose || undefined, ignorePisCofinsList: !usesLawList };
@@ -222,6 +228,41 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
                   {usual.fcp ? `, mais ${percentLabel(usual.fcp)} do fundo de pobreza` : ''} ({usual.law}, conferida em 17/12/2026). Confirme com o contador antes de escrever.
                 </p>
               )}
+              <div className="space-y-2 border-t border-[#DFD6BE] pt-3 dark:border-[#323A27]">
+                <label className="flex items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={form.includeIbsCbsInIcmsBase}
+                    onChange={(e) => change({ includeIbsCbsInIcmsBase: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#3D4C20]"
+                  />
+                  <span>
+                    <span className="font-semibold">Incluir IBS e CBS na base do ICMS a partir de 01/03/2027</span>
+                    <span className={`block ${TEXT}`}>
+                      É o entendimento publicado pelas secretarias estaduais de Fazenda. Só desmarque se a empresa tiver decisão judicial ou orientação expressa do contador.
+                    </span>
+                  </span>
+                </label>
+                {!form.includeIbsCbsInIcmsBase && (
+                  <div className={`${WARNING} space-y-2`}>
+                    <p>
+                      Ao desmarcar, o IBS e a CBS saem da base do ICMS a partir de 01/03/2027. A escolha entra no termo que você assina ao confirmar a tabela.
+                    </p>
+                    <label className={`${LABEL} max-w-md`}>
+                      Número do processo judicial ou administrativo (opcional)
+                      <input
+                        type="text"
+                        maxLength={60}
+                        placeholder="Ex.: 1005586-56.2026.8.26.0562"
+                        value={form.icmsBaseProcessNumber}
+                        onChange={(e) => change({ icmsBaseProcessNumber: e.target.value })}
+                        className={FIELD}
+                      />
+                    </label>
+                    <p className={TEXT}>Se informado, o número sai automaticamente no campo de informações ao fisco da nota.</p>
+                  </div>
+                )}
+              </div>
             </>
           )}
         </section>

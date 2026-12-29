@@ -513,6 +513,17 @@ export function cleanTaxSetupDraft(input: unknown, regime: TaxRegime): { draft: 
       if (isPercent(raw.fcpPercent, 5)) draft.fcpPercent = raw.fcpPercent as number;
       else problems.push('O fundo de pobreza (FCP) vai de 0% a 5%.');
     }
+    if (raw.excludeIbsCbsFromIcmsBase === true) {
+      draft.excludeIbsCbsFromIcmsBase = true;
+      const proc = String(raw.icmsBaseProcessNumber ?? '').trim().replace(/\s+/g, ' ');
+      if (proc) {
+        if (proc.length >= 4 && proc.length <= 60 && /^[0-9A-Za-z./_-]+( [0-9A-Za-z./_-]+)*$/.test(proc)) {
+          draft.icmsBaseProcessNumber = proc;
+        } else {
+          problems.push('O número do processo para excluir IBS e CBS da base do ICMS deve ter de 4 a 60 caracteres (letras, números, ponto, barra ou traço).');
+        }
+      }
+    }
   }
 
   const seen = new Set<string>();

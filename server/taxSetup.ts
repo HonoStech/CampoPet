@@ -51,6 +51,13 @@ function openDraft(ctx: FiscalContext, input: TaxDraftInput): { next: TaxSetup; 
     ...(newProducts.active
       ? [`Produto novo que chega em nota do fornecedor entra à venda sozinho, com ${percentLabel(newProducts.markupPercent)} sobre o custo.`]
       : []),
+    ...(store.regime === 'regime_regular' && draft.excludeIbsCbsFromIcmsBase
+      ? [
+          `Optei por excluir IBS e CBS da base de cálculo do ICMS a partir de 01/03/2027${
+            draft.icmsBaseProcessNumber ? ` (processo ${draft.icmsBaseProcessNumber})` : ''
+          }, ciente de que a posição das secretarias estaduais de Fazenda é pela inclusão e que a empresa assume a responsabilidade fiscal por essa escolha.`,
+        ]
+      : []),
     'Autorizo o CampoPet a usar esta tabela nas notas da loja a partir de agora. Produto ou nota com dúvida fica parado até a loja responder. A empresa continua responsável pelos impostos.',
   ];
   const version = (ctx.settings.taxSetup?.version ?? 0) + 1;

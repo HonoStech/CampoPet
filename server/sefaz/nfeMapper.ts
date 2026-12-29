@@ -16,7 +16,9 @@ import {
 } from '../../src/lib/fiscalAutomation.ts';
 import { normalizeCpfOrCnpj } from '../../src/lib/fiscalIdentifiers.ts';
 import {
+  computeCollectedItemTaxes,
   computeIcms,
+  effectiveIbsCbsRate,
   ibsCbsReductionPercent,
   isTaxCollected,
   officialIbsCbsRates,
@@ -289,7 +291,7 @@ function buildIbsCbs(item: FiscalEmissionItem, baseCents: number, reductionPerce
   const classTrib = String(item.ibsCbsClass || '').trim();
   const { state, city } = splitIbsRate(item.ibsCbs.pIBS, date);
   const entity = (percent: number) => {
-    const effective = Math.round(percent * (1 - reductionPercent / 100) * 10_000) / 10_000;
+    const effective = effectiveIbsCbsRate(percent, reductionPercent);
     return {
       aliquota: percent,
       valor: fromCents(percentOf(baseCents, effective)),
@@ -388,7 +390,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
   const contexts = input.items.map((it, idx) => readItemContext(input, it, idx, originUf));
 
   let split: TaxExclusiveItem[] | null = null;
-  if (taxesOnTop) {
+  if (taxesOnTop && !input.pricesExcludeIbsCbs) {
     split = splitTaxIncludedItems(
       input.items.map((it, idx) => {
         const ibs = it.ibsCbs ? splitIbsRate(it.ibsCbs.pIBS, taxDate) : { state: 0, city: 0 };
@@ -402,6 +404,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
           fcpPercent: contexts[idx].fcpPercent,
           reductionPercent: contexts[idx].reductionPercent,
           rates: { ibsState: ibs.state, ibsCity: ibs.city, cbs: it.ibsCbs?.pCBS ?? 0 },
+          excludeIbsCbsFromIcmsBase: input.excludeIbsCbsFromIcmsBase === true,
         };
       }),
     );
@@ -417,13 +420,20 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       additionsCents: toCents(additions[idx]),
     };
     const baseCents = amounts.productCents - amounts.discountCents + amounts.freightCents + amounts.additionsCents;
-    const icms = computeIcms(baseCents, ctx);
+    const ibsRates = it.ibsCbs ? splitIbsRate(it.ibsCbs.pIBS, taxDate) : { state: 0, city: 0 };
+    const icms = taxesOnTop
+      ? computeCollectedItemTaxes(baseCents, {
+          ...ctx,
+          rates: { ibsState: ibsRates.state, ibsCity: ibsRates.city, cbs: it.ibsCbs?.pCBS ?? 0 },
+          excludeIbsCbsFromIcmsBase: input.excludeIbsCbsFromIcmsBase === true,
+        }).icms
+      : computeIcms(baseCents, ctx);
     const icmsCents = icms.icmsCents + icms.fcpCents;
     const { pis, cofins } = buildPisCofins(regular, it, baseCents - icmsCents, taxDate);
     // A base do IBS/CBS não inclui os tributos que ele substitui (LC 214/2025, art. 12, § 2º).
     const ibsCbs = buildIbsCbs(
       it,
-      baseCents - icmsCents - toCents(pis.valor) - toCents(cofins.valor),
+      Math.max(0, baseCents - icmsCents - toCents(pis.valor) - toCents(cofins.valor)),
       ctx.reductionPercent,
       taxDate,
     );
@@ -473,6 +483,14 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       `Empresa do regime regular que vende a consumidor de outro estado precisa recolher o DIFAL para ${recipientUf}, e o CampoPet ainda não faz esse cálculo. Emita esta nota com o seu contador.`,
     );
   }
+  const fiscoNotices: string[] = [];
+  if (taxDate >= ZERO_RATE_CUT_START && products.some((p) => p.pis.cst === '06')) {
+    fiscoNotices.push(ZERO_RATE_CUT_NOTICE);
+  }
+  const icmsBaseProc = cleanText(input.icmsBaseProcessNumber, 60);
+  if (taxesOnTop && input.excludeIbsCbsFromIcmsBase && icmsBaseProc) {
+    fiscoNotices.push(`IBS E CBS EXCLUIDOS DA BASE DE CALCULO DO ICMS CONFORME PROCESSO ${icmsBaseProc}.`);
+  }
   return {
     identificacao: {
       naturezaOperacao: cleanText(
@@ -514,7 +532,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
     transporte: buildTransport(input, issuer),
     pagamento: { pagamentos: [buildPayment(input)] },
     ...(regular ? {} : { informacoesComplementares: SIMPLES_NOTICE[input.taxRegime === 'mei' ? 'mei' : 'simples_nacional'] }),
-    ...(taxDate >= ZERO_RATE_CUT_START && products.some((p) => p.pis.cst === '06') ? { informacoesFisco: ZERO_RATE_CUT_NOTICE } : {}),
+    ...(fiscoNotices.length > 0 ? { informacoesFisco: fiscoNotices.join(' ') } : {}),
     ...(taxesOnTop ? { valorTotalNota: fromCents(noteCents) } : {}),
   };
 }

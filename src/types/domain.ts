@@ -603,6 +603,8 @@ export interface FiscalDocument {
   items?: FiscalDocumentItem[];
   isReturn?: boolean;
   referenceAccessKey?: string;
+  /** Em notas do regime regular a partir de 01/03/2027: IBS e CBS ficaram fora da base do ICMS (ex.: decisão judicial). */
+  excludeIbsCbsFromIcmsBase?: boolean;
   attemptsHistory?: Array<{
     attempt: number;
     number: number;
@@ -678,6 +680,10 @@ export interface TaxSetupDraft {
   /** Só no regime regular: alíquota interna de ICMS e do fundo de pobreza (FCP) do estado da loja. */
   icmsPercent?: number;
   fcpPercent?: number;
+  /** Só no regime regular, a partir de 01/03/2027: exclui IBS e CBS da base do ICMS (ex.: decisão judicial). */
+  excludeIbsCbsFromIcmsBase?: boolean;
+  /** Processo judicial ou administrativo que respalda a exclusão acima (opcional, sai em infAdFisco). */
+  icmsBaseProcessNumber?: string;
   groups: Record<TaxGroupKey, TaxGroupRule>;
   ncmRules: NcmTaxRule[];
   /** Produto que chega em nota e a loja ainda não tem: entra inativo para conferir ou já à venda, com a margem dada. */
