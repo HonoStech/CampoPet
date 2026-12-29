@@ -20,7 +20,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- Claude Code (29/12/2026): os 35 apontamentos da revisão do CodeRabbit no PR nº 5 (código e testes). Não corrija os mesmos.
 
 ## O que falta no código
 
