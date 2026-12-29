@@ -10,12 +10,17 @@ import {
   SYNTHETIC_TOKENS,
   type FiscalIntegrationHarness,
 } from './harness.ts';
+import { signedNotice } from './fakeMercadoPago.ts';
 import { installProviderStub, type ProviderStub } from './providerStub.ts';
+import { forgetContractingSettings } from '../../server/contractingSettings.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
+import { encodeSelection, sanitizeAddons } from '../../src/lib/contracting.ts';
 import { ADDON_CATALOG } from '../../src/lib/plans.ts';
+import type { PlanId } from '../../src/types/domain.ts';
 
 let h: FiscalIntegrationHarness;
 let stub: ProviderStub;
+const SECRET = 'segredo-saas';
 const SUB = `organizations/${SYNTHETIC_ORG_1}/subscriptions/current`;
 const ENV_KEYS = [
   'MERCADOPAGO_SAAS_ACCESS_TOKEN',
@@ -23,6 +28,7 @@ const ENV_KEYS = [
   'MERCADOPAGO_BASE_URL',
   'BILLING_SANDBOX_ENABLED',
   'BILLING_ENFORCE_ALL_PLANS',
+  'APP_URL',
 ];
 const originalEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 
@@ -36,6 +42,25 @@ beforeEach(async () => {
   stub.reset();
   for (const k of ENV_KEYS) delete process.env[k];
   process.env.MERCADOPAGO_SAAS_ACCESS_TOKEN = 'APP_USR-saas-sintetico';
+  process.env.MERCADOPAGO_WEBHOOK_SECRET = SECRET;
+  process.env.APP_URL = 'https://app.campopet.test';
+  // Sem os termos publicados não há cobrança: a loja aceita o contrato antes de pagar.
+  forgetContractingSettings();
+  await h.db.doc('platformSettings/contracting').set({
+    provider: {
+      legalName: 'CampoPet Sistemas Ltda',
+      document: '11222333000181',
+      address: 'Rua das Flores, 100, Centro, Ribeirão Preto/SP',
+      contactEmail: 'contato@campopet.test',
+      contactPhone: '(16) 3600-0000',
+      privacyContact: 'privacidade@campopet.test',
+      forum: 'Ribeirão Preto/SP',
+    },
+    isEnabled: true,
+    hasReadTerms: true,
+    hasDataAddendum: true,
+    isSameCompany: true,
+  });
   await h.db.doc(SUB).update({ planId: 'starter', effectivePlanId: 'starter', addons: {} });
 });
 
@@ -67,14 +92,17 @@ function mpPayment(body: Record<string, unknown>, status = 200) {
   stub.handler = (c) => (c.method === 'GET' && /\/v1\/payments\/\d+$/.test(c.url) ? { status, body } : undefined);
 }
 
+/** Lê o termo do plano pedido, aceita quando ele é novo e abre a cobrança. */
 async function checkout(extra: Record<string, unknown> = {}) {
-  return h.request('POST', '/api/billing/checkout', {
-    token: admin,
-    body: { storeId: SYNTHETIC_STORE_1, targetPlanId: 'pro', billingCycle: 'monthly', paymentMethod: 'checkout_pro', ...extra },
-  });
+  const body = { storeId: SYNTHETIC_STORE_1, targetPlanId: 'pro', billingCycle: 'monthly', paymentMethod: 'checkout_pro', ...extra };
+  const plan = encodeSelection({ planId: body.targetPlanId as PlanId, billingCycle: 'monthly', addons: sanitizeAddons(extra.addons, body.targetPlanId as PlanId) });
+  const asked = await h.request('GET', `/api/billing/terms?storeId=${SYNTHETIC_STORE_1}&plan=${plan}&method=${body.paymentMethod}`, { token: admin });
+  const terms = asked.json?.terms as { hash: string; confirmations: string[] } | null | undefined;
+  const acceptance = terms ? { termHash: terms.hash, confirmations: terms.confirmations.map(() => true), declaredName: 'Dona da Loja', jobTitle: 'Sócia' } : {};
+  return h.request('POST', '/api/billing/checkout', { token: admin, body: { addons: {}, ...body, ...acceptance } });
 }
 
-const webhook = (id: number, headers: Record<string, string> = {}) =>
+const webhook = (id: number, headers: Record<string, string> = signedNotice(SECRET, String(id))) =>
   h.request('POST', '/api/webhooks/mercadopago', { headers, body: { type: 'payment', data: { id } } });
 
 const subscription = async () => (await h.db.doc(SUB).get()).data() as Record<string, unknown>;
@@ -194,9 +222,8 @@ test('SAAS-10: add-ons pagos na fatura são ativados e quantidades inválidas s�
 
 test('SAAS-11: com segredo configurado, webhook sem assinatura válida é recusado', async () => {
   const { invoice, reference } = await createLiveInvoice();
-  process.env.MERCADOPAGO_WEBHOOK_SECRET = 'segredo-saas';
   mpPayment({ status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl });
-  assert.equal((await webhook(9001)).status, 401);
+  assert.equal((await webhook(9001, {})).status, 401);
   assert.equal((await webhook(9001, { 'x-signature': 'ts=1,v1=abc' })).status, 401);
   assert.equal((await subscription()).planId, 'starter');
 });
@@ -246,8 +273,14 @@ const usePaidFeature = () =>
     },
   });
 
-const setAddon = (addonId: string, delta: number) =>
-  h.request('POST', '/api/billing/addons', { token: admin, body: { storeId: SYNTHETIC_STORE_1, addonId, delta } });
+/** Desliga na hora; para ligar, lê o resumo com o valor e confirma. */
+const setAddon = async (addonId: string, delta: number) => {
+  const send = (extra: Record<string, unknown> = {}) =>
+    h.request('POST', '/api/billing/addons', { token: admin, body: { storeId: SYNTHETIC_STORE_1, addonId, delta, ...extra } });
+  const asked = await send();
+  const terms = asked.json?.terms as { hash: string } | undefined;
+  return terms ? send({ termHash: terms.hash }) : asked;
+};
 
 const invoicesOf = async () =>
   (await h.db.collection(`organizations/${SYNTHETIC_ORG_1}/invoices`).get()).docs.map((d) => d.data() as Record<string, unknown>);
@@ -265,7 +298,7 @@ function mpCard(id: string, answers: Record<string, Record<string, unknown>> = {
 }
 
 const event = (type: string, id: string | number) =>
-  h.request('POST', '/api/webhooks/mercadopago', { body: { type, data: { id } } });
+  h.request('POST', '/api/webhooks/mercadopago', { headers: signedNotice(SECRET, String(id)), body: { type, data: { id } } });
 
 async function subscribeByCard(preapprovalId: string, planId = 'pro') {
   mpCard(preapprovalId);

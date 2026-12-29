@@ -89,7 +89,6 @@ import { registerTeamRoutes } from './routes/teamRoutes.ts';
 import { registerPushRoutes } from './routes/pushRoutes.ts';
 import type { CallerAccessResult, RouteContext } from './routes/routeContext.ts';
 import {
-  changeSubscriptionAddon,
   confirmSimulatedInvoice,
   refreshOpenInvoices,
 } from './saasBilling.ts';
@@ -738,10 +737,12 @@ export function createApiApp(): express.Express {
       const activeStores = storeDocs
         .map((d) => ({ ...(d.data() as Omit<StoreTenant, 'id'>), id: d.id }))
         .filter((s) => s.status !== 'suspended');
+      // Caixa e estoquista precisam saber se o plano está em dia, e não quanto a empresa paga.
+      const { monthlyRecurringBrl, addonsBrl, endRequest, ...planOnly } = state.subscription;
 
       res.status(200).json({
         organization: state.organization,
-        subscription: state.subscription,
+        subscription: isManaging ? { ...planOnly, monthlyRecurringBrl, addonsBrl, endRequest } : planOnly,
         usage: team ? { ...state.usage, activeUsersCount: countSeats(team) } : state.usage,
         quotas: {
           ...quotas,
@@ -753,6 +754,7 @@ export function createApiApp(): express.Express {
         }),
         contracts,
         isStoreSuspended: store.status === 'suspended',
+        suspensionReason: store.status === 'suspended' ? store.suspensionReason || '' : '',
         // Só o administrador entra nas filiais. O gerente transfere estoque para elas: basta saber o nome.
         stores: store.isDemo || effectiveRole === 'admin' ? activeStores : [store],
         transferTargets: activeStores.filter((s) => s.id !== storeId).map(({ id, name }) => ({ id, name })),
@@ -791,40 +793,6 @@ export function createApiApp(): express.Express {
       res.status(200).json({ ok: true, subscription, correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'SANDBOX_CONFIRM_ERROR', 'Falha ao ativar plano.', correlationId);
-    }
-  });
-
-  app.post('/api/billing/addons', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const decoded = await verifyBearerToken(req.headers.authorization);
-      const body = (req.body || {}) as {
-        storeId?: string;
-        addonId?: AddonId;
-        delta?: number;
-      };
-      const storeId = String(body.storeId || '').trim();
-      if (!VALID_ID_RE.test(storeId) || !body.addonId) {
-        res.status(400).json({ error: 'INVALID_INPUT', correlationId });
-        return;
-      }
-      const access = await resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole !== 'admin') {
-        res.status(403).json({ error: 'FORBIDDEN', correlationId });
-        return;
-      }
-
-      const result = await changeSubscriptionAddon({
-        storeId,
-        store: access.store,
-        addonId: body.addonId,
-        delta: Number(body.delta ?? 1),
-        payerEmail: decoded.email || access.store.ownerEmail,
-        correlationId,
-      });
-      res.status(200).json({ ok: true, ...result, correlationId });
-    } catch (err) {
-      sendErrorResponse(res, err, 'ADDON_ERROR', 'Falha ao atualizar add-on.', correlationId);
     }
   });
 

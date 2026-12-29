@@ -37,7 +37,7 @@ export interface TaxDraftInput {
 function openDraft(ctx: FiscalContext, input: TaxDraftInput): { next: TaxSetup; problems: string[]; confirmations: string[]; hash: string } {
   const { draft, problems } = cleanTaxSetupDraft(input.draft, ctx.taxRegime);
   const store = { cnpj: ctx.issuer.cnpj, uf: ctx.uf, regime: ctx.taxRegime };
-  if (!store.cnpj || !store.uf) problems.unshift('Preencha antes o CNPJ e o município da loja em Configuração.');
+  if (!store.cnpj || !store.uf) problems.unshift('Preencha antes o CNPJ e o município da loja na aba "Empresa e certificado".');
   const { newProducts, accountantName, accountantCrc } = draft;
   const confirmations = [
     `Sou responsável pela loja ${ctx.issuer.razaoSocial || 'sem razão social'}, CNPJ ${store.cnpj ? formatCnpj(store.cnpj) : 'não informado'}, e o regime ${REGIME_TEXT[store.regime]} é o que consta na Receita Federal e na SEFAZ de ${store.uf || 'estado não informado'}.`,
@@ -45,7 +45,7 @@ function openDraft(ctx: FiscalContext, input: TaxDraftInput): { next: TaxSetup; 
       ? `A tabela foi conferida pelo contador ${accountantName}, CRC ${accountantCrc}.`
       : 'A tabela foi conferida pela própria loja, sem contador.',
     ...(store.regime === 'simples_nacional'
-      ? ['A empresa não passou do sublimite do Simples e não escolheu pagar o IBS e a CBS fora do DAS.']
+      ? ['A empresa não passou do limite de faturamento do Simples para o ICMS (sublimite) e não escolheu pagar o IBS e a CBS separados da guia do Simples (DAS).']
       : []),
     ...(input.includeExisting ? ['Os produtos já cadastrados passam a seguir a tabela, no lugar dos códigos digitados.'] : []),
     ...(newProducts.active
@@ -58,7 +58,7 @@ function openDraft(ctx: FiscalContext, input: TaxDraftInput): { next: TaxSetup; 
           }, ciente de que a posição das secretarias estaduais de Fazenda é pela inclusão e que a empresa assume a responsabilidade fiscal por essa escolha.`,
         ]
       : []),
-    'Autorizo o CampoPet a usar esta tabela nas notas da loja a partir de agora. Produto ou nota com dúvida fica parado até a loja responder. A empresa continua responsável pelos impostos.',
+    'Autorizo o CampoPet a usar esta tabela nas notas da loja a partir de agora. Produto ou nota sem um dado obrigatório fica parado até a loja responder. Aviso para conferir com o contador não para a nota. A empresa continua responsável pelos impostos.',
   ];
   const version = (ctx.settings.taxSetup?.version ?? 0) + 1;
   const signed = JSON.stringify({ version, store, draft, includeExisting: input.includeExisting, confirmations });

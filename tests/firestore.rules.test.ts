@@ -400,12 +400,15 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
         for (const id of ['org_1', 'org_2']) {
           await setDoc(doc(db, 'organizations', id), { name: id });
           await setDoc(doc(db, 'organizations', id, 'invoices', 'inv_1'), { amountBrl: 10 });
+          await setDoc(doc(db, 'organizations', id, 'subscriptions', 'current'), { planId: 'pro', monthlyRecurringBrl: 239.9 });
         }
         await setDoc(doc(db, 'users', 'dona'), profile('dona', 'admin', 'org_matriz'));
         await setDoc(doc(db, 'users', 'caixa'), profile('caixa', 'cashier', 'org_matriz'));
         await setDoc(doc(db, 'users', 'gerencia'), profile('gerencia', 'manager', 'org_matriz'));
         // Cadastro adulterado antes da correção: continua no banco e não pode abrir a outra empresa.
         await setDoc(doc(db, 'users', 'intruso'), profile('intruso', 'admin', 'org_outra', { organizationId: 'org_1' }));
+        await setDoc(doc(db, 'contracts', 'ctr_1'), { organizationId: 'org_1', uid: 'dona' });
+        await setDoc(doc(db, 'contractAcceptances', 'ctr_1'), { organizationId: 'org_1', uid: 'dona', ip: '203.0.113.7' });
         await setDoc(doc(db, 'storeInvites', 'inv_gerente'), {
           email: 'gerente@x.com', storeId: 'org_outra', storeName: 'Outra', role: 'manager', active: true, createdByUid: 'intruso', createdAt: now, updatedAt: now,
         });
@@ -493,6 +496,31 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       }
       await assertFails(team('caixa'));
       await assertFails(team('intruso'));
+    });
+
+    it('contrato e aceite só passam pelo servidor, e o valor do plano só chega a quem administra', async () => {
+      for (const uid of ['dona', 'gerencia', 'caixa', 'intruso']) {
+        const db = as(uid);
+        for (const name of ['contracts', 'contractAcceptances']) {
+          await assertFails(getDoc(doc(db, name, 'ctr_1')));
+          await assertFails(getDocs(query(collection(db, name), where('uid', '==', uid))));
+          await assertFails(setDoc(doc(db, name, 'ctr_1'), { organizationId: 'org_1', uid }));
+        }
+        const plan = getDoc(doc(db, 'organizations', 'org_1', 'subscriptions', 'current'));
+        await (['dona', 'gerencia'].includes(uid) ? assertSucceeds(plan) : assertFails(plan));
+      }
+    });
+
+    it('só o administrador geral suspende a loja, com o motivo em até 500 letras', async () => {
+      const suspend = (suspensionReason: string) => ({ status: 'suspended', suspensionReason, updatedAt: serverTimestamp() });
+      const ref = ['stores', 'org_outra'] as const;
+      const superDb = testEnv
+        .authenticatedContext('super_1', { email: 'superadmin@campopet.example', email_verified: true, super_admin: true })
+        .firestore();
+      await assertFails(updateDoc(doc(as('intruso'), ...ref), suspend('Motivo escrito pela loja')));
+      await assertFails(updateDoc(doc(superDb, ...ref), suspend('x'.repeat(501))));
+      await assertSucceeds(updateDoc(doc(superDb, ...ref), suspend('Certificado de outra empresa. Corrija até 10/01.')));
+      await assertSucceeds(updateDoc(doc(superDb, ...ref), { status: 'active', suspensionReason: '', updatedAt: serverTimestamp() }));
     });
 
     it('quem administra a matriz entra na filial da mesma empresa; gerente e caixa ficam só na loja deles', async () => {

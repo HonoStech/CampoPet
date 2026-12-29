@@ -227,7 +227,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
                     ? 'Trial 20 dias (Essential)'
                     : PLAN_CATALOG[activePlanId].name}{' '}
                   · {activeCycle === 'annual' ? 'Anual' : 'Mensal'} (
-                  {formatBRL(sub.monthlyRecurringBrl)}/mês) · PDVs:{' '}
+                  {formatBRL(sub.monthlyRecurringBrl ?? 0)}/mês) · PDVs:{' '}
                   {usage.activeRegistersCount}/
                   {quotas.maxRegisters === -1 ? '∞' : quotas.maxRegisters} · Notas:{' '}
                   {usage.fiscalDocumentsCount}/{quotas.fiscalMonthlyQuota} · Lojas:{' '}

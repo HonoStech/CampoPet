@@ -163,9 +163,10 @@ service cloud.firestore {
           'contactPhone', 'maxUsers', 'cnpj', 'stateRegistration', 'taxRegime',
           'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt', 'notaasCompanyId',
           'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber',
-          'isDemo', 'createdByUid', 'createdAt', 'updatedAt'
+          'isDemo', 'suspensionReason', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && (!('organizationId' in d) || strRange(d.organizationId, 0, 128))
+        && (!('suspensionReason' in d) || strRange(d.suspensionReason, 0, 500))
         && strRange(d.name, 2, 120)
         && strRange(d.cityUf, 2, 80)
         && d.status in ['active', 'trial', 'suspended']
@@ -658,10 +659,11 @@ service cloud.firestore {
       allow list: if isSuperAdmin();
       allow write: if false;
 
+      // O plano traz quanto a empresa paga: caixa e estoquista recebem do servidor só o que precisam.
       match /subscriptions/{subId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          isSameOrganization(orgId) ||
+          (isSameOrganization(orgId) && userDoc().role in ['admin', 'manager']) ||
           (orgId == 'org_demo_campopet' && isVerifiedUser())
         );
         allow write: if false;

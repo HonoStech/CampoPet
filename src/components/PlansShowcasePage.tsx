@@ -50,7 +50,7 @@ const COMPARISON_ROWS: Array<{
     pro: 'Sem limite',
   },
   {
-    label: 'Pessoas com acesso',
+    label: 'Pessoas com acesso, contando os convites em aberto',
     starter: 'Até 2',
     essential: 'Até 5',
     pro: 'Sem limite (teto técnico de 500)',
@@ -80,7 +80,7 @@ const COMPARISON_ROWS: Array<{
     pro: 'Incluído',
   },
   {
-    label: 'Notas fiscais (NFC-e, NF-e e NFS-e), manuais ou automáticas',
+    label: 'Notas fiscais: NFC-e e NF-e, manuais ou automáticas, e NFS-e manual',
     starter: 'Com adicional (150 por mês)',
     essential: '500 por mês',
     pro: '1.500 por mês',

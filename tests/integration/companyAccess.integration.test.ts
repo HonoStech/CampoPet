@@ -90,3 +90,24 @@ test('ACC-05: só o administrador recebe os dados das filiais; o gerente vê o n
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [[SYNTHETIC_STORE_1], targets]);
   for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) assert.deepEqual(await seen(token), [[SYNTHETIC_STORE_1], []]);
 });
+
+test('ACC-06: caixa e estoquista sabem se o plano está em dia, e não quanto a empresa paga', async () => {
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ monthlyRecurringBrl: 239.9, addonsBrl: { addon_extra_register: 49.9 } });
+  const seen = async (token: string) => (await billing(token, SYNTHETIC_STORE_1)).json?.subscription as Record<string, unknown>;
+  for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) {
+    const plan = await seen(token);
+    assert.deepEqual([plan.status, plan.monthlyRecurringBrl, plan.addonsBrl], ['active', undefined, undefined]);
+  }
+  for (const token of [SYNTHETIC_TOKENS.adminS1, SYNTHETIC_TOKENS.managerS1]) {
+    assert.equal((await seen(token)).monthlyRecurringBrl, 239.9);
+  }
+});
+
+test('ACC-07: quem tem a loja suspensa lê o motivo escrito por quem suspendeu', async () => {
+  const reason = 'Certificado de outra empresa. Corrija até 10/01.';
+  const seen = async () => (await billing(SYNTHETIC_TOKENS.adminS1, SYNTHETIC_STORE_1)).json?.suspensionReason;
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ status: 'suspended', suspensionReason: reason });
+  assert.equal(await seen(), reason);
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).update({ status: 'active' });
+  assert.equal(await seen(), '', 'loja liberada não mostra motivo antigo');
+});

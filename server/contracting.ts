@@ -2,8 +2,11 @@
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { quotePlan, worksInAStore, type PlanPaymentMethod, type PlanSelection } from '../src/lib/contracting.ts';
+import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { isValidCnpj, normalizeCnpj } from '../src/lib/fiscalIdentifiers.ts';
+import { PLAN_CATALOG } from '../src/lib/plans.ts';
 import type {
+  AddonTerms,
   BillingInvoice,
   ContractAcceptance,
   ContractCompany,
@@ -16,13 +19,25 @@ import type {
 } from '../src/types/domain.ts';
 import { storesWithCnpj } from './contractProvisioning.ts';
 import { openProvider, requireOpenContracting } from './contractingSettings.ts';
-import { buildContractTerms } from './contractTerms.ts';
+import { buildAddonTerms, buildContractTerms } from './contractTerms.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
 import { PaymentError } from './paymentAdapters.ts';
-import { assertBillingConfigured, cancelPendingInvoice, createPlanCharge, refreshPendingInvoice, writeInvoice, type CheckoutMode } from './saasBilling.ts';
-import { closeCharge, isSimulatedInvoice } from './saasSettlement.ts';
+import {
+  addDemoAddon,
+  assertBillingConfigured,
+  cancelPendingInvoice,
+  chargeAddon,
+  createPlanCharge,
+  priceAddonOrder,
+  refreshPendingInvoice,
+  removeAddon,
+  writeInvoice,
+  type CheckoutMode,
+} from './saasBilling.ts';
+import { closeCharge, hasActiveRecurrence, isSimulatedInvoice } from './saasSettlement.ts';
 import { makeServerId } from './serverIds.ts';
+import { countSeats, readTeam } from './storeTeam.ts';
 
 /** Um link com menos tempo que isto não vale a pena entregar de novo. */
 const MIN_LINK_MS = 60 * 60_000;
@@ -44,6 +59,16 @@ export interface AcceptanceInput {
   declaredName?: unknown;
   jobTitle?: unknown;
 }
+
+/** De onde veio o aceite: conta, endereço, porta e navegador. */
+const proofOf = (signer: Signer) => ({
+  email: signer.email,
+  emailVerified: true,
+  ip: signer.ip.slice(0, 60),
+  port: signer.port.slice(0, 10),
+  userAgent: signer.userAgent.slice(0, 300),
+  correlationId: signer.correlationId,
+});
 
 const oneLine = (raw: unknown, max: number) => String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 
@@ -184,12 +209,7 @@ async function openCharge(request: OpenRequest): Promise<OpenedCharge> {
           paymentMethod,
           declaredName,
           jobTitle,
-          email: signer.email,
-          emailVerified: true,
-          ip: signer.ip.slice(0, 60),
-          port: signer.port.slice(0, 10),
-          userAgent: signer.userAgent.slice(0, 300),
-          correlationId: signer.correlationId,
+          ...proofOf(signer),
           previousContractId: request.currentContractId || '',
         };
         tx.set(adminDb.doc(`contracts/${contractId}`), { ...contract, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
@@ -296,17 +316,70 @@ async function hasAcceptedSameTerms(subscription: OrganizationSubscription, term
   return contract?.status === 'active' && contract.termHash === termHash;
 }
 
-/** Termo que a loja precisa aceitar antes de pagar; nulo quando já aceitou o mesmo texto ou quando a contratação está fechada. */
+/**
+ * A empresa já passa do limite do plano menor: pagar deixaria a equipe sem poder convidar ninguém, sem saber por quê.
+ * Renovar o mesmo limite continua valendo, e a loja suspensa também passa: sem acesso às telas, ela não teria como ajustar.
+ */
+async function assertUsageFits(subscription: OrganizationSubscription, store: StoreTenant, selection: PlanSelection): Promise<void> {
+  if (store.status === 'suspended') return;
+  const now = computeEffectiveQuotas(subscription);
+  const next = computeEffectiveQuotas({ ...selection, status: 'active' });
+  const shrinks = (from: number, to: number) => to !== -1 && (from === -1 || to < from);
+  const [team, stores] = await Promise.all([
+    shrinks(now.maxUsers, next.maxUsers) ? readTeam(subscription.organizationId, store.id) : null,
+    shrinks(now.maxStores, next.maxStores) ? adminDb.collection('stores').where('organizationId', '==', subscription.organizationId).get() : null,
+  ]);
+  const people = team ? countSeats(team) : 0;
+  const openStores = stores ? stores.docs.filter((d) => d.data().status !== 'suspended').length : 0;
+  const problems = [
+    ...(people > next.maxUsers && team
+      ? [`aceita até ${next.maxUsers} pessoas, e a empresa tem ${people}, contando os convites em aberto. Desligue acessos ou cancele convites em Configurações`]
+      : []),
+    ...(openStores > next.maxStores && stores
+      ? [`aceita ${next.maxStores === 1 ? '1 loja' : `até ${next.maxStores} lojas`}, e a empresa tem ${openStores}. Inclua o adicional de loja no pedido`]
+      : []),
+  ];
+  if (problems.length > 0) {
+    throw new PaymentError(409, 'PLAN_TOO_SMALL', `O plano ${PLAN_CATALOG[selection.planId].name} ${problems.join('. Ele também ')}, ou escolha outro plano.`);
+  }
+}
+
+/** Termo que a loja precisa aceitar antes de pagar; nulo quando já aceitou o mesmo texto e na demonstração. */
 export async function termsToAccept(
   subscription: OrganizationSubscription,
-  store: Pick<StoreTenant, 'isDemo'>,
+  store: StoreTenant,
   selection: PlanSelection,
   paymentMethod: PlanPaymentMethod,
 ): Promise<ContractTerms | null> {
-  const provider = store.isDemo ? null : await openProvider();
-  if (!provider) return null;
+  if (store.isDemo) return null;
+  await assertUsageFits(subscription, store, selection);
+  const provider = await openProvider();
+  if (!provider) {
+    throw new PaymentError(
+      503,
+      'CONTRACTING_NOT_CONFIGURED',
+      'O pagamento do plano pelo site ainda não está aberto, porque os termos de uso não foram publicados. Nada foi cobrado. Fale com o CampoPet.',
+    );
+  }
   const terms = buildContractTerms(selection, paymentMethod, provider);
   return (await hasAcceptedSameTerms(subscription, terms.hash)) ? null : terms;
+}
+
+async function companyOf(store: StoreTenant, organizationName: string): Promise<ContractCompany> {
+  const fiscal = (await adminDb.doc(`stores/${store.id}/settings/fiscal`).get()).data() as
+    | { razaoSocial?: string; uf?: string; cityCode?: string }
+    | undefined;
+  return {
+    legalName: fiscal?.razaoSocial || organizationName,
+    storeName: store.name,
+    cnpj: normalizeCnpj(store.cnpj),
+    uf: fiscal?.uf || '',
+    cityCode: fiscal?.cityCode || '',
+    cityUf: store.cityUf,
+    contactPhone: store.contactPhone || '',
+    ownerName: store.ownerName,
+    ownerEmail: store.ownerEmail,
+  };
 }
 
 /** Contrata, renova ou troca o plano de uma loja que já usa o sistema. */
@@ -324,9 +397,6 @@ export async function contractForStore(params: {
   const { simulated } = assertBillingConfigured(store);
   const terms = await termsToAccept(subscription, store, selection, paymentMethod);
   const accepted = terms ? { kind: 'plan_change' as const, terms, ...readAcceptance(terms, params.acceptance) } : undefined;
-  const fiscal = (await adminDb.doc(`stores/${store.id}/settings/fiscal`).get()).data() as
-    | { razaoSocial?: string; uf?: string; cityCode?: string }
-    | undefined;
   return openCharge({
     lockId: subscription.organizationId,
     signer,
@@ -334,22 +404,84 @@ export async function contractForStore(params: {
     paymentMethod,
     organizationId: subscription.organizationId,
     storeId: store.id,
-    company: {
-      legalName: fiscal?.razaoSocial || params.organizationName,
-      storeName: store.name,
-      cnpj: normalizeCnpj(store.cnpj),
-      uf: fiscal?.uf || '',
-      cityCode: fiscal?.cityCode || '',
-      cityUf: store.cityUf,
-      contactPhone: store.contactPhone || '',
-      ownerName: store.ownerName,
-      ownerEmail: store.ownerEmail,
-    },
+    company: await companyOf(store, params.organizationName),
     returnOrigin: params.returnOrigin,
     simulated,
     accepted,
     currentContractId: subscription.contractId,
   });
+}
+
+export interface AddonChange {
+  subscription: OrganizationSubscription;
+  /** Ainda sem cobrança: o resumo que o proprietário precisa ler e confirmar. */
+  terms?: AddonTerms;
+  invoice?: BillingInvoice;
+  checkoutMode?: CheckoutMode;
+}
+
+/**
+ * Liga ou desliga um adicional. Ligar no meio do período pede duas idas: a primeira devolve o resumo com o valor;
+ * a segunda, com o código do resumo lido, guarda o aceite e gera o Pix.
+ */
+export async function changeAddon(params: {
+  signer: Signer;
+  store: StoreTenant;
+  organizationName: string;
+  subscription: OrganizationSubscription;
+  addonId: unknown;
+  delta: unknown;
+  termHash: unknown;
+}): Promise<AddonChange> {
+  const { signer, store, subscription } = params;
+  const request = { store, subscription, addonId: params.addonId, correlationId: signer.correlationId };
+  if (params.delta === -1) return { subscription: await removeAddon(request) };
+  if (params.delta !== 1) throw new PaymentError(400, 'INVALID_ADDON', 'Adicional ou quantidade inválida.');
+  if (store.isDemo) return { subscription: await addDemoAddon(request) };
+
+  const order = priceAddonOrder(request);
+  const terms = buildAddonTerms(order, subscription, hasActiveRecurrence(subscription));
+  if (params.termHash === undefined) return { subscription, terms };
+  if (params.termHash !== terms.hash) {
+    throw new PaymentError(409, 'TERMS_CHANGED', 'O valor ou o texto do pedido mudou. Confira de novo antes de confirmar.');
+  }
+  const company = await companyOf(store, params.organizationName);
+  const charge = await chargeAddon({
+    order,
+    store,
+    subscription,
+    payerEmail: signer.email,
+    correlationId: signer.correlationId,
+    writeProof: (batch, invoice) => {
+      const acceptance: ContractAcceptance = {
+        kind: 'addon',
+        contractId: invoice.id,
+        uid: signer.uid,
+        organizationId: subscription.organizationId,
+        storeId: store.id,
+        planId: subscription.planId,
+        billingCycle: subscription.billingCycle,
+        addons: { [order.def.id]: 1 },
+        monthlyBrl: order.def.monthlyPriceBrl,
+        chargeBrl: order.amountBrl,
+        company,
+        invoiceId: invoice.id,
+        termVersion: terms.version,
+        termHash: terms.hash,
+        acceptedAt: new Date().toISOString(),
+        termText: terms.text,
+        annexText: '',
+        confirmations: [terms.confirmation],
+        paymentMethod: 'pix',
+        declaredName: signer.displayName || signer.email,
+        jobTitle: 'Proprietário / Admin (perfil no sistema)',
+        ...proofOf(signer),
+        previousContractId: subscription.contractId || '',
+      };
+      batch.set(adminDb.doc(`contractAcceptances/${invoice.id}`), { ...acceptance, createdAt: FieldValue.serverTimestamp() });
+    },
+  });
+  return { subscription, ...charge };
 }
 
 export async function readContract(contractId: string): Promise<ServiceContract> {

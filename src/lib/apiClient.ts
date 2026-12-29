@@ -5,6 +5,7 @@ import {
   createCorrelationId,
 } from './errorHandling.ts';
 import type {
+  AddonTerms,
   AddonId,
   BillingCycle,
   BillingInvoice,
@@ -34,6 +35,7 @@ import type {
   OrderStatus,
   Organization,
   OrganizationSubscription,
+  PlanSituation,
   PaymentMethodKey,
   PaymentProviderId,
   PdvSalePayload,
@@ -121,7 +123,7 @@ export interface ServerOrderResponse {
 
 export interface OrgBillingOverviewResponse {
   organization: Organization;
-  subscription: OrganizationSubscription;
+  subscription: PlanSituation;
   usage: UsageMeters;
   quotas: {
     effectivePlanId: PlanId;
@@ -135,6 +137,8 @@ export interface OrgBillingOverviewResponse {
   /** Contratos aceitos pela empresa. Só o administrador da loja recebe. */
   contracts: ServiceContract[];
   isStoreSuspended: boolean;
+  /** Motivo escrito por quem suspendeu a loja, com o prazo para corrigir. */
+  suspensionReason: string;
   /** Lojas em que a pessoa pode entrar: todas as da empresa para o administrador, só a própria para o resto da equipe. */
   stores: StoreTenant[];
   /** Outras lojas da empresa, para onde o administrador e o gerente transferem estoque. */
@@ -405,6 +409,11 @@ export function downloadContractBlob(contractId: string): Promise<Blob> {
   return fetchFileBlob(`${contractUrl(contractId)}/document`, 'Não foi possível baixar a cópia do contrato.');
 }
 
+export function downloadAddonOrderBlob(storeId: string, invoiceId: string): Promise<Blob> {
+  const query = new URLSearchParams({ storeId }).toString();
+  return fetchFileBlob(`/api/billing/addon-orders/${encodeURIComponent(invoiceId)}/document?${query}`, 'Não foi possível baixar a cópia do aceite.');
+}
+
 /** Termo que a loja precisa aceitar antes de pagar; nulo quando ela já aceitou este mesmo texto. */
 export function fetchStoreTerms(
   storeId: string,
@@ -481,20 +490,24 @@ export function confirmSandboxInvoiceViaServer(
   });
 }
 
+/** Ligar no meio do período pede duas idas: sem `termHash` volta o resumo; com ele, a cobrança é gerada. */
 export function toggleAddonViaServer(
   storeId: string,
   addonId: AddonId,
   delta: number,
+  termHash?: string,
 ): Promise<{
   ok: boolean;
   subscription: OrganizationSubscription;
+  terms?: AddonTerms;
   /** Presente quando ligar o adicional gerou uma cobrança; ele só vale depois de paga. */
   invoice?: BillingInvoice;
   checkoutMode?: 'mercadopago_live' | 'sandbox_simulation';
 }> {
   return apiFetch('/api/billing/addons', {
     method: 'POST',
-    body: { storeId, addonId, delta },
+    timeoutMs: PAYMENT_TIMEOUT_MS,
+    body: { storeId, addonId, delta, termHash },
   });
 }
 

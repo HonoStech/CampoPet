@@ -104,7 +104,7 @@ const ConfirmTaxSetupDialog: React.FC<ConfirmTaxSetupDialogProps> = ({ preview, 
         <TaxImpactView impact={preview.impact} />
         <div className="space-y-2 border-t border-[#DFD6BE] pt-3 dark:border-[#323A27]">
           {preview.confirmations.map((confirmation, index) => (
-            <label key={confirmation} className="flex items-start gap-2 text-xs font-medium">
+            <label key={confirmation} className="flex items-start gap-2 text-base font-medium">
               <input
                 type="checkbox"
                 checked={checks[index]}
@@ -119,7 +119,7 @@ const ConfirmTaxSetupDialog: React.FC<ConfirmTaxSetupDialogProps> = ({ preview, 
           Seu nome completo
           <input type="text" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} className={FIELD} />
         </label>
-        <p className="text-xs">Guardamos esta tabela, os textos acima, seu nome, seu e-mail, a data e o endereço de internet usado no aceite.</p>
+        <p className="text-base">Guardamos esta tabela, os textos acima, seu nome, seu e-mail, a data, o endereço de internet e o navegador usados no aceite.</p>
         {errorMsg && (
           <p role="alert" className="text-xs font-medium text-rose-700 dark:text-rose-300">
             {errorMsg}

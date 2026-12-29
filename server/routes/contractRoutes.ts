@@ -3,11 +3,12 @@ import type { Express, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { decodeSelection, quotePlan, readPlanSelection, type PlanPaymentMethod, type PlanSelection } from '../../src/lib/contracting.ts';
 import { getSubscriptionPeriodState } from '../../src/lib/entitlements.ts';
-import type { BillingIssue, ServiceContract } from '../../src/types/domain.ts';
+import type { BillingIssue, ContractAcceptance, ServiceContract } from '../../src/types/domain.ts';
 import { clientPort } from '../accessLog.ts';
 import { closeIssue, listOpenIssues, readOpenIssue } from '../billingIssues.ts';
 import { renderContractPdf } from '../contractPdf.ts';
 import {
+  changeAddon,
   contractForStore,
   contractNewStore,
   findOwnContract,
@@ -167,18 +168,24 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     return { view: await viewContract(await readContract(contract.id), correlationId) };
   });
 
-  app.get('/api/contracts/:contractId/document', async (req: RequestWithCorrelation, res: Response) => {
-    const correlationId = req.correlationId || newCorrelationId();
-    try {
-      const contract = await requireContract(req, correlationId);
-      const pdf = await renderContractPdf(await readContractAcceptance(contract.id));
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="contrato-campopet-${contract.id}.pdf"`);
-      res.status(200).end(pdf);
-    } catch (err) {
-      ctx.sendErrorResponse(res, err, 'CONTRACT_ERROR', 'Não foi possível gerar a cópia do contrato.', correlationId);
-    }
-  });
+  const documentRoute = (path: string, load: (req: RequestWithCorrelation, correlationId: string) => Promise<ContractAcceptance>) =>
+    app.get(path, async (req: RequestWithCorrelation, res: Response) => {
+      const correlationId = req.correlationId || newCorrelationId();
+      try {
+        const acceptance = await load(req, correlationId);
+        const pdf = await renderContractPdf(acceptance);
+        const name = acceptance.kind === 'addon' ? 'adicional' : 'contrato';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${name}-campopet-${acceptance.contractId}.pdf"`);
+        res.status(200).end(pdf);
+      } catch (err) {
+        ctx.sendErrorResponse(res, err, 'CONTRACT_ERROR', 'Não foi possível gerar a cópia do contrato.', correlationId);
+      }
+    });
+
+  documentRoute('/api/contracts/:contractId/document', async (req, correlationId) =>
+    readContractAcceptance((await requireContract(req, correlationId)).id),
+  );
 
   // ---------------------------------------------------------------- Loja que já usa o sistema
   route('get', '/api/billing/terms', async (req, correlationId) => {
@@ -212,6 +219,36 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
       returnOrigin: returnOrigin(req),
     });
     return { invoice, checkoutMode, contractId };
+  });
+
+  route('post', '/api/billing/addons', async (req, correlationId) => {
+    const body = bodyOf(req);
+    const { signer, store, organization, subscription } = await requireOwner(req, correlationId, String(body.storeId || ''));
+    if (store.status === 'suspended') {
+      throw new PaymentError(403, 'STORE_SUSPENDED', 'Com a loja suspensa, os adicionais não mudam. Resolva a suspensão primeiro.');
+    }
+    if (body.termHash !== undefined) requireWithinLimit([perStore.checkAndRecord(store.id)]);
+    return {
+      ...(await changeAddon({
+        signer,
+        store,
+        organizationName: organization.name,
+        subscription,
+        addonId: body.addonId,
+        delta: body.delta ?? 1,
+        termHash: body.termHash,
+      })),
+    };
+  });
+
+  documentRoute('/api/billing/addon-orders/:invoiceId/document', async (req, correlationId) => {
+    const { organization } = await requireOwner(req, correlationId, String(req.query.storeId || ''));
+    const invoiceId = String(req.params.invoiceId || '');
+    const acceptance = ctx.validIdRe.test(invoiceId) ? await readContractAcceptance(invoiceId) : null;
+    if (acceptance?.kind !== 'addon' || acceptance.organizationId !== organization.id) {
+      throw new PaymentError(404, 'CONTRACT_NOT_FOUND', 'Aceite não encontrado.');
+    }
+    return acceptance;
   });
 
   route('post', '/api/billing/withdraw', async (req, correlationId) => {

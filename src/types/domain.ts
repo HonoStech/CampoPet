@@ -173,6 +173,9 @@ export interface OrganizationSubscription {
   updatedAt?: unknown;
 }
 
+/** O plano como a tela recebe: caixa e estoquista ficam sem o valor pago. */
+export type PlanSituation = Omit<OrganizationSubscription, 'monthlyRecurringBrl'> & { monthlyRecurringBrl?: number };
+
 export interface UsageMeters {
   id: string;
   organizationId: string;
@@ -206,6 +209,8 @@ export interface BillingInvoice {
   kind?: 'plan' | 'addon';
   /** Contrato aceito que esta cobrança paga. */
   contractId?: string;
+  /** Adicional confirmado com resumo na tela. A cópia do aceite pode ser baixada. */
+  hasAcceptance?: boolean;
   /** Referência enviada ao Mercado Pago. As faturas criadas antes do Checkout Pro não têm. */
   reference?: string;
   /** Cobranças do Mercado Pago já contabilizadas nesta fatura, inclusive as renovações e as repetidas. */
@@ -299,6 +304,15 @@ export interface ContractTerms {
   confirmations: string[];
 }
 
+/** Resumo de um adicional, que o proprietário lê e confirma antes de o Pix ser gerado. */
+export interface AddonTerms {
+  version: string;
+  hash: string;
+  text: string;
+  confirmation: string;
+  amountBrl: number;
+}
+
 /**
  * Contrato aceito pelo site. O texto aceito e a prova do aceite ficam em `contractAcceptances`, que ninguém altera;
  * aqui só a situação muda.
@@ -330,6 +344,8 @@ export interface ServiceContract {
 
 /** Prova do aceite: gravada uma vez, sem alteração. Pagamento e situação ficam no contrato. */
 export interface ContractAcceptance {
+  /** Adicional contratado no meio do período: o texto é o resumo dele, e `contractId` é o número do pedido. */
+  kind?: 'addon';
   contractId: string;
   uid: string;
   organizationId: string;
@@ -395,6 +411,8 @@ export interface StoreTenant {
   cnpj?: string;
   stateRegistration?: string;
   taxRegime?: TaxRegime;
+  /** Por que a loja foi suspensa e até quando ela pode corrigir. O proprietário lê este texto. */
+  suspensionReason?: string;
   hasA1Certificate?: boolean;
   a1CertSubject?: string;
   a1CertExpiresAt?: string;

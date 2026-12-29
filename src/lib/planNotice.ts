@@ -1,5 +1,5 @@
 /** Aviso sobre o plano que aparece no topo do sistema e em Meu Plano & Uso: vencimento, cobrança próxima e motivo de bloqueio. */
-import type { OrganizationSubscription } from '../types/domain.ts';
+import type { PlanSituation } from '../types/domain.ts';
 import { recurringChargeBrl } from './contracting.ts';
 import { getDaysUntilPeriodEnd, getSubscriptionPeriodState, isTrialExpired, SUBSCRIPTION_GRACE_DAYS } from './entitlements.ts';
 import { formatBRL, formatDateBR } from './utils.ts';
@@ -10,7 +10,7 @@ export interface PlanNotice {
   isBlocked: boolean;
 }
 
-const ENDED_REASON: Record<NonNullable<OrganizationSubscription['endedReason']>, string> = {
+const ENDED_REASON: Record<NonNullable<PlanSituation['endedReason']>, string> = {
   withdrawal: 'a contratação foi desfeita a pedido da loja. O valor volta pelo mesmo meio de pagamento',
   refunded: 'o pagamento do plano foi devolvido',
   charged_back: 'o banco devolveu o pagamento do plano depois de uma contestação no cartão',
@@ -22,7 +22,7 @@ const RENEW = 'Contrate um plano para voltar a vender e emitir notas. Seus dados
 const ANNUAL_CHARGE_NOTICE_DAYS = 30;
 const RENEWAL_NOTICE_DAYS = 7;
 
-export const hasCardRecurrence = (sub: OrganizationSubscription) => Boolean(sub.mpPreapprovalId) && !sub.recurrenceStatus;
+export const hasCardRecurrence = (sub: PlanSituation) => Boolean(sub.mpPreapprovalId) && !sub.recurrenceStatus;
 
 function addDays(isoDate: string, days: number): string {
   const date = new Date(`${isoDate.slice(0, 10)}T12:00:00Z`);
@@ -30,7 +30,7 @@ function addDays(isoDate: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function describePlanNotice(sub: OrganizationSubscription, nowMs = Date.now()): PlanNotice | null {
+export function describePlanNotice(sub: PlanSituation, nowMs = Date.now()): PlanNotice | null {
   if (sub.status === 'canceled' || sub.status === 'expired') {
     const reason = sub.endedReason ? ENDED_REASON[sub.endedReason] : 'a assinatura foi encerrada';
     return { text: `As funções do plano estão bloqueadas: ${reason}. ${RENEW}`, isBlocked: true };
@@ -55,8 +55,10 @@ export function describePlanNotice(sub: OrganizationSubscription, nowMs = Date.n
   }
   if (hasCardRecurrence(sub)) {
     if (sub.billingCycle !== 'annual' || daysLeft > ANNUAL_CHARGE_NOTICE_DAYS) return null;
+    const { billingCycle, monthlyRecurringBrl } = sub;
+    const amount = monthlyRecurringBrl === undefined ? '' : ` em ${formatBRL(recurringChargeBrl({ billingCycle, monthlyRecurringBrl }))}`;
     return {
-      text: `Em ${endsOn}, o cartão será cobrado em ${formatBRL(recurringChargeBrl(sub))} pela renovação do plano anual. Para não renovar, cancele a cobrança automática antes dessa data.`,
+      text: `Em ${endsOn}, o cartão será cobrado${amount} pela renovação do plano anual. Para não renovar, cancele a cobrança automática antes dessa data.`,
       isBlocked: false,
     };
   }

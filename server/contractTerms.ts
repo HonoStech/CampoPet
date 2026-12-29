@@ -4,7 +4,8 @@ import { quotePlan, type PlanPaymentMethod, type PlanSelection } from '../src/li
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { formatCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
-import type { ContractProvider, ContractTerms } from '../src/types/domain.ts';
+import type { AddonTerms, ContractProvider, ContractTerms, OrganizationSubscription } from '../src/types/domain.ts';
+import type { AddonOrder } from './saasBilling.ts';
 import { COMMON_TERMS, DATA_ANNEX_TEXT, FEATURE_TERMS, TERMS_TEXT, TERMS_VERSION } from './contractTermText.ts';
 
 const brl = (value: number) => `R$ ${value.toFixed(2).replace('.', ',').replace(/\B(?=(\d{3})+,)/g, '.')}`;
@@ -17,8 +18,8 @@ function limitLines(selection: PlanSelection): string[] {
       ? 'Caixas abertos ao mesmo tempo: sem limite.'
       : `Caixas abertos ao mesmo tempo: até ${quotas.maxRegisters}, somando todas as lojas da empresa.`,
     quotas.maxUsers === -1
-      ? 'Pessoas com acesso ativo: sem limite, com o teto técnico de 500.'
-      : `Pessoas com acesso ativo: até ${quotas.maxUsers}, somando todas as lojas da empresa.`,
+      ? 'Pessoas com acesso e convites em aberto: sem limite no plano, com o teto técnico de 500.'
+      : `Pessoas com acesso e convites em aberto: até ${quotas.maxUsers}, somando todas as lojas da empresa.`,
     `Lojas (CNPJs) na mesma conta: até ${quotas.maxStores}.`,
     quotas.fiscalMonthlyQuota > 0
       ? `Notas autorizadas por mês do calendário, no horário de Brasília: até ${quotas.fiscalMonthlyQuota.toLocaleString('pt-BR')}, somando NFC-e, NF-e e NFS-e de todas as lojas. Devolução e nota cancelada depois de autorizada contam. Nota recusada e nota de teste não contam.`
@@ -73,4 +74,26 @@ export function buildContractTerms(selection: PlanSelection, paymentMethod: Plan
   ];
   const hash = crypto.createHash('sha256').update([TERMS_VERSION, text, annex, ...confirmations].join('\n')).digest('hex');
   return { version: TERMS_VERSION, hash, text, annex, confirmations };
+}
+
+const longDate = (iso: string) => iso.split('-').reverse().join('/');
+
+/** Resumo do adicional pedido no meio do período, com o valor de agora e o das próximas renovações. */
+export function buildAddonTerms({ def, amountBrl, daysLeft }: AddonOrder, subscription: OrganizationSubscription, isCardCharged: boolean): AddonTerms {
+  const [now, monthly] = [brl(amountBrl), brl(def.monthlyPriceBrl)];
+  const text = [
+    '# Pedido de adicional do CampoPet',
+    `- Adicional: ${def.name}. ${def.description}`,
+    `- Hoje você paga ${now} por Pix, pelos ${daysLeft} ${daysLeft === 1 ? 'dia' : 'dias'} que faltam até ${longDate(subscription.currentPeriodEnd)}.`,
+    `- Depois, são ${monthly} por mês, somados ao plano em cada renovação.${
+      subscription.billingCycle === 'annual' ? ` No plano anual, são ${brl(def.monthlyPriceBrl * 12)} por ano.` : ''
+    }`,
+    ...(isCardCharged ? ['- O novo valor entra na próxima cobrança do cartão.'] : []),
+    '- O adicional é liberado quando o pagamento é confirmado. Se você não pagar, nada muda e você não deve nada.',
+    '- Você pode desistir em até 7 dias depois de pagar e receber este valor de volta.',
+    ...(subscription.contractId ? [`- Vale também o contrato do plano, número ${subscription.contractId}.`] : []),
+  ].join('\n');
+  const confirmation = `Confirmo a contratação de ${def.name}: ${now} agora e ${monthly} por mês a partir da próxima renovação.`;
+  const hash = crypto.createHash('sha256').update([TERMS_VERSION, text, confirmation].join('\n')).digest('hex');
+  return { version: TERMS_VERSION, hash, text, confirmation, amountBrl };
 }

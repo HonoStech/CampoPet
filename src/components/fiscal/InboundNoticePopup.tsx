@@ -40,7 +40,7 @@ const HEADINGS: Record<Kind, (count: number) => string> = {
 const EXPLANATIONS: Record<Kind, string> = {
   awaiting: 'Dar ciência informa ao Fisco que você sabe da nota e libera o XML completo. Não confirma a compra.',
   acknowledged: 'Confira se as compras são da loja. Depois, confirme ou recuse cada uma em até 90 dias da autorização da nota.',
-  unanswered: 'O prazo está acabando. Sem resposta, o Fisco considera a compra confirmada.',
+  unanswered: 'O prazo está acabando. Sem resposta, o Fisco pode considerar a compra confirmada.',
   review: 'Só a loja sabe responder o que está escrito em cada uma. Resolva no Hub Fiscal, aba "Notas de compra".',
 };
 

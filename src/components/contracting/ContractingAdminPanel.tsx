@@ -25,7 +25,7 @@ const PROVIDER_FIELDS: Array<{ key: keyof ContractProvider; label: string; place
 ];
 
 const CONFIRMATIONS: Array<{ key: 'hasReadTerms' | 'hasDataAddendum' | 'isSameCompany'; label: string }> = [
-  { key: 'hasReadTerms', label: 'Li e aprovei o contrato: cancelamento sem multa, devolução do plano anual e reajuste pelo IPCA.' },
+  { key: 'hasReadTerms', label: 'Li e aprovei o contrato: cancelamento sem multa, devolução do plano anual, preço da data em cada renovação por pagamento único e preço mantido no cartão com cobrança automática.' },
   { key: 'hasDataAddendum', label: 'Aceitei o adendo de proteção de dados no painel do Google Cloud.' },
   { key: 'isSameCompany', label: 'A conta do Mercado Pago, o contrato e a nota do serviço são da mesma empresa.' },
 ];

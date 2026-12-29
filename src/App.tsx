@@ -1413,6 +1413,11 @@ export default function App() {
               O acesso da loja vinculada à conta <strong>{userProfile.email}</strong> está indisponível no momento. Entre em contato com o CampoPet.
               {canPayHere && ' O plano continua à mão abaixo.'}
             </p>
+            {orgBilling?.suspensionReason && (
+              <p className="mt-3 whitespace-pre-line rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 text-left text-sm text-[#2C3618]">
+                <strong>Motivo:</strong> {orgBilling.suspensionReason}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => logOut()}

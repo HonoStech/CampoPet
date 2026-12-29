@@ -413,7 +413,7 @@ test('CAP-12: perto do fim dos 90 dias, a loja é avisada uma vez para confirmar
   await runClock();
   const [push] = await received(phone, 1);
   assert.match(push.title, /Falta responder uma compra/);
-  assert.match(push.body, /o Fisco considera a compra confirmada/);
+  assert.match(push.body, /o Fisco pode considerar a compra confirmada/);
   skipTime(t, 61 * 60_000);
   await runClock();
   await received(phone, 1);

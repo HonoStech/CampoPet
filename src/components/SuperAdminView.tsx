@@ -266,10 +266,20 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setFeedback(null);
     const nextStatus: StoreStatus =
       store.status === 'suspended' ? 'active' : 'suspended';
+    // O contrato promete explicar o motivo e dar prazo (cláusula 19.2).
+    const reason =
+      nextStatus === 'suspended'
+        ? (window.prompt(`Por que suspender "${store.name}"? Escreva o motivo e o prazo para corrigir. O proprietário lê este texto.`) ?? '').trim()
+        : '';
+    if (nextStatus === 'suspended' && reason.length < 10) {
+      setErrorMsg('A loja não foi suspensa. Escreva o motivo e o prazo para corrigir.');
+      return;
+    }
     setSaving(true);
     try {
       await updateDoc(doc(db, 'stores', store.id), {
         status: nextStatus,
+        suspensionReason: reason.slice(0, 500),
         updatedAt: serverTimestamp(),
       });
       setFeedback(

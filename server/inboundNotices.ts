@@ -49,7 +49,7 @@ export async function listAwaitingAcknowledgement(ctx: FiscalContext): Promise<I
   return notes.filter((n) => n.manifestStatus === 'pendente' && !n.acknowledgeProblem);
 }
 
-/** Sem confirmação nem recusa e com o prazo no fim: depois dele, o Fisco considera a compra confirmada. */
+/** Sem confirmação nem recusa e com o prazo no fim: depois dele, o Fisco pode considerar a compra confirmada. */
 async function listUnanswered(ctx: FiscalContext): Promise<InboundDfeDocument[]> {
   const now = Date.now();
   const notes = await readNotes(
@@ -137,7 +137,7 @@ const MESSAGES = {
   unanswered: {
     one: 'Falta responder uma compra',
     many: 'Falta responder compras',
-    action: 'Toque para confirmar ou recusar. Sem resposta, o Fisco considera a compra confirmada.',
+    action: 'Toque para confirmar ou recusar. Sem resposta, o Fisco pode considerar a compra confirmada.',
   },
   review: { one: 'Uma nota não entrou no estoque', many: 'Notas que não entraram no estoque', action: 'Toque para conferir e lançar.' },
   canceled: { one: 'O fornecedor cancelou uma nota', many: 'Fornecedores cancelaram notas', action: 'Os itens já estavam no estoque. Toque para conferir.' },

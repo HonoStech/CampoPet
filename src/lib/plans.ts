@@ -32,7 +32,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     ],
     highlights: [
       '1 caixa aberto por vez',
-      'Até 2 pessoas com acesso',
+      'Até 2 pessoas com acesso, contando os convites em aberto',
       '1 loja (CNPJ)',
       'Vendas mesmo sem internet e venda a granel por peso',
       'Fiado para cliente cadastrado, com registro dos recebimentos',
@@ -72,7 +72,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     ],
     highlights: [
       'Até 3 caixas abertos ao mesmo tempo',
-      'Até 5 pessoas com acesso',
+      'Até 5 pessoas com acesso, contando os convites em aberto',
       'Até 500 notas por mês (NFC-e, NF-e e NFS-e)',
       'Busca automática das notas de compra, com entrada no estoque',
       'Etiqueta de balança EAN-13 e cupom em bobina de 80 mm',
@@ -113,8 +113,8 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'advanced_reports',
     ],
     highlights: [
-      'Caixas e usuários sem limite (teto técnico de 500 usuários)',
-      'Até 10 lojas na mesma conta, com troca de loja sem novo login',
+      'Caixas e pessoas sem limite no plano (teto técnico de 500 pessoas)',
+      'Até 10 lojas na mesma conta, com troca de loja pelo proprietário sem novo login',
       'Transferência de saldo de estoque entre lojas',
       'Até 1.500 notas por mês (NFC-e, NF-e e NFS-e)',
       'Conferência do cadastro fiscal dos produtos',

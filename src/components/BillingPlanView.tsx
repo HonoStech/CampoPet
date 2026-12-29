@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, CheckCircle2, Download, Minus, Plus, Sparkles } from 'lucide-react';
 import {
   confirmSandboxInvoiceViaServer,
+  downloadAddonOrderBlob,
   downloadContractBlob,
   endAnnualPlanViaServer,
   simulateDemoPlanViaServer,
@@ -16,7 +17,8 @@ import { classifyError } from '../lib/errorHandling.ts';
 import { describePlanNotice, hasCardRecurrence } from '../lib/planNotice.ts';
 import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_DURATION_DAYS } from '../lib/plans.ts';
 import { formatBRL, formatDateBR, redirectToMercadoPagoCheckout } from '../lib/utils.ts';
-import type { AddonId, BillingCycle, BillingInvoice, OrganizationSubscription, PlanId, ServiceContract } from '../types/domain.ts';
+import type { AddonId, AddonTerms, BillingCycle, BillingInvoice, OrganizationSubscription, PlanId, ServiceContract } from '../types/domain.ts';
+import { AddonOrderDialog } from './contracting/AddonOrderDialog.tsx';
 import { CheckoutLink } from './contracting/CheckoutLink.tsx';
 import { PlanCheckoutModal } from './contracting/PlanCheckoutModal.tsx';
 import { saveBlob } from './fiscal/panel.ts';
@@ -89,6 +91,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
 }) => {
   const [billingCycle, setBillingCycle] = useState<BillingCycle>(overview?.subscription.billingCycle || 'monthly');
   const [checkout, setCheckout] = useState<PlanSelection | null>(null);
+  const [addonOrder, setAddonOrder] = useState<{ addonId: AddonId; terms: AddonTerms } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -187,11 +190,27 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
     }
     if (delta < 0 && !window.confirm(`Desligar ${name}? Ele deixa de funcionar agora, e os dias já pagos viram dias a mais do plano.`)) return;
     void run(`addon_${addonId}`, async () => {
-      const { invoice } = await toggleAddonViaServer(storeId, addonId, delta);
-      return invoice
-        ? `Pix de ${formatBRL(invoice.amountBrl)} gerado para ${name}, pelos dias que faltam do período. O módulo é liberado quando o pagamento for confirmado.`
-        : `${name}: assinatura atualizada.`;
+      const { terms } = await toggleAddonViaServer(storeId, addonId, delta);
+      if (!terms) return `${name}: assinatura atualizada.`;
+      setAddonOrder({ addonId, terms });
+      return undefined;
     });
+  };
+
+  const confirmAddon = ({ addonId, terms }: { addonId: AddonId; terms: AddonTerms }) =>
+    void run(`addon_${addonId}`, async () => {
+      const { invoice } = await toggleAddonViaServer(storeId, addonId, 1, terms.hash);
+      setAddonOrder(null);
+      return `Pix de ${formatBRL(invoice?.amountBrl ?? terms.amountBrl)} gerado para ${ADDON_CATALOG[addonId].name}. O módulo é liberado quando o pagamento for confirmado.`;
+    });
+
+  const downloadCopy = (key: string, name: string, load: () => Promise<Blob>) => {
+    setBusyKey(key);
+    setErrorMsg(null);
+    load()
+      .then((blob) => saveBlob(blob, `${name}.pdf`))
+      .catch((err: unknown) => setErrorMsg(classifyError(err).userMessage))
+      .finally(() => setBusyKey(null));
   };
 
   const handleWithdraw = (inv: BillingInvoice) => {
@@ -241,6 +260,15 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       {checkout && (
         <PlanCheckoutModal storeId={storeId} initialSelection={checkout} onClose={() => setCheckout(null)} onOrdered={handleOrdered} />
       )}
+      {addonOrder && (
+        <AddonOrderDialog
+          terms={addonOrder.terms}
+          busy={busyKey !== null}
+          errorMsg={errorMsg}
+          onConfirm={() => confirmAddon(addonOrder)}
+          onClose={() => setAddonOrder(null)}
+        />
+      )}
 
       <div className={`flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${CARD}`}>
         <div>
@@ -249,7 +277,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
           <p className={`mt-1 ${SOFT}`}>
             {subscription.status === 'trialing'
               ? `Teste grátis de ${TRIAL_DURATION_DAYS} dias, sem cartão. Restam ${getTrialDaysRemaining(subscription)} dia(s).`
-              : `${SUBSCRIPTION_STATUS[subscription.status]} · ${cycleLabel(subscription.billingCycle)} · ${formatBRL(subscription.monthlyRecurringBrl)} por mês${
+              : `${SUBSCRIPTION_STATUS[subscription.status]} · ${cycleLabel(subscription.billingCycle)}${subscription.monthlyRecurringBrl === undefined ? '' : ` · ${formatBRL(subscription.monthlyRecurringBrl)} por mês`}${
                   subscription.expirationEnforced ? ` · pago até ${formatDateBR(subscription.currentPeriodEnd)}` : ''
                 }`}
           </p>
@@ -428,7 +456,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                 billingCycle === cycle ? 'bg-[#3D4C20] text-[#FFFDF7]' : 'text-[#2C3618] dark:text-[#F4F1E6]'
               }`}
             >
-              {cycle === 'annual' ? 'Anual (2 meses grátis)' : 'Mensal'}
+              {cycle === 'annual' ? 'Anual (cerca de 2 meses mais barato)' : 'Mensal'}
             </button>
           ))}
         </div>
@@ -499,7 +527,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       <div className={CARD}>
         <h2 className={HEADING}>Adicionais</h2>
         <p className={`mt-0.5 ${SOFT}`}>
-          Com o plano pago, você paga por Pix só os dias que faltam do período. Na próxima renovação, o adicional entra no valor do plano.
+          Com o plano pago, você paga por Pix só os dias que faltam do período. A tela mostra o valor antes de cobrar. Na próxima renovação, o adicional entra no valor do plano.
         </p>
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
           {Object.values(ADDON_CATALOG).map((addon) => {
@@ -576,14 +604,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                 <button
                   type="button"
                   disabled={busyKey !== null}
-                  onClick={() => {
-                    setBusyKey(`copy_${contract.id}`);
-                    setErrorMsg(null);
-                    downloadContractBlob(contract.id)
-                      .then((blob) => saveBlob(blob, `contrato-campopet-${contract.id}.pdf`))
-                      .catch((err: unknown) => setErrorMsg(classifyError(err).userMessage))
-                      .finally(() => setBusyKey(null));
-                  }}
+                  onClick={() => downloadCopy(`copy_${contract.id}`, `contrato-campopet-${contract.id}`, () => downloadContractBlob(contract.id))}
                   className={SMALL_BUTTON}
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -629,6 +650,17 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                           </button>
                           <span className={`mt-0.5 block ${SOFT}`}>Até {formatDateBR(inv.withdrawUntil)}</span>
                         </span>
+                      )}
+                      {inv.hasAcceptance && isOwner && (
+                        <button
+                          type="button"
+                          disabled={busyKey !== null}
+                          onClick={() => downloadCopy(`copy_${inv.id}`, `adicional-campopet-${inv.id}`, () => downloadAddonOrderBlob(storeId, inv.id))}
+                          className={SMALL_BUTTON}
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Baixar o aceite
+                        </button>
                       )}
                     </td>
                   </tr>

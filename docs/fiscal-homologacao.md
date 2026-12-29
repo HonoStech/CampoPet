@@ -66,7 +66,7 @@ Com o certificado instalado, o sistema busca de hora em hora as NF-e que os forn
 | Prazo, contado da autorização da nota | O que fazer |
 |---|---|
 | 10 dias | Dar ciência. Sem ela, a SEFAZ entrega só o resumo da nota, sem os produtos |
-| 90 dias | Confirmar ou recusar a compra. Sem resposta, o Fisco considera a compra confirmada |
+| 90 dias | Confirmar ou recusar a compra. Sem resposta, o Fisco pode considerar a compra confirmada |
 
 O sistema avisa quando faltam 15 dias para o fim dos 90, mas nunca confirma nem recusa a compra sozinho.
 

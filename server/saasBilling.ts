@@ -4,9 +4,9 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { changeAddonUnits, contractedAddonPrices, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
 import { getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
-import type { AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
+import type { AddonDefinition, AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
 import { addDaysIso, isoToday, unusedWholeMonths } from './brDates.ts';
-import { ensureOrganizationStateForStore, invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
+import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
 import {
@@ -348,47 +348,54 @@ async function turnOffAddon(
   return updated;
 }
 
-/**
- * Liga ou desliga um adicional. Ligar gera uma cobrança Pix proporcional aos dias que faltam do período e só libera
- * depois do pagamento.
- */
-export async function changeSubscriptionAddon(params: {
-  storeId: string;
+interface AddonRequest {
   store: StoreTenant;
-  addonId: AddonId;
-  delta: number; // +1 ou -1
-  payerEmail: string;
-  correlationId: string;
-}): Promise<{
   subscription: OrganizationSubscription;
-  invoice?: BillingInvoice;
-  checkoutMode?: CheckoutMode;
-}> {
-  const def = Object.hasOwn(ADDON_CATALOG, params.addonId) ? ADDON_CATALOG[params.addonId] : undefined;
-  if (!def || (params.delta !== 1 && params.delta !== -1)) {
-    throw new PaymentError(400, 'INVALID_ADDON', 'Add-on ou quantidade inválida.');
-  }
-  const { organization, subscription } = await ensureOrganizationStateForStore(params.storeId, params.store);
-  const currentQty = Number(subscription.addons?.[params.addonId] || 0);
+  addonId: unknown;
+  correlationId: string;
+}
 
-  if (params.delta < 0) {
-    if (currentQty === 0) return { subscription };
-    return { subscription: await turnOffAddon(organization.id, subscription, params.addonId, params.correlationId) };
-  }
-  if (params.store.isDemo) {
-    if (currentQty >= (def.repeatable ? 20 : 1)) return { subscription };
-    const change = changeAddonUnits(subscription, params.addonId, 1, def.monthlyPriceBrl);
-    await adminDb
-      .doc(`organizations/${organization.id}/subscriptions/current`)
-      .update({ ...change, updatedAt: FieldValue.serverTimestamp() });
-    invalidateOrganizationEntitlementCache(organization.id);
-    return { subscription: { ...subscription, ...change } };
-  }
+function findAddon(addonId: unknown): AddonDefinition {
+  const def = typeof addonId === 'string' && Object.hasOwn(ADDON_CATALOG, addonId) ? ADDON_CATALOG[addonId as AddonId] : undefined;
+  if (!def) throw new PaymentError(400, 'INVALID_ADDON', 'Adicional ou quantidade inválida.');
+  return def;
+}
 
+const unitsOf = (subscription: OrganizationSubscription, def: AddonDefinition) => Number(subscription.addons?.[def.id] || 0);
+const maxUnits = (def: AddonDefinition) => (def.repeatable ? 20 : 1);
+
+/** Desliga na hora: os dias já pagos do adicional viram dias a mais do plano. */
+export async function removeAddon({ subscription, addonId, correlationId }: AddonRequest): Promise<OrganizationSubscription> {
+  const def = findAddon(addonId);
+  return unitsOf(subscription, def) === 0 ? subscription : turnOffAddon(subscription.organizationId, subscription, def.id, correlationId);
+}
+
+/** Na demonstração, o adicional liga sem cobrança. */
+export async function addDemoAddon({ subscription, addonId }: AddonRequest): Promise<OrganizationSubscription> {
+  const def = findAddon(addonId);
+  if (unitsOf(subscription, def) >= maxUnits(def)) return subscription;
+  const change = changeAddonUnits(subscription, def.id, 1, def.monthlyPriceBrl);
+  await adminDb
+    .doc(`organizations/${subscription.organizationId}/subscriptions/current`)
+    .update({ ...change, updatedAt: FieldValue.serverTimestamp() });
+  invalidateOrganizationEntitlementCache(subscription.organizationId);
+  return { ...subscription, ...change };
+}
+
+export interface AddonOrder {
+  def: AddonDefinition;
+  /** Só os dias que faltam do período já pago. */
+  amountBrl: number;
+  daysLeft: number;
+}
+
+/** Confere se o adicional cabe no plano e faz a conta dos dias que faltam. Nada é cobrado aqui. */
+export function priceAddonOrder({ subscription, addonId }: AddonRequest): AddonOrder {
+  const def = findAddon(addonId);
   if (!def.eligiblePlans.includes(subscription.effectivePlanId || subscription.planId)) {
     throw new PaymentError(409, 'ADDON_ALREADY_INCLUDED', 'O plano atual já inclui este módulo.');
   }
-  if (currentQty >= (def.repeatable ? 20 : 1)) {
+  if (unitsOf(subscription, def) >= maxUnits(def)) {
     throw new PaymentError(409, 'ADDON_LIMIT_REACHED', 'Este módulo já está no limite da assinatura.');
   }
   const daysLeft = daysLeftInPaidPeriod(subscription);
@@ -400,43 +407,51 @@ export async function changeSubscriptionAddon(params: {
       'Este módulo entra junto com o plano. Escolha o plano com o módulo incluído e siga para o pagamento.',
     );
   }
-
-  const { simulated } = assertBillingConfigured(params.store);
-  const invoiceId = newInvoiceId();
   // Mês de 31 dias, contado por 30, passaria do preço do mês inteiro.
   const months = Math.min(daysLeft / 30, unusedWholeMonths(isoToday(), subscription.currentPeriodEnd) + 1);
-  const amountBrl = Math.max(1, Math.round(def.monthlyPriceBrl * months * 100) / 100);
+  return { def, daysLeft, amountBrl: Math.max(1, Math.round(def.monthlyPriceBrl * months * 100) / 100) };
+}
+
+/** Gera o Pix do adicional, que só é liberado depois do pagamento. `writeProof` grava o aceite junto com a fatura. */
+export async function chargeAddon(params: {
+  order: AddonOrder;
+  store: StoreTenant;
+  subscription: OrganizationSubscription;
+  payerEmail: string;
+  correlationId: string;
+  writeProof: (batch: FirebaseFirestore.WriteBatch, invoice: BillingInvoice) => void;
+}): Promise<{ invoice: BillingInvoice; checkoutMode: CheckoutMode }> {
+  const { order, subscription, correlationId } = params;
+  const { def, amountBrl, daysLeft } = order;
+  const { simulated } = assertBillingConfigured(params.store);
+  const invoiceId = newInvoiceId();
   const description = `CampoPet · ${def.name} (proporcional a ${daysLeft} ${daysLeft === 1 ? 'dia' : 'dias'})`;
   const charge = simulated
     ? { mpPaymentId: `mp_sim_${invoiceId}`, qrCode: `DEMONSTRACAO-SEM-VALOR-${invoiceId}` }
-    : await createPixCharge({
-        amountBrl,
-        description,
-        payerEmail: params.payerEmail || organization.ownerEmail,
-        invoiceId,
-        correlationId: params.correlationId,
-      });
+    : await createPixCharge({ amountBrl, description, payerEmail: params.payerEmail, invoiceId, correlationId });
   const invoice: BillingInvoice = {
     id: invoiceId,
-    organizationId: organization.id,
+    organizationId: subscription.organizationId,
     kind: 'addon',
     planId: subscription.planId,
     billingCycle: subscription.billingCycle,
     description,
     amountBrl,
-    addons: { [params.addonId]: 1 },
-    addonsBrl: { [params.addonId]: def.monthlyPriceBrl },
+    addons: { [def.id]: 1 },
+    addonsBrl: { [def.id]: def.monthlyPriceBrl },
     status: 'pending',
     paymentMethod: 'pix',
     contractId: subscription.contractId,
+    hasAcceptance: true,
     reference: invoiceId,
     ...charge,
     issuedAt: isoToday(),
   };
   const batch = adminDb.batch();
   writeInvoice(batch, invoice);
+  params.writeProof(batch, invoice);
   await batch.commit();
-  return { subscription, invoice, checkoutMode: simulated ? 'sandbox_simulation' : 'mercadopago_live' };
+  return { invoice, checkoutMode: simulated ? 'sandbox_simulation' : 'mercadopago_live' };
 }
 
 /** Adicionais que o plano escolhido aceita: os pedidos agora ou, sem pedido, os que a loja já tem. */
