@@ -1743,3 +1743,181 @@ test('FIS-80: NF-e no balcão para consumidor que mora em outro estado continua 
   assert.equal(delivered.status, 201, delivered.text);
   assert.deepEqual([sentTag('idDest'), sentTag('indPres'), sentTag('CFOP')], ['2', '9', '6108']);
 });
+
+test('FIS-81: contingência offline preserva XML após retentativa falha, pedido gravado impede adulteração e CC-e 573 não duplica histórico', async () => {
+  // 1. NFC-e offline (tpEmis=9) preserva contingency e signedXml mesmo se a retentativa falhar sem rede (DANFE segue imprimível).
+  goOffline(['autorizacao', 'consulta'], false);
+  const offlineRes = await nfce({ clientTransactionId: 'fis81-off' });
+  assert.equal(offlineRes.status, 201, offlineRes.text);
+  const offDoc = docOf(offlineRes);
+  assert.deepEqual([offDoc.status, offDoc.contingency], ['pending_contingency', 9]);
+  const offXml = String((read(`fiscalDocuments/${offDoc.id}`) as Json).xmlContent || '');
+  assert.match(offXml, /<tpEmis>9<\/tpEmis>/);
+
+  // Retentativa ainda sem rede falha com 503, mas NÃO apaga contingency=9 nem xmlContent.
+  const retryFail = await nfce({ clientTransactionId: 'fis81-off' });
+  assert.equal(retryFail.status, 503, retryFail.text);
+  const afterRetry = read(`fiscalDocuments/${offDoc.id}`) as Json;
+  assert.equal(afterRetry.contingency, 9);
+  assert.equal(afterRetry.accessKey, offDoc.accessKey);
+  assert.equal(afterRetry.xmlContent, offXml);
+  const pdf = await h.request('GET', `${API}/documents/${offDoc.id}/pdf`, { token: admin });
+  assert.equal(pdf.status, 200, 'DANFE da NFC-e offline continua imprimível após falha na retentativa');
+
+  // 2. Pedido já salvo com itens: o servidor ignora itens e desconto adulterados enviados no corpo HTTP.
+  goOnline();
+  await h.db.doc(`${S}/orders/ped81`).set({
+    orderNumber: 'PED-81',
+    status: 'entregue',
+    itemsPayload: JSON.stringify([
+      { productId: 'prod_racao_01', variantId: 'var_racao_01', productName: 'Ração Premium', label: '15kg', qty: 1, unitPrice: 150 },
+    ]),
+    subtotalBrl: 150,
+    discountBrl: 0,
+    totalBrl: 150,
+  });
+  const tampered = await post('/nfce/emit', {
+    orderOrSaleId: 'ped81',
+    paymentMethod: 'pix',
+    discountBrl: 149,
+    items: [item({ unitPrice: 0.01 })],
+  });
+  assert.equal(tampered.status, 201, tampered.text);
+  assert.deepEqual([sentTag('vProd', 'ICMSTot'), sentTag('vDesc', 'ICMSTot'), sentTag('vNF', 'ICMSTot')], ['150.00', '0.00', '150.00']);
+
+  // 3. CC-e repetida após 573 não cria entrada duplicada no histórico quando a sequência já foi gravada.
+  const okNfe = docOf(await nfe({ clientTransactionId: 'fis81-cce', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  const cceText = 'Correcao de endereco de entrega sem alteracao de valor';
+  await h.db.doc(`${S}/fiscalDocuments/${okNfe.id}`).update({
+    cceHistory: [{ seq: 1, text: cceText, protocol: '135260000000001', createdAt: '2026-12-20T10:00:00Z' }],
+    pendingCorrections: [{ seq: 1, text: cceText }],
+  });
+  refuseEvents('573', 'Duplicidade de Evento');
+  const retryCce = await post(`/nfe/${okNfe.id}/cce`, { text: cceText });
+  assert.equal(retryCce.status, 200, retryCce.text);
+  assert.equal(retryCce.json?.protocol, '135260000000001');
+  const storedNfe = read(`fiscalDocuments/${okNfe.id}`) as Json;
+  assert.equal((storedNfe.cceHistory as Json[]).length, 1, 'histórico de CC-e não duplica a mesma sequência');
+});
+
+test('FIS-82: gerente não rebaixa produção para teste, downloadXml serve denegada/inutilizada, justificativas sanitizadas e idempotência de eventos', async () => {
+  // 1. Apenas proprietário (admin) pode sair de produção; número acima de 999.999.999 é recusado.
+  await setFiscal({ environment: 'producao' });
+  const mgrDowngrade = await h.request('PUT', `${API}/config`, { token: SYNTHETIC_TOKENS.managerS1, body: { environment: 'homologacao' } });
+  assert.deepEqual([mgrDowngrade.status, mgrDowngrade.json?.error], [403, 'FISCAL_PRODUCTION_OWNER_ONLY']);
+  const tooHigh = await h.request('PUT', `${API}/config`, { token: admin, body: { nfceNextNumber: 1_000_000_000 } });
+  assert.deepEqual([tooHigh.status, tooHigh.json?.error], [400, 'FISCAL_NUMBER_INVALID']);
+  const ownerDowngrade = await h.request('PUT', `${API}/config`, { token: admin, body: { environment: 'homologacao' } });
+  assert.equal(ownerDowngrade.status, 200, ownerDowngrade.text);
+
+  // 2. downloadXml libera XML de Uso Denegado (nfeProc) e de inutilização (status inutilized).
+  reject('302', 'Uso Denegado');
+  const denied = docOf(await nfe({ clientTransactionId: 'fis82-denegada', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  const deniedXmlRes = await h.request('GET', `${API}/documents/${denied.id}/xml`, { token: admin });
+  assert.equal(deniedXmlRes.status, 200, deniedXmlRes.text);
+  assert.match(deniedXmlRes.text, /<nfeProc\b/);
+
+  goOnline();
+  await setFiscal({ uf: 'MG', cityCode: '3106200' });
+  const inut = await post('/inutilize', { model: '55', serie: '001', startNumber: 50, endNumber: 52, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.equal(inut.status, 200, inut.text);
+  const inutXmlRes = await h.request('GET', `${API}/documents/${String(inut.json?.docId)}/xml`, { token: admin });
+  assert.equal(inutXmlRes.status, 200, inutXmlRes.text);
+  assert.match(inutXmlRes.text, /InutNFe|retInutNFe/);
+  await setFiscal({ uf: 'SP', cityCode: '3550308' });
+
+  // 3. Justificativas validadas após officialText() (emojis removidos) + desconhecimento curto + chave DV inválida + manifestação repetida no-op.
+  const okNote = docOf(await nfe({ clientTransactionId: 'fis82-ok', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  const shortEmojiCancel = await post(`/documents/${okNote.id}/cancel`, { reason: '12345678901234🎉🎉🎉' });
+  assert.deepEqual([shortEmojiCancel.status, shortEmojiCancel.json?.error], [400, 'FISCAL_CANCEL_REASON_TOO_SHORT']);
+  const shortEmojiCce = await post(`/nfe/${okNote.id}/cce`, { text: '12345678901234🎉🎉🎉' });
+  assert.deepEqual([shortEmojiCce.status, shortEmojiCce.json?.error], [400, 'FISCAL_CCE_TOO_SHORT']);
+
+  const badKey = `${makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8201 }).slice(0, 43)}9`;
+  const validKey = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8202 });
+  const badKeyRes = await post(`/inbound/${badKey === validKey ? `${validKey.slice(0, 43)}0` : badKey}/manifest`, { eventType: 'ciencia' });
+  assert.equal(badKeyRes.status, 400);
+
+  await h.db.doc(`${S}/fiscalInbound/n82`).set({ id: 'n82', accessKey: validKey, manifestStatus: 'pendente', issuedAt: '2026-12-20' });
+  const shortDesc = await post(`/inbound/${validKey}/manifest`, { eventType: 'desconhecimento', justification: 'curta' });
+  assert.deepEqual([shortDesc.status, shortDesc.json?.error], [400, 'FISCAL_MANIFEST_JUSTIFICATION_INVALID']);
+  const firstConfirm = await post(`/inbound/${validKey}/manifest`, { eventType: 'confirmacao' });
+  assert.equal(firstConfirm.status, 200, firstConfirm.text);
+  const callsBefore = h.gov.calls.length;
+  const repeatConfirm = await post(`/inbound/${validKey}/manifest`, { eventType: 'confirmacao' });
+  assert.equal(repeatConfirm.status, 200, repeatConfirm.text);
+  assert.equal(h.gov.calls.length, callsBefore, 'repetição do mesmo evento não chama a SEFAZ de novo');
+  assert.equal(repeatConfirm.json?.protocol, firstConfirm.json?.protocol);
+});
+
+test('FIS-83: inutilização valida série/limite/sentNotes, devolução isola ambiente e preserva cBenef/pisCofins, e jobs/run lê jobId direto', async () => {
+  // 1. Inutilização recusa série inválida e número > 999.999.999; bloqueia número presente em lock.sentNotes.
+  const badSerie = await post('/inutilize', { model: '65', serie: 'abc', startNumber: 10, endNumber: 12, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.deepEqual([badSerie.status, badSerie.json?.error], [400, 'FISCAL_SERIE_INVALID']);
+  const badEnd = await post('/inutilize', { model: '65', serie: '001', startNumber: 10, endNumber: 1_000_000_000, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.equal(badEnd.status, 400);
+
+  const sentKey = makeValidAccessKey({ cnpj14: SYNTHETIC_STORE_1_CNPJ, model: '65', serie: '001', number: 77 });
+  await h.db.doc(`${S}/fiscalEmissionLocks/lock_fis83`).set({
+    model: '65',
+    environment: 'homologacao',
+    serie: '001',
+    allocatedNumber: 78,
+    state: 'failed_recoverable',
+    sentNotes: [{ accessKey: sentKey, signedXml: '<NFe/>', issuedAt: new Date().toISOString() }],
+  });
+  const blockedSent = await post('/inutilize', { model: '65', serie: '001', startNumber: 75, endNumber: 77, reason: 'Quebra de sequencia por falha tecnica' });
+  assert.deepEqual([blockedSent.status, blockedSent.json?.error], [409, 'FISCAL_NUMBER_RANGE_OVERLAP']);
+
+  // 2. getReturnSource isola ambiente e parsePurchaseForReturn preserva cBenef e pisCofins (04 -> monofasico).
+  const sold = docOf(await nfe({ clientTransactionId: 'fis83-sale', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  // Simula uma devolução gravada no outro ambiente (production) com a mesma chave: não pode abater saldo em homologacao.
+  await h.db.doc(`${S}/fiscalDocuments/ret_prod_other`).set({
+    id: 'ret_prod_other',
+    isReturn: true,
+    status: 'authorized',
+    environment: 'production',
+    referenceAccessKey: sold.accessKey,
+    items: [{ itemNumber: 1, originalItemNumber: 1, qty: 1 }],
+  });
+  const srcHomolog = await h.request('GET', `${API}/return-source/${sold.id}`, { token: admin });
+  assert.equal(srcHomolog.status, 200, srcHomolog.text);
+  assert.equal(((srcHomolog.json?.source as Json).items as Json[])[0].availableQty, 1);
+
+  await setFiscal({ environment: 'producao' });
+  const crossEnv = await h.request('GET', `${API}/return-source/${sold.id}`, { token: admin });
+  assert.deepEqual([crossEnv.status, crossEnv.json?.error], [409, 'FISCAL_ENVIRONMENT_MISMATCH']);
+  await setFiscal({ environment: 'homologacao' });
+
+  // Compra com PIS/COFINS CST 04 (monofásico) e cBenef no XML do fornecedor.
+  const purchaseKey = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 8301 });
+  const baseXml = buildSupplierNfeXml({
+    accessKey: purchaseKey,
+    supplierCnpj: VALID_CNPJ,
+    supplierName: 'Distribuidora Pet',
+    destCnpj: SYNTHETIC_STORE_1_CNPJ,
+    items: [{ code: 'P1', name: 'Vacina Monofasica', ncm: '30023090', cfop: '5102', unit: 'UN', qty: 2, unitPrice: 50 }],
+  });
+  const purchaseXml = baseXml
+    .replace('<cProd>P1</cProd>', '<cProd>P1</cProd><cBenef>SP000001</cBenef>')
+    .replace(/<PIS>[\s\S]*?<\/PIS>/, '<PIS><PISNT><CST>04</CST></PISNT></PIS>')
+    .replace(/<COFINS>[\s\S]*?<\/COFINS>/, '<COFINS><COFINSNT><CST>04</CST></COFINSNT></COFINS>');
+  await h.db.doc(`${S}/fiscalInbound/inb83`).set({
+    id: 'inb83',
+    accessKey: purchaseKey,
+    xmlContent: purchaseXml,
+    manifestStatus: 'ciencia',
+    issuedAt: '2026-12-20',
+  });
+  const purchaseSrc = await h.request('GET', `${API}/return-source/${purchaseKey}`, { token: admin });
+  assert.equal(purchaseSrc.status, 200, purchaseSrc.text);
+  const [purchaseItem] = ((purchaseSrc.json?.source as Json).items as Json[]);
+  assert.deepEqual([purchaseItem.cBenef, purchaseItem.pisCofins], ['SP000001', 'monofasico']);
+
+  // 3. POST /fiscal/jobs/run bloqueia jobId de outra loja (404) e jobId com barra (404).
+  await h.db.doc('fiscalJobs/other_store__ord1').set({ storeId: 'store_other', orderId: 'ord1', status: 'waiting' });
+  const crossJob = await post('/jobs/run', { jobId: 'other_store__ord1' });
+  assert.deepEqual([crossJob.status, crossJob.json?.error], [404, 'FISCAL_JOB_NOT_FOUND']);
+  const slashJob = await post('/jobs/run', { jobId: 'a/b' });
+  assert.deepEqual([slashJob.status, slashJob.json?.error], [404, 'FISCAL_JOB_NOT_FOUND']);
+});

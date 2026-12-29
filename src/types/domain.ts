@@ -1043,6 +1043,7 @@ export interface InboundDfeDocument {
   issuedAt: string;
   totalBrl: number;
   manifestStatus: 'pendente' | 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
+  manifestProtocol?: string;
   xmlAvailable: boolean;
   xmlContent?: string;
   importedToStock?: boolean;

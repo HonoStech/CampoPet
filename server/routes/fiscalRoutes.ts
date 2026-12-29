@@ -37,10 +37,17 @@ const TEXT_FIELDS = [
   'nfceSerie', 'nfeSerie',
 ] as const;
 const ADDRESS_FIELDS = ['logradouro', 'numero', 'complemento', 'bairro', 'cep'] as const;
+const RECIPIENT_ADDRESS_FIELDS = ['logradouro', 'numero', 'complemento', 'bairro', 'codigoMunicipio', 'cidade', 'uf', 'cep'] as const;
 
 function pickText<K extends string>(source: Record<string, unknown>, fields: readonly K[]): Partial<Record<K, string>> {
   const entries = fields.filter((f) => typeof source[f] === 'string').map((f) => [f, String(source[f]).slice(0, 160)]);
   return Object.fromEntries(entries) as Partial<Record<K, string>>;
+}
+
+function pickRecipientAddress(raw: unknown): FiscalRecipientAddress | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const picked = pickText(raw as Record<string, unknown>, RECIPIENT_ADDRESS_FIELDS);
+  return Object.keys(picked).length > 0 ? (picked as FiscalRecipientAddress) : undefined;
 }
 
 function readPercent(value: unknown, label: string): number {
@@ -260,8 +267,11 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         res.status(200).json({ ok: true, ...(await retryStoreJobs(storeId, correlationId, decoded.uid)), correlationId });
         return;
       }
-      const jobs = await listFiscalJobs(adminDb, storeId);
-      if (!jobs.some((j) => j.id === jobId)) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
+      if (jobId.includes('/')) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
+      const jobSnap = await adminDb.doc(`fiscalJobs/${jobId}`).get();
+      if (!jobSnap.exists || (jobSnap.data() as { storeId?: unknown } | undefined)?.storeId !== storeId) {
+        throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
+      }
       const result = await runFiscalJob(jobId, correlationId, {
         isForced: true,
         actorUid: decoded.uid,
@@ -389,7 +399,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         customerName: String(body.customerName || 'CONSUMIDOR FINAL'),
         customerDocument: body.customerDocument ? String(body.customerDocument) : '',
         customerUf: body.customerUf ? String(body.customerUf) : undefined,
-        customerAddress: body.customerAddress && typeof body.customerAddress === 'object' ? body.customerAddress : undefined,
+        customerAddress: pickRecipientAddress(body.customerAddress),
         isDelivery: body.isDelivery === true,
         paymentMethod: String(body.paymentMethod || 'dinheiro'),
         discountBrl: amounts.discountBrl,
@@ -434,6 +444,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         isReturn?: boolean;
         referenceAccessKey?: string;
         customerAddress?: FiscalRecipientAddress;
+        isDelivery?: boolean;
         confirmResend?: boolean;
         items?: FiscalEmissionItem[];
       };
@@ -458,7 +469,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         operationNature: body.operationNature ? String(body.operationNature) : undefined,
         isReturn: Boolean(body.isReturn),
         referenceAccessKey: body.referenceAccessKey ? String(body.referenceAccessKey) : undefined,
-        customerAddress: body.customerAddress && typeof body.customerAddress === 'object' ? body.customerAddress : undefined,
+        customerAddress: pickRecipientAddress(body.customerAddress),
+        isDelivery: body.isDelivery === true,
         items: amounts.items,
         actorUid: decoded.uid,
         correlationId,
