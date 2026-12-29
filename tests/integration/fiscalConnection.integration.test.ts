@@ -345,3 +345,26 @@ test('MSG-08: o hash do CSRT usa a chave definitiva da nota, e o código do esta
   const refused = mapSefazRejection('975', 'Obrigatoria a informacao do identificador do CSRT e do Hash do CSRT');
   assert.match(refused, /Não é erro da loja: quem resolve é a empresa responsável pelo sistema/);
 });
+
+test('MSG-09: o CSRT também vai na contingência; sem código do estado ou com formato errado, a nota sai sem ele', async (t) => {
+  setEnv(t, {
+    FISCAL_TECH_CNPJ: SYNTHETIC_STORE_1_CNPJ, FISCAL_TECH_NAME: 'Equipe Técnica', FISCAL_TECH_EMAIL: 'suporte@exemplo.com.br', FISCAL_TECH_PHONE: '1633334444',
+    FISCAL_TECH_CSRT_SP: '01:SEGREDO123',
+  });
+  h.gov.handler = (request, answer) => {
+    if (['autorizacao', 'consulta', 'status'].includes(request.service)) throw connectionLost(false);
+    return answer();
+  };
+  const offline = docOf(await emit('nfce', 'msg-csrt-offline'));
+  const block = readXmlBlock(String(offline.xmlContent), 'infRespTec');
+  assert.deepEqual([offline.contingency, readXmlTag(block, 'hashCSRT')], [9, csrtHash('SEGREDO123', String(offline.accessKey))]);
+
+  h.gov.handler = null;
+  for (const [index, value] of ['', 'SEGREDO123'].entries()) {
+    process.env.FISCAL_TECH_CSRT_SP = value;
+    const res = await emit('nfce', `msg-csrt-sem-${index}`);
+    assert.equal(docOf(res)?.status, 'authorized', res.text);
+    const plain = readXmlBlock(h.gov.lastNote, 'infRespTec');
+    assert.deepEqual([readXmlTag(plain, 'CNPJ'), /CSRT/.test(plain)], [SYNTHETIC_STORE_1_CNPJ, false]);
+  }
+});

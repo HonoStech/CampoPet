@@ -23,8 +23,13 @@ npm run typecheck    # Checagem TypeScript (strict: true)
 npm run lint         # ESLint nas regras do Firestore + tsc --noEmit
 npm run lint:rules   # ESLint @firebase/eslint-plugin-security-rules
 npm run test         # Executa todos os testes unitários (tsx --test)
+npm run test:integration # Testa a API com banco, SEFAZ e Mercado Pago simulados
 npm run test:rules   # Testa firestore.rules no Firebase Emulator (requer Java 25 + firebase-tools)
 npm run build        # Build de produção em dist/
+npm start            # Servidor de produção (rode o build antes)
+npm run deploy:rules # Publica firestore.rules
+npm run audit:producao # Confere os dados antigos, sem alterar nada
+npm run fiscal:conexao # Mostra quais órgãos fiscais este servidor alcança
 ```
 
 ## Variáveis de Ambiente
@@ -37,6 +42,9 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
 - `BILLING_ENFORCE_ALL_PLANS`: com `true`, planos antigos e de cortesia também vencem. Sem ela, só vence quem já teve um pagamento confirmado por esta versão. Há 5 dias de tolerância.
 - `FISCAL_TICK_SECRET`: protege `POST /api/internal/fiscal/tick`. Enquanto está no ar, o servidor reenvia as notas pendentes a cada minuto, busca as de compra a cada hora, confere os pagamentos do plano a cada 10 minutos, repete as devoluções que falharam e apaga os registros de acesso com mais de 6 meses. Se a hospedagem o desliga quando ninguém usa (Cloud Run com mínimo zero), configure um agendador externo (Cloud Scheduler, cron) para chamar esse endereço a cada poucos minutos: ele faz tudo isso, não só a parte fiscal.
+- `PAYMENT_WEBHOOK_BASE_URL`: endereço público que os bancos das lojas chamam quando um Pix é pago. Sem ela, vale o endereço por onde a loja acessou o sistema.
+- `CAMPOPET_CONTACT_EMAIL`: e-mail mostrado ao administrador geral como destino dos contatos da página de planos.
+- `CONTACT_EMAIL_WEBHOOK_URL`: opcional; serviço que envia esses contatos por e-mail. Só aceita endereço `https://`, porque leva nome e telefone. Sem ela, os contatos ficam só no painel do administrador geral.
 - `FISCAL_HTTP_TIMEOUT_MS`: espera máxima por uma resposta da SEFAZ (padrão 30000).
 - `FISCAL_TECH_CNPJ`, `FISCAL_TECH_NAME`, `FISCAL_TECH_EMAIL`, `FISCAL_TECH_PHONE`: opcionais; empresa responsável pelo sistema, impressa na nota (alguns estados exigem). Só entram com os quatro preenchidos.
 - `FISCAL_TECH_CSRT_<UF>`: código de segurança do responsável técnico (CSRT) naquele estado, no formato `01:CODIGO`. A empresa do sistema pede na página da SEFAZ do estado. O Paraná já exige; nos demais, preencha quando passarem a exigir.

@@ -1037,6 +1037,14 @@ test('SER-06: a partir de 01/03/2027 a nota do Simples é recusada com a explica
   assert.equal(h.gov.count('nfse-emitir'), 0);
 });
 
+test('SER-13: o MEI continua emitindo a nota de serviço depois de 01/03/2027', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-03-01T12:00:00Z') });
+  await setFiscal({ taxRegime: 'mei' });
+  const res = await issueService('servico-teste-13');
+  assert.equal(invoiceOf(res)?.status, 'authorized', res.text);
+  assert.equal(readXmlTag(h.gov.calls.find((c) => c.service === 'nfse-emitir')?.xml || '', 'opSimpNac'), '2');
+});
+
 // ----------------------------------------------------------------------------
 // Corridas entre telas, fila e SEFAZ
 // ----------------------------------------------------------------------------
@@ -1136,8 +1144,9 @@ test('MUN-08: salvar um campo não desfaz o que outra pessoa mudou no cadastro',
 test('SER-09: consulta atrasada não desfaz o cancelamento da nota de serviço', async (t) => {
   beforeMarch2027(t);
   h.gov.handler = (request, answer) => {
-    answer();
-    throw connectionLost(true);
+    const reply = answer();
+    if (request.service === 'nfse-emitir') throw connectionLost(true);
+    return reply;
   };
   const lost = invoiceOf(await issueService('servico-teste-9'));
   const path = `${API}/services/${lost.id}`;

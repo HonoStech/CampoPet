@@ -585,7 +585,8 @@ export default function App() {
         if (profile.role === 'super_admin') {
           await loadSuperAdminData();
         } else if (profile.active && profile.storeId && profile.role !== 'customer') {
-          await loadStoreWorkspaceData(profile.storeId, profile.role);
+          // A falha já foi registrada, e a tela de loja indisponível a explica.
+          await loadStoreWorkspaceData(profile.storeId, profile.role).catch(() => undefined);
         } else {
           let isDemoOpen = false;
           try {
@@ -1419,7 +1420,8 @@ export default function App() {
                 <strong>Motivo:</strong> {orgBilling.suspensionReason}
               </p>
             )}
-            <SupportContact className="mt-3 text-sm text-[#2C3618]" />
+            {/* A tela do plano, logo abaixo, já mostra os contatos. */}
+            {!canPayHere && <SupportContact className="mt-3 text-sm text-[#2C3618]" />}
             <button
               type="button"
               onClick={() => logOut()}

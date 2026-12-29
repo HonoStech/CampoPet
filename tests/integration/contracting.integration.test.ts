@@ -756,6 +756,7 @@ test('CTR-23: "Já paguei, conferir" acha o pagamento sem esperar o aviso, e só
 
 const PRO: PlanSelection = { planId: 'pro', billingCycle: 'monthly', addons: {} };
 const ANNUAL: PlanSelection = { ...ESSENTIAL, billingCycle: 'annual' };
+const ANNUAL_PRO: PlanSelection = { ...PRO, billingCycle: 'annual' };
 
 /** Abre um pedido na loja que já existe, com o aceite quando o termo é novo. */
 async function order(storeId: string, selection: PlanSelection, extra: Json = {}, token = visitor) {
@@ -1359,4 +1360,33 @@ test('CTR-49: plano menor que o uso da empresa é recusado antes do termo, dizen
   await h.db.doc('stores/filial_ctr').update({ status: 'suspended' });
   assert.equal((await terms(starter)).status, 200);
   assert.equal(stub.calls.length, 0);
+});
+
+test('CTR-50: pagamento recusado não cria a loja; o cliente vê a recusa e paga de novo no mesmo pedido', async () => {
+  await openContracting();
+  const contractId = String((await contract()).json?.contractId);
+  const { invoiceId, storeId } = (await read(`contracts/${contractId}`)) as { invoiceId: string; storeId: string };
+  await notice('payment', mp.pay(invoiceId, { status: 'rejected' }).id);
+  const refused = await view(contractId);
+  assert.deepEqual([refused.contract.status, (refused.payment.lastAttempt as Json).status], ['awaiting_payment', 'rejected']);
+  assert.ok(refused.payment.checkoutUrl, 'o link continua valendo');
+  assert.equal(await read(`stores/${storeId}`), undefined);
+
+  await notice('payment', mp.pay(invoiceId).id);
+  assert.equal((await view(contractId)).contract.status, 'active');
+  assert.ok(await read(`stores/${storeId}`));
+});
+
+test('CTR-51: dois cliques ao mesmo tempo abrem um só pedido, na loja nova e na renovação', async () => {
+  await openContracting();
+  const both = await Promise.all([contract(), contract()]);
+  assert.deepEqual(both.map((r) => r.status), [200, 200]);
+  assert.equal((await readAll('contracts')).length, 1);
+  assert.equal(mp.preferences.filter((p) => !p.isClosed).length, 1);
+
+  const before = mp.preferences.length;
+  const [first, second] = await Promise.all([order(SYNTHETIC_STORE_1, ANNUAL_PRO, {}, SYNTHETIC_TOKENS.adminS1), order(SYNTHETIC_STORE_1, ANNUAL_PRO, {}, SYNTHETIC_TOKENS.adminS1)]);
+  assert.equal(first.id, second.id);
+  assert.equal(mp.preferences.slice(before).filter((p) => !p.isClosed).length, 1);
+  assert.equal((await readAll(`organizations/${SYNTHETIC_ORG_1}/invoices`)).filter((i) => i.status === 'pending').length, 1);
 });

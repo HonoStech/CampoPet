@@ -8,13 +8,15 @@ import { ALERT, MAIN_BUTTON, SIDE_BUTTON } from './styles.ts';
 interface AddonOrderDialogProps {
   terms: AddonTerms;
   busy: boolean;
+  /** O pedido já foi confirmado e o Pix está sendo gerado. */
+  isPaying: boolean;
   errorMsg: string | null;
   onConfirm: () => void;
   onClose: () => void;
 }
 
 /** Resumo do adicional, com o valor de agora e o das renovações, antes de gerar o Pix. */
-export const AddonOrderDialog: React.FC<AddonOrderDialogProps> = ({ terms, busy, errorMsg, onConfirm, onClose }) => (
+export const AddonOrderDialog: React.FC<AddonOrderDialogProps> = ({ terms, busy, isPaying, errorMsg, onConfirm, onClose }) => (
   <Dialog label="Contratar o adicional" onClose={onClose} isLocked={busy} className="max-w-xl">
     <div className="space-y-4 p-5 text-base">
       <LegalText text={terms.text} />
@@ -30,7 +32,7 @@ export const AddonOrderDialog: React.FC<AddonOrderDialogProps> = ({ terms, busy,
           Agora não
         </button>
         <button type="button" disabled={busy} onClick={onConfirm} className={MAIN_BUTTON}>
-          {busy ? 'Gerando o Pix…' : `Confirmar e pagar ${formatBRL(terms.amountBrl)} por Pix`}
+          {isPaying ? 'Gerando o Pix…' : `Confirmar e pagar ${formatBRL(terms.amountBrl)} por Pix`}
         </button>
       </div>
     </div>

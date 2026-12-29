@@ -199,7 +199,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
   };
 
   const confirmAddon = ({ addonId, terms }: { addonId: AddonId; terms: AddonTerms }) =>
-    void run(`addon_${addonId}`, async () => {
+    void run('addon_order', async () => {
       const { invoice } = await toggleAddonViaServer(storeId, addonId, 1, terms.hash);
       setAddonOrder(null);
       return `Pix de ${formatBRL(invoice?.amountBrl ?? terms.amountBrl)} gerado para ${ADDON_CATALOG[addonId].name}. O módulo é liberado quando o pagamento for confirmado.`;
@@ -266,6 +266,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
         <AddonOrderDialog
           terms={addonOrder.terms}
           busy={busyKey !== null}
+          isPaying={busyKey === 'addon_order'}
           errorMsg={errorMsg}
           onConfirm={() => confirmAddon(addonOrder)}
           onClose={() => setAddonOrder(null)}

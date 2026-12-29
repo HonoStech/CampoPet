@@ -758,7 +758,7 @@ export function buildInboundAcceptanceNotificationPayload(params: {
     id: `notif_nfe_${params.accessKey}`,
     storeId: params.storeId,
     type: isAuto ? 'inbound_nfe_auto_accepted' : 'inbound_nfe_manual_accepted',
-    title: `${isAuto ? 'Aceite automático' : 'Aceite manual'} e entrada no estoque: NF-e ${nfeNumber}`,
+    title: `Entrada ${isAuto ? 'automática' : 'manual'} no estoque: NF-e ${nfeNumber}`,
     message: sentences.filter(Boolean).join(' '),
     acceptanceMode: params.acceptanceMode,
     nfeAccessKey: params.accessKey,

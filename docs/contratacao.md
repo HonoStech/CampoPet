@@ -2,7 +2,10 @@
 
 A loja nova escolhe o plano, preenche os dados da empresa, aceita os termos e paga no Checkout Pro do Mercado Pago. A loja só é criada depois que o pagamento é confirmado. Quem já usa o sistema contrata, renova, desiste e cancela em **Meu Plano & Uso**.
 
-A contratação nasce fechada. Enquanto está fechada, a página de planos mostra o formulário de contato.
+A contratação nasce fechada. Enquanto está fechada:
+
+- a página de planos mostra o formulário de contato;
+- **as lojas que já usam o sistema também não conseguem pagar, renovar nem contratar adicional**, porque não há termo para aceitar. Abra a contratação no mesmo dia em que publicar esta versão.
 
 ## Antes de abrir
 
@@ -31,6 +34,19 @@ Os preços dos planos e dos adicionais ficam em `src/lib/plans.ts`. O valor novo
 - **Acessos** (`accessLogs`): conta, endereço de internet e hora, por 6 meses, como pede o Marco Civil da Internet.
 
 Só o servidor lê e grava essas coleções.
+
+## O que depende de você
+
+O sistema não envia e-mail. Estes avisos são feitos por você, pelo contato que a loja cadastrou:
+
+| Quando | O que fazer |
+| --- | --- |
+| Retirada de um item contratado ou troca da empresa que presta o serviço | Avise com 30 dias de antecedência |
+| Novo fornecedor com acesso aos dados dos clientes das lojas | Avise com 15 dias de antecedência |
+| Suspensão de uma loja | Escreva o motivo e o prazo na hora de suspender: a tela da loja mostra os dois. Avise também por e-mail |
+| Loja encerrada há 90 dias | Avise por e-mail. Quinze dias depois, comece a apagar os dados e termine em até 60 dias. Guarde só o que a lei manda, e anote a data |
+| Pedido de exclusão ou de cópia de dados | Responda por escrito e guarde o pedido e a resposta |
+| Vazamento ou acesso indevido | Avise o proprietário da loja em até 2 dias úteis depois de confirmar. Guarde o registro por 5 anos |
 
 ## Quando algo dá errado
 

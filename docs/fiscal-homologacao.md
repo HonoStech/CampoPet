@@ -41,7 +41,7 @@ Se uma nota for recusada, o sistema mostra o código da SEFAZ e o que corrigir. 
 
 ## 3. Conferência do contador
 
-Baixe o XML das notas de teste e mande ao contador. Ele confere NCM, CFOP, CST ou CSOSN, ICMS, PIS/COFINS e IBS/CBS. O que estiver errado se corrige na aba **Impostos**, na categoria, no NCM ou só naquele produto.
+Baixe o XML das notas de teste e mande ao contador. Ele confere NCM, CFOP, CST ou CSOSN, ICMS, PIS/COFINS e IBS/CBS. O que estiver errado na categoria ou no NCM se corrige na aba **Impostos**. O que for de um produto só, em **Catálogo**, no botão **Impostos** do produto.
 
 Empresa do Simples: peça também as **alíquotas efetivas de IBS e CBS**, obrigatórias nas notas a partir de 01/03/2027.
 
@@ -68,12 +68,13 @@ Com o certificado instalado, o sistema busca de hora em hora as NF-e que os forn
 | 10 dias | Dar ciência. Sem ela, a SEFAZ entrega só o resumo da nota, sem os produtos |
 | 90 dias | Confirmar ou recusar a compra. Sem resposta, o Fisco pode considerar a compra confirmada |
 
-O sistema avisa quando faltam 15 dias para o fim dos 90, mas nunca confirma nem recusa a compra sozinho.
+O sistema avisa três dias antes do fim dos 10 e quinze dias antes do fim dos 90, mas nunca confirma nem recusa a compra sozinho.
 
 Ele também avisa quando:
 
-- uma nota não entrou sozinha no estoque, por ter item que não é compra comum (bonificação, devolução, remessa);
-- a busca parou por algo que depende da loja, como certificado vencido.
+- uma nota não entrou sozinha no estoque: item que não é compra comum (bonificação, devolução, remessa), produto que o sistema não reconheceu com certeza, dúvida sobre quantas unidades vêm na caixa, custo muito diferente do anterior ou total que não fecha;
+- a busca parou por algo que depende da loja, como certificado vencido;
+- a SEFAZ está fora do ar há mais de 6 horas. A busca tenta de novo a cada 15 minutos e segue quando ela voltar.
 
 Outro sistema, como o do contador, pode consultar o mesmo CNPJ. Nesse caso a SEFAZ às vezes bloqueia a consulta por uma hora; o sistema espera e busca as notas que faltaram.
 
@@ -101,7 +102,7 @@ Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
 
 - `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil. Se um endereço aparecer como "SEM RESPOSTA", rode de novo: o do Amazonas, por exemplo, derruba parte das conexões.
 - O servidor reenvia as notas pendentes e busca as notas de compra enquanto está no ar, desde que rode com `NODE_ENV=production`. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos. O mesmo endereço também confere os pagamentos do plano, repete as devoluções que falharam e apaga os registros de acesso com mais de 6 meses.
-- Loja no Paraná: a NF-e em produção exige o código do responsável técnico (CSRT). A empresa do sistema pede o código na página da SEFAZ do estado e grava em `FISCAL_TECH_CSRT_PR`, junto com os quatro campos `FISCAL_TECH_*`.
+- Loja no Paraná: a NF-e em produção exige o código do responsável técnico (CSRT). A empresa do sistema pede o código na página da SEFAZ do estado e grava em `FISCAL_TECH_CSRT_PR`, no formato `01:CODIGO`, junto com os quatro campos `FISCAL_TECH_*`. Fora desse formato o código é ignorado, e o registro do servidor avisa (`fiscal.csrt.malformed`).
 - As notificações não precisam de conta nem de chave externa: o servidor cria as próprias chaves no primeiro uso. Ele precisa alcançar `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com` e `*.notify.windows.com`, e o sistema precisa estar em HTTPS.
 - Antes de publicar esta versão e antes de desligar um emissor antigo, rode `npm run audit:producao`. Ele lista:
   - as notas que o serviço antigo recebeu e não respondeu. Esta versão não recebe mais a resposta dele: veja no painel antigo se cada nota foi emitida e resolva em **Notas emitidas > Resolver**, com a chave de acesso ou com "A nota não existe no painel". Faça isso enquanto o painel antigo ainda abre;

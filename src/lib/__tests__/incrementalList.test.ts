@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createIncrementalLists, type ChangedDocs } from '../incrementalList.ts';
+import { textFilter } from '../utils.ts';
 
 interface Item {
   id: string;
@@ -95,4 +96,10 @@ test('só as listas usadas por último ficam na memória', async () => {
   assert.deepEqual(reads.map((read) => [read.path, read.sinceMs > 0]), [
     ['um', false], ['dois', false], ['um', true], ['tres', false], ['um', true], ['dois', false],
   ]);
+});
+
+test('a busca acha por palavras em qualquer ordem, sem acento nem maiúscula, em qualquer dos textos', () => {
+  const matches = (search: string) => textFilter(search)('Ração Premium p/ Cães 15kg', 'SKU-ABC.01');
+  for (const search of ['', 'racao', 'CAES ração', 'premium 15', 'abc 01 racao']) assert.equal(matches(search), true, search);
+  for (const search of ['racao gatos', '20kg']) assert.equal(matches(search), false, search);
 });

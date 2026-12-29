@@ -15,22 +15,22 @@ const purchase = {
   createdAtIso: '2026-12-24T12:00:00.000Z',
 };
 
-test('aviso do aceite automático: diz o que entrou e que a resposta à SEFAZ continua com a loja', () => {
+test('aviso da entrada automática: diz o que entrou e que a resposta à SEFAZ continua com a loja', () => {
   const notice = buildInboundAcceptanceNotificationPayload({ ...purchase, acceptanceMode: 'AUTO', newProductsCount: 2 });
   assert.equal(notice.type, 'inbound_nfe_auto_accepted');
   assert.deepEqual([notice.acceptanceMode, notice.read, notice.nfeAccessKey, notice.totalBrl], ['AUTO', false, KEY, 1250.75]);
-  assert.equal(notice.title, 'Aceite automático e entrada no estoque: NF-e 48219');
+  assert.equal(notice.title, 'Entrada automática no estoque: NF-e 48219');
   assert.equal(
     notice.message.replace(/\s/g, ' '),
     'NF-e 48219, série 001, de Distribuidora AgroPet Brasil LTDA, no valor de R$ 1.250,75, aceita automaticamente: entraram no estoque 3 itens, em 4 lotes. 2 produtos novos esperam o preço em Catálogo. Confirmar ou recusar a compra na SEFAZ continua com a loja.',
   );
 });
 
-test('aviso do aceite manual: diz quem lançou, inclusive quando a loja deixou os itens de fora', () => {
+test('aviso da entrada manual: diz quem lançou, inclusive quando a loja deixou os itens de fora', () => {
   const manual = { ...purchase, acceptanceMode: 'MANUAL' as const, acceptedByName: 'Ana Souza' };
   const one = buildInboundAcceptanceNotificationPayload({ ...manual, itemsIntegratedCount: 1, batchesCreatedCount: 1 });
   assert.equal(one.type, 'inbound_nfe_manual_accepted');
-  assert.equal(one.title, 'Aceite manual e entrada no estoque: NF-e 48219');
+  assert.equal(one.title, 'Entrada manual no estoque: NF-e 48219');
   assert.match(one.message, /aceita por Ana Souza: entrou no estoque 1 item, em 1 lote\.$/);
   const none = buildInboundAcceptanceNotificationPayload({ ...manual, itemsIntegratedCount: 0, batchesCreatedCount: 0 });
   assert.match(none.message, /aceita por Ana Souza: a loja deixou todos os itens fora do estoque\.$/);

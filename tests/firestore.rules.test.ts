@@ -511,6 +511,26 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       }
     });
 
+    it('a equipe marca a compra recorrente como atendida; o cliente muda só o próprio pedido, sem mexer no preço', async () => {
+      const ref = ['stores', 'org_matriz', 'subscriptions', 'rec_1'] as const;
+      await testEnv.withSecurityRulesDisabled(async (context) => {
+        const db = context.firestore();
+        await setDoc(doc(db, 'users', 'cliente'), profile('cliente', 'customer', 'org_matriz'));
+        await setDoc(doc(db, ...ref), {
+          customerUid: 'cliente', customerName: 'Ana Prado', petName: 'Rex', variantId: 'v1', productName: 'Ração', variantLabel: '15 kg', quantity: 1, unitPriceBrl: 100, discountPercent: 5,
+          frequencyDays: 30, status: 'ativa', paymentMethod: 'pix_automatico', nextDeliveryDate: '2027-01-10', isDemoShowcase: false, createdAt: now, updatedAt: now,
+        });
+      });
+      const served = { nextDeliveryDate: '2027-02-09', updatedAt: serverTimestamp() };
+      const active = (uid: string) => getDocs(query(collection(as(uid), 'stores', 'org_matriz', 'subscriptions'), where('status', '==', 'ativa')));
+      assert.equal((await active('caixa')).size, 1);
+      await assertSucceeds(updateDoc(doc(as('caixa'), ...ref), served));
+      await assertSucceeds(updateDoc(doc(as('cliente'), ...ref), served));
+      await assertFails(updateDoc(doc(as('cliente'), ...ref), { ...served, unitPriceBrl: 1 }));
+      await assertFails(updateDoc(doc(as('intruso'), ...ref), served));
+      await assertFails(active('intruso'));
+    });
+
     it('só o administrador geral suspende a loja, com o motivo em até 500 letras', async () => {
       const suspend = (suspensionReason: string) => ({ status: 'suspended', suspensionReason, updatedAt: serverTimestamp() });
       const ref = ['stores', 'org_outra'] as const;

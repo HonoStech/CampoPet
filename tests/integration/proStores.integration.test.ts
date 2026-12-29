@@ -193,3 +193,15 @@ test('PRO-10: corpo quebrado ou grande demais volta com aviso que a tela consegu
   const large = await send(JSON.stringify({ a: 'x'.repeat(4_500_000) }));
   assert.deepEqual([large.status, ((await large.json()) as Json).error], [413, 'BODY_TOO_LARGE']);
 });
+
+test('PRO-11: a filial abre o próprio caixa e vende o que recebeu, sem tocar no saldo da matriz', async () => {
+  await addProduct('guia');
+  assert.equal((await transfer('guia', 4)).status, 201);
+  const opened = await call('POST', '/api/registers/open', { storeId: branch, registerName: 'Caixa da filial', openingFloatBrl: 50 });
+  assert.equal(opened.status, 201, opened.text);
+  const sale = { storeId: branch, clientTransactionId: 'venda-na-filial-0001', paymentMethod: 'dinheiro', items: [{ variantId: 'guia', qty: 1 }] };
+  const sold = await call('POST', '/api/pdv/sync-sale', { ...sale, registerSessionId: (opened.json?.session as Json)?.id });
+  assert.equal(sold.status, 201, sold.text);
+  assert.deepEqual([stockOf(SOURCE, 'guia'), stockOf(`stores/${branch}`, 'guia')], [6, 3]);
+  assert.deepEqual([list(`stores/${branch}/orders`).length, list(`${SOURCE}/orders`).length], [1, 0]);
+});

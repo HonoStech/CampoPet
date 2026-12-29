@@ -18,7 +18,7 @@ const SHOWN = 5;
 
 interface StockArrivalsPanelProps {
   storeId: string;
-  /** Só o proprietário dá a ciência que liga o aceite automático. */
+  /** Só o proprietário dá a ciência que liga a entrada automática. */
   isOwner: boolean;
   hasFiscalFeature: boolean;
   /** Muda quando chega uma notificação com a tela aberta. */
@@ -78,7 +78,7 @@ export const StockArrivalsPanel: React.FC<StockArrivalsPanelProps> = ({ storeId,
       setArrivals((shown) => shown && { ...shown, automation: config.automation.inbound });
       // Já está ligado. Se a SEFAZ não responder agora, a busca de hora em hora continua o trabalho.
       const found = await search().catch((err: unknown) => `A primeira busca não terminou: ${classifyError(err).userMessage}`);
-      return `Aceite automático ligado. ${found}`;
+      return `Entrada automática ligada. ${found}`;
     });
   const turnOff = () =>
     void run(async () => {
@@ -151,7 +151,7 @@ export const StockArrivalsPanel: React.FC<StockArrivalsPanelProps> = ({ storeId,
 
       {hasFiscalFeature && automation.suspendedReason && (
         <p role="alert" className={WARNING}>
-          O aceite automático parou. {automation.suspendedReason}
+          A entrada automática parou. {automation.suspendedReason}
         </p>
       )}
       {message && (
