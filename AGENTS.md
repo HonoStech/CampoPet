@@ -21,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- Avaliação completa do sistema (rotas, segurança, vazamento de dados e tempo de carregamento), branch `claude/avaliacao-179857892826052`.
 
 ## O que falta no código
 
