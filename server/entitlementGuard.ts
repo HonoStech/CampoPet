@@ -1,4 +1,4 @@
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, type Transaction } from 'firebase-admin/firestore';
 import {
   calculateRecurringMonthlyBrl,
   checkEntitlement,
@@ -328,6 +328,13 @@ export async function ensureOrganizationStateForStore(
   }
 
   return { organization, subscription, usage };
+}
+
+/** Confere o limite dentro da transação: antes dela, dois pedidos juntos leriam o mesmo número e os dois passariam. */
+export async function assertQuotaInTx(tx: Transaction, organizationId: string, subscription: OrganizationSubscription, check: EntitlementCheckRequest): Promise<void> {
+  const usage = await tx.get(adminDb.doc(`organizations/${organizationId}/usageMeters/current`));
+  const result = checkEntitlement(subscription, usage.data() as UsageMeters, check);
+  if (!result.allowed) throw new EntitlementError(result);
 }
 
 export async function assertEntitlementForStore(

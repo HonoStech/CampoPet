@@ -48,6 +48,7 @@ import type {
 } from '../src/types/domain.ts';
 import {
   assertEntitlementForStore,
+  assertQuotaInTx,
   ensureOrganizationStateForStore,
   EntitlementError,
   invalidateOrganizationEntitlementCache,
@@ -549,6 +550,17 @@ export function createApiApp(): express.Express {
       },
     }),
   );
+
+  // Sem isto, corpo quebrado ou grande demais responderia com uma página de erro que as telas não sabem ler.
+  app.use((err: Error & { type?: string; status?: number }, req: RequestWithCorrelation, res: Response, next: NextFunction) => {
+    if (!err.type?.startsWith('entity.') && !err.type?.startsWith('request.') && !err.type?.startsWith('encoding.')) return next(err);
+    const isTooLarge = err.type === 'entity.too.large';
+    res.status(err.status || 400).json({
+      error: isTooLarge ? 'BODY_TOO_LARGE' : 'INVALID_BODY',
+      message: isTooLarge ? 'O arquivo ou texto enviado é grande demais.' : 'O pedido chegou incompleto. Tente de novo.',
+      correlationId: req.correlationId || newCorrelationId(),
+    });
+  });
 
   // 1. Health check explicito
   app.get('/api/health', async (req: RequestWithCorrelation, res: Response) => {
@@ -1329,15 +1341,8 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const ent = await assertEntitlementForStore(
-        storeId,
-        {
-          feature: 'register_cash_control',
-          quota: 'activeRegisters',
-          incrementBy: 1,
-        },
-        access.store,
-      );
+      const registerCheck = { feature: 'register_cash_control', quota: 'activeRegisters', incrementBy: 1 } as const;
+      const ent = await assertEntitlementForStore(storeId, registerCheck, access.store);
 
       const openingFloatBrl = openingFloat;
       const sessionId = makeServerId('reg');
@@ -1373,6 +1378,7 @@ export function createApiApp(): express.Express {
       };
 
       await adminDb.runTransaction(async (tx) => {
+        await assertQuotaInTx(tx, ent.organization.id, ent.subscription, registerCheck);
         tx.set(adminDb.doc(`stores/${storeId}/registerSessions/${sessionId}`), {
           ...session,
           updatedAt: FieldValue.serverTimestamp(),
@@ -2667,20 +2673,12 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
-      const ent = await assertEntitlementForStore(
-        sourceStoreId,
-        {
-          feature: 'multi_store',
-          quota: 'activeStores',
-          incrementBy: 1,
-        },
-        access.store,
-      );
+      const branchCheck = { feature: 'multi_store', quota: 'activeStores', incrementBy: 1 } as const;
+      const ent = await assertEntitlementForStore(sourceStoreId, branchCheck, access.store);
 
       const city = requireMunicipio(body.cityCode);
       const newStoreId = makeServerId('loja');
-      const newStore: StoreTenant = {
-        id: newStoreId,
+      const newStore: Omit<StoreTenant, 'id'> = {
         organizationId: ent.organization.id,
         name: String(body.name || 'Nova Filial CampoPet').trim().slice(0, 120),
         cityUf: cityUfLabel(city),
@@ -2697,6 +2695,7 @@ export function createApiApp(): express.Express {
 
       const categories = toCategories((await categoriesRef(adminDb, sourceStoreId).get()).docs);
       await adminDb.runTransaction(async (tx) => {
+        await assertQuotaInTx(tx, ent.organization.id, ent.subscription, branchCheck);
         tx.set(adminDb.doc(`stores/${newStoreId}`), {
           ...newStore,
           createdAt: FieldValue.serverTimestamp(),
@@ -2710,7 +2709,7 @@ export function createApiApp(): express.Express {
         });
       });
 
-      res.status(201).json({ ok: true, store: newStore, correlationId });
+      res.status(201).json({ ok: true, store: { ...newStore, id: newStoreId }, correlationId });
     } catch (err) {
       sendErrorResponse(res, err, 'CREATE_BRANCH_ERROR', 'Erro ao adicionar filial.', correlationId);
     }

@@ -4,7 +4,8 @@ import test, { after, before, beforeEach } from 'node:test';
 import type { TaxAudit, TaxSetup } from '../../src/types/domain.ts';
 import { INITIAL_CATEGORIES } from '../../src/lib/initialCategories.ts';
 import { suggestTaxSetup } from '../../src/lib/itemTaxes.ts';
-import { startFiscalIntegrationHarness, SYNTHETIC_STORE_1, SYNTHETIC_STORE_1_CNPJ, SYNTHETIC_TOKENS, type FiscalIntegrationHarness } from './harness.ts';
+import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
+import { startFiscalIntegrationHarness, SYNTHETIC_ORG_1, SYNTHETIC_STORE_1, SYNTHETIC_STORE_1_CNPJ, SYNTHETIC_TOKENS, type FiscalIntegrationHarness } from './harness.ts';
 
 type Json = Record<string, unknown>;
 type Role = keyof typeof SYNTHETIC_TOKENS;
@@ -165,4 +166,30 @@ test('PRO-06: a conferência passa por todo o catálogo com as listas da lei', a
   await h.db.doc(`${SOURCE}/settings/fiscal`).set({ taxSetup: setup }, { merge: true });
   assert.equal((await audit()).problem, '');
   assert.equal((await call('GET', `/api/pro/tax-audit?storeId=${SYNTHETIC_STORE_1}`, undefined, 'cashierS1')).status, 403);
+});
+
+test('PRO-08: dois pedidos juntos não passam do limite de lojas nem de caixas do plano', async () => {
+  const company = `organizations/${SYNTHETIC_ORG_1}`;
+  await h.db.doc(`${company}/usageMeters/current`).update({ activeStoresCount: 9 });
+  invalidateOrganizationEntitlementCache();
+  const openStore = () => call('POST', '/api/pro/stores', { sourceStoreId: SYNTHETIC_STORE_1, name: 'Filial', cityCode: '3550308' });
+  assert.deepEqual((await Promise.all([openStore(), openStore()])).map((r) => r.status).sort(), [201, 403]);
+
+  await h.db.doc(`${company}/subscriptions/current`).update({ planId: 'starter', effectivePlanId: 'starter' });
+  await h.db.doc(`${company}/usageMeters/current`).update({ activeRegistersCount: 0 });
+  invalidateOrganizationEntitlementCache();
+  const openRegister = () => call('POST', '/api/registers/open', { storeId: SYNTHETIC_STORE_1, registerName: 'Caixa', openingFloatBrl: 0 });
+  assert.deepEqual((await Promise.all([openRegister(), openRegister()])).map((r) => r.status).sort(), [201, 403]);
+});
+
+test('PRO-09: o cadastro da filial não guarda campo que as regras do banco recusam', async () => {
+  assert.equal('id' in (read(`stores/${branch}`) as Json), false);
+});
+
+test('PRO-10: corpo quebrado ou grande demais volta com aviso que a tela consegue ler', async () => {
+  const send = (body: string) => fetch(`${h.baseUrl}/api/orders`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+  const broken = await send('{"a":');
+  assert.deepEqual([broken.status, ((await broken.json()) as Json).error], [400, 'INVALID_BODY']);
+  const large = await send(JSON.stringify({ a: 'x'.repeat(4_500_000) }));
+  assert.deepEqual([large.status, ((await large.json()) as Json).error], [413, 'BODY_TOO_LARGE']);
 });

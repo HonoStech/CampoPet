@@ -158,7 +158,8 @@ service cloud.firestore {
           'contactPhone', 'maxUsers', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'organizationId', 'name', 'cityUf', 'status', 'plan', 'ownerName', 'ownerEmail',
+          // As filiais abertas por uma versão antiga guardam o próprio 'id'.
+          'id', 'organizationId', 'name', 'cityUf', 'status', 'plan', 'ownerName', 'ownerEmail',
           'contactPhone', 'maxUsers', 'cnpj', 'stateRegistration', 'taxRegime',
           'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt', 'notaasCompanyId',
           'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber',

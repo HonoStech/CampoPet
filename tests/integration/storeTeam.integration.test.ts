@@ -205,3 +205,15 @@ test('EQP-08: plano vencido não convida, mas quem administra ainda entra para p
   assert.equal((await accept(account('uid_dona', 'dona@x.com'), inviteId)).status, 200);
   assert.equal(read('users/uid_dona')?.role, 'admin');
 });
+
+test('EQP-10: dois proprietários que se tiram ao mesmo tempo não deixam a loja sem ninguém', async () => {
+  const dois = await account('uid_admin2_s1', 'dono2@x.com');
+  assert.equal((await accept(dois, invitedId(await invite('dono2@x.com', 'admin')))).status, 200);
+  const results = await Promise.all([
+    setMember('uid_admin2_s1', { active: false }),
+    setMember('uid_admin_s1', { active: false }, dois),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 403], results.map((r) => r.text).join());
+  const active = ['uid_admin_s1', 'uid_admin2_s1'].filter((uid) => read(`users/${uid}`)?.active);
+  assert.equal(active.length, 1);
+});

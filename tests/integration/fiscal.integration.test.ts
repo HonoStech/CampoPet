@@ -973,6 +973,10 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     environment: 'homologation',
     issuedAt: '2026-10-20T17:00:00.000Z',
   });
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}/fiscalDocuments/inut_1`).set({
+    model: '65', serie: '1', number: 40, status: 'inutilized', totalBrl: 0, accessKey: 'INUT-65-1-40-42', provider: 'sefaz',
+    environment: 'homologation', xmlContent: '<ProcInutNFe/>', issuedAt: '2026-10-21T17:00:00.000Z',
+  });
 
   const zipRes = await h.request(
     'GET',
@@ -982,8 +986,9 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
   assert.equal(zipRes.status, 200, `ZIP mensal falhou: ${zipRes.text}`);
   const entries = parseZipEntries(zipRes.buffer);
   const xmlEntries = entries.filter((e) => e.filename.endsWith('.xml'));
-  assert.equal(xmlEntries.length, 1, 'somente doc_boundary tem XML real válido');
-  assert.ok(xmlEntries[0].filename.includes(keyBoundary));
+  assert.equal(xmlEntries.length, 2, 'só a nota da virada do mês e a faixa inutilizada têm XML');
+  assert.ok(xmlEntries.some((e) => e.filename.includes(keyBoundary)));
+  assert.equal(xmlEntries.find((e) => e.filename.startsWith('inutilizacao_'))?.content.toString('utf8'), '<ProcInutNFe/>');
 
   const manifestEntry = entries.find((e) => e.filename === 'resumo_2026-10.json');
   assert.ok(manifestEntry, 'manifest resumo_2026-10.json deve existir');
@@ -992,7 +997,7 @@ test('F22 + F24: ZIP mensal respeita America/Sao_Paulo, exclui rejeitadas/penden
     totalAusentes: number;
     ausentes: Array<{ id: string }>;
   };
-  assert.equal(manifest.totalDocumentos, 1);
+  assert.equal(manifest.totalDocumentos, 2);
   assert.equal(manifest.totalAusentes, 1);
   assert.equal(manifest.ausentes[0].id, 'doc_no_xml');
 });

@@ -77,6 +77,14 @@ function assertRoom({ subscription, usage }: Company, team: Team): void {
   }
 }
 
+/** Quem perdeu o acesso enquanto o pedido estava a caminho não muda mais a equipe. */
+function assertStillAdmin(team: Team, actor: TeamActor): void {
+  const self = team.members.find((member) => member.id === actor.uid);
+  if (self && !(self.active && ['admin', 'super_admin'].includes(self.role))) {
+    throw new OrderValidationError('FORBIDDEN', 'O seu acesso de proprietário foi retirado. Entre de novo no sistema.', 403);
+  }
+}
+
 function writeAudit(tx: Transaction, storeId: string, actor: TeamActor, entry: { action: string; entityType: string; entityId: string; summary: string }): void {
   tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
     ...entry,
@@ -98,6 +106,7 @@ export async function inviteMember(store: StoreTenant, input: { email: unknown; 
 
   return adminDb.runTransaction(async (tx) => {
     const team = await readTeam(company.organization.id, store.id, (query) => tx.get(query));
+    assertStillAdmin(team, actor);
     const member = team.members.find((person) => person.email === email && isStaff(person.role));
     if (member) {
       const place = member.storeId === store.id ? 'nesta loja' : 'em outra loja da empresa';
@@ -140,6 +149,7 @@ export async function setInvite(store: StoreTenant, inviteId: string, isActive: 
   const company = await loadCompany(store);
   await adminDb.runTransaction(async (tx) => {
     const [snap, team] = await Promise.all([tx.get(inviteRef(inviteId)), readTeam(company.organization.id, store.id, (query) => tx.get(query))]);
+    assertStillAdmin(team, actor);
     const invite = snap.data() as (StoredInvite & { acceptedByUid?: string }) | undefined;
     if (!invite || invite.storeId !== store.id) throw new OrderValidationError('INVITE_NOT_FOUND', 'Este convite não existe mais.', 404);
     if (isActive) {
@@ -166,6 +176,7 @@ export async function updateMember(store: StoreTenant, uid: string, patch: { rol
   const company = await loadCompany(store);
   await adminDb.runTransaction(async (tx) => {
     const team = await readTeam(company.organization.id, store.id, (query) => tx.get(query));
+    assertStillAdmin(team, actor);
     const member = team.members.find((person) => person.id === uid && person.storeId === store.id && isStaff(person.role));
     if (!member) throw new OrderValidationError('TEAM_MEMBER_NOT_FOUND', 'Esta pessoa não está mais na equipe desta loja.', 404);
     const next = { role: newRole || member.role, active: typeof patch.active === 'boolean' ? patch.active : member.active };

@@ -3182,13 +3182,10 @@ export class FiscalService {
       lastDocSnap = pageSnap.docs[pageSnap.docs.length - 1];
     }
 
-    // F24: inclui apenas documentos fiscalmente legítimos (autorizados ou cancelados); jamais fabrica XML
-    const eligibleDocs = allMonthDocs.filter(
-      (doc) => doc.status === 'authorized' || doc.status === 'canceled',
-    );
-    const skippedStatusDocs = allMonthDocs.filter(
-      (doc) => doc.status !== 'authorized' && doc.status !== 'canceled',
-    );
+    // Só o que a SEFAZ registrou: nota autorizada ou cancelada e faixa de números inutilizada. Nenhum XML é fabricado.
+    const isRegistered = (doc: FiscalDocument) => ['authorized', 'canceled', 'inutilized'].includes(doc.status);
+    const eligibleDocs = allMonthDocs.filter(isRegistered);
+    const skippedStatusDocs = allMonthDocs.filter((doc) => !isRegistered(doc));
 
     const entries: Array<{ name: string; content: string | Buffer }> = [];
     const exportedDocs: FiscalDocument[] = [];
@@ -3223,7 +3220,7 @@ export class FiscalService {
 
       exportedDocs.push(doc);
       const safeKey = String(doc.accessKey || doc.id).replace(/[^a-zA-Z0-9_-]/g, '');
-      const filename = `mod${doc.model}_serie${String(doc.serie || '001').replace(/\D/g, '')}_num${doc.number}_${safeKey}.xml`;
+      const filename = `${doc.status === 'inutilized' ? 'inutilizacao_' : ''}mod${doc.model}_serie${String(doc.serie || '001').replace(/\D/g, '')}_num${doc.number}_${safeKey}.xml`;
       entries.push({ name: filename, content: xml });
       // Cancelamento e carta de correção são arquivos próprios, que o contador também precisa guardar.
       const base = filename.slice(0, -'.xml'.length);
