@@ -1,4 +1,5 @@
 import type { ProductBatch, ProductVariant } from '../types/domain.ts';
+import { lotsByVariant, stockCostBrl } from './stockCost.ts';
 
 /**
  * Lê um valor em reais digitado no formato brasileiro ("1.250,00", "R$ 12,5") ou com ponto decimal ("12.50").
@@ -80,7 +81,8 @@ export function daysUntil(isoDate: string, referenceIso = todayIsoDate()): numbe
 
 export function computeMarginPercent(costPrice: number, salePrice: number): number {
   if (salePrice <= 0) return 0;
-  return Number((((salePrice - costPrice) / salePrice) * 100).toFixed(2));
+  // Preço de centavos com custo alto passaria do que o banco aceita, e a gravação seria negada.
+  return Math.max(-1000, Number((((salePrice - costPrice) / salePrice) * 100).toFixed(2)));
 }
 
 /** Texto para busca: sem acento, maiúscula ou pontuação. */
@@ -141,10 +143,11 @@ export interface AbcCurveRow {
   abcClass: 'A' | 'B' | 'C';
 }
 
-export function calculateAbcCurve(variants: ProductVariant[]): AbcCurveRow[] {
+export function calculateAbcCurve(variants: ProductVariant[], batches: ProductBatch[]): AbcCurveRow[] {
+  const lots = lotsByVariant(batches);
   const rows = variants
     .map((v) => {
-      const stockValue = Math.max(0, v.stockQty * v.costPrice);
+      const stockValue = stockCostBrl(v, lots.get(v.id) ?? []);
       return {
         variantId: v.id,
         productName: v.productName,

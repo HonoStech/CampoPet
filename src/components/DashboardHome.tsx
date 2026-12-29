@@ -11,6 +11,7 @@ import {
   Store,
   Users,
 } from 'lucide-react';
+import { lotsByVariant, stockCostBrl } from '../lib/stockCost.ts';
 import {
   daysUntil,
   formatBRL,
@@ -73,10 +74,8 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   const activeCustomers = customers.filter((c) => !c.anonymized);
   const activeProducts = products.filter((p) => p.active);
 
-  const totalInventoryCostValue = variants.reduce(
-    (sum, v) => sum + Math.max(0, v.stockQty * v.costPrice),
-    0,
-  );
+  const lots = lotsByVariant(batches);
+  const totalInventoryCostValue = variants.reduce((sum, v) => sum + stockCostBrl(v, lots.get(v.id) ?? []), 0);
 
   const lowStockVariants = variants.filter(
     (v) => v.active && v.stockQty <= v.minStock,

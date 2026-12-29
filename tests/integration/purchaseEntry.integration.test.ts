@@ -353,6 +353,60 @@ test('COM-10: custo que dobra pede conferência da embalagem, e a resposta fica 
   assert.deepEqual([read('productVariants/col').stockQty, read('productVariants/col').costPrice], [29, 11]);
 });
 
+test('COM-26: o custo mudou mesmo: depois que a loja confere, a compra entra', async () => {
+  await addVariant('caro', { barcode: '7891234567895', costPrice: 10 });
+  const source = { xml: noteXml(92, [{ name: 'Coleira', gtin: '7891234567895', qty: 1, price: 25 }]) };
+  assert.match(String((await preview(source)).items[0].question), /passou de R\$\s10,00 para R\$\s25,00/);
+  const res = await enter(source, [{ itemIndex: 0, target: 'caro', unitsPerPackage: 1 }]);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual([read('productVariants/caro').stockQty, read('productVariants/caro').costPrice], [6, 25]);
+});
+
+test('COM-27: lote contado em unidades dentro da caixa entra inteiro, e o custo miúdo não perde valor', async () => {
+  const lots = (...sizes: number[]) => sizes.map((qty, i) => `<rastro><nLote>L${i}</nLote><qLote>${qty}</qLote><dVal>2028-01-31</dVal></rastro>`).join('');
+  const boxes = (code: string, gtin: string, qty: number, units: number, price: number, extra: string): Line => ({
+    code, name: `ITEM ${code}`, unit: 'CX', qty, price, gtin: '17891234567892', retail: { gtin, unit: 'UN', qty: qty * units }, extra,
+  });
+  await addVariant('a', { barcode: '7891234500011', costPrice: 0, stockQty: 0 });
+  await addVariant('b', { barcode: '7891234500028', costPrice: 0, stockQty: 0 });
+  await addVariant('c', { barcode: '7891234500035', costPrice: 0, stockQty: 0 });
+  const accessKey = keyOf(93);
+  const res = await enter({
+    xml: noteXml(93, [
+      boxes('A', '7891234500011', 1, 24, 48, lots(8, 8, 8)),
+      boxes('B', '7891234500028', 5, 24, 100, lots(40, 40, 40)),
+      boxes('C', '7891234500035', 10, 100, 12.34, lots(10)),
+    ]),
+  });
+  assert.equal(res.status, 201, res.text);
+  const lotsOf = (variantId: string) => records('batches').filter((b) => b.nfeKey === accessKey && b.variantId === variantId);
+  assert.deepEqual([lotsOf('a').map((b) => b.quantity), read('productVariants/a').stockQty, read('productVariants/a').costPrice], [[8, 8, 8], 24, 2]);
+  assert.deepEqual([lotsOf('b').map((b) => b.quantity), read('productVariants/b').stockQty, read('productVariants/b').costPrice], [[40, 40, 40], 120, 4.1667]);
+  assert.deepEqual([lotsOf('c')[0].quantity, lotsOf('c')[0].costPrice, read('productVariants/c').costPrice], [1000, 0.1234, 0.1234]);
+});
+
+test('COM-28: cobrado por quilo e vendido em saco: a loja responde uma vez, e as notas seguintes entram certas', async (t) => {
+  await turnOnAutomatic();
+  await addVariant('saco', { sku: 'RAC15', packWeightKg: 15, costPrice: 140, stockQty: 0 }, { supplier: 'Atacado Pet' });
+  const line = { code: 'RAC15', name: 'RACAO CAES', unit: 'KG', qty: 150, price: 10 };
+  const seen = await preview({ xml: noteXml(94, [line]) });
+  assert.match(String(seen.items[0].question), /cobrado por quilo/);
+  assert.equal(Math.round(seen.items[0].unitsPerPackage * 150 * 1000) / 1000, 10);
+  const first = await enter({ xml: noteXml(94, [line]) }, [{ itemIndex: 0, target: 'saco', unitsPerPackage: 10 / 150 }]);
+  assert.equal(first.status, 201, first.text);
+  assert.deepEqual([read('productVariants/saco').stockQty, read('productVariants/saco').costPrice], [10, 150]);
+  arrive(95, [{ ...line, qty: 300 }]);
+  await nextPass(t);
+  assert.deepEqual([read('productVariants/saco').stockQty, read('productVariants/saco').costPrice], [30, 150]);
+});
+
+test('COM-29: produto novo cobrado por quilo nasce vendido por quilo', async () => {
+  const res = await enter({ xml: noteXml(96, [{ code: 'MILHO', name: 'MILHO MOIDO', unit: 'KG', qty: 40.5, price: 3 }]) });
+  assert.equal(res.status, 201, res.text);
+  const milho = variantNamed('MILHO MOIDO');
+  assert.deepEqual([milho.isBulk, milho.packWeightKg, milho.stockQty, milho.costPrice, milho.label], [true, 1, 40.5, 3, 'KG']);
+});
+
 test('COM-11: loja suspensa ou rotina desligada no meio da busca: nada entra no estoque', async (t) => {
   await turnOnAutomatic();
   arrive(100, [{ name: 'Coleira', qty: 1, price: 10 }]);

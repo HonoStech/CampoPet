@@ -952,7 +952,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             isStoreManagerOrAdmin(storeId) ||
-            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'manualEntry', 'excludeFromFiscal', 'updatedAt']))
+            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'costPrice', 'marginPercent', 'manualEntry', 'excludeFromFiscal', 'updatedAt']))
           );
         allow delete: if isValidId(storeId) && isValidId(variantId) && isStoreAdmin(storeId);
       }

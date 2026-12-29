@@ -29,8 +29,10 @@ import { roundQty3 } from '../lib/fefoEngine.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
+import { mixedUnitCost, roundCost } from '../lib/stockCost.ts';
 import {
   calculateAbcCurve,
+  computeMarginPercent,
   daysUntil,
   describeBatchExpiry,
   formatBRL,
@@ -52,6 +54,10 @@ import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { XmlEntryTab } from './XmlEntryTab.tsx';
 
 export type StockTab = 'balances' | 'batches' | 'xml' | 'abc' | 'movements';
+
+/** O produto passa a valer o último custo pago, como na entrada por nota. Sem custo conhecido, fica como está. */
+const costChange = (unitCost: number, variant: ProductVariant) =>
+  unitCost > 0 ? { costPrice: roundCost(unitCost), marginPercent: computeMarginPercent(roundCost(unitCost), Number(variant.salePrice) || 0) } : {};
 
 interface StockViewProps {
   storeId: string;
@@ -169,7 +175,7 @@ export const StockView: React.FC<StockViewProps> = ({
   );
   const listedBatches = sortedBatches.filter((b) => matches(b.productName, b.variantLabel, b.batchCode, b.supplierName, b.nfeNumber));
 
-  const abcRows = calculateAbcCurve(variants);
+  const abcRows = calculateAbcCurve(variants, batches);
   const purchaseSuggestions = variants.filter(
     (v) => v.active && v.stockQty <= v.minStock,
   );
@@ -332,8 +338,14 @@ export const StockView: React.FC<StockViewProps> = ({
             updatedAt: serverTimestamp(),
           });
 
+          const openedCost = Number(freshBatch?.costPrice) || Number(freshSource.costPrice) || 0;
+          const bulkCost = mixedUnitCost(
+            { qty: prevBulkQty, costBrl: Number(freshBulk.costPrice) || 0 },
+            { qty: kgAdded, costBrl: (openedCost * qtyBags) / kgAdded },
+          );
           tx.update(bulkRef, {
             stockQty: newBulkQty,
+            ...costChange(openedCost > 0 ? bulkCost : 0, freshBulk),
             updatedAt: serverTimestamp(),
           });
 
@@ -545,6 +557,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
           tx.update(variantRef, {
             stockQty: newQty,
+            ...costChange(parsedCustomCost && parsedCustomCost > 0 ? effectiveCost : 0, freshVar),
             ...(newBatchForm.markVariantNonFiscal
               ? {
                   manualEntry: true,
@@ -725,6 +738,7 @@ export const StockView: React.FC<StockViewProps> = ({
           if (sameVariant) {
             tx.update(sourceVarRef, {
               stockQty: calc.nextTargetVariantStock,
+              ...costChange(calc.factoredUnitCost, freshTargetVar),
               updatedAt: serverTimestamp(),
             });
           } else {
@@ -734,6 +748,7 @@ export const StockView: React.FC<StockViewProps> = ({
             });
             tx.update(targetVarRef, {
               stockQty: calc.nextTargetVariantStock,
+              ...costChange(calc.factoredUnitCost, freshTargetVar),
               updatedAt: serverTimestamp(),
             });
           }

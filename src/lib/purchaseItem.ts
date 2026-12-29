@@ -4,7 +4,7 @@
  *
  * Fontes (docs/fiscal-fontes.md): RIR, Decreto 9.580/2018, art. 301 (custo); LC 123/2006, art. 23 (o Simples não toma
  * crédito); LC 87/1996, art. 20 (crédito do ICMS); Lei 10.637/2002, art. 3º (crédito do PIS no lucro real);
- * LC 214/2025, art. 47 (crédito do IBS e da CBS).
+ * LC 214/2025, art. 47 (crédito do IBS e da CBS); NT 2023.004 da NF-e (desoneração que abate do total).
  */
 import type { PisCofinsKind, TaxGroupKey, TaxRegime } from '../types/domain.ts';
 import { isTaxCollected } from './ibsCbsRates.ts';
@@ -35,7 +35,7 @@ const REAL_PROFIT_COFINS = 7.6;
 export function purchaseCostBrl(item: ParsedNfeItem, options: PurchaseCostOptions): number {
   const { taxes } = item;
   const collectsIbsCbs = isTaxCollected(options.issuedAt.slice(0, 10));
-  const goods = item.totalBrl - item.discountBrl + item.freightBrl + item.insuranceBrl + item.otherBrl;
+  const goods = item.totalBrl - item.discountBrl - taxes.icmsReliefBrl + item.freightBrl + item.insuranceBrl + item.otherBrl;
   const gross = goods + taxes.ipiBrl + taxes.icmsStBrl + taxes.importBrl + (collectsIbsCbs ? taxes.ibsCbsBrl : 0);
   if (options.regime !== 'regime_regular') return round(gross, 2);
 
@@ -54,7 +54,11 @@ export interface StockUnits {
   question?: string;
 }
 
-const isWeight = (unit: string) => /^(KG|KGS|QUILO|QUILOS)$/.test(unit.trim().toUpperCase());
+/** Um quilo de saco de 15 kg é 0,0666… saco: a conta por embalagem precisa de muitas casas. */
+export const FACTOR_PLACES = 10;
+export const isWeight = (unit: string) => /^(KG|KGS|QUILO|QUILOS)$/.test(unit.trim().toUpperCase());
+/** Peso da embalagem escrito no nome: "saco 22,5 kg". */
+const namedWeight = (name: string) => Number((/(\d{1,4}(?:[.,]\d{1,3})?)\s?KG\b/i.exec(name)?.[1] ?? '0').replace(',', '.'));
 /** Peso, volume e medida não dizem quantas embalagens vieram. */
 const MEASURE_UNIT = /^(KGS?|QUILOS?|GR?S?|TON|T|L|LTS?|LITROS?|ML|MT?S?|M[23]|CM)$/;
 const PACKAGE_UNIT = /^(CX|CXA|CAIXA|FD|FARDO|PCT|PCTE|PACOTE|DP|DISPLAY|DZ|DUZIA|KIT|BDJ|EMB|MC|MACO|RL|PALLET|PLT)\d*$/;
@@ -70,23 +74,46 @@ export const sameBarcode = (a: unknown, b: unknown) => {
 /** Unidades de varejo que a nota declara em cada unidade comprada. */
 function notedUnits(item: ParsedNfeItem): number {
   if (!(item.unitQuantity > 0) || MEASURE_UNIT.test(item.unitName.trim().toUpperCase())) return 1;
-  return round(item.unitQuantity / item.quantity, 4);
+  return round(item.unitQuantity / item.quantity, FACTOR_PLACES);
 }
 
 /** Produto vendido por peso: o estoque conta quilos. */
 export function resolveStockWeight(item: ParsedNfeItem, confirmedFactor?: number): StockUnits {
   if (isWeight(item.unit)) return { factor: 1 };
   if (confirmedFactor) return { factor: confirmedFactor };
-  if (isWeight(item.unitName) && item.unitQuantity > 0) return { factor: round(item.unitQuantity / item.quantity, 4) };
-  const named = Number((/(\d{1,4}(?:[.,]\d{1,3})?)\s?KG\b/i.exec(item.name)?.[1] ?? '1').replace(',', '.'));
-  return { factor: named, question: `1 ${item.unit} de "${item.name}" tem quantos quilos? Na sua loja, este produto é vendido por peso.` };
+  if (isWeight(item.unitName) && item.unitQuantity > 0) return { factor: round(item.unitQuantity / item.quantity, FACTOR_PLACES) };
+  return { factor: namedWeight(item.name) || 1, question: `1 ${item.unit} de "${item.name}" tem quantos quilos? Na sua loja, este produto é vendido por peso.` };
+}
+
+/** O fornecedor cobrou por quilo. Sem embalagem conhecida, é produto que a loja também vende por quilo. */
+function unitsOfWeight(item: ParsedNfeItem, known: KnownUnits): StockUnits {
+  if (known.confirmedFactor) return { factor: known.confirmedFactor };
+  const noted = notedUnits(item);
+  if (noted !== 1 && sameBarcode(known.barcode, item.unitGtin)) return { factor: noted };
+  const packWeightKg = known.packWeightKg || namedWeight(item.name);
+  if (noted === 1 && !known.isInStore && !packWeightKg) return { factor: 1 };
+  return {
+    factor: noted === 1 && packWeightKg > 0 ? round(1 / packWeightKg, FACTOR_PLACES) : noted,
+    question: `"${item.name}" veio cobrado por quilo. Quantas embalagens chegaram nesta nota?`,
+  };
+}
+
+export interface KnownUnits {
+  barcode?: string;
+  /** Resposta que a loja já deu para este item do fornecedor. */
+  confirmedFactor?: number;
+  /** Peso da embalagem no cadastro da loja. */
+  packWeightKg?: number;
+  /** O item já tem produto na loja, e ele não é vendido por quilo. */
+  isInStore?: boolean;
 }
 
 /**
  * Caixa vira unidade só com prova: o código de barras da unidade é o da loja, ou a loja já respondeu para aquele
  * item do fornecedor. Sem prova, pergunta.
  */
-export function resolveStockUnits(item: ParsedNfeItem, known: { barcode?: string; confirmedFactor?: number }): StockUnits {
+export function resolveStockUnits(item: ParsedNfeItem, known: KnownUnits): StockUnits {
+  if (isWeight(item.unit)) return unitsOfWeight(item, known);
   const noted = notedUnits(item);
   const question = `1 ${item.unit} de "${item.name}" são quantas unidades na sua loja?`;
   if (known.confirmedFactor) {

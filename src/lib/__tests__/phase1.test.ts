@@ -95,7 +95,7 @@ const variants: ProductVariant[] = [
     active: true,
   },
 ];
-const abc = calculateAbcCurve(variants);
+const abc = calculateAbcCurve(variants, []);
 assert.equal(abc[0].abcClass, 'A');
 assert.equal(abc[1].abcClass, 'C');
 

@@ -67,7 +67,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const abcRows = useMemo(() => calculateAbcCurve(variants).slice(0, 12), [variants]);
+  const abcRows = useMemo(() => calculateAbcCurve(variants, batches).slice(0, 12), [variants, batches]);
 
   const expiryLosses = useMemo(() => {
     const today = todayIsoDate();

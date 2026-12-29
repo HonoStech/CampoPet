@@ -22,6 +22,7 @@ export interface ParsedNfeItemTaxes {
   simplesCreditBrl: number;
   /** ICMS-ST cobrado nesta nota, com o fundo de pobreza. */
   icmsStBrl: number;
+  /** ICMS desonerado que o fornecedor tirou do total da nota: a loja não pagou este valor. */
   icmsReliefBrl: number;
   ipiBrl: number;
   importBrl: number;
@@ -160,7 +161,7 @@ function readTaxes(det: XmlNode): ParsedNfeItemTaxes {
     icmsBrl: amount(icms, 'vICMS'),
     simplesCreditBrl: amount(icms, 'vCredICMSSN'),
     icmsStBrl: round4(amount(icms, 'vICMSST') + amount(icms, 'vFCPST')),
-    icmsReliefBrl: amount(icms, 'vICMSDeson'),
+    icmsReliefBrl: icms.text('indDeduzDeson') === '1' ? amount(icms, 'vICMSDeson') : 0,
     ipiBrl: amount(group('IPI'), 'vIPI'),
     importBrl: amount(group('II'), 'vII'),
     pisCofinsSituation: group('PIS').text('CST'),
@@ -200,7 +201,8 @@ function readBatches(prod: XmlNode, name: string, quantity: number, nfeNumber: s
   if (!scale) {
     throw new Error(`${where}: soma das quantidades dos lotes <rastro> (${round4(sum)}) diverge da quantidade do item (${quantity}).`);
   }
-  return batches.map((lot) => ({ ...lot, quantity: round4(lot.quantity * scale) }));
+  // Sem arredondar: 8 de 24 unidades de uma caixa é um terço dela, e só volta a ser 8 com todas as casas.
+  return batches.map((lot) => ({ ...lot, quantity: lot.quantity * scale }));
 }
 
 function readItem(det: XmlNode, idx: number, nfeNumber: string): ParsedNfeItem {

@@ -2,6 +2,7 @@ import { CheckCircle2, PackageCheck, RefreshCw } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { enterPurchaseViaServer, previewPurchaseViaServer, type PurchaseSource } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { isWeight } from '../lib/purchaseItem.ts';
 import { formatBRL, formatDateBR, formatQty, parseDecimalInput } from '../lib/utils.ts';
 import type { ProductVariant, PurchaseAnswer, PurchaseItemView, PurchasePreview } from '../types/domain.ts';
 import { FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING } from './fiscal/panel.ts';
@@ -11,10 +12,28 @@ import { LINK, SearchList, VARIANT_SEARCH } from './SearchPicker.tsx';
 interface ItemChoice {
   /** Variação da loja, `new` para criar o produto ou `skip` para não lançar o item. */
   target: string;
+  /** Unidades em cada embalagem da nota ou, no item cobrado por quilo, quantas embalagens chegaram ao todo. */
   units: string;
 }
 
-const startingChoice = (item: PurchaseItemView): ItemChoice => ({ target: item.variantId || 'new', units: formatQty(item.unitsPerPackage) });
+/** O fornecedor cobrou por quilo e a loja conta embalagens: ninguém sabe dizer quantos sacos há em um quilo. */
+const countsTotal = (item: PurchaseItemView, variant: ProductVariant | undefined) => isWeight(item.unit) && !variant?.isBulk;
+
+const variantOf = (variants: ProductVariant[], target: string) => variants.find((v) => v.id === target);
+
+function startingChoice(item: PurchaseItemView, variants: ProductVariant[]): ItemChoice {
+  const isTotal = countsTotal(item, variantOf(variants, item.variantId));
+  return { target: item.variantId || 'new', units: formatQty(item.unitsPerPackage * (isTotal ? item.quantity : 1)) };
+}
+
+/** Unidades da loja em cada unidade da nota. O campo mostra três casas; sem mudança, vale o número inteiro que veio do servidor. */
+function unitsPerPackage(item: PurchaseItemView, variants: ProductVariant[], { target, units }: ItemChoice): number {
+  const isTotal = countsTotal(item, variantOf(variants, target));
+  const starting = startingChoice(item, variants);
+  if (units === starting.units && isTotal === countsTotal(item, variantOf(variants, starting.target))) return item.unitsPerPackage;
+  const typed = parseDecimalInput(units) ?? 0;
+  return isTotal ? typed / item.quantity : typed;
+}
 
 interface ProductPickerProps {
   variants: ProductVariant[];
@@ -47,16 +66,17 @@ interface PurchaseItemRowProps {
 
 const PurchaseItemRow: React.FC<PurchaseItemRowProps> = ({ item, variants, choice, isLocked, onChoose }) => {
   const [isPicking, setIsPicking] = useState(false);
-  const { target, units } = choice ?? startingChoice(item);
-  const variant = variants.find((v) => v.id === target);
-  const measure = variant?.isBulk ? 'kg' : 'un.';
-  const perPackage = parseDecimalInput(units) ?? 0;
+  const { target, units } = choice ?? startingChoice(item, variants);
+  const variant = variantOf(variants, target);
+  const perPackage = unitsPerPackage(item, variants, { target, units });
   const total = item.quantity * perPackage;
+  const isTotal = countsTotal(item, variant);
+  const measure = variant?.isBulk || (isTotal && target === 'new' && perPackage === 1) ? 'kg' : 'un.';
 
   const pick = (next: string) => {
     setIsPicking(false);
     // Produto vendido por quilo e por unidade contam de formas diferentes: a pessoa informa de novo.
-    const isOtherMeasure = Boolean(variants.find((v) => v.id === next)?.isBulk) !== Boolean(variant?.isBulk);
+    const isOtherMeasure = Boolean(variantOf(variants, next)?.isBulk) !== Boolean(variant?.isBulk);
     onChoose({ target: next, units: isOtherMeasure ? '' : units });
   };
 
@@ -103,7 +123,7 @@ const PurchaseItemRow: React.FC<PurchaseItemRowProps> = ({ item, variants, choic
           {!isPicking && (
             <div className="flex flex-wrap items-end gap-3">
               <label className={LABEL}>
-                {variant?.isBulk ? 'Quilos' : 'Unidades'} em cada {item.unit || 'unidade da nota'}
+                {isTotal ? 'Embalagens que chegaram' : `${variant?.isBulk ? 'Quilos' : 'Unidades'} em cada ${item.unit || 'unidade da nota'}`}
                 <input
                   type="text"
                   inputMode="decimal"
@@ -121,6 +141,9 @@ const PurchaseItemRow: React.FC<PurchaseItemRowProps> = ({ item, variants, choic
               </p>
             </div>
           )}
+          {isTotal && target === 'new' && (
+            <p className={TEXT}>Para vender por quilo, deixe {formatQty(item.quantity)}. Para vender o saco fechado, informe quantos sacos chegaram.</p>
+          )}
           {!choice || choice.target === (item.variantId || 'new') ? (
             <p>Impostos na venda: {item.taxes || 'a definir'}.</p>
           ) : (
@@ -134,7 +157,7 @@ const PurchaseItemRow: React.FC<PurchaseItemRowProps> = ({ item, variants, choic
         <div className={`${WARNING} flex flex-wrap items-center justify-between gap-2`}>
           <p className="font-medium">{item.question}</p>
           {!isLocked && (
-            <button type="button" onClick={() => onChoose(startingChoice(item))} className={SECONDARY}>
+            <button type="button" onClick={() => onChoose(startingChoice(item, variants))} className={SECONDARY}>
               Está certo assim
             </button>
           )}
@@ -173,16 +196,19 @@ export const PurchaseEntryForm: React.FC<PurchaseEntryFormProps> = ({ purchase, 
   const choose = (index: number, choice: ItemChoice | undefined) =>
     setChoices(({ [index]: _, ...others }) => (choice ? { ...others, [index]: choice } : others));
 
-  const chosen = items.map((item) => ({ item, ...(choices[item.index] ?? startingChoice(item)) }));
+  const chosen = items.map((item) => {
+    const choice = choices[item.index] ?? startingChoice(item, variants);
+    return { item, target: choice.target, perPackage: unitsPerPackage(item, variants, choice) };
+  });
   const entering = chosen.filter((entry) => entry.target !== 'skip');
   const unanswered = items.filter((item) => item.question && !choices[item.index]).length;
-  const isIncomplete = unanswered > 0 || entering.some((entry) => !parseDecimalInput(entry.units)) || (warnings.length > 0 && !isConfirmed);
+  const isIncomplete = unanswered > 0 || entering.some((entry) => !(entry.perPackage > 0)) || (warnings.length > 0 && !isConfirmed);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     const answers = chosen
       .filter(({ item }) => choices[item.index])
-      .map(({ item, target, units }) => ({ itemIndex: item.index, target, unitsPerPackage: parseDecimalInput(units) || 1 }));
+      .map(({ item, target, perPackage }) => ({ itemIndex: item.index, target, unitsPerPackage: perPackage || 1 }));
     onSubmit(answers, isConfirmed);
   };
 

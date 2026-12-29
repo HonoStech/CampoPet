@@ -11,6 +11,8 @@ import { parseNfeSupplierXml, type ParsedNfeDocument, type ParsedNfeItem } from 
 import {
   closesWithNoteTotal,
   costJumpQuestion,
+  FACTOR_PLACES,
+  isWeight,
   purchaseCostBrl,
   readPurchaseTaxes,
   resolveStockUnits,
@@ -19,6 +21,7 @@ import {
   stockBarcode,
   type PurchaseTaxes,
 } from '../src/lib/purchaseItem.ts';
+import { roundCost } from '../src/lib/stockCost.ts';
 import { computeMarginPercent, isBatchExpired, NO_EXPIRY_DATE } from '../src/lib/utils.ts';
 import type { InboundDfeDocument, InboundStockItem, Product, ProductVariant, PurchaseAnswer, PurchasePreview } from '../src/types/domain.ts';
 import { adminDb } from './firebaseAdmin.ts';
@@ -124,6 +127,20 @@ async function loadCatalog(reader: Reader, storeId: string, parsed: ParsedNfeDoc
   return { variants, products, byBarcode, bySku, byName, links, linkRefs };
 }
 
+/** Lotes na unidade da loja. O arredondamento passa de um lote ao seguinte, para a soma fechar com o que chegou. */
+function splitLots(item: ParsedNfeItem, factor: number): { lots: PlannedItem['lots']; units: number } {
+  let received = 0;
+  let counted = 0;
+  const lots = item.batches.map((lot) => {
+    received += lot.quantity * factor;
+    const quantity = round(received - counted, 3);
+    counted = round(counted + quantity, 3);
+    return { batchCode: lot.batchCode.slice(0, 60), expiresAt: lot.expiresAt || NO_EXPIRY_DATE, quantity };
+  });
+  const filled = lots.filter((lot) => lot.quantity > 0);
+  return filled.length > 0 ? { lots: filled, units: counted } : { lots: [{ ...lots[0], quantity: 0.001 }], units: 0.001 };
+}
+
 /** Um produto desativado só recebe a compra quando não há outro ativo igual. */
 function preferActive(found: ProductVariant[]): ProductVariant[] {
   const active = found.filter((variant) => variant.active);
@@ -198,13 +215,8 @@ function planItem(ctx: FiscalContext, note: PurchaseNote, catalog: Catalog, inde
     ? { factor: answer.unitsPerPackage, question: undefined }
     : variant?.isBulk
       ? resolveStockWeight(item, confirmedFactor)
-      : resolveStockUnits(item, { barcode: variant?.barcode, confirmedFactor });
-  const lots = item.batches.map((lot) => ({
-    batchCode: lot.batchCode.slice(0, 60),
-    expiresAt: lot.expiresAt || NO_EXPIRY_DATE,
-    quantity: Math.max(0.001, round(lot.quantity * factor, 3)),
-  }));
-  const units = round(lots.reduce((sum, lot) => sum + lot.quantity, 0), 3);
+      : resolveStockUnits(item, { barcode: variant?.barcode, confirmedFactor, packWeightKg: variant?.packWeightKg, isInStore: Boolean(variant) });
+  const { lots, units } = splitLots(item, factor);
 
   const group = taxGroupsForNcm(item.ncm)[0] ?? null;
   const facts = readPurchaseTaxes(item, { supplierUf: parsed.supplierUf || inferUfFromAccessKey(note.accessKey) || ctx.uf, storeUf: ctx.uf, group });
@@ -232,7 +244,8 @@ function planItem(ctx: FiscalContext, note: PurchaseNote, catalog: Catalog, inde
     costBrl,
     facts,
     taxes,
-    question: match.question ?? unitsQuestion ?? (variant && !confirmedFactor ? costJumpQuestion(item, costBrl / units, variant.costPrice) : undefined),
+    // Quem respondeu já conferiu o custo: perguntar de novo deixaria a compra fora do estoque para sempre.
+    question: match.question ?? unitsQuestion ?? (variant && !answer && !confirmedFactor ? costJumpQuestion(item, costBrl / units, variant.costPrice) : undefined),
     notices: [
       ...(isOtherNcm ? [`A nota traz o NCM ${digitsOf(item.ncm)} e o cadastro tem ${digitsOf(product.ncm)}. Confira com o contador qual é o certo.`] : []),
       ...(stChange ? [`A compra anterior veio ${facts.stPaid ? 'sem' : 'com'} ICMS-ST pago, e esta veio ${facts.stPaid ? 'com' : 'sem'}. A venda passa a seguir esta nota. Confira com o contador.`] : []),
@@ -352,7 +365,7 @@ function writePurchase(
   for (const group of groups.values()) {
     const [first] = group;
     const units = round(group.reduce((sum, entry) => sum + entry.units, 0), 3);
-    const unitCost = round(group.reduce((sum, entry) => sum + entry.costBrl, 0) / units, 2);
+    const unitCost = roundCost(group.reduce((sum, entry) => sum + entry.costBrl, 0) / units);
     const target = first.variant
       ? updateVariant(tx, store, first.variant, units, unitCost, now)
       : createProduct(tx, ctx, plan, note, first, units, unitCost, now);
@@ -361,7 +374,7 @@ function writePurchase(
 
     let balance = first.variant ? Number(first.variant.stockQty) || 0 : 0;
     for (const entry of group) {
-      const cost = round(entry.costBrl / entry.units, 2);
+      const cost = roundCost(entry.costBrl / entry.units);
       entry.lots.forEach((lot, lotIndex) => {
         const suffix = `${accessKey}_i${entry.index}_r${lotIndex}`;
         const place = { variantId: target.id, productId: target.productId, productName: target.productName, variantLabel: target.label, batchCode: lot.batchCode };
@@ -489,6 +502,7 @@ function createProduct(
   const rule = problem ? undefined : setup?.newProducts;
   const isReady = Boolean(rule?.active && taxes && taxes.missing.length === 0 && unitCost > 0 && !NEEDS_CHECK.test(digitsOf(item.ncm)));
   const salePrice = isReady ? round(unitCost * (1 + (rule?.markupPercent ?? 0) / 100), 2) : 0;
+  const isBulk = isWeight(item.unit) && entry.unitsPerPackage === 1;
   const unit = entry.unitsPerPackage === 1 ? item.unit : 'UN';
   const barcode = stockBarcode(item, entry.unitsPerPackage).slice(0, 20);
   // O código do fornecedor pode já ser o SKU de outro produto da loja.
@@ -539,8 +553,8 @@ function createProduct(
     label: target.label,
     sku,
     barcode,
-    packWeightKg: 0,
-    isBulk: false,
+    packWeightKg: isBulk ? 1 : 0,
+    isBulk,
     bulkSourceVariantId: '',
     costPrice: unitCost,
     salePrice,
@@ -683,7 +697,7 @@ function standingError(standing: Exclude<Standing, 'open'>): FiscalError {
 export function readAnswers(raw: unknown, itemsCount: number): PurchaseAnswer[] {
   const answers = (Array.isArray(raw) ? raw : []).map((entry): PurchaseAnswer => {
     const { itemIndex, target, unitsPerPackage } = (entry ?? {}) as Partial<PurchaseAnswer>;
-    return { itemIndex: Number(itemIndex), target: String(target ?? ''), unitsPerPackage: round(Number(unitsPerPackage), 3) };
+    return { itemIndex: Number(itemIndex), target: String(target ?? ''), unitsPerPackage: round(Number(unitsPerPackage), FACTOR_PLACES) };
   });
   const isValid = answers.every(
     ({ itemIndex, target, unitsPerPackage }) =>

@@ -20,6 +20,7 @@ import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { resolveProductImage } from '../lib/imageAssets.ts';
 import { describeItemTaxes, percentLabel, productItemTaxes } from '../lib/itemTaxes.ts';
+import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import { joinTaxTable } from '../lib/taxTable.ts';
 import { OptimizedImage } from './OptimizedImage.tsx';
 import {
@@ -285,10 +286,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
     setSaving(true);
     try {
-      const cost = Math.max(0, Number(variantForm.costPrice) || 0);
+      const typedCost = Math.max(0, Number(variantForm.costPrice) || 0);
       const sale = Math.max(0, Number(variantForm.salePrice) || 0);
-      const marginPercent = computeMarginPercent(cost, sale);
-
       const existingVariant = variantForm.id
         ? variants.find((v) => v.id === variantForm.id)
         : undefined;
@@ -303,25 +302,34 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         bulkSourceVariantId: variantForm.isBulk
           ? variantForm.bulkSourceVariantId
           : '',
-        costPrice: cost,
         salePrice: sale,
-        marginPercent,
-        stockQty: Math.max(0, Number(variantForm.stockQty) || 0),
         minStock: Math.max(0, Number(variantForm.minStock) || 0),
         // Embalagem nova de produto fora da venda espera junto com ele.
         active: existingVariant ? existingVariant.active : variantProduct.active,
       };
 
       if (variantForm.id) {
-        // Preserve reservedQty on update so editing price/label never wipes active reservations.
-        await updateDoc(doc(db, 'stores', storeId, 'productVariants', variantForm.id), {
-          ...basePayload,
-          updatedAt: serverTimestamp(),
-        });
+        // O caixa vende e as compras entram enquanto a janela está aberta: saldo e reserva ficam de fora, e o custo só
+        // muda se a pessoa o mudou aqui.
+        const ref = doc(db, 'stores', storeId, 'productVariants', variantForm.id);
+        const isCostChanged = typedCost !== existingVariant?.costPrice;
+        await trackedRunTransaction(
+          db,
+          async (tx) => {
+            const current = await tx.get(ref);
+            if (!current.exists()) throw new Error('Esta embalagem foi apagada.');
+            const costPrice = isCostChanged ? typedCost : Number(current.data().costPrice) || 0;
+            tx.update(ref, { ...basePayload, costPrice, marginPercent: computeMarginPercent(costPrice, sale), updatedAt: serverTimestamp() });
+          },
+          { module: 'CatalogView', logicalPath: 'stores/{storeId}/productVariants', docsEstimate: 1 },
+        );
       } else {
         const id = makeSafeId('var');
         await setDoc(doc(db, 'stores', storeId, 'productVariants', id), {
           ...basePayload,
+          costPrice: typedCost,
+          marginPercent: computeMarginPercent(typedCost, sale),
+          stockQty: Math.max(0, Number(variantForm.stockQty) || 0),
           reservedQty: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -835,7 +843,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="any"
                     min={0}
                     value={variantForm.costPrice}
                     onChange={(e) =>
@@ -865,24 +873,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E]">
-                    Saldo inicial
-                  </label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min={0}
-                    value={variantForm.stockQty}
-                    onChange={(e) =>
-                      setVariantForm({
-                        ...variantForm,
-                        stockQty: Number(e.target.value),
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
-                  />
-                </div>
+                {variantForm.id ? (
+                  <p className="self-end pb-2 text-xs text-[#4E5C2E]">
+                    O saldo muda em <strong>Estoque &amp; Lotes</strong>, com o motivo registrado.
+                  </p>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-medium text-[#4E5C2E]">
+                      Saldo inicial
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0}
+                      value={variantForm.stockQty}
+                      onChange={(e) =>
+                        setVariantForm({
+                          ...variantForm,
+                          stockQty: Number(e.target.value),
+                        })
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-[#4E5C2E]">
                     Estoque mínimo

@@ -113,6 +113,33 @@ test('produto vendido por peso: o estoque conta quilos', () => {
   assert.deepEqual(weigh({ unit: 'SC', name: 'Milho moído' }, 40), { factor: 40 }, 'a resposta da loja fica valendo');
 });
 
+test('cobrado por quilo e vendido em saco: o sistema sugere pelo peso e pergunta; sem embalagem, é venda por quilo', () => {
+  const byWeight = (known: Parameters<typeof resolveStockUnits>[1], it: NoteItem = {}) => {
+    const { factor, question } = resolveStockUnits(firstItem({ unit: 'KG', qty: 150, name: 'Racao caes adultos', ...it }), known);
+    return [Number((factor * 150).toFixed(3)), Boolean(question)];
+  };
+  assert.deepEqual(byWeight({ packWeightKg: 15, isInStore: true }), [10, true]);
+  assert.deepEqual(byWeight({}, { name: 'Racao caes adultos 25 kg' }), [6, true]);
+  assert.deepEqual(byWeight({ isInStore: true }), [150, true], 'sem peso no cadastro, a loja diz');
+  assert.deepEqual(byWeight({ packWeightKg: 15, isInStore: true, confirmedFactor: 0.0666666667 }), [10, false]);
+  assert.deepEqual(byWeight({}), [150, false]);
+  const retail = '<vUnCom>10</vUnCom><cEANTrib>7891234567895</cEANTrib><uTrib>SC</uTrib><qTrib>10</qTrib>';
+  assert.deepEqual(byWeight({ barcode: '7891234567895', packWeightKg: 12, isInStore: true }, { prod: retail }), [10, false], 'a nota prova');
+});
+
+test('ICMS desonerado só sai do custo quando o fornecedor o tirou do total da nota', () => {
+  const relief = (deducts: string) => {
+    const doc = note([{ prod: '<vUnCom>100</vUnCom><vProd>1000.00</vProd>', icms: `<ICMS40><orig>0</orig><CST>40</CST><vICMSDeson>70.00</vICMSDeson><motDesICMS>9</motDesICMS>${deducts}</ICMS40>` }], {
+      total: '<total><ICMSTot><vNF>930.00</vNF></ICMSTot></total>',
+    });
+    const cost = purchaseCostBrl(doc.items[0], { regime: 'simples_nacional', issuedAt: doc.issuedAt, hasPisCofinsCredit: false });
+    return [cost, closesWithNoteTotal(doc.items, doc.issuedAt, doc.totalsBrl)];
+  };
+  assert.deepEqual(relief('<indDeduzDeson>1</indDeduzDeson>'), [930, true]);
+  assert.deepEqual(relief('<indDeduzDeson>0</indDeduzDeson>'), [1000, false]);
+  assert.deepEqual(relief(''), [1000, false]);
+});
+
 test('o código de barras que fica na loja é o da unidade vendida, nunca o da caixa', () => {
   const item = (cEAN: string, cEANTrib: string, qTrib: number) => {
     const read = firstItem({ unit: 'CX', qty: 2, prod: `<vUnCom>120</vUnCom><cEANTrib>${cEANTrib}</cEANTrib><uTrib>UN</uTrib><qTrib>${qTrib}</qTrib>` });
