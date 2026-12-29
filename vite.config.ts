@@ -3,12 +3,14 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {firstPages} from './scripts/firstPages.ts';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      firstPages(),
       VitePWA({
         registerType: 'prompt',
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
@@ -50,7 +52,8 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,webp,svg,woff,woff2}'],
-          globIgnores: ['**/assets/aistudio/Screenshot_*.jpg', '**/assets/aistudio/*.md'],
+          // `loja.html` e `planos.html` só servem para a primeira visita.
+          globIgnores: ['**/assets/aistudio/Screenshot_*.jpg', '**/assets/aistudio/*.md', 'loja.html', 'planos.html'],
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/images\//,
