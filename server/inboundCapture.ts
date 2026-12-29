@@ -37,7 +37,7 @@ async function captureStore(storeId: string, correlationId: string): Promise<boo
     if (isInboundAutomatic(ctx)) {
       await fiscalService.autoIntegrateInboundNfe({ storeId, actorUid: 'system', correlationId });
     } else {
-      await fiscalService.searchInboundDfe(storeId, undefined, correlationId);
+      await fiscalService.searchInboundDfe(storeId, correlationId);
     }
     return true;
   } catch (err) {
