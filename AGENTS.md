@@ -20,7 +20,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- Claude, 29/12: receita de produto controlado que baixa o estoque duas vezes. Arquivos: `src/components/ControlledView.tsx`, `src/components/PdvPosView.tsx`, `firestore.rules`.
 
 ## Decisões já tomadas
 
