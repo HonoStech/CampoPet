@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { classifyError } from '../errorHandling.ts';
+import type { PdvSalePayload } from '../../types/domain.ts';
 import {
+  clearOfflineSnapshots,
+  enqueueOfflineTransaction,
+  getOfflineStoreSnapshot,
+  listOfflineOutbox,
   saveOfflineStoreSnapshot,
   type OfflineStoreSnapshot,
 } from '../offlineDb.ts';
@@ -102,4 +107,16 @@ test('M2: classifyError traduz TypeError Failed to fetch para mensagem em portug
   assert.equal(classified.category, 'network');
   assert.ok(!classified.userMessage.includes('Failed to fetch'));
   assert.ok(classified.userMessage.toLowerCase().includes('conexão'));
+});
+
+test('PDV-32: sair da conta apaga clientes e produtos do computador e guarda a venda ainda não enviada', async () => {
+  const storeId = 'store_saida';
+  await saveOfflineStoreSnapshot({ storeId, products: [], variants: [], batches: [], customers: [], updatedAtIso: '2026-12-29T12:00:00.000Z' });
+  await enqueueOfflineTransaction({
+    clientTransactionId: 'venda_guardada', storeId, payload: {} as PdvSalePayload, totalBrl: 10, itemsCount: 1,
+    contingencyFiscalModel: 'none', status: 'pending', createdAtIso: '2026-12-29T12:00:00.000Z',
+  });
+  await clearOfflineSnapshots();
+  assert.equal(await getOfflineStoreSnapshot(storeId), null);
+  assert.equal((await listOfflineOutbox(storeId)).length, 1);
 });
