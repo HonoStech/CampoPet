@@ -30,6 +30,7 @@ import { createTestPfx } from '../support/testCertificate.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encryptSecret } from '../../server/secretVault.ts';
 import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
+import { preparePrintableXml } from '../../server/sefaz/danfe.ts';
 
 type Json = Record<string, unknown>;
 
@@ -1553,3 +1554,98 @@ test('FIS-74: a partir da cobrança, insumo agropecuário para quem tem inscriç
   const consumer = await sell('fis74c');
   assert.equal(consumer.status, 201, consumer.text);
 });
+
+test('FIS-75: em 2027 vPag acompanha vNFTot (evita rejeição 866) e DANFE usa vNFTot sem troco falso e sem deslocar fuso horário', async (t) => {
+  at(t, '2027-03-05T01:30:00Z'); // 2027-03-04 22:30:00-03:00 em Brasília
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ csosn: '00', icmsPercent: 18, ...TAXES });
+  // R$ 13,47 (ICMS 18%, IBS 0.1%, CBS 10.4%) arredonda vNFTot para R$ 13,45 — vPag deve bater com vNFTot.
+  const res = await nfce({
+    clientTransactionId: 'fis75-1347',
+    paymentMethod: 'pix',
+    items: [item({ unitPrice: 13.47 })],
+  });
+  assert.equal(res.status, 201, res.text);
+  const xml = h.gov.lastNote;
+  const vNFTot = Number(readXmlTag(xml, 'vNFTot'));
+  const vPag = Number(readXmlTag(xml, 'vPag'));
+  assert.equal(vNFTot, 13.45);
+  assert.equal(vPag, vNFTot, 'vPag não pode ultrapassar vNFTot sem vTroco (rejeição 866)');
+
+  // Cópia de impressão do DANFE mantém hora local de Brasília e alinha vNF a vNFTot (sem mudar XML salvo).
+  const printable = preparePrintableXml(xml, false);
+  assert.equal(readXmlTag(readXmlBlock(printable, 'ICMSTot'), 'vNF'), '13.45');
+  assert.match(readXmlTag(printable, 'dhEmi'), /^2027-03-04T22:30:00$/);
+  assert.match(readXmlTag(xml, 'dhEmi'), /^2027-03-04T22:30:00-03:00$/);
+});
+
+test('FIS-76: Simples Nacional em 2027 emite gTribSN sem gIBS/gCBS no IBSCBSTot (1118), sem IBS antes de 2029 (1357) e com CST 000/000001 (1022)', async (t) => {
+  at(t, '2027-03-05T15:00:00Z');
+  await setFiscal({ taxRegime: 'simples_nacional', crt: '1', simplesRates: { ibs: 0.1, cbs: 0.9 } });
+  const res = await nfce({
+    clientTransactionId: 'fis76-sn2027',
+    items: [item({ unitPrice: 100, csosn: '102', ibsCbsClass: '200038' })],
+  });
+  assert.equal(res.status, 201, res.text);
+  const xml = h.gov.lastNote;
+  const [line] = readXmlItems(xml);
+  const itemIbsCbs = readXmlBlock(line, 'IBSCBS');
+  const totIbsCbs = readXmlBlock(xml, 'IBSCBSTot');
+
+  assert.equal(readXmlTag(itemIbsCbs, 'CST'), '000', 'gTribSN nunca usa CST 200 de redução do regime regular');
+  assert.equal(readXmlTag(itemIbsCbs, 'cClassTrib'), '000001');
+  assert.equal(itemIbsCbs.includes('<gIBSSN>'), false, 'IBS no Simples só entra a partir de 2029 (rejeição 1357)');
+  assert.equal(itemIbsCbs.includes('<gCBSSN>'), true);
+  assert.equal(itemIbsCbs.includes('<gIBSCBS>'), false);
+  assert.equal(totIbsCbs.includes('<gIBS>'), false, 'IBSCBSTot não pode carregar gIBS zerado do regime regular (rejeição 1118)');
+  assert.equal(totIbsCbs.includes('<gCBS>'), false, 'IBSCBSTot não pode carregar gCBS zerado do regime regular (rejeição 1118)');
+  assert.equal(readXmlTag(totIbsCbs, 'vIBSSN'), '0.00');
+  assert.equal(readXmlTag(totIbsCbs, 'vCBSSN'), '0.90');
+
+  // Na cópia de impressão, gTribSN não gera tabela RTC zerada.
+  const printable = preparePrintableXml(xml, false);
+  assert.equal(printable.includes('<IBSCBSTot>'), false);
+});
+
+test('FIS-77: bloqueia CST/CSOSN proibidos na NFC-e/MEI/não contribuinte (782/383/600/382), impede cBenef em CST 00 (931) e rejeita UF divergente (773/774)', async () => {
+  // MEI na NFC-e não aceita CSOSN 400 ou 900 (rejeição 782).
+  await setFiscal({ taxRegime: 'mei', crt: '4' });
+  const mei900 = await nfce({ clientTransactionId: 'fis77-mei', items: [item({ csosn: '900' })] });
+  assert.deepEqual([mei900.status, mei900.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+
+  // Simples Nacional com CSOSN 101 na NFC-e (rejeição 383) ou NF-e para não contribuinte (rejeição 600).
+  await setFiscal({ taxRegime: 'simples_nacional', crt: '1' });
+  const sn101Nfce = await nfce({ clientTransactionId: 'fis77-101a', items: [item({ csosn: '101' })] });
+  assert.deepEqual([sn101Nfce.status, sn101Nfce.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+  const sn101Nfe = await nfe({
+    clientTransactionId: 'fis77-101b',
+    customerUf: 'SP',
+    customerAddress: SYNTHETIC_ADDRESS,
+    items: [item({ csosn: '101' })],
+  });
+  assert.deepEqual([sn101Nfe.status, sn101Nfe.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+
+  // Regime Regular: CST 50/51 proibidos na NFC-e (rejeição 382) e cBenef não sai em CST 00 (rejeição 931).
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3' });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, ...TAXES });
+  const reg51 = await nfce({ clientTransactionId: 'fis77-51', items: [item({ csosn: '51', icmsPercent: 18, ...TAXES })] });
+  assert.deepEqual([reg51.status, reg51.json?.error], [422, 'FISCAL_SITUATION_NOT_ALLOWED']);
+
+  const reg00 = await nfce({
+    clientTransactionId: 'fis77-cbenef00',
+    items: [item({ csosn: '00', icmsPercent: 18, cBenef: 'SP020410', ...TAXES })],
+  });
+  assert.equal(reg00.status, 201, reg00.text);
+  assert.equal(h.gov.lastNote.includes('<cBenef>'), false, 'cBenef não deve sair em CST 00 (rejeição 931)');
+
+  // NF-e de entrega com UF informada divergente da UF do endereço é recusada (rejeições 773/774).
+  const mismatch = await nfe({
+    clientTransactionId: 'fis77-uf',
+    isDelivery: true,
+    customerUf: 'MG',
+    customerAddress: SYNTHETIC_ADDRESS, // SP
+    items: [item({ csosn: '00', icmsPercent: 18, ...TAXES })],
+  });
+  assert.deepEqual([mismatch.status, mismatch.json?.error], [400, 'FISCAL_RECIPIENT_UF_MISMATCH']);
+});
+

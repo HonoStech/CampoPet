@@ -54,6 +54,11 @@ export function cleanText(value: unknown, max: number): string {
   return officialText(value).slice(0, max).trim();
 }
 
+function cleanTextOrFallback(value: unknown, max: number, fallback: string, minLength = 1): string {
+  const cleaned = cleanText(value, max);
+  return cleaned.length >= minLength ? cleaned : fallback;
+}
+
 export function missingAddressFields(address: Partial<FiscalRecipientAddress> | undefined): string[] {
   return [
     !cleanText(address?.logradouro, 60) && 'rua',
@@ -93,7 +98,7 @@ function buildRecipient(input: FiscalEmissionInput): DestinatarioProps | undefin
   const document = normalizeCpfOrCnpj(input.customerDocument || '');
   if (input.model === '65' && !document) return undefined;
   const identity = document.length === 14 ? { cnpj: document } : { cpf: document };
-  const name = cleanText(input.customerName || 'CONSUMIDOR FINAL', 60);
+  const name = cleanTextOrFallback(input.customerName, 60, 'CONSUMIDOR FINAL', 2);
   if (input.model === '65' && !input.isDelivery) return { ...identity, nome: name, indicadorIE: 9 };
 
   const missing = missingAddressFields(input.customerAddress);
@@ -130,8 +135,14 @@ export function allocateByWeight(amountBrl: number, weights: number[]): number[]
 
 /** CST de ICMS que destaca imposto e por isso exige alíquota. */
 export const CST_WITH_RATE = new Set(['00', '10', '20', '51', '70', '90']);
+/** CST de ICMS compatíveis com código de benefício fiscal (cBenef, NT 2019.001, rejeição 931). */
+const BENEFIT_CSTS = new Set(['20', '30', '40', '41', '50', '51', '70', '90']);
 /** Substituição tributária cobrada nesta nota: depende de MVA e base que o cadastro não tem. */
 const NEEDS_ST_CALCULATION = new Set(['10', '30', '70', '201', '202', '203']);
+/** Na NFC-e (mod. 65), o MEI só pode usar CSOSN 102 ou 300 (NT 2024.001, rejeição 782). */
+const MEI_NFCE_CSOSN = new Set(['102', '300']);
+/** CSTs de suspensão/diferimento proibidos na NFC-e (MOC 7.0, rejeição 382). */
+const NFCE_FORBIDDEN_CSTS = new Set(['50', '51']);
 
 const hasReturnedIcms = (input: FiscalEmissionInput, item: FiscalEmissionItem) =>
   input.isReturn === true && !input.isEntry && item.csosn === '900' && Number(item.icmsPercent) > 0;
@@ -146,7 +157,14 @@ interface ItemContext {
   reductionPercent: number;
 }
 
-function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, index: number, originUf: string): ItemContext {
+function readItemContext(
+  input: FiscalEmissionInput,
+  item: FiscalEmissionItem,
+  index: number,
+  originUf: string,
+  destinationUf: string,
+  recipientIndIE: number,
+): ItemContext {
   const label = `item #${index + 1} (${item.name})`;
   const regular = input.taxRegime === 'regime_regular';
   const situation = item.csosn || (regular ? '00' : '102');
@@ -157,8 +175,28 @@ function readItemContext(input: FiscalEmissionInput, item: FiscalEmissionItem, i
       `O ${label} está com ${regular ? 'CST' : 'CSOSN'} ${situation}, que cobra ICMS-ST nesta venda. No varejo, produto com ST já recolhida usa ${regular ? 'CST 60' : 'CSOSN 500'}. Confirme com o contador e ajuste o cadastro.`,
     );
   }
+  if (input.taxRegime === 'mei' && input.model === '65' && !MEI_NFCE_CSOSN.has(situation)) {
+    throw new FiscalError(
+      422,
+      'FISCAL_SITUATION_NOT_ALLOWED',
+      `O ${label} está com CSOSN ${situation}, mas o MEI só pode emitir NFC-e com CSOSN 102 ou 300. Ajuste o cadastro do produto.`,
+    );
+  }
+  if (input.taxRegime === 'simples_nacional' && situation === '101' && (input.model === '65' || recipientIndIE === 9)) {
+    throw new FiscalError(
+      422,
+      'FISCAL_SITUATION_NOT_ALLOWED',
+      `O ${label} está com CSOSN 101 (crédito de ICMS), que a SEFAZ recusa em NFC-e ou venda a não contribuinte. Use CSOSN 102 ou confirme com o contador.`,
+    );
+  }
+  if (regular && input.model === '65' && NFCE_FORBIDDEN_CSTS.has(situation)) {
+    throw new FiscalError(
+      422,
+      'FISCAL_SITUATION_NOT_ALLOWED',
+      `O ${label} está com CST ${situation}, que não é permitido na NFC-e (Modelo 65). Emita NF-e (Modelo 55) ou ajuste o cadastro.`,
+    );
+  }
 
-  const destinationUf = input.model === '55' ? upper(input.customerUf) || originUf : originUf;
   const interstate = regular && destinationUf !== originUf ? interstateIcmsPercent(originUf, destinationUf, item.origin) : null;
   // Fora do regime regular, só a devolução de compra destaca o ICMS, com o CSOSN 900.
   const needsRate = regular ? CST_WITH_RATE.has(situation) : hasReturnedIcms(input, item);
@@ -283,13 +321,21 @@ interface IbsCbsAmounts {
 /**
  * Simples sem opção pelo regime regular: a nota informa a parte de IBS e CBS que já está dentro do DAS. Nada soma
  * ao total. O grupo exige as alíquotas da loja; sem elas a nota sai sem ele, o que a SEFAZ ainda aceita.
+ * Pela LC 214/2025 e NT 2026.005 (rejeição 1357), o IBS só entra no DAS a partir de 2029, e o gTribSN usa CST 000/000001
+ * (nunca CST 200 de redução do regime regular sem gIBSCBS/gRed, rejeição 1022).
  */
-function buildSimplesIbsCbs(input: FiscalEmissionInput, item: FiscalEmissionItem, baseCents: number, date: string): IBSCBSProps | null {
+function buildSimplesIbsCbs(input: FiscalEmissionInput, baseCents: number, date: string): IBSCBSProps | null {
   if (input.taxRegime !== 'simples_nacional' || !input.simplesRates || !isTaxCollected(date)) return null;
-  const classTrib = isValidCClassTrib(item.ibsCbsClass) ? String(item.ibsCbsClass).trim() : '000001';
   const { ibs, cbs } = input.simplesRates;
+  const includeIbs = date >= '2029-01-01' && ibs > 0;
+  if (!includeIbs && cbs <= 0) return null;
   const share = (percent: number) => ({ aliquota: percent, valor: fromCents(percentOf(baseCents, percent)) });
-  return { cst: classTrib.slice(0, 3), cClassTrib: classTrib, baseCalculo: 0, simplesNacional: { ibs: share(ibs), cbs: share(cbs) } };
+  return {
+    cst: '000',
+    cClassTrib: '000001',
+    baseCalculo: 0,
+    simplesNacional: { ...(includeIbs ? { ibs: share(ibs) } : {}), cbs: share(cbs) },
+  };
 }
 
 function buildIbsCbs(item: FiscalEmissionItem, baseCents: number, reductionPercent: number, date: string): IbsCbsAmounts | null {
@@ -316,7 +362,7 @@ const DEFERRED_PAYMENTS = new Set(['05', '15']);
 /** Formas em que a SEFAZ exige dizer se a maquininha é integrada ao sistema. */
 const ELECTRONIC_PAYMENTS = new Set(['03', '04', '17']);
 
-function buildPayment(input: FiscalEmissionInput): FormaPagamentoProps {
+function buildPayment(input: FiscalEmissionInput, paidAmount: number): FormaPagamentoProps {
   if (input.isReturn) return { formaPagamento: '90', valor: 0 };
   const code = mapPaymentMethodToSefazCode(input.paymentMethod);
   if (code === '99' && input.model === '65') {
@@ -329,8 +375,8 @@ function buildPayment(input: FiscalEmissionInput): FormaPagamentoProps {
   return {
     indicadorPagamento: DEFERRED_PAYMENTS.has(code) ? 1 : 0,
     formaPagamento: code,
-    valor: input.totalBrl,
-    ...(code === '99' ? { descricao: cleanText(input.paymentMethod || 'Outros', 60) } : {}),
+    valor: paidAmount,
+    ...(code === '99' ? { descricao: cleanTextOrFallback(input.paymentMethod, 60, 'Outros', 2) } : {}),
     ...(ELECTRONIC_PAYMENTS.has(code) ? { tipoIntegracao: 2 as const } : {}),
   };
 }
@@ -389,11 +435,30 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
   const originUf = upper(issuer.address.uf);
   const taxesOnTop = regular && isTaxCollected(taxDate);
 
+  const recipient = buildRecipient(input);
+  if (input.model === '65' && input.isDelivery && upper(input.customerAddress?.uf) !== originUf) {
+    throw new FiscalError(422, 'FISCAL_NFCE_OTHER_STATE', 'A NFC-e só vale para entrega dentro do estado da loja. Emita uma NF-e (Modelo 55).');
+  }
+  const declaredUf = upper(input.customerUf);
+  const addressUf = upper(input.customerAddress?.uf);
+  const isInPersonForeignConsumer = !isReturn && !input.isDelivery && recipient?.indicadorIE === 9 && declaredUf === originUf;
+  if (input.model === '55' && declaredUf && addressUf && declaredUf !== addressUf && !isInPersonForeignConsumer) {
+    throw new FiscalError(
+      400,
+      'FISCAL_RECIPIENT_UF_MISMATCH',
+      `A UF informada (${declaredUf}) difere da UF do endereço do destinatário (${addressUf}). Corrija o cadastro antes de emitir.`,
+    );
+  }
+  const recipientUf = input.model === '55'
+    ? (isInPersonForeignConsumer ? originUf : addressUf || declaredUf || originUf)
+    : originUf;
+  const recipientIndIE = recipient?.indicadorIE ?? 9;
+
   const weights = input.items.map((it) => it.itemTotalBrl ?? 0);
   // NFC-e não tem frete: o valor da entrega entra como outras despesas.
   const freight = allocateByWeight(input.model === '55' ? input.freightBrl || 0 : 0, weights);
   const additions = allocateByWeight((input.additionsBrl || 0) + (input.model === '65' ? input.freightBrl || 0 : 0), weights);
-  const contexts = input.items.map((it, idx) => readItemContext(input, it, idx, originUf));
+  const contexts = input.items.map((it, idx) => readItemContext(input, it, idx, originUf, recipientUf, recipientIndIE));
 
   let split: TaxExclusiveItem[] | null = null;
   if (taxesOnTop && !input.pricesExcludeIbsCbs) {
@@ -445,18 +510,18 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
     );
     const itemCents = baseCents + (taxesOnTop ? ibsCbs?.totalCents ?? 0 : 0);
     noteCents += itemCents;
-    const simples = buildSimplesIbsCbs(input, it, baseCents, taxDate);
+    const simples = buildSimplesIbsCbs(input, baseCents, taxDate);
 
     const isTestNfce = environment === 'homologacao' && input.model === '65' && idx === 0;
     const cest = digitsOf(it.cest);
     const gtin = officialGtin(it.gtin);
     return {
       numero: idx + 1,
-      codigo: cleanText(it.sku || it.productId || `ITEM-${idx + 1}`, 60),
+      codigo: cleanTextOrFallback(it.sku || it.productId, 60, `ITEM-${idx + 1}`),
       descricao: isTestNfce ? HOMOLOGATION_ITEM : cleanText(it.name, 120),
       ncm: it.ncm,
       ...(cest.length === 7 ? { cest } : {}),
-      ...(regular && it.cBenef ? { codigoBeneficioFiscal: it.cBenef } : {}),
+      ...(regular && it.cBenef && BENEFIT_CSTS.has(ctx.situation) ? { codigoBeneficioFiscal: it.cBenef } : {}),
       ...(gtin ? { ean: gtin } : {}),
       cfop: it.cfop,
       unidade: cleanText(it.unit, 6) || 'UN',
@@ -476,12 +541,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
     };
   });
 
-  const recipient = buildRecipient(input);
-  if (input.model === '65' && input.isDelivery && upper(input.customerAddress?.uf) !== originUf) {
-    throw new FiscalError(422, 'FISCAL_NFCE_OTHER_STATE', 'A NFC-e só vale para entrega dentro do estado da loja. Emita uma NF-e (Modelo 55).');
-  }
-  const recipientUf = input.model === '55' ? upper(input.customerUf) || originUf : originUf;
-  const isConsumerElsewhere = recipientUf !== originUf && recipient?.indicadorIE === 9;
+  const isConsumerElsewhere = recipientUf !== originUf && recipientIndIE === 9;
   if (regular && !isReturn && isConsumerElsewhere && contexts.some((c) => CST_WITH_RATE.has(c.situation))) {
     throw new FiscalError(
       422,
@@ -511,6 +571,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
   if (taxesOnTop && input.excludeIbsCbsFromIcmsBase && icmsBaseProc) {
     fiscoNotices.push(`IBS E CBS EXCLUIDOS DA BASE DE CALCULO DO ICMS CONFORME PROCESSO ${icmsBaseProc}.`);
   }
+  const paidAmount = taxesOnTop ? fromCents(noteCents) : input.totalBrl;
   return {
     identificacao: {
       naturezaOperacao: cleanText(
@@ -522,7 +583,15 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
       destinoOperacao: recipientUf === originUf ? 1 : 2,
       finalidade: isReturn ? 4 : 1,
       consumidorFinal: recipient && recipient.indicadorIE !== 9 ? 0 : 1,
-      presencaComprador: isReturn || recipientUf !== originUf ? 9 : input.model === '65' && input.isDelivery ? 4 : 1,
+      presencaComprador: isReturn
+        ? 0
+        : recipientUf !== originUf
+          ? 9
+          : input.model === '65' && input.isDelivery
+            ? 4
+            : input.model === '55' && input.isDelivery
+              ? 9
+              : 1,
       uf: originUf,
       municipio: digitsOf(issuer.address.codigoMunicipio),
       serie: Number(input.serie) || 1,
@@ -550,7 +619,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
     ...(recipient ? { destinatario: recipient } : {}),
     produtos: products,
     transporte: buildTransport(input, issuer),
-    pagamento: { pagamentos: [buildPayment(input)] },
+    pagamento: { pagamentos: [buildPayment(input, paidAmount)] },
     ...(regular ? {} : { informacoesComplementares: SIMPLES_NOTICE[input.taxRegime === 'mei' ? 'mei' : 'simples_nacional'] }),
     ...(fiscoNotices.length > 0 ? { informacoesFisco: fiscoNotices.join(' ') } : {}),
     ...(taxesOnTop ? { valorTotalNota: fromCents(noteCents) } : {}),

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  computeFiscalItemTotalCents,
+  computeRegularRegimeIbsCbs,
   filterFiscalEligibleItems,
   getMonthlyXmlAvailability,
   getPreviousClosedMonth,
@@ -140,4 +142,18 @@ describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML, CF
     assert.equal(parsed.items.length, 1);
     assert.equal(parsed.items[0].ncm, '23091000');
   });
+
+  it('preserva até 10 casas decimais no preço unitário (evita rejeição 629) e 4 casas nas alíquotas IBS/CBS', () => {
+    assert.equal(computeFiscalItemTotalCents(1000, 0.00555), 555);
+    assert.equal(computeFiscalItemTotalCents(1.255, 19.99), 2509);
+    const rate = computeRegularRegimeIbsCbs({
+      taxRegime: 'regime_regular',
+      itemNetCents: 100_00,
+      storeIbsPercent: 0.1234,
+      storeCbsPercent: 8.8765,
+      ibsCbsClass: '000001',
+    });
+    assert.deepEqual([rate?.pIBS, rate?.pCBS], [0.1234, 8.8765]);
+  });
 });
+

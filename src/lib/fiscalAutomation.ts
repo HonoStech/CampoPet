@@ -191,10 +191,16 @@ export function fromCents(cents: number): number {
  * (ex.: venda a granel em kg com até 4 casas decimais).
  */
 export function computeFiscalItemTotalCents(qty: number, unitPrice: number): number {
-  const qScaled = Math.round((Number(qty) + Number.EPSILON) * 10000);
-  const pScaled = Math.round((Number(unitPrice) + Number.EPSILON) * 10000);
-  // (q * 10^4) * (p * 10^4) = total * 10^8 -> divide por 10^6 para centavos
-  return Math.round((qScaled * pScaled) / 1_000_000);
+  const q = Number(qty);
+  const p = Number(unitPrice);
+  if (!Number.isFinite(q) || !Number.isFinite(p)) return 0;
+  const sign = q < 0 !== p < 0 ? -1 : 1;
+  const qScaled = BigInt(Math.round((Math.abs(q) + Number.EPSILON) * 10_000));
+  const [intPart, fracPart = ''] = Math.abs(p).toFixed(10).split('.');
+  const pScaled = BigInt(intPart) * 10_000_000_000n + BigInt(fracPart.padEnd(10, '0').slice(0, 10));
+  // (q * 10^4) * (p * 10^10) = total * 10^14 -> divide por 10^12 para centavos (arredondamento metade para cima)
+  const cents = Number((qScaled * pScaled + 500_000_000_000n) / 1_000_000_000_000n);
+  return sign < 0 ? -cents : cents;
 }
 
 export interface FiscalAccountingItemInput {
@@ -504,14 +510,16 @@ export function computeRegularRegimeIbsCbs(params: {
     throw err;
   }
 
-  const vIbsCents = Math.round((params.itemNetCents * Math.round(pIBS * 100)) / 10_000);
-  const vCbsCents = Math.round((params.itemNetCents * Math.round(pCBS * 100)) / 10_000);
+  const pIbsScaled = Math.round(pIBS * 10_000);
+  const pCbsScaled = Math.round(pCBS * 10_000);
+  const vIbsCents = Math.round((params.itemNetCents * pIbsScaled) / 1_000_000);
+  const vCbsCents = Math.round((params.itemNetCents * pCbsScaled) / 1_000_000);
 
   return {
     vBC: fromCents(params.itemNetCents),
-    pIBS: Math.round(pIBS * 100) / 100,
+    pIBS: pIbsScaled / 10_000,
     vIBS: fromCents(vIbsCents),
-    pCBS: Math.round(pCBS * 100) / 100,
+    pCBS: pCbsScaled / 10_000,
     vCBS: fromCents(vCbsCents),
     ...(isValidCClassTrib(params.ibsCbsClass) ? { cClassTrib: String(params.ibsCbsClass).trim() } : {}),
   };

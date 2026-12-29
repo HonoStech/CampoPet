@@ -195,10 +195,24 @@ export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveIte
   }
 
   return work.map(({ it, target, totalFor, base }) => {
-    const scale = target > 0 ? base / target : 0;
+    if (target <= 0) {
+      const productCents = Math.max(0, it.grossCents);
+      const discountCents = Math.min(productCents, Math.max(0, it.discountCents));
+      return { productCents, discountCents, freightCents: 0, additionsCents: 0, baseCents: 0, totalCents: 0 };
+    }
+    const scale = base / target;
     const discountCents = Math.round(it.discountCents * scale);
-    const freightCents = Math.round(it.freightCents * scale);
-    const additionsCents = Math.round(it.additionsCents * scale);
+    let freightCents = Math.round(it.freightCents * scale);
+    let additionsCents = Math.round(it.additionsCents * scale);
+    // Garante freight + additions <= base para que productCents >= discountCents (evita rejeição 483: vDesc > vProd).
+    let overflow = freightCents + additionsCents - base;
+    if (overflow > 0) {
+      const cutAdd = Math.min(additionsCents, overflow);
+      additionsCents -= cutAdd;
+      overflow -= cutAdd;
+      const cutFreight = Math.min(freightCents, overflow);
+      freightCents -= cutFreight;
+    }
     return {
       productCents: base + discountCents - freightCents - additionsCents,
       discountCents,

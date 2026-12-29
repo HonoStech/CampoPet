@@ -144,3 +144,36 @@ test('itens com alíquotas diferentes são separados cada um com a sua', () => {
 test('reduções conferidas: 000001 integral e 200038 com 60%', () => {
   assert.deepEqual([ibsCbsReductionPercent('000001'), ibsCbsReductionPercent('200038'), ibsCbsReductionPercent('200999')], [0, 60, undefined]);
 });
+
+test('desconto total com frete ou acréscimo nunca deixa vDesc maior que vProd (rejeição 483)', () => {
+  const [withFreight] = splitTaxIncludedItems([
+    {
+      grossCents: 1,
+      discountCents: 1,
+      freightCents: 100,
+      additionsCents: 100,
+      icmsPercent: 18,
+      reductionPercent: 0,
+      rates: { ibsState: 0.05, ibsCity: 0.05, cbs: 10.4 },
+    },
+  ]);
+  assert.ok(withFreight.productCents >= withFreight.discountCents, 'vProd deve ser >= vDesc');
+  assert.equal(
+    withFreight.productCents - withFreight.discountCents + withFreight.freightCents + withFreight.additionsCents,
+    withFreight.baseCents,
+  );
+
+  const [zeroed] = splitTaxIncludedItems([
+    {
+      grossCents: 500,
+      discountCents: 500,
+      freightCents: 0,
+      additionsCents: 0,
+      icmsPercent: 18,
+      reductionPercent: 0,
+      rates: { ibsState: 0.05, ibsCity: 0.05, cbs: 10.4 },
+    },
+  ]);
+  assert.deepEqual([zeroed.productCents, zeroed.discountCents, zeroed.totalCents], [500, 500, 0]);
+});
+

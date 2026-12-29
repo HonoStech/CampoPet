@@ -48,13 +48,26 @@ export function readTechnicalContact(uf: string, env: NodeJS.ProcessEnv = proces
 export const csrtHash = (csrt: string, accessKey: string): string =>
   crypto.createHash('sha1').update(csrt + accessKey, 'utf8').digest('base64');
 
-/** A SEFAZ recusa código numérico igual ao número da nota (rejeição 897). */
+const SEQUENTIAL_CODES = new Set([
+  '01234567',
+  '12345678',
+  '23456789',
+  '34567890',
+  '45678901',
+  '56789012',
+  '67890123',
+  '78901234',
+  '89012345',
+  '90123456',
+]);
+
+/** A SEFAZ recusa código numérico igual ao número da nota, repetido ou sequencial (rejeição 897). */
 function randomNumericCode(noteNumber: number): string {
   const forbidden = String(noteNumber).padStart(8, '0').slice(-8);
   let code = '';
   do {
     code = String(crypto.randomInt(1, 100_000_000)).padStart(8, '0');
-  } while (code === forbidden || /^(\d)\1{7}$/.test(code) || code === '12345678');
+  } while (code === forbidden || /^(\d)\1{7}$/.test(code) || SEQUENTIAL_CODES.has(code));
   return code;
 }
 
@@ -118,8 +131,15 @@ export function buildUnsignedNote(props: NFeProps, fixed?: { yearMonth: string; 
   if (technicalContact?.csrt) xml = xml.replace(/<hashCSRT>[^<]*</, `<hashCSRT>${csrtHash(technicalContact.csrt, accessKey)}<`);
   // Só operação a distância informa se houve intermediador (rejeição 435 no balcão).
   if (![2, 3, 4, 9].includes(props.identificacao.presencaComprador)) xml = xml.replace(/<indIntermed>\d<\/indIntermed>/, '');
-  // No Simples vai só o grupo próprio (NT 2026.005, tabela 2.3); a biblioteca acrescenta o do regime regular zerado.
-  if (props.emitente.regimeTributario === 1 && xml.includes('<gTribSN>')) xml = xml.replace(/<gIBSCBS>.*?<\/gIBSCBS>/gs, '');
+  // No Simples vai só o grupo próprio (NT 2026.005, tabela 2.3); a biblioteca acrescenta o do regime regular zerado nos itens e nos totais (rejeição 1118).
+  if (props.emitente.regimeTributario === 1 && xml.includes('<gTribSN>')) {
+    xml = xml
+      .replace(/<gIBSCBS>.*?<\/gIBSCBS>/gs, '')
+      .replace(/<IBSCBSTot>(.*?)<\/IBSCBSTot>/gs, (_, inner: string) => {
+        const cleaned = inner.replace(/<gIBS>.*?<\/gIBS>/gs, '').replace(/<gCBS>.*?<\/gCBS>/gs, '');
+        return `<IBSCBSTot>${cleaned}</IBSCBSTot>`;
+      });
+  }
   // O fundo de pobreza da própria venda já está no preço; a biblioteca o soma de novo ao total da nota (rejeição 610).
   const povertyFund = Number(readTag(xml.slice(xml.indexOf('<ICMSTot>')), 'vFCP'));
   if (povertyFund > 0) xml = xml.replace(/<vNF>([^<]*)<\/vNF>/, (_, total: string) => `<vNF>${(Number(total) - povertyFund).toFixed(2)}</vNF>`);
