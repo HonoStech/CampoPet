@@ -31,15 +31,17 @@
       fetchpriority="high"
     />
     <link rel="preload" as="image" type="image/webp" href="/images/campopet_logo_128.webp" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
-      rel="stylesheet"
-    />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Aparece enquanto o sistema baixa; src/App.tsx entra no lugar. Usa a letra do aparelho para não disputar a internet com o sistema. -->
+      <div class="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#FAF6EC]">
+        <span class="inline-flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-[#DFD6BE] bg-white">
+          <img src="/images/campopet_logo_128.webp" alt="CampoPet" width="80" height="80" class="h-full w-full scale-[1.72] object-contain" />
+        </span>
+        <p class="text-sm font-medium text-[#4E5C2E]" style="font-family: system-ui, sans-serif">Carregando...</p>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

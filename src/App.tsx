@@ -160,6 +160,7 @@ import {
   bootstrapDemoSaasViaServer,
   fetchOrgBillingOverview,
   simulateDemoPlanViaServer,
+  startPublicStoreCatalog,
   toggleAddonViaServer,
   updateOrderStatusViaServer,
   type OrgBillingOverviewResponse,
@@ -194,6 +195,13 @@ import {
   type UserProfile,
   type UserRole,
 } from './types/domain.ts';
+
+// Quem abre o link de uma loja já começa a baixar a vitrine e o catálogo, sem esperar a conta ser conferida.
+const linkedStoreId = parseStoreIdFromUrl(window.location.search, window.location.pathname);
+if (linkedStoreId) {
+  startPublicStoreCatalog(linkedStoreId);
+  void import('./components/PublicStorefrontShell.tsx').catch(() => undefined);
+}
 
 const PublicPageFallback = () => (
   <div className="flex min-h-screen items-center justify-center bg-[#FAF6EC]">
@@ -246,11 +254,7 @@ export default function App() {
   isContracting.current = contracting !== null;
   const [publicDemoMode, setPublicDemoMode] = useState<'none' | 'customer' | 'pdv'>('none');
   const [publicDemoBundle, setPublicDemoBundle] = useState<typeof PublicDemoDataModule | null>(null);
-  const [publicStorefrontId, setPublicStorefrontId] = useState<string | null>(() =>
-    typeof window !== 'undefined'
-      ? parseStoreIdFromUrl(window.location.search, window.location.pathname)
-      : null,
-  );
+  const [publicStorefrontId, setPublicStorefrontId] = useState<string | null>(linkedStoreId);
   const [storefrontAuthLoading, setStorefrontAuthLoading] = useState(false);
 
   // Carrega o dataset de demonstração pública apenas quando o visitante abre uma demo
