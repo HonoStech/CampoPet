@@ -166,6 +166,7 @@ interface InboundPanelProps extends FiscalConfigPanelProps {
   onStockChanged: () => Promise<void>;
   /** Ausente para quem não pode emitir nota. */
   onReturnNote?: (accessKey: string) => void;
+  onDevicesChanged?: () => void;
 }
 
 /** Notas emitidas contra o CNPJ da loja: ciência, resposta da compra e entrada no estoque. */
@@ -181,6 +182,7 @@ export const InboundPanel: React.FC<InboundPanelProps> = ({
   signal,
   onStockChanged,
   onReturnNote,
+  onDevicesChanged,
 }) => {
   const [notes, setNotes] = useState<InboundDfeDocument[]>([]);
   const [schedule, setSchedule] = useState<Pick<InboundNotices, 'problem' | 'lastSearchAt' | 'nextSearchAt'> | null>(null);
@@ -321,7 +323,7 @@ export const InboundPanel: React.FC<InboundPanelProps> = ({
           </button>
         </div>
       </div>
-      <PushToggle storeId={storeId} />
+      <PushToggle storeId={storeId} onChanged={onDevicesChanged} />
 
       {opening.message && (
         <p role="status" className="text-xs font-medium">

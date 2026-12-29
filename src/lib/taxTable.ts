@@ -131,6 +131,19 @@ function typedDoubts(product: Product, regime: TaxRegime): Doubts {
   if ((typed.situation === '500' || typed.situation === '60') && typed.cest.length !== 7) {
     alerts.push('Está como ICMS-ST já pago, mas falta o CEST de 7 dígitos. A SEFAZ recusa a nota.');
   }
+  if (regime === 'regime_regular') {
+    if (typed.situation === '20') {
+      alerts.push('Está com CST 20 (base reduzida), que o cadastro digitado não calcula. Passe este produto para a tabela de impostos.');
+    }
+    if (['00', '20', '90'].includes(typed.situation) && !(typeof typed.icmsPercent === 'number' && typed.icmsPercent > 0)) {
+      alerts.push(`Está com CST ${typed.situation}, mas falta a alíquota de ICMS. Sem ela, a nota não sai.`);
+    }
+    if (!typed.ibsCbsClass) {
+      alerts.push('Falta a classificação do IBS e da CBS (cClassTrib). Sem ela, a nota do regime regular não sai.');
+    } else if (ibsCbsReductionPercent(typed.ibsCbsClass) === undefined) {
+      alerts.push(`A classificação ${typed.ibsCbsClass} do IBS e da CBS ainda não é calculada pelo sistema. Confirme com o contador.`);
+    }
+  }
   if (regime === 'mei') return { alerts, notes };
   const law = lawPisCofins(ncm, taxGroupsForNcm(ncm)[0]);
   if (typed.pisCofins === 'monofasico' && cleanTaxChoice({ pisCofins: 'monofasico' }, ncm, regime).problems.length > 0) {

@@ -402,3 +402,14 @@ test('IMP-13: em 2027 o regime regular inclui IBS/CBS na base do ICMS por padrã
   assert.ok(readXmlTag(h.gov.lastNote, 'infAdFisco').includes(proc));
 });
 
+test('IMP-14: produto com base reduzida (CST 20) não pode voltar aos códigos digitados sem perder a redução', async () => {
+  await goRegular();
+  await addProduct('insumo', { ncm: '23099090', taxByTable: true });
+  const groups = { ...suggestTaxSetup().groups, racao_producao: { icms: 'reduzida', icmsReductionPercent: 60 } };
+  await configure({ ...REGULAR, groups });
+  const res = await adjust('insumo', 'digitado', {}, 'managerS1');
+  assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_TAX_CHOICE_INVALID'], res.text);
+  assert.equal(productOf('insumo').taxByTable, true);
+});
+
+

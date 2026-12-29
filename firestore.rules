@@ -196,12 +196,14 @@ service cloud.firestore {
           'email', 'storeId', 'storeName', 'role', 'active', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'email', 'organizationId', 'storeId', 'storeName', 'role', 'active', 'expiresAt', 'createdByUid', 'createdAt', 'updatedAt'
+          'email', 'organizationId', 'storeId', 'storeName', 'role', 'active', 'expiresAt', 'acceptedByUid', 'acceptedAt', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && strRange(d.email, 3, 160)
         && d.email == d.email.lower()
         && (!('organizationId' in d) || strRange(d.organizationId, 0, 128))
         && (!('expiresAt' in d) || d.expiresAt is timestamp)
+        && (!('acceptedByUid' in d) || strRange(d.acceptedByUid, 1, 128))
+        && (!('acceptedAt' in d) || d.acceptedAt is timestamp)
         && isValidId(d.storeId)
         && strRange(d.storeName, 2, 120)
         && d.role in ['admin', 'manager', 'cashier', 'stockist', 'customer']
@@ -764,7 +766,7 @@ service cloud.firestore {
       allow get: if isValidId(storeId) && (
         isSuperAdmin() ||
         (isVerifiedUser() && storeId == 'demo_campopet' && resource.data.get('isDemo', false) == true) ||
-        hasStoreAccess(storeId)
+        isStoreStaff(storeId)
       );
       allow list: if isSuperAdmin() || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'admin' && userOrgId() != '' && resource.data.get('organizationId', '') == userOrgId());
       allow create: if isValidId(storeId)

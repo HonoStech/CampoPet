@@ -15,7 +15,7 @@ const TEAM_CEILING = 500;
 /** Máximo de valores que o Firestore aceita em um filtro `in`. */
 const IN_LIMIT = 30;
 
-type StoredInvite = StoreInvite & { expiresAt?: Timestamp };
+type StoredInvite = StoreInvite & { expiresAt?: Timestamp; acceptedByUid?: string };
 type Read = (query: Query) => Promise<QuerySnapshot>;
 
 export interface TeamActor {
@@ -36,6 +36,7 @@ export interface Team {
 
 const isStaff = (role: UserRole | undefined) => role !== undefined && STAFF_ROLES.includes(role);
 const hasAccess = (member: Pick<UserProfile, 'active' | 'role'>) => member.active === true && isStaff(member.role);
+const sameEmail = (a: unknown, b: unknown) => normalizeEmail(String(a || '')) === normalizeEmail(String(b || ''));
 const isExpired = (invite: StoredInvite) => invite.expiresAt !== undefined && invite.expiresAt.toMillis() <= Date.now();
 const inviteRef = (inviteId: string) => adminDb.doc(`storeInvites/${inviteId}`);
 const inviteGone = () => new OrderValidationError('INVITE_NOT_FOUND', 'Este convite não vale mais. Peça outro a quem administra a loja.', 404);
@@ -56,7 +57,7 @@ export async function readTeam(organizationId: string, storeId: string, read: Re
   return {
     members,
     activeInvites,
-    openInvites: activeInvites.filter((invite) => isStaff(invite.role) && !used.has(invite.id) && !isExpired(invite)),
+    openInvites: activeInvites.filter((invite) => isStaff(invite.role) && !invite.acceptedByUid && !used.has(invite.id) && !isExpired(invite)),
     peopleCount: members.filter(hasAccess).length,
   };
 }
@@ -79,8 +80,9 @@ function assertRoom({ subscription, usage }: Company, team: Team): void {
 
 /** Quem perdeu o acesso enquanto o pedido estava a caminho não muda mais a equipe. */
 function assertStillAdmin(team: Team, actor: TeamActor): void {
+  if (actor.role === 'super_admin') return;
   const self = team.members.find((member) => member.id === actor.uid);
-  if (self && !(self.active && ['admin', 'super_admin'].includes(self.role))) {
+  if (!self || !(self.active && ['admin', 'super_admin'].includes(self.role))) {
     throw new OrderValidationError('FORBIDDEN', 'O seu acesso de proprietário foi retirado. Entre de novo no sistema.', 403);
   }
 }
@@ -107,7 +109,7 @@ export async function inviteMember(store: StoreTenant, input: { email: unknown; 
   return adminDb.runTransaction(async (tx) => {
     const team = await readTeam(company.organization.id, store.id, (query) => tx.get(query));
     assertStillAdmin(team, actor);
-    const member = team.members.find((person) => person.email === email && isStaff(person.role));
+    const member = team.members.find((person) => sameEmail(person.email, email) && isStaff(person.role));
     if (member) {
       const place = member.storeId === store.id ? 'nesta loja' : 'em outra loja da empresa';
       throw new OrderValidationError(
@@ -116,7 +118,7 @@ export async function inviteMember(store: StoreTenant, input: { email: unknown; 
         409,
       );
     }
-    const open = team.openInvites.find((invite) => invite.email === email && invite.storeId === store.id);
+    const open = team.openInvites.find((invite) => sameEmail(invite.email, email) && invite.storeId === store.id);
     if (!open) assertRoom(company, team);
     const inviteId = open?.id || makeServerId('inv');
     const updatedAt = FieldValue.serverTimestamp();
@@ -150,13 +152,26 @@ export async function setInvite(store: StoreTenant, inviteId: string, isActive: 
   await adminDb.runTransaction(async (tx) => {
     const [snap, team] = await Promise.all([tx.get(inviteRef(inviteId)), readTeam(company.organization.id, store.id, (query) => tx.get(query))]);
     assertStillAdmin(team, actor);
-    const invite = snap.data() as (StoredInvite & { acceptedByUid?: string }) | undefined;
+    const invite = snap.data() as StoredInvite | undefined;
     if (!invite || invite.storeId !== store.id) throw new OrderValidationError('INVITE_NOT_FOUND', 'Este convite não existe mais.', 404);
     if (isActive) {
       if (invite.acceptedByUid || team.members.some((member) => member.inviteId === inviteId)) {
         throw new OrderValidationError('INVITE_USED', 'Este convite já foi usado. Para dar acesso de novo, crie outro.', 409);
       }
-      if (!team.openInvites.some((open) => open.id === inviteId)) assertRoom(company, team);
+      if (isExpired(invite)) {
+        throw new OrderValidationError('INVITE_EXPIRED', 'Este convite venceu. Crie um convite novo.', 409);
+      }
+      if (isStaff(invite.role)) {
+        const existingMember = team.members.find((person) => sameEmail(person.email, invite.email) && isStaff(person.role));
+        if (existingMember) {
+          throw new OrderValidationError('TEAM_ALREADY_MEMBER', 'Esta pessoa já está na equipe da empresa.', 409);
+        }
+        const duplicate = team.openInvites.find((open) => open.id !== inviteId && open.storeId === store.id && sameEmail(open.email, invite.email));
+        if (duplicate) {
+          throw new OrderValidationError('INVITE_DUPLICATE', 'Já existe outro convite aberto para este e-mail nesta loja.', 409);
+        }
+        if (!team.openInvites.some((open) => open.id === inviteId)) assertRoom(company, team);
+      }
     }
     tx.update(inviteRef(inviteId), { active: isActive, updatedAt: FieldValue.serverTimestamp() });
     writeAudit(tx, store.id, actor, {
@@ -180,13 +195,20 @@ export async function updateMember(store: StoreTenant, uid: string, patch: { rol
     const member = team.members.find((person) => person.id === uid && person.storeId === store.id && isStaff(person.role));
     if (!member) throw new OrderValidationError('TEAM_MEMBER_NOT_FOUND', 'Esta pessoa não está mais na equipe desta loja.', 404);
     const next = { role: newRole || member.role, active: typeof patch.active === 'boolean' ? patch.active : member.active };
+    const losesAdmin = member.active === true && member.role === 'admin' && !(next.active === true && next.role === 'admin');
+    if (losesAdmin) {
+      const otherActiveAdmins = team.members.filter((person) => person.id !== uid && person.active === true && person.role === 'admin');
+      if (otherActiveAdmins.length === 0) {
+        throw new OrderValidationError('TEAM_LAST_ADMIN', 'A empresa precisa manter pelo menos um administrador ativo.', 409);
+      }
+    }
     if (hasAccess(next) && !hasAccess(member)) assertRoom(company, team);
 
     const updatedAt = FieldValue.serverTimestamp();
     tx.update(adminDb.doc(`users/${uid}`), { ...next, updatedAt });
     if (!hasAccess(next)) {
       for (const invite of team.activeInvites) {
-        if (invite.email === member.email) tx.update(inviteRef(invite.id), { active: false, updatedAt });
+        if (sameEmail(invite.email, member.email)) tx.update(inviteRef(invite.id), { active: false, updatedAt });
       }
     }
     const changes = [
@@ -204,10 +226,13 @@ export async function updateMember(store: StoreTenant, uid: string, patch: { rol
 
 /** Dá o acesso do convite a quem entrou com o e-mail dele. Cada convite vale uma vez. */
 export async function acceptInvite(caller: DecodedIdToken, inviteId: string): Promise<UserProfile> {
+  if (caller.super_admin === true) {
+    throw new OrderValidationError('FORBIDDEN', 'Conta de administração geral não aceita convites de loja.', 403);
+  }
   const email = normalizeEmail(caller.email || '');
   if (!caller.email_verified || !email) throw new OrderValidationError('EMAIL_NOT_VERIFIED', 'Confirme o seu e-mail antes de aceitar o convite.', 403);
   const found = (await inviteRef(inviteId).get()).data() as StoredInvite | undefined;
-  if (!found || found.email !== email) throw inviteGone();
+  if (!found || !sameEmail(found.email, email)) throw inviteGone();
   const storeSnap = await adminDb.doc(`stores/${found.storeId}`).get();
   if (!storeSnap.exists) throw inviteGone();
   const store = { ...storeSnap.data(), id: storeSnap.id } as StoreTenant;
@@ -218,17 +243,18 @@ export async function acceptInvite(caller: DecodedIdToken, inviteId: string): Pr
     const [profileSnap, team] = await Promise.all([tx.get(userRef), readTeam(company.organization.id, store.id, (query) => tx.get(query))]);
     const profile = profileSnap.data() as UserProfile | undefined;
     const invite = team.activeInvites.find((open) => open.id === inviteId);
-    if (!invite || isExpired(invite) || profile?.inviteId === inviteId) throw inviteGone();
+    const alreadyUsed = Boolean(invite?.acceptedByUid) || profile?.inviteId === inviteId || team.members.some((member) => member.inviteId === inviteId);
+    if (!invite || isExpired(invite) || alreadyUsed) throw inviteGone();
     // Desligada de outra empresa, a pessoa pode entrar nesta. Desligada desta, só volta quando a loja ligar o acesso.
     const isFormerEmployeeElsewhere = profile?.active === false && !team.members.some((member) => member.id === caller.uid);
     if (profile && profile.role !== 'customer' && !isFormerEmployeeElsewhere) {
       throw new OrderValidationError('TEAM_ALREADY_STAFF', 'A sua conta já está na equipe de uma loja. O convite vale depois que ela tirar o seu acesso.', 409);
     }
     const { maxUsers } = computeEffectiveQuotas(company.subscription);
-    if (isStaff(invite.role) && maxUsers !== -1 && team.peopleCount >= maxUsers) {
+    if (isStaff(invite.role) && ((maxUsers !== -1 && team.peopleCount >= maxUsers) || team.peopleCount >= TEAM_CEILING)) {
       throw new OrderValidationError(
         'TEAM_FULL',
-        `O plano da loja permite ${maxUsers} pessoas com acesso, e todas as vagas estão ocupadas. Fale com quem administra a loja.`,
+        `O plano da loja permite ${maxUsers !== -1 ? maxUsers : TEAM_CEILING} pessoas com acesso, e todas as vagas estão ocupadas. Fale com quem administra a loja.`,
         409,
       );
     }
@@ -239,13 +265,14 @@ export async function acceptInvite(caller: DecodedIdToken, inviteId: string): Pr
       email,
       displayName: profile?.displayName || String(caller.name || email).slice(0, 120),
       role: invite.role,
+      organizationId: company.organization.id,
       storeId: store.id,
       inviteId,
       active: true,
     };
     tx.set(userRef, { ...access, updatedAt: now, ...(profile ? {} : { createdAt: now }) }, { merge: true });
     for (const sent of team.activeInvites) {
-      if (sent.email !== email) continue;
+      if (!sameEmail(sent.email, email)) continue;
       tx.update(inviteRef(sent.id), { active: false, updatedAt: now, ...(sent.id === inviteId ? { acceptedByUid: caller.uid, acceptedAt: now } : {}) });
     }
     writeAudit(tx, store.id, { uid: caller.uid, email, role: invite.role }, {

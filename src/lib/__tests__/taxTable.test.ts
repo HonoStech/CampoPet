@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Product, TaxRegime, TaxSetup, TaxSetupDraft } from '../../types/domain.ts';
 import { suggestTaxSetup } from '../itemTaxes.ts';
-import { joinTaxTable, taxTableImpact } from '../taxTable.ts';
+import { auditTaxes, joinTaxTable, taxTableImpact } from '../taxTable.ts';
 
 const setup = (regime: TaxRegime, change: (draft: TaxSetupDraft) => void = () => {}): TaxSetup => {
   const draft = suggestTaxSetup();
@@ -103,3 +103,25 @@ test('mil e quinhentos produtos: os totais contam todos e as listas vêm curtas'
   const impact = taxTableImpact(many, null, setup('simples_nacional'), true);
   assert.deepEqual([impact.pendingTotal, impact.pending.length, impact.changes[0].count, impact.changes[0].names.length], [750, 50, 750, 5]);
 });
+
+test('auditoria no regime regular alerta CST 20 digitado, ICMS ausente e cClassTrib ausente ou não suportada', () => {
+  const list = [
+    product({ id: 'ok', name: 'Ok', csosn: '00', icmsPercent: 18, ibsCbsClass: '000001' }),
+    product({ id: 'cst20', name: 'Com Redução', csosn: '20', icmsPercent: 18, ibsCbsClass: '000001' }),
+    product({ id: 'sem_icms', name: 'Sem ICMS', csosn: '00', ibsCbsClass: '000001' }),
+    product({ id: 'sem_class', name: 'Sem Classe', csosn: '00', icmsPercent: 18, ibsCbsClass: '' }),
+    product({ id: 'class_ruim', name: 'Classe Ruim', csosn: '00', icmsPercent: 18, ibsCbsClass: '999999' }),
+  ];
+  const audit = auditTaxes(list, null, '', 'regime_regular');
+  const alertsBy = (id: string) => audit.findings.filter((f) => f.productId === id && f.severity === 'alerta').map((f) => f.finding);
+  assert.deepEqual(alertsBy('ok'), []);
+  assert.equal(alertsBy('cst20').length, 1);
+  assert.match(alertsBy('cst20')[0], /CST 20|redução/i);
+  assert.equal(alertsBy('sem_icms').length, 1);
+  assert.match(alertsBy('sem_icms')[0], /ICMS/i);
+  assert.equal(alertsBy('sem_class').length, 1);
+  assert.match(alertsBy('sem_class')[0], /IBS\/CBS|classificação/i);
+  assert.equal(alertsBy('class_ruim').length, 1);
+  assert.match(alertsBy('class_ruim')[0], /IBS\/CBS|classificação/i);
+});
+

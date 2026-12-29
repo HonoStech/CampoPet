@@ -86,4 +86,9 @@ test('PAS-04: sem certificado o passo volta a faltar, e aparelho com avisos conc
   assert.deepEqual([(await steps()).get('devices')?.isDone, (await steps()).get('devices')?.isOptional], [false, true]);
   await h.db.doc(`${base}/pushDevices/d1`).set({ uid: 'uid_admin_s1' });
   assert.equal((await steps()).get('devices')?.isDone, true);
+
+  await setFiscal({ taxRegime: 'mei', crt: '4' });
+  const meiTaxes = (await steps()).get('taxes')!;
+  assert.equal(meiTaxes.isDone, true);
+  assert.match(meiTaxes.detail, /MEI/);
 });

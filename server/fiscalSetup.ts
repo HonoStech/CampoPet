@@ -38,7 +38,11 @@ export async function readFiscalSetup(storeId: string): Promise<FiscalSetupStep[
       id: 'taxes',
       title: 'Configurar os impostos dos produtos',
       isDone: !config.taxSetupProblem,
-      detail: config.taxSetupProblem || 'Tabela confirmada. Os produtos novos entram nela sozinhos.',
+      detail:
+        config.taxSetupProblem ||
+        (config.taxRegime === 'mei'
+          ? 'No MEI os códigos já vêm prontos: CSOSN 102 e CFOP 5102.'
+          : 'Tabela confirmada. Os produtos novos entram nela sozinhos.'),
     },
     {
       id: 'test_note',
