@@ -136,7 +136,6 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submittedInfo, setSubmittedInfo] = useState<{
     leadId: string;
-    destinationEmail: string;
     emailDelivered: boolean;
     fullName: string;
     phone: string;
@@ -184,7 +183,6 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
       });
       setSubmittedInfo({
         leadId: res.leadId,
-        destinationEmail: res.destinationEmail,
         emailDelivered: res.emailDelivered,
         fullName: cleanName,
         phone: phone.trim(),
@@ -209,8 +207,9 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const mailtoHref = submittedInfo
-    ? `mailto:${submittedInfo.destinationEmail}?subject=${encodeURIComponent(
+  // O e-mail mostrado é o de atendimento publicado com os termos. Sem ele, o contato segue só pelo formulário.
+  const mailtoHref = submittedInfo && provider
+    ? `mailto:${provider.contactEmail}?subject=${encodeURIComponent(
         `Contato CampoPet — ${submittedInfo.fullName}`,
       )}&body=${encodeURIComponent(
         `Olá equipe CampoPet!\n\nNome completo: ${submittedInfo.fullName}\nTelefone / WhatsApp: ${submittedInfo.phone}\nPlano de interesse: ${submittedInfo.interestedPlan}\nProtocolo: ${submittedInfo.leadId}`,
@@ -499,12 +498,14 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                   Usamos seus dados só para responder a este contato.
                 </span>
               </div>
-              <div className="flex items-start gap-2">
-                <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
-                <span>
-                  E-mail: <strong className="text-[#2C3618]">{provider?.contactEmail || 'erik.honorato_rod@outlook.com'}</strong>
-                </span>
-              </div>
+              {provider && (
+                <div className="flex items-start gap-2">
+                  <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#3D4C20]" />
+                  <span>
+                    E-mail: <strong className="text-[#2C3618]">{provider.contactEmail}</strong>
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -522,13 +523,15 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                   Protocolo: <span className="font-mono">{submittedInfo.leadId}</span>
                 </p>
                 <div className="flex flex-wrap gap-3 pt-1">
-                  <a
-                    href={mailtoHref}
-                    className="inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28]"
-                  >
-                    <Mail className="h-3.5 w-3.5" />
-                    Abrir também no meu e-mail
-                  </a>
+                  {mailtoHref && (
+                    <a
+                      href={mailtoHref}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28]"
+                    >
+                      <Mail className="h-3.5 w-3.5" />
+                      Abrir também no meu e-mail
+                    </a>
+                  )}
                   <button
                     type="button"
                     onClick={() => setSubmittedInfo(null)}

@@ -62,3 +62,28 @@ test('LOJ-01: a loja virtual mostra todos os produtos à venda e, depois, o que 
   await h.db.doc(store).update({ status: 'suspended' });
   assert.equal((await h.request('GET', `/api/public/stores/${SYNTHETIC_STORE_1}/catalog`)).status, 403);
 });
+
+test('LOJ-02: o pedido de contato não mostra a quem o envia o e-mail que recebe os contatos', async (t) => {
+  const previous = process.env.CAMPOPET_CONTACT_EMAIL;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CAMPOPET_CONTACT_EMAIL;
+    else process.env.CAMPOPET_CONTACT_EMAIL = previous;
+  });
+  const send = (body: Record<string, unknown> = {}) =>
+    h.request('POST', '/api/public/contact-lead', { body: { fullName: 'Marina Prado', phone: '(16) 99999-0000', interestedPlan: 'pro', ...body } });
+
+  process.env.CAMPOPET_CONTACT_EMAIL = 'Interno@campopet.test';
+  for (const res of [await send(), await send({ website: 'http://robo.test' })]) {
+    assert.equal(res.status, 200, res.text);
+    assert.ok(!res.text.includes('@'), res.text);
+  }
+  const superAdmin = h.addAccount({ uid: 'uid_geral', email: 'geral@campopet.test', super_admin: true });
+  const listed = async () => (await h.request('GET', '/api/super-admin/leads', { token: superAdmin })).json;
+  assert.equal((await listed())?.contactEmail, 'interno@campopet.test');
+
+  delete process.env.CAMPOPET_CONTACT_EMAIL;
+  assert.equal((await send()).status, 200);
+  const { contactEmail, leads } = (await listed()) as { contactEmail: string; leads: Array<{ destinationEmail: string }> };
+  assert.equal(contactEmail, '', 'sem a variável, nenhum e-mail pessoal entra no lugar');
+  assert.deepEqual(leads.map((lead) => lead.destinationEmail).sort(), ['', 'interno@campopet.test']);
+});

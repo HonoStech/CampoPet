@@ -166,6 +166,24 @@ test('SAAS-05: rota de demonstração não muda o plano de loja real', async () 
   assert.equal((await subscription()).planId, 'starter');
 });
 
+test('SAAS-28: na demonstração, só quem apresenta troca o plano, e a troca termina sem erro', async () => {
+  await h.db.doc('stores/demo_campopet').set({ name: 'CampoPet Demo', organizationId: 'org_demo_campopet', status: 'active', isDemo: true, ownerName: 'Demo', ownerEmail: 'demo@campopet.test' });
+  const demoPlan = (token: string, planId: PlanId) =>
+    h.request('POST', '/api/billing/simulate-demo-plan', { token, body: { storeId: 'demo_campopet', planId } });
+  const visitor = h.addAccount({ uid: 'uid_visitante', email: 'visitante@campopet.test' });
+  assert.equal((await demoPlan(visitor, 'pro')).status, 403);
+  assert.equal(h.db.dumpDoc('stores/demo_campopet_filial2'), undefined);
+
+  const presenter = h.addAccount({ uid: 'uid_geral', email: 'geral@campopet.test', super_admin: true });
+  const activeStores = () => h.db.dumpDoc('organizations/org_demo_campopet/usageMeters/current')?.activeStoresCount;
+  const pro = await demoPlan(presenter, 'pro');
+  assert.equal(pro.status, 200, pro.text);
+  assert.equal(activeStores(), 2);
+  const starter = await demoPlan(presenter, 'starter');
+  assert.equal(starter.status, 200, starter.text);
+  assert.equal(activeStores(), 1);
+});
+
 test('SAAS-06: aviso "pendente" não impede a ativação quando o pagamento é aprovado depois', async () => {
   const { invoice, reference } = await createLiveInvoice();
   mpPayment({ status: 'pending', external_reference: reference, transaction_amount: invoice.amountBrl });

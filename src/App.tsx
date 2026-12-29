@@ -2190,7 +2190,7 @@ export default function App() {
               : undefined
           }
           onSimulatePlan={
-            currentStore?.isDemo
+            isDemoPresenter
               ? async (pid) => {
                   await simulateDemoPlanViaServer(DEMO_STORE_ID, pid, 'active');
                   await refreshOrgBilling(activeStoreId);

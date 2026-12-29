@@ -161,6 +161,45 @@ test('VEN-06: entregar o pedido não troca a data do pagamento nem desfaz um est
   assert.equal((await deliver({ paymentStatus: 'pending' })).paymentStatus, 'paid');
 });
 
+test('VEN-21: o cliente vê os pedidos mais novos dele, sem o que é interno da loja', async () => {
+  const newest = (await createOrder()).json?.order as { id: string };
+  const sample = h.db.dumpDoc(`${STORE}/orders/${newest.id}`) as Record<string, unknown>;
+  await h.db.doc(`${STORE}/orders/${newest.id}`).update({
+    orderDate: '2030-01-01', reviewNote: 'cliente difícil', mpPaymentStatusDetail: 'refund_required', fiscalDocId: 'nota_1',
+    itemsPayload: JSON.stringify([{ variantId: 'item_a', productId: 'prod_item_a', productName: 'Produto', label: 'un', qty: 1, unitPrice: 100, isBulk: false, lots: [{ batchId: 'lote_interno', qty: 1 }] }]),
+  });
+  for (let i = 0; i < 45; i += 1) {
+    await h.db.doc(`${STORE}/orders/a_${i}`).set({ ...sample, orderNumber: `PED-${i}`, orderDate: '2029-01-01' });
+  }
+  await h.db.doc(`${STORE}/orders/a_pdv`).set({ ...sample, orderNumber: 'PDV-1', orderDate: '2031-01-01' });
+  await h.db.doc(`${STORE}/orders/a_outro`).set({ ...sample, customerUid: 'uid_outro', orderNumber: 'PED-X', orderDate: '2031-01-01' });
+
+  const res = await h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/my-orders`, { token: SYNTHETIC_TOKENS.customerS1 });
+  assert.equal(res.status, 200, res.text);
+  const orders = res.json?.orders as Array<Record<string, unknown>>;
+  assert.equal(orders.length, 30);
+  assert.equal(orders[0].id, newest.id);
+  assert.equal(JSON.parse(String(orders[0].itemsPayload))[0].variantId, 'item_a', 'repetir o pedido continua funcionando');
+  for (const secret of ['cliente difícil', 'refund_required', 'nota_1', 'lote_interno', 'PED-X', 'PDV-1']) assert.ok(!res.text.includes(secret), secret);
+});
+
+test('VEN-22: uma conta não segura o estoque da loja abrindo pedidos sem parar', async () => {
+  const visitor = h.addAccount({ uid: `uid_insistente_${++seq}`, email: 'insistente@campopet.test' });
+  await seedVariant('item_a', { salePrice: 100, stockQty: 100 });
+  const statuses: number[] = [];
+  for (let i = 0; i < 35; i += 1) {
+    const res = await h.request('POST', '/api/orders', {
+      token: visitor,
+      body: { storeId: SYNTHETIC_STORE_1, items: [{ variantId: 'item_a', qty: 1 }], fulfillmentType: 'retirada', paymentMethod: 'cartao', idempotencyKey: nextKey() },
+    });
+    statuses.push(res.status);
+  }
+  assert.equal(statuses[0], 201);
+  assert.equal(statuses.at(-1), 429);
+  assert.equal(statuses.filter((status) => status === 201).length, 30);
+  assert.equal((await createOrder()).status, 201, 'as outras contas continuam comprando');
+});
+
 test('PDV-01: forma de pagamento, desconto e quantidade inválidos são recusados sem baixar estoque', async () => {
   assert.equal((await sell({ paymentMethod: 'fiado' })).status, 400);
   assert.equal((await sell({ discountPercent: 'abc' })).status, 400);

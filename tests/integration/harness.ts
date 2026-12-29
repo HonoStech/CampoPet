@@ -323,6 +323,16 @@ class FakeDocRef {
   }
 }
 
+const RANGE_OPS = ['!=', '>', '>=', '<', '<=', 'not-in'];
+
+/** No Firestore, faixa ou ordem em um campo mais filtro em outro pede um índice composto, e o projeto não publica nenhum. */
+function assertHasIndex(collectionPath: string, filters: QueryFilter[], orders: QueryOrder[]): void {
+  const ranged = [...filters.filter((f) => RANGE_OPS.includes(f.op)), ...orders].map((item) => item.field).filter((field) => field !== '__name__');
+  const fields = new Set([...filters.map((f) => f.field), ...ranged]);
+  if (ranged.length === 0 || fields.size < 2) return;
+  throw Object.assign(new Error(`9 FAILED_PRECONDITION: The query requires an index (${collectionPath}: ${[...fields].join(', ')}).`), { code: 9 });
+}
+
 class FakeQuery {
   protected readonly db: InMemoryFirestore;
   protected readonly collectionPath: string;
@@ -422,6 +432,7 @@ class FakeQuery {
   }
 
   run(): FakeQuerySnapshot {
+    assertHasIndex(this.collectionPath, this.filters, this.orders);
     const entries = this.db.listEntries(this.collectionPath, this.isGroup);
     let matched = entries.filter(({ data }) =>
       this.filters.every((f) => {
@@ -900,7 +911,7 @@ export interface FiscalIntegrationHarness {
     buffer: Buffer;
   }>;
   /** Cria uma conta do Google que ainda não tem loja e devolve o token dela. */
-  addAccount(account: { uid: string; email: string; name?: string; email_verified?: boolean }): string;
+  addAccount(account: { uid: string; email: string; name?: string; email_verified?: boolean; super_admin?: boolean }): string;
   close(): Promise<void>;
 }
 
