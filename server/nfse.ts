@@ -68,8 +68,13 @@ function readIssRate(data: unknown): number | null {
   const search = (value: unknown, depth: number): number | null => {
     if (!value || typeof value !== 'object' || depth > 4) return null;
     for (const [key, inner] of Object.entries(value)) {
-      const rate = Number(inner);
-      if (/^(aliq|aliquota|paliq)$/i.test(key) && inner !== null && Number.isFinite(rate)) return rate;
+      if (
+        /^(aliq|aliquota|paliq)$/i.test(key) &&
+        (typeof inner === 'number' || (typeof inner === 'string' && inner.trim() !== ''))
+      ) {
+        const rate = Number(inner);
+        if (Number.isFinite(rate)) return rate;
+      }
       const nested = search(inner, depth + 1);
       if (nested !== null) return nested;
     }
@@ -102,7 +107,7 @@ async function loadCityRules(ctx: FiscalContext, core: NFSeCore): Promise<CitySe
       ...codes.map((code) => params.aliquota(cityCode, `${code}000`, todaySaoPaulo())),
     ]);
     const rateByCode = new Map(codes.map((code, i) => [code, rates[i].encontrado ? readIssRate(rates[i].dados) : null]));
-    // Simples e MEI emitem sempre pelo nacional; no regime regular, quem decide é o município.
+    // Simples (Resolução CGSN 191/2026) e MEI emitem pelo nacional; no regime regular, quem decide é o município.
     const isAccepted = ctx.taxRegime !== 'regime_regular' || agreement.dados?.aderenteEmissorNacional === 1;
     const rules: CityServiceRules = {
       cityUf,
@@ -145,11 +150,51 @@ export interface IssueServiceInput {
   customerEmail: string;
 }
 
-function buildDps(ctx: FiscalContext, service: PetService, input: IssueServiceInput, number: number, date: string): DPSProps {
+/** Alíquota inicial do Anexo III do Simples Nacional (LC 123/2006) para serviços pet/veterinários quando não houver taxa específica. */
+const DEFAULT_SIMPLES_SERVICE_TAX_PERCENT = 6;
+/** Carga federal aproximada de serviços no lucro presumido (Lei 12.741/2012) quando não houver tabela IBPT cadastrada. */
+const DEFAULT_REGULAR_FEDERAL_TAX_PERCENT = 13.45;
+const EMAIL_PATTERN = /^[!-ÿ]+@[!-ÿ]+\.[!-ÿ]+$/;
+
+function sanitizeEmail(raw: string): string | undefined {
+  const cleaned = officialText(raw).trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length > 80 || /\s/.test(cleaned) || !EMAIL_PATTERN.test(cleaned)) {
+    throw new FiscalError(422, 'FISCAL_SERVICE_EMAIL', 'E-mail do cliente inválido (máximo 80 caracteres, sem espaços).');
+  }
+  return cleaned;
+}
+
+function buildTotTribValores(ctx: FiscalContext, issRate: number | null) {
+  // MEI (opSimpNac = 2) usa o padrão indTotTrib = 0; ME/EPP (opSimpNac = 3) nunca pode enviar indTotTrib (rejeição E0712).
+  if (ctx.taxRegime === 'mei') return {};
+  if (ctx.taxRegime === 'simples_nacional') {
+    return { percentualTotalTributosSN: DEFAULT_SIMPLES_SERVICE_TAX_PERCENT };
+  }
+  const municipal = issRate !== null && issRate >= 0 && issRate <= 10 ? issRate : 5;
+  return {
+    totalTributosPercentuais: {
+      federal: DEFAULT_REGULAR_FEDERAL_TAX_PERCENT,
+      estadual: 0,
+      municipal,
+    },
+  };
+}
+
+function buildDps(
+  ctx: FiscalContext,
+  service: PetService,
+  input: IssueServiceInput,
+  number: number,
+  date: string,
+  issRate: number | null,
+): DPSProps {
   const document = normalizeCpfOrCnpj(input.customerDocument);
   const { issuer } = ctx;
   const municipalRegistration = String(ctx.settings.municipalRegistration || '').trim();
   const isRegular = ctx.taxRegime === 'regime_regular';
+  const phoneDigits = (issuer.address.telefone || '').replace(/\D/g, '');
+  const phone = phoneDigits.length >= 6 && phoneDigits.length <= 20 ? phoneDigits : undefined;
   return {
     serie: SERIE,
     numero: number,
@@ -157,7 +202,7 @@ function buildDps(ctx: FiscalContext, service: PetService, input: IssueServiceIn
     prestador: {
       cnpj: issuer.cnpj,
       inscricaoMunicipal: municipalRegistration || undefined,
-      telefone: (issuer.address.telefone || '').replace(/\D/g, '') || undefined,
+      telefone: phone,
       optanteSimplesNacional: isRegular ? 1 : ctx.taxRegime === 'mei' ? 2 : 3,
       regimeApuracaoSN: ctx.taxRegime === 'simples_nacional' ? 1 : undefined,
       regimeEspecialTributacao: 0,
@@ -175,7 +220,12 @@ function buildDps(ctx: FiscalContext, service: PetService, input: IssueServiceIn
       codigoNbs: service.nbs,
       descricao: input.description,
     },
-    valores: { valorServico: input.totalBrl, tributacaoISSQN: 1, retencaoISSQN: 1 },
+    valores: {
+      valorServico: input.totalBrl,
+      tributacaoISSQN: 1,
+      retencaoISSQN: 1,
+      ...buildTotTribValores(ctx, issRate),
+    },
     ibsCbs: isRegular
       ? {
           finNFSe: '0',
@@ -194,6 +244,7 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
   const description = officialText(input.description).slice(0, 1000).trim();
   const totalBrl = roundBrl(Number(input.totalBrl));
   const customerName = officialText(input.customerName).slice(0, 150).trim();
+  const customerEmail = sanitizeEmail(input.customerEmail || '') || '';
   if (!service) throw new FiscalError(422, 'FISCAL_SERVICE_INVALID', 'Escolha o serviço na lista.');
   if (description.length < 3) throw new FiscalError(422, 'FISCAL_SERVICE_DESCRIPTION', 'Descreva o serviço prestado.');
   if (!(totalBrl > 0) || totalBrl > 1_000_000) throw new FiscalError(422, 'FISCAL_SERVICE_VALUE', 'Informe o valor do serviço.');
@@ -232,9 +283,11 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
     );
   }
   const core = ctx.isDemo ? null : openCore(ctx);
+  let issRate: number | null = null;
   if (core) {
-    const { blockedReason } = await loadCityRules(ctx, core);
-    if (blockedReason) throw new FiscalError(409, 'FISCAL_NFSE_CITY_LOCAL', blockedReason);
+    const cityRules = await loadCityRules(ctx, core);
+    if (cityRules.blockedReason) throw new FiscalError(409, 'FISCAL_NFSE_CITY_LOCAL', cityRules.blockedReason);
+    issRate = cityRules.services.find((s) => s.key === service.key)?.issRate ?? null;
   }
 
   const date = todaySaoPaulo();
@@ -284,7 +337,9 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
 
   if (!core) return settle(ref, { status: 'authorized', message: 'Nota de demonstração, sem valor fiscal.' });
   try {
-    const sent = await core.emitir(buildDps(ctx, service, { ...input, description, totalBrl, customerName }, draft.number, date));
+    const sent = await core.emitir(
+      buildDps(ctx, service, { ...input, description, totalBrl, customerName, customerEmail }, draft.number, date, issRate),
+    );
     return await settle(ref, { status: 'authorized', accessKey: sent.chaveAcesso, xmlContent: sent.xmlNfse });
   } catch (err) {
     const failure = toNfseError(err);
@@ -367,6 +422,10 @@ export async function checkServiceInvoice(db: Firestore, storeId: string, id: st
       return await settle(ref, { status: 'rejected', message: 'O envio não chegou ao sistema nacional. Emita de novo.', errorCode: 'FISCAL_NFSE_NOT_FOUND' });
     }
     const note = await core.consultar(found.chaveAcesso);
+    if (!note.encontrada || !note.xmlNfse) {
+      // Consistência eventual no ADN: mantém em processamento com a chave encontrada para baixar o XML na próxima consulta.
+      return await settle(ref, { status: 'processing', accessKey: found.chaveAcesso, message: '', errorCode: '' });
+    }
     return await settle(ref, { status: 'authorized', accessKey: found.chaveAcesso, xmlContent: note.xmlNfse, message: '', errorCode: '' });
   } catch (err) {
     throw toNfseError(err);

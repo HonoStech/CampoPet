@@ -98,7 +98,7 @@ export const EVENT_CODES = new Set(['135', '136', '155']);
 /** Uso denegado: a nota não vale e o número fica gasto. */
 export const DENIED_CODES = new Set(['110', '205', '301', '302', '303']);
 /** Recusa definitiva da ciência: repetir não muda a resposta. */
-export const FINAL_ACKNOWLEDGE_CODES = new Set(['575', '594', '596', '650', '655']);
+export const FINAL_ACKNOWLEDGE_CODES = new Set(['575', '594', '596', '650', '651', '655']);
 /** O número não pode ser usado de novo por esta venda. */
 export const SPENT_NUMBER_CODES = new Set([...DENIED_CODES, '206', '218', '539', '563']);
 /** A SEFAZ respondeu sem processar o pedido: serviço parado, contingência não ativada ou excesso de consultas. */

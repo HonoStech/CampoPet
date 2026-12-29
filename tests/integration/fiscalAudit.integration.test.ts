@@ -29,8 +29,15 @@ import {
 import { createTestPfx } from '../support/testCertificate.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encryptSecret } from '../../server/secretVault.ts';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
 import { preparePrintableXml } from '../../server/sefaz/danfe.ts';
+import { readA1Certificate } from '../../server/sefaz/certificate.ts';
+import { isOrdinaryPurchase, readDistributedDocuments } from '../../server/sefaz/inboundXml.ts';
+import { normalizeEnvelope, resolveSvcUrl } from '../../server/sefaz/sefazGateway.ts';
 
 type Json = Record<string, unknown>;
 
@@ -1648,4 +1655,77 @@ test('FIS-77: bloqueia CST/CSOSN proibidos na NFC-e/MEI/não contribuinte (782/3
   });
   assert.deepEqual([mismatch.status, mismatch.json?.error], [400, 'FISCAL_RECIPIENT_UF_MISMATCH']);
 });
+
+test('FIS-78: SVC-AN aponta para svc.fazenda.gov.br, SOAP sem prefixo é aceito e inboundXml ignora retTransp e decodifica entidades numéricas', () => {
+  // SVC-AN (19 estados, ex.: SP) deve usar svc.fazenda.gov.br (nunca sefazvirtual.fazenda.gov.br).
+  assert.match(resolveSvcUrl('SP', 'producao', 'NFeAutorizacao', 'SVC-AN'), /^https:\/\/www\.svc\.fazenda\.gov\.br\//);
+  assert.match(resolveSvcUrl('SP', 'homologacao', 'NFeAutorizacao', 'SVC-AN'), /^https:\/\/hom\.svc\.fazenda\.gov\.br\//);
+  // Envelope SOAP 1.2 sem prefixo de namespace é normalizado.
+  assert.match(normalizeEnvelope('<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope"><Body><ok/></Body></Envelope>'), /<soap:Body><ok\/><\/soap:Body>/);
+
+  // isOrdinaryPurchase exige CFOP dentro de <prod> e ignora <retTransp><CFOP>5353</CFOP></retTransp>.
+  assert.equal(isOrdinaryPurchase('<NFe><ide><tpNF>1</tpNF><finNFe>1</finNFe></ide></NFe>'), false, 'sem CFOP não é compra comum');
+  assert.equal(
+    isOrdinaryPurchase(
+      '<NFe><ide><tpNF>1</tpNF><finNFe>1</finNFe></ide><det nItem="1"><prod><CFOP>5102</CFOP></prod></det><transp><retTransp><CFOP>5353</CFOP></retTransp></transp></NFe>',
+    ),
+    true,
+  );
+  // Entidades numéricas em xNome são decodificadas corretamente.
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7801 });
+  const { documents } = readDistributedDocuments(
+    [{ nsu: '000000000000001', schema: 'resNFe_v1.01', xml: `<resNFe><chNFe>${key}</chNFe><CNPJ>${VALID_CNPJ}</CNPJ><xNome>D&#39;Avila &amp; Cia &#x27;Pet&#x27;</xNome><dhEmi>2026-12-20T10:00:00-03:00</dhEmi><vNF>100.00</vNF></resNFe>` }],
+    SYNTHETIC_STORE_1_CNPJ,
+  );
+  assert.equal(documents[0]?.issuerName, "D'Avila & Cia 'Pet'");
+});
+
+test('FIS-79: certificado A1 OpenSSL 3 (PBES2) com senha acentuada funciona, Uso Denegado preserva nfeProc e cancelamento 155 gera procEventoNFe', async () => {
+  // 1. PFX gerado no OpenSSL 3 (PBES2) com senha acentuada (UTF-8) e senha errada classificada como FISCAL_CERTIFICATE_PASSWORD.
+  const dir = mkdtempSync(join(tmpdir(), 'campopet-pfx-'));
+  try {
+    const base = readA1Certificate(createTestPfx({ cnpj: SYNTHETIC_STORE_1_CNPJ, password: SYNTHETIC_PFX_PASSWORD }), SYNTHETIC_PFX_PASSWORD);
+    const keyPath = join(dir, 'key.pem');
+    const certPath = join(dir, 'cert.pem');
+    const pfxPath = join(dir, 'modern.pfx');
+    writeFileSync(keyPath, base.privateKeyPem);
+    writeFileSync(certPath, base.certPem);
+    execFileSync('openssl', ['pkcs12', '-export', '-inkey', keyPath, '-in', certPath, '-out', pfxPath, '-passout', 'env:PASS'], {
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', PASS: 'Ação123!' },
+    });
+    const pfx = readFileSync(pfxPath);
+    const opened = readA1Certificate(pfx, 'Ação123!');
+    assert.equal(opened.cnpj, SYNTHETIC_STORE_1_CNPJ);
+    assert.throws(() => readA1Certificate(pfx, 'SenhaErrada!'), (err: { code?: string }) => err.code === 'FISCAL_CERTIFICATE_PASSWORD');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 2. Uso Denegado (cStat 302) guarda o nfeProc protocolado para guarda legal.
+  reject('302', 'Uso Denegado: Irregularidade fiscal do destinatário');
+  const denied = await nfe({ clientTransactionId: 'fis79-denegada', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS });
+  const deniedDoc = docOf(denied);
+  assert.deepEqual([deniedDoc.status, deniedDoc.sefazCode], ['rejected', '302']);
+  const storedDenied = (await h.db.doc(`${S}/fiscalDocuments/${deniedDoc.id}`).get()).data() as Json;
+  assert.match(String(storedDenied.xmlContent || ''), /<nfeProc\b.*<protNFe\b/s, 'Uso Denegado precisa preservar nfeProc');
+
+  // 3. Cancelamento aceito fora do prazo (cStat 155) monta <procEventoNFe> completo.
+  goOnline();
+  const okNote = docOf(await nfe({ clientTransactionId: 'fis79-cancel155', customerUf: 'SP', customerAddress: SYNTHETIC_ADDRESS }));
+  assert.equal(okNote.status, 'authorized');
+  h.gov.handler = (request, answer) => {
+    const reply = answer();
+    if (request.service !== 'evento') return reply;
+    const updated = reply.body
+      .toString('utf8')
+      .replace(/<cStat>135<\/cStat>/g, '<cStat>155</cStat>')
+      .replace(/Evento registrado e vinculado a NF-e/g, 'Cancelamento homologado fora de prazo');
+    return { ...reply, body: Buffer.from(updated, 'utf8') };
+  };
+  const canceled = await post(`/documents/${okNote.id}/cancel`, { reason: 'Cancelamento fora de prazo autorizado pela SEFAZ' });
+  assert.equal(canceled.status, 200, canceled.text);
+  const storedCanceled = (await h.db.doc(`${S}/fiscalDocuments/${okNote.id}`).get()).data() as Json;
+  assert.match(String(storedCanceled.cancellationXml || ''), /<procEventoNFe\b.*<evento\b.*<retEvento\b/s);
+});
+
 

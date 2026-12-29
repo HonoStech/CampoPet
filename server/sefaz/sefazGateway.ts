@@ -4,6 +4,7 @@ import {
   getSvcUrl,
   ibgeToUf,
   NFeCore,
+  protocolarEvento,
   protocolarNFe,
   SefazRejectError,
   soapAction,
@@ -35,6 +36,7 @@ import { officialText } from './officialText.ts';
 import {
   AUTHORIZED_CODES,
   CANCELED_CODES,
+  DENIED_CODES,
   EVENT_CODES,
   isServiceUnavailable,
   SefazRejection,
@@ -44,6 +46,25 @@ import { GovConnectionError, sefazTransport } from './transport.ts';
 /** SEFAZ virtual que atende o estado na contingência da NF-e: 6 = SVC-AN, 7 = SVC-RS. */
 export function contingencyTypeForUf(uf: string): 6 | 7 {
   return UF_SVC[uf] === 'SVC-RS' ? 7 : 6;
+}
+
+/**
+ * `@brasil-fiscal/nfe` 2.0.9 aponta o SVC-AN para `sefazvirtual.fazenda.gov.br` (SVAN/MA) em vez de `svc.fazenda.gov.br`.
+ * Corrige o host para o endereço oficial do SVC-AN (Portal Nacional da NF-e / NT 2013.007).
+ */
+export function fixSvcAnUrl(url: string): string {
+  return url.replace(/\/\/(www|hom)\.sefazvirtual\.fazenda\.gov\.br\//i, '//$1.svc.fazenda.gov.br/');
+}
+
+export function resolveSvcUrl(
+  uf: string,
+  environment: FiscalEnvironment,
+  service: Parameters<typeof getSvcUrl>[2],
+  svc?: 'SVC-AN' | 'SVC-RS',
+): string {
+  const target = svc ?? UF_SVC[uf];
+  const url = getSvcUrl(uf, environment, service, target);
+  return target === 'SVC-AN' ? fixSvcAnUrl(url) : url;
 }
 
 /** Servidores que autorizam as notas do estado, para a loja saber com quem o sistema fala. */
@@ -57,7 +78,8 @@ export function hasInutilization(uf: string): boolean {
   return !UFS_SEM_INUTILIZACAO.has(uf);
 }
 
-const HOUR_MS = 60 * 60 * 1000;
+/** 1 hora + 1 minuto de margem contra diferença de relógio com o Ambiente Nacional (evita cStat 656). */
+const DIST_COOLDOWN_MS = 61 * 60 * 1000;
 /** Páginas de 50 notas por consulta; o que passar disso vem na próxima. */
 
 /** Texto digitado pelo lojista em um evento. A biblioteca o coloca no XML como veio. */
@@ -66,8 +88,8 @@ const eventText = (value: string): string =>
 
 const readTag = (xml: string, tag: string) => xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1]?.trim() || '';
 
-/** Cada autorizador usa um prefixo diferente no envelope SOAP; a biblioteca só conhece três. */
-const normalizeEnvelope = (xml: string) => xml.replace(/<(\/?)[\w.-]+:(Envelope|Header|Body)\b/g, '<$1soap:$2');
+/** Cada autorizador usa um prefixo diferente no envelope SOAP (ou nenhum); a biblioteca só conhece três. */
+export const normalizeEnvelope = (xml: string) => xml.replace(/<(\/?)(?:[\w.-]+:)?(Envelope|Header|Body)\b/g, '<$1soap:$2');
 
 export interface SefazGatewayConfig {
   issuer: FiscalIssuer;
@@ -77,6 +99,7 @@ export interface SefazGatewayConfig {
 
 interface Exchange {
   sent: boolean;
+  requestXml: string;
   responseXml: string;
 }
 
@@ -118,10 +141,14 @@ export class SefazGateway implements FiscalGateway {
   }
 
   /** Único ponto que fala com a SEFAZ: traduz falhas de rede, respostas ilegíveis e rejeições. */
-  private async call<T>(run: (api: NFeCore, exchange: Exchange) => Promise<T>, adapt = (xml: string) => xml): Promise<T> {
+  private async call<T>(
+    run: (api: NFeCore, exchange: Exchange) => Promise<T>,
+    adapt = (xml: string) => xml,
+    options?: { isSvcAn?: boolean },
+  ): Promise<T> {
     const certificate = this.certificate();
     const transport = sefazTransport(certificate);
-    const exchange: Exchange = { sent: false, responseXml: '' };
+    const exchange: Exchange = { sent: false, requestXml: '', responseXml: '' };
     const api = NFeCore.create({
       pfx: Buffer.alloc(0),
       senha: '',
@@ -130,7 +157,10 @@ export class SefazGateway implements FiscalGateway {
       certificate: toCertificateProvider(certificate),
       transport: {
         send: async (request) => {
-          const response = await transport.send({ ...request, xml: adapt(request.xml) });
+          const url = options?.isSvcAn ? fixSvcAnUrl(request.url) : request.url;
+          const xml = adapt(request.xml);
+          exchange.requestXml = xml;
+          const response = await transport.send({ ...request, url, xml });
           exchange.sent = true;
           exchange.responseXml = normalizeEnvelope(response.xml);
           return { ...response, xml: exchange.responseXml };
@@ -184,7 +214,7 @@ export class SefazGateway implements FiscalGateway {
   private authorizationUrl(accessKey: string): string {
     const uf = ibgeToUf(accessKey.slice(0, 2));
     const svc = svcDoTipoEmissao(accessKey[34]);
-    if (svc) return getSvcUrl(uf, this.config.environment, 'NFeAutorizacao', svc);
+    if (svc) return resolveSvcUrl(uf, this.config.environment, 'NFeAutorizacao', svc);
     return getSefazUrl(uf, this.config.environment, accessKey.slice(20, 22) === '65' ? 'NFCeAutorizacao' : 'NFeAutorizacao');
   }
 
@@ -223,12 +253,15 @@ export class SefazGateway implements FiscalGateway {
     if (isServiceUnavailable(code)) throw this.unavailable(code, message);
     // Erro interno da SEFAZ: não diz se a nota foi gravada.
     if (code === '999') throw new GovConnectionError(`Falha interna da SEFAZ: ${message}`, true);
-    return { ...result, status: 'rejected', xmlContent: '' };
+    // Uso denegado (110/205/301/302/303): guarda o nfeProc protocolado (Ajuste SINIEF 07/05, Cláusula 10ª).
+    const deniedXml = DENIED_CODES.has(code) && protocolXml ? protocolarNFe(signedXml, protocolXml) : '';
+    return { ...result, status: 'rejected', xmlContent: deniedXml };
   }
 
   async query(accessKey: string, signedXml?: string): Promise<RemoteNote | null> {
+    const isSvcAn = svcDoTipoEmissao(accessKey[34]) === 'SVC-AN';
     try {
-      const found = await this.call((api) => api.consultarProtocolo(accessKey, signedXml));
+      const found = await this.call((api) => api.consultarProtocolo(accessKey, signedXml), undefined, { isSvcAn });
       const code = found.codigoStatus;
       return {
         status: AUTHORIZED_CODES.has(code) ? 'authorized' : CANCELED_CODES.has(code) ? 'canceled' : 'rejected',
@@ -257,10 +290,11 @@ export class SefazGateway implements FiscalGateway {
   async contingencyFor(model: '55' | '65'): Promise<ContingencyType | null> {
     if (model === '65') return 9;
     const type = contingencyTypeForUf(this.uf);
+    const svc = type === 7 ? 'SVC-RS' : 'SVC-AN';
     try {
-      const status = await this.call((api) =>
-        api.statusServico({ uf: this.uf, modelo: '55', svc: type === 7 ? 'SVC-RS' : 'SVC-AN' }),
-      );
+      const status = await this.call((api) => api.statusServico({ uf: this.uf, modelo: '55', svc }), undefined, {
+        isSvcAn: svc === 'SVC-AN',
+      });
       return status.cStat === '107' ? type : null;
     } catch {
       return null;
@@ -281,7 +315,9 @@ export class SefazGateway implements FiscalGateway {
       } catch (err) {
         if (!(err instanceof SefazRejectError) || !EVENT_CODES.has(err.cStat)) throw err;
         const answer = readAnswer();
-        return { protocol: readTag(answer, 'nProt'), sefazCode: err.cStat, message: err.xMotivo, xml: answer };
+        const signedEvent = exchange.requestXml.match(/<evento\b.*?<\/evento>/s)?.[0] || '';
+        const xml = signedEvent && answer ? protocolarEvento(signedEvent, answer) : answer;
+        return { protocol: readTag(answer, 'nProt'), sefazCode: err.cStat, message: err.xMotivo, xml };
       }
     });
   }
@@ -296,7 +332,7 @@ export class SefazGateway implements FiscalGateway {
       if (err instanceof SefazRejection && err.sefazCode === '573') {
         const current = await this.query(note.accessKey);
         if (current?.status === 'canceled') {
-          return { protocol: '', sefazCode: current.sefazCode, message: current.sefazMessage, xml: '' };
+          return { protocol: current.protocol || '', sefazCode: current.sefazCode, message: current.sefazMessage, xml: '' };
         }
       }
       throw err;
@@ -363,7 +399,7 @@ export class SefazGateway implements FiscalGateway {
       maxNsu: answer.maxNSU,
       ...readDistributedDocuments([...answer.documentos], this.cnpj),
       hasMore,
-      nextAllowedAtMs: hasMore ? 0 : Date.now() + HOUR_MS,
+      nextAllowedAtMs: hasMore ? 0 : Date.now() + DIST_COOLDOWN_MS,
       blockedNsu,
     };
   }
