@@ -20,7 +20,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- Claude Code (29/12/2026): em `server/sefaz/nfeMapper.ts`, IBS da nota do Simples em 2027 e venda de balcão a quem mora em outro estado. Depois abre o pull request para a `main`.
 
 ## O que falta no código
 
