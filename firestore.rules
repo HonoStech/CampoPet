@@ -606,10 +606,6 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
-    function isValidCustomerOrderTransition(ex, inc) {
-      return ex.status == 'aguardando_pagamento' && inc.status == 'cancelado';
-    }
-
     function isValidRecurringSubscription(d) {
       return d.keys().hasAll([
           'customerUid', 'customerName', 'petName', 'variantId', 'productName',
@@ -1104,23 +1100,14 @@ service cloud.firestore {
         allow list: if isStoreStaff(storeId) ||
           (isVerifiedUser() && isDemoStore(storeId) && (resource.data.customerUid == request.auth.uid || resource.data.isDemoShowcase == true)) ||
           (hasStoreAccess(storeId) && resource.data.customerUid == request.auth.uid);
+        // Pedido nasce e muda só pelo servidor, que cuida do estoque, do pagamento e da nota.
+        // A demonstração recebe daqui os pedidos de exemplo.
         allow create: if isValidId(storeId) && isValidId(orderId)
-          && isStoreStaff(storeId)
+          && isDemoStore(storeId) && isStoreStaff(storeId)
           && isValidStoreOrder(incoming())
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        // Somente status e updatedAt podem mudar; o status e validado pela maquina de estados abaixo.
-        // Revalidar o schema inteiro aqui estourava o limite de 1000 expressoes e negava o cancelamento do cliente.
-        allow update: if isValidId(storeId) && isValidId(orderId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          && incoming().updatedAt == request.time
-          // A equipe muda o status pelo servidor, que cuida do estoque, do pagamento e da nota do pedido.
-          && isVerifiedUser()
-          && (isDemoStore(storeId) || hasStoreAccess(storeId))
-          && existing().customerUid == request.auth.uid
-          && existing().isDemoShowcase == false
-          && isValidCustomerOrderTransition(existing(), incoming());
-        allow delete: if false;
+        allow update, delete: if false;
       }
 
       match /idempotencyKeys/{keyId} {
