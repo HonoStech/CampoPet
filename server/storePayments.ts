@@ -152,6 +152,7 @@ type SettleOutcome =
   | 'amount_mismatch'
   | 'paid_after_cancel'
   | 'duplicate_payment'
+  | 'charge_reused'
   | 'refunded'
   | 'updated'
   | 'ignored';
@@ -854,11 +855,15 @@ export class PaymentOrchestrator {
     amountBrl?: number;
     detail: string;
     eventDocId?: string;
+    /** Marca o pagamento usado: ele quita uma cobrança só. */
+    paymentDocId?: string;
   }): Promise<{ outcome: SettleOutcome; orderStatus?: OrderStatus }> {
     const base = `stores/${input.storeId}`;
     return adminDb.runTransaction(async (tx) => {
       const eventRef = input.eventDocId ? adminDb.doc(`paymentWebhookEvents/${input.eventDocId}`) : null;
       if (eventRef && (await tx.get(eventRef)).exists) return { outcome: 'duplicate' as const };
+      const paymentRef = input.paymentDocId && input.status === 'paid' ? adminDb.doc(`paymentWebhookEvents/${input.paymentDocId}`) : null;
+      const usedBy = paymentRef ? (await tx.get(paymentRef)).data() : undefined;
 
       const intentRef = input.intentId ? adminDb.doc(`${base}/paymentIntents/${input.intentId}`) : null;
       const intentSnap = intentRef ? await tx.get(intentRef) : null;
@@ -868,6 +873,8 @@ export class PaymentOrchestrator {
       const orderSnap = orderRef ? await tx.get(orderRef) : null;
       const order = orderSnap?.exists ? (orderSnap.data() as StoredOrder) : null;
       if (!intent && !order) return { outcome: 'ignored' as const };
+      const isSameCharge = usedBy?.orderId ? usedBy.orderId === orderId : usedBy?.intentId === input.intentId;
+      if (usedBy && !isSameCharge) return { outcome: 'charge_reused' as const, orderStatus: order?.status };
       const extraPaidIds = order?.extraPaidIntentIds || [];
       const settledIntentId = order?.paymentIntentId;
       // Só o estorno olha outra cobrança do pedido: a que quitou, ou a paga a mais que assume o lugar dela.
@@ -889,8 +896,9 @@ export class PaymentOrchestrator {
         if (orderRef && order) tx.set(orderRef, { ...patch, updatedAt: now }, { merge: true });
       };
       const registerEvent = () => {
-        if (eventRef) {
-          tx.set(eventRef, {
+        for (const ref of [eventRef, usedBy ? null : paymentRef]) {
+          if (!ref) continue;
+          tx.set(ref, {
             storeId: input.storeId,
             provider: input.provider,
             status: input.status,
@@ -1073,7 +1081,8 @@ export class PaymentOrchestrator {
     if (adapter.canLookup(runtime)) {
       const official = await adapter.lookupCharge(runtime, received);
       if (!official) return { status: 'ignored' };
-      event = { ...received, ...withoutUndefined(official) };
+      // O endereço do aviso é público: o pedido vem da consulta, e nunca da referência que chegou no corpo.
+      event = { ...received, reference: undefined, ...withoutUndefined(official) };
     } else if (!signed) {
       throw new PaymentError(401, 'INVALID_WEBHOOK_SIGNATURE', 'Webhook sem assinatura válida.');
     }
@@ -1082,13 +1091,11 @@ export class PaymentOrchestrator {
     const target = await this.resolveChargeTarget(storeId, runtime.providerId, event);
     if (!target.intentId && !target.orderId) return { status: 'ignored' };
 
-    const eventDocId = `${storeId.slice(0, 60)}_${crypto
-      .createHash('sha256')
-      .update(
-        [runtime.providerId, target.intentId || target.orderId, event.externalChargeId || event.eventId, event.status].join('|'),
-      )
-      .digest('hex')
-      .slice(0, 40)}`;
+    const docIdOf = (...parts: Array<string | undefined>) =>
+      `${storeId.slice(0, 60)}_${crypto.createHash('sha256').update([runtime.providerId, ...parts].join('|')).digest('hex').slice(0, 40)}`;
+    // Só a InfinitePay não devolve o pedido na consulta: ali o número do pagamento garante que ele valha uma vez.
+    const paymentId = event.lookup?.transactionNsu;
+    const eventDocId = docIdOf(target.intentId || target.orderId, event.externalChargeId || event.eventId, event.status);
     const result = await this.settleCharge({
       storeId,
       provider: runtime.providerId,
@@ -1097,8 +1104,9 @@ export class PaymentOrchestrator {
       ...(event.amountBrl !== undefined ? { amountBrl: event.amountBrl } : {}),
       detail: event.statusDetail || event.status,
       eventDocId,
+      ...(paymentId ? { paymentDocId: docIdOf('usado', paymentId) } : {}),
     });
-    const attention = ['amount_mismatch', 'paid_after_cancel', 'duplicate_payment'].includes(result.outcome);
+    const attention = ['amount_mismatch', 'paid_after_cancel', 'duplicate_payment', 'charge_reused'].includes(result.outcome);
     logStructured(attention ? 'warn' : 'info', 'payments.webhook.processed', correlationId, {
       storeId,
       provider: runtime.providerId,
@@ -1108,7 +1116,7 @@ export class PaymentOrchestrator {
       intentId: target.intentId || 'none',
     });
     return {
-      status: result.outcome === 'amount_mismatch' ? 'amount_mismatch' : event.status,
+      status: result.outcome === 'amount_mismatch' || result.outcome === 'charge_reused' ? result.outcome : event.status,
       ...(target.orderId ? { orderId: target.orderId } : {}),
       ...(result.outcome === 'duplicate' ? { duplicate: true } : {}),
     };

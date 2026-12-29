@@ -714,3 +714,20 @@ test('PAG-32: pedido cancelado com dinheiro a devolver mantém o aviso até o ú
   await late.report(late.card, 'approved');
   assert.equal(getOrder('ord_cancel_b').mpPaymentStatusDetail, 'refund_required', 'as duas cobranças precisam ser devolvidas');
 });
+
+test('PAG-33: o mesmo pagamento da InfinitePay não quita dois pedidos', async () => {
+  await configure('infinitepay', 'production', { credentials: { handle: '$lojaalpha' } });
+  await seedOrder('ord_inf_a');
+  await seedOrder('ord_inf_b');
+  stub.handler = () => ({ body: { url: 'https://checkout.infinitepay.com.br/lojaalpha?lenc=1' } });
+  const references: unknown[] = [];
+  for (const orderId of ['ord_inf_a', 'ord_inf_b']) {
+    assert.equal((await createIntent(orderId, { method: 'credit_card' })).status, 201);
+    references.push(stub.calls.at(-1)?.body?.order_nsu);
+  }
+  stub.handler = (c) => (c.url.endsWith('/payment_check') ? { body: { success: true, paid: true, amount: 10000, paid_amount: 10000 } } : undefined);
+  const hook = (order_nsu: unknown) =>
+    h.request('POST', `/api/webhooks/payments/infinitepay/${SYNTHETIC_STORE_1}`, { body: { invoice_slug: 'abc', transaction_nsu: 'nsu-1', order_nsu } });
+  for (const reference of [...references, references[0]]) assert.equal((await hook(reference)).status, 200);
+  assert.deepEqual([getOrder('ord_inf_a').paymentStatus, getOrder('ord_inf_b').paymentStatus], ['paid', 'pending']);
+});

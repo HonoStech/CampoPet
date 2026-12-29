@@ -226,3 +226,15 @@ test('EFI-06: consulta que cruza com um estorno mostra a cobrança estornada, n�
   assert.equal((await status(intentId)).status, 'refunded');
   assert.equal((await readOrder('o6')).paymentStatus, 'refunded');
 });
+
+test('EFI-07: um Pix pago não quita outro pedido, mesmo com o aviso apontando para ele', async () => {
+  await configure();
+  reply = (c) => (c.url.startsWith('/v2/cob/') ? { status: 201, body: cob() } : undefined);
+  const paid = await order('o7');
+  const open = await order('o8');
+  reply = (c) => (c.url === `/v2/cob/${String(paid.externalChargeId)}` ? { body: cob({ status: 'CONCLUIDA', pix: [{ valor: '100.00' }] }) } : { body: cob() });
+  const forged = { txid: paid.externalChargeId, data: { intentId: open.intentId } };
+  assert.equal((await h.request('POST', WEBHOOK, { body: forged })).status, 200);
+  assert.equal((await readOrder('o8')).paymentStatus, 'pending', 'o endereço do aviso é público: quem envia não escolhe o pedido');
+  assert.equal((await readOrder('o7')).paymentStatus, 'paid', 'vale o pedido da cobrança que a Efí confirmou');
+});
