@@ -30,6 +30,7 @@ import {
   getDateSaoPaulo,
   getMonthlyXmlAvailability,
   getYearMonthSaoPaulo,
+  inferUfFromAccessKey,
   isUnansweredLegacyNote,
   apportionFiscalAdjustments,
   resolveStoreTaxRegime,
@@ -1200,7 +1201,9 @@ export class FiscalService {
         throw new FiscalError(409, 'FISCAL_RETURN_XML_REQUIRED', 'O XML desta compra ainda não foi liberado. Registre a ciência e consulte de novo.');
       }
       const parsed = parsePurchaseForReturn(note.xmlContent);
-      items = parsed.items;
+      // Cada estado tem a sua lista de benefícios: o código do fornecedor de outro estado seria recusado (rejeição 946).
+      const isSameState = inferUfFromAccessKey(key) === ctx.uf;
+      items = isSameState ? parsed.items : parsed.items.map(({ cBenef: _otherState, ...it }) => it);
       source = { kind: 'purchase', accessKey: key, ...parsed.party };
     }
 

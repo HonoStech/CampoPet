@@ -1921,3 +1921,23 @@ test('FIS-83: inutilização valida série/limite/sentNotes, devolução isola a
   const slashJob = await post('/jobs/run', { jobId: 'a/b' });
   assert.deepEqual([slashJob.status, slashJob.json?.error], [404, 'FISCAL_JOB_NOT_FOUND']);
 });
+
+test('FIS-84: devolução de compra leva o cBenef do fornecedor do mesmo estado, e não o de outro estado (rejeição 946)', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const giveBack = async (number: number, ufCode: string, uf: string, cBenef: string) => {
+    const key = makeValidAccessKey({ ufCode, cnpj14: VALID_CNPJ, model: '55', number });
+    const xml = buildSupplierNfeXml({ accessKey: key, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number, items: [{ code: 'A', name: 'Ração Reduzida', ncm: '23099010', cfop: uf === 'SP' ? '5102' : '6102', qty: 2, unitPrice: 50, icmsPct: 12 }] })
+      .replace('<ICMS00><CST>00</CST><pICMS>12.00</pICMS></ICMS00>', '<ICMS20><orig>0</orig><CST>20</CST><pRedBC>60.00</pRedBC><pICMS>12.00</pICMS></ICMS20>')
+      .replace('</imposto>', '<IBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><gIBSUF><pIBSUF>0.1000</pIBSUF></gIBSUF><gIBSMun><pIBSMun>0.0000</pIBSMun></gIBSMun><gCBS><pCBS>0.9000</pCBS></gCBS></gIBSCBS></IBSCBS></imposto>')
+      .replace('<cProd>A</cProd>', `<cProd>A</cProd><cBenef>${cBenef}</cBenef>`);
+    await h.db.doc(`${S}/fiscalInbound/n${number}`).set({ id: `n${number}`, accessKey: key, issuedAt: '2026-10-15', xmlContent: xml, manifestStatus: 'confirmacao' });
+    const [original] = ((await h.request('GET', `${API}/return-source/${key}`, { token: admin })).json?.source as { items: Json[] }).items;
+    const address = uf === 'SP' ? SYNTHETIC_ADDRESS : { ...SYNTHETIC_ADDRESS, codigoMunicipio: '4106902', cidade: 'Curitiba', uf, cep: '80010000' };
+    const res = await nfe({ clientTransactionId: `fis84_${number}`, customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerUf: uf, customerAddress: address, customerStateRegistration: '123456789', isReturn: true, referenceAccessKey: key, items: [{ ...original, cfop: '', qty: 1, originalItemNumber: 1 }] });
+    assert.equal(res.status, 201, res.text);
+    return [sentTag('CST', 'ICMS'), sentTag('cBenef')];
+  };
+  assert.deepEqual(await giveBack(8401, '35', 'SP', 'SP802001'), ['20', 'SP802001']);
+  assert.deepEqual(await giveBack(8402, '41', 'PR', 'PR820001'), ['20', '']);
+});
