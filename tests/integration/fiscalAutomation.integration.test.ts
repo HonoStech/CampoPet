@@ -37,7 +37,7 @@ before(async () => {
 });
 after(() => h.close());
 
-beforeEach(async () => {
+async function seedStore() {
   await h.resetAndSeed();
   await h.db.doc(`${S}/registerSessions/${REGISTER}`).set({
     id: REGISTER, organizationId: SYNTHETIC_ORG_1, storeId: SYNTHETIC_STORE_1, registerName: 'Caixa', operatorUid: 'uid_cashier_s1',
@@ -48,7 +48,8 @@ beforeEach(async () => {
   await h.db.doc(`${S}/productVariants/item_a`).set({
     productId: 'prod_a', productName: 'Ração Teste', label: '15kg', salePrice: 100, stockQty: 50, reservedQty: 0, isBulk: false, active: true,
   });
-});
+}
+beforeEach(seedStore);
 
 const call = (method: string, path: string, body?: Json, role: Role = 'adminS1') => h.request(method, path, { token: SYNTHETIC_TOKENS[role], body });
 const read = (path: string) => h.db.dumpDoc(`${S}/${path}`) as Json;
@@ -1119,6 +1120,46 @@ test('AMB-04: se a loja muda entre a conferência e o envio, nada sai', async ()
   });
   await assert.rejects(emit, { code: 'FISCAL_STORE_CHANGED', recoverable: true });
   assert.equal(h.gov.calls.length, 0);
+});
+
+test('AMB-11: a loja muda enquanto a fila reserva o número: com o mesmo destino a nota sai na tentativa seguinte; com outro, espera confirmação', async (t) => {
+  const changes: Array<[string, Json, string, string]> = [
+    ['regime', { taxRegime: 'regime_regular', crt: '3' }, 'waiting', 'FISCAL_STORE_CHANGED'],
+    ['ambiente', { environment: 'producao' }, 'needs_action', 'FISCAL_JOB_SCOPE_CHANGED'],
+  ];
+  for (const [label, change, status, code] of changes) {
+    t.mock.timers.reset();
+    await seedStore();
+    await turnOn('issue');
+    await setFiscal({ emissionPaused: true });
+    assert.equal((await sell()).status, 201, label);
+    await setFiscal({ emissionPaused: false });
+    skipTime(t, 60);
+
+    // A primeira gravação é a da vez na fila; a segunda reserva o número.
+    const runTransaction = h.db.runTransaction;
+    let writes = 0;
+    h.db.runTransaction = async function interrupted(...args: Parameters<typeof runTransaction>) {
+      writes += 1;
+      if (writes === 2) {
+        h.db.runTransaction = runTransaction;
+        await setFiscal(change);
+      }
+      return runTransaction.apply(h.db, args);
+    } as typeof runTransaction;
+    await runQueue();
+    h.db.runTransaction = runTransaction;
+    const [job] = await listJobs();
+    assert.deepEqual([h.gov.count('autorizacao'), job?.status, job?.lastErrorCode], [0, status, code], label);
+    if (label === 'ambiente') {
+      assert.match(job.lastError, /em produção, com valor fiscal/, 'o aviso mostra o destino novo');
+      continue;
+    }
+    await setFiscal({ taxRegime: 'simples_nacional', crt: '1' });
+    skipTime(t, 60);
+    assert.deepEqual(await runQueue(), { processed: 1, authorized: 1 });
+    assert.equal((await listJobs()).length, 0);
+  }
 });
 
 test('FIL-13: nota que está saindo, ou que pode ter saído, não é tirada da lista', async () => {
