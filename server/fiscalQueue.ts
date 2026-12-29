@@ -123,13 +123,14 @@ export async function runFiscalJob(
   if (!job?.request) return null;
   const { request } = job;
   let current: FiscalContext | undefined;
+  let isResuming = false;
   try {
     current = await loadFiscalContext(adminDb, request.storeId);
     const scope = automationScope(current);
     const isConfirmed = job.scope === scope || options.confirmedScope === scope;
     const sentIn = await findSentEnvironment(request.storeId, { orderId: job.orderId, isReturn: request.isReturn, fiscalDocId: job.fiscalDocId });
     // A nota que já saiu se conclui no ambiente em que foi enviada. A de teste, que não vale nada, cede lugar à que a loja confirmou.
-    const isResuming = sentIn === 'producao' || (sentIn !== undefined && (sentIn === current.environment || !isConfirmed));
+    isResuming = sentIn === 'producao' || (sentIn !== undefined && (sentIn === current.environment || !isConfirmed));
     if (!isResuming) {
       if (!isConfirmed) throw scopeError(current);
       if (!options.isForced && !job.fiscalDocId && job.trigger !== 'manual' && !isIssueAutomatic(current)) {
@@ -159,8 +160,13 @@ export async function runFiscalJob(
       needsAction: document.status === 'rejected',
     };
   } catch (cause) {
-    // A nota enviada antes da mudança não existe na SEFAZ: outra, só para o destino que a loja confirmar.
-    const err = (cause as { code?: string }).code === 'FISCAL_STORE_CHANGED' && current ? scopeError(current) : cause;
+    let err = cause;
+    if ((cause as { code?: string }).code === 'FISCAL_STORE_CHANGED' && current) {
+      const latest = await loadFiscalContext(adminDb, request.storeId).catch(() => current as FiscalContext);
+      // Só o regime mudou: o destino é o da venda, e a nota sai na próxima tentativa, já com os impostos novos.
+      // A nota enviada antes da mudança não existe na SEFAZ: outra, só para o destino que a loja confirmar.
+      if (isResuming || job.scope !== automationScope(latest)) err = scopeError(latest);
+    }
     const isSettled = (err as { code?: string }).code === 'FISCAL_ORDER_CANCELED';
     const hasNote = !isSettled && Boolean(job.fiscalDocId || (err as { document?: FiscalDocument }).document);
     // A nota pode ter saído sem ter sido gravada: aí a pendência fica até ela ser concluída.
