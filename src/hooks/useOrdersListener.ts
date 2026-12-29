@@ -11,6 +11,7 @@ import {
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { trackedGetDocs, trackedOnSnapshot } from '../lib/queryMetrics.ts';
+import { sortNewestOrders } from '../lib/utils.ts';
 import { DEMO_STORE_ID, type StoreOrder } from '../types/domain.ts';
 
 interface UseOrdersListenerOptions {
@@ -109,13 +110,7 @@ export function useOrdersListener({
         logicalPath: 'stores/{storeId}/orders',
       },
       (snapshot) => {
-        const list = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() }) as StoreOrder)
-          .sort(
-            (a, b) =>
-              b.orderDate.localeCompare(a.orderDate) ||
-              b.orderNumber.localeCompare(a.orderNumber),
-          );
+        const list = sortNewestOrders(snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as StoreOrder));
         setStoreOrders(list);
         lastOrderDocRef.current = snapshot.docs[snapshot.docs.length - 1] || null;
         if (!isDemoReadonly) {
@@ -211,11 +206,7 @@ export function useOrdersListener({
           for (const item of ownOrders) {
             map.set(item.id, item);
           }
-          return Array.from(map.values()).sort(
-            (a, b) =>
-              b.orderDate.localeCompare(a.orderDate) ||
-              b.orderNumber.localeCompare(a.orderNumber),
-          );
+          return sortNewestOrders(map.values());
         });
       },
       (err) => {

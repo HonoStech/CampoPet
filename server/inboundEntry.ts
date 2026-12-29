@@ -178,6 +178,7 @@ interface PlannedItem {
   product?: Product;
   unitsPerPackage: number;
   isConfirmed: boolean;
+  isSealed: boolean;
   lots: { batchCode: string; expiresAt: string; quantity: number }[];
   units: number;
   costBrl: number;
@@ -244,6 +245,7 @@ function planItem(ctx: FiscalContext, note: PurchaseNote, catalog: Catalog, inde
     product,
     unitsPerPackage: factor,
     isConfirmed: Boolean(answer),
+    isSealed: factor !== 1 || answer?.isSealed === true,
     lots,
     units,
     costBrl,
@@ -511,8 +513,8 @@ function createProduct(
   const rule = problem ? undefined : setup?.newProducts;
   const isReady = Boolean(rule?.active && taxes && taxes.missing.length === 0 && unitCost > 0 && !NEEDS_CHECK.test(digitsOf(item.ncm)));
   const salePrice = isReady ? round(unitCost * (1 + (rule?.markupPercent ?? 0) / 100), 2) : 0;
-  const isBulk = isWeight(item.unit) && entry.unitsPerPackage === 1;
-  const unit = entry.unitsPerPackage === 1 ? item.unit : 'UN';
+  const isBulk = isWeight(item.unit) && !entry.isSealed;
+  const unit = entry.isSealed ? 'UN' : item.unit;
   const barcode = stockBarcode(item, entry.unitsPerPackage).slice(0, 20);
   // O código do fornecedor pode já ser o SKU de outro produto da loja.
   const isTaken = plan.catalog.bySku.some((variant) => sameText(variant.sku, item.supplierCode));
@@ -595,20 +597,23 @@ function rememberSupplierItem(
   const known = packageOf(saved, item);
   const units = entry.isConfirmed ? entry.unitsPerPackage : known?.units;
   if (known && known.gtin === item.gtin && known.units === units) return;
-  tx.set(
-    catalog.linkRefs[index],
-    stripUndefined({
-      supplierCnpj: parsed.supplierCnpj,
-      supplierName: parsed.supplierName.slice(0, 120),
-      supplierCode: item.supplierCode.slice(0, 60),
-      productId: target.productId,
-      variantId: target.id,
-      packages: { ...saved?.packages, [item.unit.toUpperCase()]: { gtin: item.gtin, units } },
-      updatedByUid: actor.uid,
-      updatedByName: actor.name.slice(0, 120),
-      updatedAt: now,
-    }),
-  );
+  const link = stripUndefined({
+    supplierCnpj: parsed.supplierCnpj,
+    supplierName: parsed.supplierName.slice(0, 120),
+    supplierCode: item.supplierCode.slice(0, 60),
+    productId: target.productId,
+    variantId: target.id,
+    packages: { ...saved?.packages, [item.unit.toUpperCase()]: { gtin: item.gtin, units } },
+    updatedByUid: actor.uid,
+    updatedByName: actor.name.slice(0, 120),
+    updatedAt: now,
+  });
+  const { path } = catalog.linkRefs[index];
+  tx.set(catalog.linkRefs[index], link);
+  // Outra linha da nota com o mesmo código soma a embalagem dela a esta.
+  catalog.linkRefs.forEach((ref, i) => {
+    if (ref.path === path) catalog.links[i] = link;
+  });
 }
 
 /** Lê o XML da nota captada. Devolve `null` quando ela é de outra empresa. */
@@ -705,8 +710,8 @@ function standingError(standing: Exclude<Standing, 'open'>): FiscalError {
 
 export function readAnswers(raw: unknown, itemsCount: number): PurchaseAnswer[] {
   const answers = (Array.isArray(raw) ? raw : []).map((entry): PurchaseAnswer => {
-    const { itemIndex, target, unitsPerPackage } = (entry ?? {}) as Partial<PurchaseAnswer>;
-    return { itemIndex: Number(itemIndex), target: String(target ?? ''), unitsPerPackage: round(Number(unitsPerPackage), FACTOR_PLACES) };
+    const { itemIndex, target, unitsPerPackage, isSealed } = (entry ?? {}) as Partial<PurchaseAnswer>;
+    return { itemIndex: Number(itemIndex), target: String(target ?? ''), unitsPerPackage: round(Number(unitsPerPackage), FACTOR_PLACES), isSealed: isSealed === true };
   });
   const isValid = answers.every(
     ({ itemIndex, target, unitsPerPackage }) =>

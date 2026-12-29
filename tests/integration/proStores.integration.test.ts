@@ -1,9 +1,10 @@
 /** Filiais: a loja nova já consegue cadastrar, o produto vai junto com o saldo e a conferência usa as regras da nota. */
 import assert from 'node:assert/strict';
 import test, { after, before, beforeEach } from 'node:test';
-import type { TaxAudit, TaxSetup } from '../../src/types/domain.ts';
+import type { ProductBatch, ProductVariant, TaxAudit, TaxSetup } from '../../src/types/domain.ts';
 import { INITIAL_CATEGORIES } from '../../src/lib/initialCategories.ts';
 import { suggestTaxSetup } from '../../src/lib/itemTaxes.ts';
+import { stockCostBrl } from '../../src/lib/stockCost.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { startFiscalIntegrationHarness, SYNTHETIC_ORG_1, SYNTHETIC_STORE_1, SYNTHETIC_STORE_1_CNPJ, SYNTHETIC_TOKENS, type FiscalIntegrationHarness } from './harness.ts';
 
@@ -204,4 +205,28 @@ test('PRO-11: a filial abre o próprio caixa e vende o que recebeu, sem tocar no
   assert.equal(sold.status, 201, sold.text);
   assert.deepEqual([stockOf(SOURCE, 'guia'), stockOf(`stores/${branch}`, 'guia')], [6, 3]);
   assert.deepEqual([list(`stores/${branch}/orders`).length, list(`${SOURCE}/orders`).length], [1, 0]);
+});
+
+test('PRO-12: com pedidos do catálogo fora dos lotes, a transferência acerta os lotes e não muda quanto vale o estoque da empresa', async () => {
+  const there = `stores/${branch}`;
+  const lot = (id: string, quantity: number, expiresAt: string, costPrice: number) =>
+    h.db.doc(`${SOURCE}/batches/${id}`).set({
+      variantId: 'racao', productId: 'prd_racao', productName: 'Produto racao', variantLabel: 'UN', batchCode: id.toUpperCase(), expiresAt, quantity, initialQty: 10, costPrice, supplierName: 'Atacado', nfeNumber: '7', status: 'ativo',
+    });
+  const worth = (store: string) =>
+    list(`${store}/productVariants`)
+      .filter((v) => v.id === 'racao')
+      .reduce((sum, v) => sum + stockCostBrl(v as unknown as ProductVariant, list(`${store}/batches`).filter((b) => b.variantId === v.id) as unknown as ProductBatch[]), 0);
+  const company = () => worth(SOURCE) + worth(there);
+  // Os lotes somam 20 e a loja tem 12: 8 saíram por pedido do catálogo.
+  await addProduct('racao', {}, { costPrice: 200, stockQty: 12 });
+  await lot('perto', 10, '2030-01-31', 100);
+  await lot('longe', 10, '2031-01-31', 200);
+  const before = company();
+  assert.equal(before, 1800);
+  assert.equal((await transfer('racao', 5)).status, 201);
+  assert.equal(company(), before);
+  assert.deepEqual(['perto', 'longe'].map((id) => read(`${SOURCE}/batches/${id}`)?.quantity), [0, 7], 'os lotes voltam a somar o saldo');
+  assert.equal((await transfer('racao', 7)).status, 201);
+  assert.deepEqual([company(), stockOf(SOURCE, 'racao'), stockOf(there, 'racao')], [before, 0, 12]);
 });

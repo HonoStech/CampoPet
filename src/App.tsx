@@ -62,6 +62,7 @@ import { parseStoreIdFromUrl } from './lib/storeLink.ts';
 import {
   formatBRL,
   normalizeEmail,
+  sortNewestOrders,
 } from './lib/utils.ts';
 
 const BillingPlanView = lazy(() =>
@@ -929,11 +930,7 @@ export default function App() {
     if (extraStoreOrders.length === 0) return storeOrders;
     const map = new Map<string, StoreOrder>();
     for (const o of [...storeOrders, ...extraStoreOrders]) map.set(o.id, o);
-    return Array.from(map.values()).sort(
-      (a, b) =>
-        b.orderDate.localeCompare(a.orderDate) ||
-        b.orderNumber.localeCompare(a.orderNumber),
-    );
+    return sortNewestOrders(map.values());
   }, [storeOrders, extraStoreOrders]);
 
   if (!authReady) {

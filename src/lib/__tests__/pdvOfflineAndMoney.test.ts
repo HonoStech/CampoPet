@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildOutboxSyncPayload } from '../offlineDb.ts';
-import { parseBrlInput } from '../utils.ts';
-import type { PdvSalePayload } from '../../types/domain.ts';
+import { AppOperationalError } from '../errorHandling.ts';
+import {
+  buildOutboxSyncPayload,
+  discardRefusedSale,
+  enqueueOfflineTransaction,
+  listOfflineOutbox,
+  mayHaveBeenRecorded,
+  updateOfflineOutboxRecord,
+  wasSaleRefused,
+  type OutboxTransactionRecord,
+} from '../offlineDb.ts';
+import { parseBrlInput, sortNewestOrders } from '../utils.ts';
+import type { PdvSalePayload, StoreOrder } from '../../types/domain.ts';
 
 test('parseBrlInput entende o formato brasileiro e recusa texto inválido', () => {
   const cases: Array<[string, number | null]> = [
@@ -47,4 +57,32 @@ test('venda offline entra no caixa aberto e leva a nota escolhida pelo operador'
   const sameShift = { ...record, payload: { ...payload, registerSessionId: 'reg_a' } };
   assert.equal(buildOutboxSyncPayload(sameShift, ['reg_a', 'reg_b'], 'reg_b')?.registerSessionId, 'reg_a');
   assert.equal(buildOutboxSyncPayload(record, [], undefined), null);
+});
+
+test('só a recusa do sistema prova que a venda não entrou; sem resposta, ela continua na fila', () => {
+  const answer = (statusCode?: number, code?: string) => new AppOperationalError({ message: '', userMessage: '', category: 'unknown', correlationId: 'c', statusCode, code });
+  for (const refused of [answer(400), answer(409, 'REGISTER_CLOSED'), answer(422), answer(403, 'FEATURE_NOT_INCLUDED'), answer(403, 'SUBSCRIPTION_INACTIVE')]) assert.equal(wasSaleRefused(refused), true, `${refused.statusCode}`);
+  for (const uncertain of [answer(), answer(401), answer(403, 'FORBIDDEN'), answer(408), answer(429), answer(500), answer(503), new TypeError('Failed to fetch')]) assert.equal(wasSaleRefused(uncertain), false);
+  assert.deepEqual([answer(), answer(500), answer(504), new TypeError('Failed to fetch'), answer(401), answer(422)].map(mayHaveBeenRecorded), [true, true, true, true, false, false]);
+});
+
+test('venda apagada da lista não é enviada, e venda sem resposta não pode ser apagada', async () => {
+  const record: OutboxTransactionRecord = {
+    clientTransactionId: 'pdv_fila_01', storeId: 'loja_fila', totalBrl: 10, itemsCount: 1, contingencyFiscalModel: 'none', status: 'syncing', createdAtIso: '2026-12-20T13:00:00.000Z',
+    payload: { clientTransactionId: 'pdv_fila_01', storeId: 'loja_fila', registerSessionId: 'reg', paymentMethod: 'dinheiro', issueFiscalDoc: 'none', items: [{ variantId: 'v1', qty: 1 }] },
+  };
+  await enqueueOfflineTransaction(record);
+  await discardRefusedSale(record.clientTransactionId);
+  assert.equal((await listOfflineOutbox('loja_fila')).length, 1, 'em envio, ela fica');
+  assert.equal(await updateOfflineOutboxRecord(record.clientTransactionId, { status: 'error' }), true);
+  await discardRefusedSale(record.clientTransactionId);
+  assert.deepEqual(await listOfflineOutbox('loja_fila'), []);
+  assert.equal(await updateOfflineOutboxRecord(record.clientTransactionId, { status: 'syncing' }), false, 'quem envia fica sabendo que ela saiu da lista');
+});
+
+test('no mesmo dia, os pedidos aparecem pela hora em que entraram, e não pelo fim do número, que é sorteado', () => {
+  const order = (orderNumber: string, orderDate: string, ms?: number) =>
+    ({ orderNumber, orderDate, createdAt: ms === undefined ? undefined : { toMillis: () => ms } }) as unknown as StoreOrder;
+  const mixed = [order('PDV-Z', '2026-12-29', 1), order('PDV-A', '2026-12-29', 3), order('PDV-M', '2026-12-29', 2), order('PDV-Y', '2026-12-28'), order('PDV-B', '2026-12-30', 0)];
+  assert.deepEqual(sortNewestOrders(mixed).map((o) => o.orderNumber), ['PDV-B', 'PDV-A', 'PDV-M', 'PDV-Z', 'PDV-Y']);
 });

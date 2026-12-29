@@ -1,4 +1,4 @@
-import type { ProductBatch, ProductVariant } from '../types/domain.ts';
+import type { ProductBatch, ProductVariant, StoreOrder } from '../types/domain.ts';
 import { lotsByVariant, stockCostBrl } from './stockCost.ts';
 
 /**
@@ -121,6 +121,15 @@ export function makeSafeId(prefix: string): string {
       : Date.now().toString(36);
   const stamp = Date.now().toString(36);
   return `${prefix}_${stamp}_${uuid}`.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+const createdAtMs = (order: StoreOrder) => (order.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+
+/** O mais novo primeiro. O fim do número do pedido é sorteado: no mesmo dia, quem diz a ordem é a hora da gravação. */
+export function sortNewestOrders(orders: Iterable<StoreOrder>): StoreOrder[] {
+  return [...orders].sort(
+    (a, b) => b.orderDate.localeCompare(a.orderDate) || createdAtMs(b) - createdAtMs(a) || b.orderNumber.localeCompare(a.orderNumber),
+  );
 }
 
 export function sortBatchesFefo(batches: ProductBatch[]): ProductBatch[] {

@@ -5,6 +5,22 @@ import type {
   ProductBatch,
   ProductVariant,
 } from '../types/domain.ts';
+import { AppOperationalError } from './errorHandling.ts';
+
+const PLAN_REFUSALS = ['PLAN_LIMIT_EXCEEDED', 'FEATURE_NOT_INCLUDED', 'SUBSCRIPTION_INACTIVE'];
+
+/** O sistema leu a venda e a recusou: ela não está gravada. Sessão vencida, falta de resposta e erro interno não provam isso. */
+export function wasSaleRefused(error: unknown): boolean {
+  if (!(error instanceof AppOperationalError)) return false;
+  const { statusCode = 0, code = '' } = error;
+  return [400, 409, 422].includes(statusCode) || (statusCode === 403 && PLAN_REFUSALS.includes(code));
+}
+
+/** No primeiro envio, só a falta de resposta e o erro interno deixam dúvida: a venda pode ter entrado. */
+export function mayHaveBeenRecorded(error: unknown): boolean {
+  const statusCode = error instanceof AppOperationalError ? error.statusCode : undefined;
+  return statusCode === undefined || statusCode === 408 || statusCode >= 500;
+}
 
 export interface OutboxTransactionRecord {
   clientTransactionId: string;
@@ -13,6 +29,7 @@ export interface OutboxTransactionRecord {
   totalBrl: number;
   itemsCount: number;
   contingencyFiscalModel: 'none' | '65' | '55';
+  /** `error` é recusa do sistema. Sem resposta, a venda pode ter entrado: ela volta a `pending` e é enviada de novo com o mesmo código. */
   status: 'pending' | 'syncing' | 'synced' | 'error';
   lastError?: string;
   createdAtIso: string;
@@ -163,23 +180,26 @@ export async function listOfflineOutbox(
   }
 }
 
+/** Devolve `false` quando a venda não está mais na lista. */
 export async function updateOfflineOutboxRecord(
   clientTransactionId: string,
   patch: Partial<OutboxTransactionRecord>,
-): Promise<void> {
+): Promise<boolean> {
   const existingMem = memoryOutbox.get(clientTransactionId);
   if (existingMem) {
     memoryOutbox.set(clientTransactionId, { ...existingMem, ...patch });
   }
-  if (!hasIndexedDb()) return;
+  if (!hasIndexedDb()) return Boolean(existingMem);
   try {
     const db = await openOfflineDb();
+    let isListed = false;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(OUTBOX_STORE, 'readwrite');
       const store = tx.objectStore(OUTBOX_STORE);
       const getReq = store.get(clientTransactionId);
       getReq.onsuccess = () => {
         const cur = getReq.result as OutboxTransactionRecord | undefined;
+        isListed = Boolean(cur);
         if (cur) {
           store.put({ ...cur, ...patch });
         }
@@ -188,18 +208,24 @@ export async function updateOfflineOutboxRecord(
       tx.onerror = () => reject(tx.error);
     });
     db.close();
+    return isListed;
   } catch {
-    // ignore
+    return Boolean(existingMem);
   }
 }
 
-export async function removeOutboxRecord(clientTransactionId: string): Promise<void> {
-  memoryOutbox.delete(clientTransactionId);
+/** Apaga uma venda que o sistema recusou. A que está sendo enviada, ou ficou sem resposta, continua na lista. */
+export async function discardRefusedSale(clientTransactionId: string): Promise<void> {
+  if (memoryOutbox.get(clientTransactionId)?.status === 'error') memoryOutbox.delete(clientTransactionId);
   if (!hasIndexedDb()) return;
   const db = await openOfflineDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(OUTBOX_STORE, 'readwrite');
-    tx.objectStore(OUTBOX_STORE).delete(clientTransactionId);
+    const store = tx.objectStore(OUTBOX_STORE);
+    const getReq = store.get(clientTransactionId);
+    getReq.onsuccess = () => {
+      if ((getReq.result as OutboxTransactionRecord | undefined)?.status === 'error') store.delete(clientTransactionId);
+    };
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

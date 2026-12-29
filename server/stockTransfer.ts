@@ -2,6 +2,7 @@
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { allocateBatchesFEFO, roundQty3, sellableQty } from '../src/lib/fefoEngine.ts';
 import { OrderValidationError } from '../src/lib/orderDomain.ts';
+import { lotsWithinStock } from '../src/lib/stockCost.ts';
 import { formatQty, NO_EXPIRY_DATE, todayIsoDate } from '../src/lib/utils.ts';
 import type { Product, ProductBatch, ProductVariant, StockMovement, StockTransfer, StoreTenant } from '../src/types/domain.ts';
 import { makeServerId } from './serverIds.ts';
@@ -47,7 +48,8 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
     const productPath = `products/${there.productId}`;
     const [product, productThere] = await tx.getAll(inStore(source, productPath), inStore(target, productPath));
     const lotSnaps = await tx.get(db.collection(`stores/${source.id}/batches`).where('variantId', '==', variantId));
-    const lots = lotSnaps.docs.map((snap) => ({ ...(snap.data() as Omit<ProductBatch, 'id'>), id: snap.id }));
+    const savedLots = lotSnaps.docs.map((snap) => ({ ...(snap.data() as Omit<ProductBatch, 'id'>), id: snap.id }));
+    const lots = lotsWithinStock(variant.stockQty, savedLots);
 
     if (!variant.isBulk && !Number.isInteger(quantity)) {
       throw new OrderValidationError('INVALID_QUANTITY', `${variant.productName} (${variant.label}) sai por unidade inteira.`, 400);
@@ -96,6 +98,13 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
         createdAt: now,
         ...details,
       });
+    const taken = new Map(picked.allocations.map((part) => [part.batchId, part.deductedQty]));
+    for (const lot of lots) {
+      const saved = savedLots.find(({ id }) => id === lot.id);
+      const rest = roundQty3(lot.quantity - (taken.get(lot.id) ?? 0));
+      if (rest === saved?.quantity && lot.costPrice === saved.costPrice) continue;
+      tx.update(inStore(source, `batches/${lot.id}`), { quantity: rest, costPrice: lot.costPrice, status: rest > 0 ? lot.status : 'esgotado', updatedAt: now });
+    }
     let sourceBalance = variant.stockQty;
     let targetBalance = before;
     const parts = [
@@ -103,10 +112,6 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
       ...(picked.remainingUnallocated > 0 ? [{ lot: undefined, qty: picked.remainingUnallocated }] : []),
     ];
     for (const { lot, qty } of parts) {
-      if (lot) {
-        const rest = roundQty3(lot.quantity - qty);
-        tx.update(inStore(source, `batches/${lot.id}`), { quantity: rest, status: rest > 0 ? lot.status : 'esgotado', updatedAt: now });
-      }
       // O saldo sem lote também chega como lote, para a filial não o avaliar pelo custo dela.
       const batchId = makeServerId('lot');
       const batchCode = lot?.batchCode || 'TRANSFERENCIA';

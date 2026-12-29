@@ -1,5 +1,5 @@
 import { FileText, Plus, Upload } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type { PurchaseSource } from '../lib/apiClient.ts';
 import { MAX_NFE_XML_BYTES } from '../lib/nfeXmlParser.ts';
 import type { ProductVariant, PurchasePreview } from '../types/domain.ts';
@@ -65,15 +65,21 @@ export const XmlEntryTab: React.FC<XmlEntryTabProps> = ({ storeId, variants, rea
   const [source, setSource] = useState<PurchaseSource | null>(null);
   const [isSample, setIsSample] = useState(false);
   const [fileProblem, setFileProblem] = useState('');
+  const lastFile = useRef<File | null>(null);
 
   const openFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const input = e.currentTarget;
     const file = input.files?.[0];
     if (!file) return;
+    lastFile.current = file;
     setSource(null);
     const isTooBig = file.size > MAX_NFE_XML_BYTES;
     setFileProblem(isTooBig ? 'Este arquivo é grande demais para uma NF-e. Escolha o XML de uma nota só.' : '');
-    if (!isTooBig) setSource({ xml: await file.text() });
+    if (!isTooBig) {
+      const xml = await file.text();
+      // Um arquivo grande pode terminar de abrir depois do que foi escolhido em seguida.
+      if (lastFile.current === file) setSource({ xml });
+    }
     // Permite escolher de novo o mesmo arquivo.
     input.value = '';
   };

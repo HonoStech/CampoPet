@@ -15,6 +15,7 @@ import {
   trackedGetDocs,
 } from '../lib/queryMetrics.ts';
 import { clearStoreLists, readStoreList } from '../lib/storeLists.ts';
+import { sortNewestOrders } from '../lib/utils.ts';
 import {
   STAFF_ROLES,
   type AuditLog,
@@ -251,11 +252,7 @@ export function useStoreCatalogLoader({
           for (const item of prev) {
             if (!item.isDemoShowcase) orderMap.set(item.id, item);
           }
-          return Array.from(orderMap.values()).sort(
-            (a, b) =>
-              b.orderDate.localeCompare(a.orderDate) ||
-              b.orderNumber.localeCompare(a.orderNumber),
-          );
+          return sortNewestOrders(orderMap.values());
         });
 
         const subMap = new Map<string, RecurringSubscription>();
@@ -536,6 +533,8 @@ export function useStoreCatalogLoader({
       } catch (err) {
         // Só sem conexão a cópia do aparelho entra no lugar. Quem perdeu o acesso à loja não a vê.
         const offlineCopy = classifyError(err).category === 'network' ? await resolveOfflineWorkspaceFallback(storeId) : null;
+        // Enquanto a cópia era lida, a pessoa pode ter trocado de loja.
+        if (!isActiveStore(storeId)) return;
         if (offlineCopy) {
           setProducts(offlineCopy.snapshot.products);
           setVariants(offlineCopy.snapshot.variants);
