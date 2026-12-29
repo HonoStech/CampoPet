@@ -14,7 +14,11 @@ interface ItemChoice {
   target: string;
   /** Unidades em cada embalagem da nota ou, no item cobrado por quilo, quantas embalagens chegaram ao todo. */
   units: string;
+  /** Produto novo cobrado por quilo: a granel, e o estoque conta quilos, ou em embalagem fechada. */
+  isBulk?: boolean;
 }
+
+const isNewByWeight = (item: PurchaseItemView, target: string) => target === 'new' && isWeight(item.unit);
 
 /** O fornecedor cobrou por quilo e a loja conta embalagens: ninguém sabe dizer quantos sacos há em um quilo. */
 const countsTotal = (item: PurchaseItemView, variant: ProductVariant | undefined) => isWeight(item.unit) && !variant?.isBulk;
@@ -22,12 +26,18 @@ const countsTotal = (item: PurchaseItemView, variant: ProductVariant | undefined
 const variantOf = (variants: ProductVariant[], target: string) => variants.find((v) => v.id === target);
 
 function startingChoice(item: PurchaseItemView, variants: ProductVariant[]): ItemChoice {
-  const isTotal = countsTotal(item, variantOf(variants, item.variantId));
-  return { target: item.variantId || 'new', units: formatQty(item.unitsPerPackage * (isTotal ? item.quantity : 1)) };
+  const target = item.variantId || 'new';
+  const isTotal = countsTotal(item, variantOf(variants, target));
+  return {
+    target,
+    units: formatQty(item.unitsPerPackage * (isTotal ? item.quantity : 1)),
+    isBulk: isNewByWeight(item, target) ? item.unitsPerPackage === 1 : undefined,
+  };
 }
 
 /** Unidades da loja em cada unidade da nota. O campo mostra três casas; sem mudança, vale o número inteiro que veio do servidor. */
-function unitsPerPackage(item: PurchaseItemView, variants: ProductVariant[], { target, units }: ItemChoice): number {
+function unitsPerPackage(item: PurchaseItemView, variants: ProductVariant[], { target, units, isBulk }: ItemChoice): number {
+  if (isBulk) return 1;
   const isTotal = countsTotal(item, variantOf(variants, target));
   const starting = startingChoice(item, variants);
   if (units === starting.units && isTotal === countsTotal(item, variantOf(variants, starting.target))) return item.unitsPerPackage;
@@ -66,18 +76,21 @@ interface PurchaseItemRowProps {
 
 const PurchaseItemRow: React.FC<PurchaseItemRowProps> = ({ item, variants, choice, isLocked, onChoose }) => {
   const [isPicking, setIsPicking] = useState(false);
-  const { target, units } = choice ?? startingChoice(item, variants);
+  const current = choice ?? startingChoice(item, variants);
+  const { target, units } = current;
   const variant = variantOf(variants, target);
-  const perPackage = unitsPerPackage(item, variants, { target, units });
+  const perPackage = unitsPerPackage(item, variants, current);
   const total = item.quantity * perPackage;
   const isTotal = countsTotal(item, variant);
-  const measure = variant?.isBulk || (isTotal && target === 'new' && perPackage === 1) ? 'kg' : 'un.';
+  const isByWeight = Boolean(variant?.isBulk ?? current.isBulk);
 
   const pick = (next: string) => {
     setIsPicking(false);
+    const nextVariant = variantOf(variants, next);
+    const isBulk = isNewByWeight(item, next) ? isByWeight : undefined;
     // Produto vendido por quilo e por unidade contam de formas diferentes: a pessoa informa de novo.
-    const isOtherMeasure = Boolean(variantOf(variants, next)?.isBulk) !== Boolean(variant?.isBulk);
-    onChoose({ target: next, units: isOtherMeasure ? '' : units });
+    const isOtherMeasure = Boolean(nextVariant?.isBulk ?? isBulk) !== isByWeight || countsTotal(item, nextVariant) !== isTotal;
+    onChoose({ target: next, units: isOtherMeasure ? '' : units, isBulk });
   };
 
   return (
@@ -120,29 +133,45 @@ const PurchaseItemRow: React.FC<PurchaseItemRowProps> = ({ item, variants, choic
               </button>
             )}
           </p>
+          {!isPicking && isNewByWeight(item, target) && (
+            <fieldset className="flex flex-wrap gap-x-4 gap-y-1">
+              <legend className={LABEL}>Como a loja vende este produto</legend>
+              {[true, false].map((isBulk) => (
+                <label key={String(isBulk)} className="flex items-center gap-1.5 py-1">
+                  <input
+                    type="radio"
+                    name={`venda-${item.index}`}
+                    checked={current.isBulk === isBulk}
+                    disabled={isLocked}
+                    onChange={() => onChoose({ target, units: '', isBulk })}
+                  />
+                  {isBulk ? 'Por quilo, a granel' : 'Em embalagem fechada'}
+                </label>
+              ))}
+            </fieldset>
+          )}
           {!isPicking && (
             <div className="flex flex-wrap items-end gap-3">
-              <label className={LABEL}>
-                {isTotal ? 'Embalagens que chegaram' : `${variant?.isBulk ? 'Quilos' : 'Unidades'} em cada ${item.unit || 'unidade da nota'}`}
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={units}
-                  disabled={isLocked}
-                  onChange={(e) => onChoose({ target, units: e.target.value })}
-                  aria-invalid={perPackage <= 0}
-                  className={`${FIELD} block max-w-32`}
-                />
-              </label>
+              {!current.isBulk && (
+                <label className={LABEL}>
+                  {isTotal ? 'Embalagens que chegaram' : `${variant?.isBulk ? 'Quilos' : 'Unidades'} em cada ${item.unit || 'unidade da nota'}`}
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={units}
+                    disabled={isLocked}
+                    onChange={(e) => onChoose({ ...current, units: e.target.value })}
+                    aria-invalid={perPackage <= 0}
+                    className={`${FIELD} block max-w-32`}
+                  />
+                </label>
+              )}
               <p className="pb-2 tabular-nums" aria-live="polite">
                 {perPackage > 0
-                  ? `Entram ${formatQty(total)} ${measure} a ${formatBRL(item.costBrl / total)} cada.`
+                  ? `Entram ${formatQty(total)} ${isByWeight ? 'kg' : 'un.'} a ${formatBRL(item.costBrl / total)} cada.`
                   : 'Informe um número maior que zero.'}
               </p>
             </div>
-          )}
-          {isTotal && target === 'new' && (
-            <p className={TEXT}>Para vender por quilo, deixe {formatQty(item.quantity)}. Para vender o saco fechado, informe quantos sacos chegaram.</p>
           )}
           {!choice || choice.target === (item.variantId || 'new') ? (
             <p>Impostos na venda: {item.taxes || 'a definir'}.</p>
@@ -198,7 +227,7 @@ export const PurchaseEntryForm: React.FC<PurchaseEntryFormProps> = ({ purchase, 
 
   const chosen = items.map((item) => {
     const choice = choices[item.index] ?? startingChoice(item, variants);
-    return { item, target: choice.target, perPackage: unitsPerPackage(item, variants, choice) };
+    return { item, target: choice.target, perPackage: unitsPerPackage(item, variants, choice), isSealed: choice.isBulk === false };
   });
   const entering = chosen.filter((entry) => entry.target !== 'skip');
   const unanswered = items.filter((item) => item.question && !choices[item.index]).length;
@@ -208,7 +237,7 @@ export const PurchaseEntryForm: React.FC<PurchaseEntryFormProps> = ({ purchase, 
     e.preventDefault();
     const answers = chosen
       .filter(({ item }) => choices[item.index])
-      .map(({ item, target, perPackage }) => ({ itemIndex: item.index, target, unitsPerPackage: perPackage || 1 }));
+      .map(({ item, target, perPackage, isSealed }) => ({ itemIndex: item.index, target, unitsPerPackage: perPackage || 1, isSealed }));
     onSubmit(answers, isConfirmed);
   };
 

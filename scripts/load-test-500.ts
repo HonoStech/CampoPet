@@ -264,12 +264,14 @@ async function main() {
     Array.from({ length: users }, async (_, u) => {
       const sorted = sortBatchesFefo(sampleBatches);
       const expired = sorted.filter((b) => isBatchExpired(b.expiresAt, '2026-12-15')).length;
-      const abc = calculateAbcCurve(sampleVariants, []);
+      const abc = calculateAbcCurve(sampleVariants, sampleBatches);
       const exp = calculateRecipeExpiry('2026-12-15', u % 2 === 0);
       const docOk = validateCpfOrCnpjFormat('389.412.778-20');
       const hit = getCachedStoreCatalog('demo_campopet');
       if (hit) cacheHits += 1;
-      if (sorted.length !== 200 || expired !== 20 || abc.length !== 80 || !exp || !docOk) {
+      // 25 unidades pelo custo dos lotes (R$ 95,00), e não pelo do cadastro.
+      const firstValue = abc.find((row) => row.variantId === 'v_0')?.stockValue;
+      if (sorted.length !== 200 || expired !== 20 || abc.length !== 80 || firstValue !== 2375 || !exp || !docOk) {
         throw new Error('Falha de integridade lógica sob concorrência');
       }
     }),

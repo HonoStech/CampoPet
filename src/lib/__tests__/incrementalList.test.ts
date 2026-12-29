@@ -18,20 +18,22 @@ const NOW = Date.UTC(2026, 11, 27, 12);
 function setup(maxLists = 5) {
   const stored = new Map<string, Stored[]>([['loja', []]]);
   const reads: { path: string; sinceMs: number; count: number }[] = [];
-  const server = { isOnline: true, beforeAnswer: () => {} };
+  const server = { isOnline: true, isCounted: false, beforeAnswer: () => {} };
   const lists = createIncrementalLists<Item>(async (path, sinceMs): Promise<ChangedDocs<Item>> => {
     const found = (stored.get(path) ?? []).filter((doc) => doc.updatedAtMs > sinceMs);
     reads.push({ path, sinceMs, count: found.length });
     server.beforeAnswer();
     return {
       isFromServer: server.isOnline,
+      total: server.isCounted ? stored.get(path)?.length : undefined,
       docs: found.map(({ id, name, updatedAtMs, isListed = true }) => ({ id, updatedAtMs, item: isListed ? { id, name } : null })),
     };
   }, maxLists);
   const put = (id: string, name: string, updatedAtMs: number, isListed = true, path = 'loja') =>
     stored.set(path, [...(stored.get(path) ?? []).filter((doc) => doc.id !== id), { id, name, updatedAtMs, isListed }]);
+  const remove = (id: string) => stored.set('loja', (stored.get('loja') ?? []).filter((doc) => doc.id !== id));
   const names = async (path = 'loja') => (await lists.load(path)).map((item) => item.name).sort();
-  return { lists, reads, server, put, names };
+  return { lists, reads, server, put, remove, names };
 }
 
 test('a primeira leitura traz tudo e as seguintes só o que mudou', async (t) => {
@@ -77,6 +79,20 @@ test('duas vezes por dia a lista é lida inteira de novo, e aí some o que foi a
   t.mock.timers.setTime(NOW + 12 * 3_600_000);
   await names();
   assert.deepEqual(reads.map((read) => read.sinceMs > 0), [false, true, false]);
+});
+
+test('com o total da lista, o documento apagado some na leitura seguinte', async () => {
+  const { reads, server, put, remove, names } = setup();
+  for (const id of ['a', 'b']) put(id, id.toUpperCase(), NOW);
+  assert.deepEqual(await names(), ['A', 'B']);
+  remove('a');
+  assert.deepEqual(await names(), ['A', 'B'], 'sem o total, só a leitura inteira mostraria');
+  server.isCounted = true;
+  put('c', 'C', NOW + 1);
+  assert.deepEqual(await names(), ['B', 'C']);
+  assert.deepEqual(reads.map((read) => read.sinceMs > 0), [false, true, true, false]);
+  assert.deepEqual(await names(), ['B', 'C']);
+  assert.equal(reads.length, 5, 'com o total certo, só o que mudou');
 });
 
 test('ao sair da conta nada fica guardado, nem a leitura que ainda estava no meio', async () => {

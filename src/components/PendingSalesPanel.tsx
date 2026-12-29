@@ -42,7 +42,7 @@ export function PendingSalesPanel({ sales, canSend, isSending, onSend, onDiscard
             {sale.status === 'error' &&
               (discardingId === sale.clientTransactionId ? (
                 <span className="flex gap-2">
-                  <button type="button" onClick={() => onDiscard(sale.clientTransactionId)} className={SECONDARY}>
+                  <button type="button" disabled={isSending} onClick={() => onDiscard(sale.clientTransactionId)} className={SECONDARY}>
                     Apagar a venda
                   </button>
                   <button type="button" onClick={() => setDiscardingId('')} className={SECONDARY}>
@@ -50,7 +50,7 @@ export function PendingSalesPanel({ sales, canSend, isSending, onSend, onDiscard
                   </button>
                 </span>
               ) : (
-                <button type="button" onClick={() => setDiscardingId(sale.clientTransactionId)} className={SECONDARY}>
+                <button type="button" disabled={isSending} onClick={() => setDiscardingId(sale.clientTransactionId)} className={SECONDARY}>
                   Tirar da lista
                 </button>
               ))}

@@ -92,11 +92,12 @@ test('ACC-05: só o administrador recebe os dados das filiais; o gerente vê o n
 });
 
 test('ACC-06: caixa e estoquista sabem se o plano está em dia, e não quanto a empresa paga', async () => {
-  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ monthlyRecurringBrl: 239.9, addonsBrl: { addon_extra_register: 49.9 } });
+  const prices = { monthlyRecurringBrl: 239.9, addonsBrl: { addon_extra_register: 49.9 } };
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ ...prices, replaced: { planId: 'essential', ...prices } });
   const seen = async (token: string) => (await billing(token, SYNTHETIC_STORE_1)).json?.subscription as Record<string, unknown>;
   for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) {
     const plan = await seen(token);
-    assert.deepEqual([plan.status, plan.monthlyRecurringBrl, plan.addonsBrl], ['active', undefined, undefined]);
+    assert.deepEqual([plan.status, plan.monthlyRecurringBrl, plan.addonsBrl, plan.replaced], ['active', undefined, undefined, undefined]);
   }
   for (const token of [SYNTHETIC_TOKENS.adminS1, SYNTHETIC_TOKENS.managerS1]) {
     assert.equal((await seen(token)).monthlyRecurringBrl, 239.9);

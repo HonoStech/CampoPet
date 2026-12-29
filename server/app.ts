@@ -321,6 +321,13 @@ async function restoreOrderStockInTx(
   if (order.stockRestored) return;
   const lineItems = parseOrderLineItems(order.itemsPayload);
   if (lineItems.length === 0) {
+    if (isCounterSale(order)) {
+      throw new OrderValidationError(
+        'SALE_ITEMS_UNREADABLE',
+        'Não deu para ler os itens desta venda, e o estoque não voltaria. Nada foi desfeito: acerte o saldo em Estoque & Lotes e registre a devolução do dinheiro no caixa.',
+        409,
+      );
+    }
     // Pedidos antigos com muitos itens foram gravados cortados: o estorno precisa ser manual.
     logStructured('error', 'orders.stock_restore_failed', newCorrelationId(), { storeId, orderId });
     return;
@@ -349,7 +356,8 @@ async function restoreOrderStockInTx(
     const line = lineItems[idx];
     const current = snap.data() as ProductVariant;
     const previousQty = Number(current.stockQty || 0);
-    const newQty = roundQty(previousQty + Number(line.qty || 0));
+    const returnedQty = Number(line.stockTaken ?? line.qty ?? 0);
+    const newQty = roundQty(previousQty + returnedQty);
     tx.update(snap.ref, {
       stockQty: newQty,
       updatedAt: FieldValue.serverTimestamp(),
@@ -365,7 +373,7 @@ async function restoreOrderStockInTx(
       batchId: '',
       batchCode: '',
       movementType: 'estorno_cancelamento',
-      quantityDelta: Number(line.qty || 0),
+      quantityDelta: returnedQty,
       previousQty,
       newQty,
       reason: `${reason} (${order.orderNumber})`.slice(0, 240),
@@ -738,11 +746,11 @@ export function createApiApp(): express.Express {
         .map((d) => ({ ...(d.data() as Omit<StoreTenant, 'id'>), id: d.id }))
         .filter((s) => s.status !== 'suspended');
       // Caixa e estoquista precisam saber se o plano está em dia, e não quanto a empresa paga.
-      const { monthlyRecurringBrl, addonsBrl, endRequest, ...planOnly } = state.subscription;
+      const { monthlyRecurringBrl, addonsBrl, endRequest, replaced, ...planOnly } = state.subscription;
 
       res.status(200).json({
         organization: state.organization,
-        subscription: isManaging ? { ...planOnly, monthlyRecurringBrl, addonsBrl, endRequest } : planOnly,
+        subscription: isManaging ? { ...planOnly, monthlyRecurringBrl, addonsBrl, endRequest, replaced } : planOnly,
         usage: team ? { ...state.usage, activeUsersCount: countSeats(team) } : state.usage,
         quotas: {
           ...quotas,
@@ -1570,7 +1578,10 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const ent = await assertEntitlementForStore(storeId, { feature: 'pdv_offline' }, access.store);
+      const idempRef = adminDb.doc(`stores/${storeId}/idempotencyKeys/pdv_${clientTransactionId}`);
+      // A venda que já entrou é confirmada mesmo que o plano tenha mudado depois.
+      const isRecorded = (await idempRef.get()).exists;
+      if (!isRecorded) await assertEntitlementForStore(storeId, { feature: 'pdv_offline' }, access.store);
 
       const paymentMethod = body.paymentMethod ?? 'dinheiro';
       if (!PDV_PAYMENT_METHODS.includes(paymentMethod)) {
@@ -1593,7 +1604,7 @@ export function createApiApp(): express.Express {
           });
           return;
         }
-        await assertEntitlementForStore(storeId, { feature: 'crediario_caderneta' }, access.store);
+        if (!isRecorded) await assertEntitlementForStore(storeId, { feature: 'crediario_caderneta' }, access.store);
       }
 
       const noteDocument = normalizeCpfOrCnpj(String(body.customerDocument || ''));
@@ -1632,9 +1643,6 @@ export function createApiApp(): express.Express {
       const soldAt = offlineSaleTime(body.createdOfflineAt);
       const isOfflineReplay = soldAt !== null;
       const today = soldAt ? todayIsoSaoPaulo(soldAt) : todayIsoSaoPaulo();
-      const idempRef = adminDb.doc(
-        `stores/${storeId}/idempotencyKeys/pdv_${clientTransactionId}`,
-      );
 
       const txRes = await adminDb.runTransaction(async (tx) => {
         const idempSnap = await tx.get(idempRef);
@@ -1764,6 +1772,7 @@ export function createApiApp(): express.Express {
           }
 
           const nextStock = roundQty3(Math.max(0, v.stockQty - qty));
+          const stockTaken = Math.max(0, roundQty3(v.stockQty - nextStock));
           tx.update(adminDb.doc(`stores/${storeId}/productVariants/${vid}`), {
             stockQty: nextStock,
             updatedAt: FieldValue.serverTimestamp(),
@@ -1804,6 +1813,7 @@ export function createApiApp(): express.Express {
             isBulk: Boolean(v.isBulk),
             excludeFromFiscal: Boolean(v.excludeFromFiscal) || hasManualNonFiscalBatch,
             ...(fefo.allocations.length > 0 ? { lots: fefo.allocations.map((a) => ({ batchId: a.batchId, qty: a.deductedQty })) } : {}),
+            ...(stockTaken < qty ? { stockTaken } : {}),
           });
         }
 
@@ -1898,7 +1908,7 @@ export function createApiApp(): express.Express {
           const entryId = makeServerId('fin');
           const finEntry: Omit<FinancialEntry, 'createdAt' | 'updatedAt'> = {
             id: entryId,
-            organizationId: ent.organization.id,
+            organizationId: access.store.organizationId || `org_${storeId}`,
             storeId,
             type: 'crediario',
             category: 'Venda Crediário PDV',

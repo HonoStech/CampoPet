@@ -603,6 +603,35 @@ test('COM-22: só a equipe de compras lê os avisos; quem leu primeiro fica regi
   assert.deepEqual([gone.status, gone.json?.error], [404, 'NOTIFICATION_NOT_FOUND'], gone.text);
 });
 
+test('COM-35: dois leem o mesmo aviso juntos: vale quem gravou primeiro', async (t) => {
+  for (const number of [233, 234]) {
+    const res = await enter({ xml: noteXml(number, [{ name: `Item ${number}`, qty: 1, price: 10 }]) });
+    assert.equal(res.status, 201, res.text);
+  }
+  const { markAllStoreNotificationsRead, markStoreNotificationRead } = await import('../../server/storeNotifications.ts');
+  const [one, other] = records('notifications').map((n) => `${S}/notifications/${n.id}`);
+  /** Outra pessoa grava a leitura entre a consulta e a gravação de quem veio depois. */
+  const readInBetween = (method: 'getRaw' | 'listEntries', path: string) => {
+    const original = h.db[method].bind(h.db) as (...args: unknown[]) => unknown;
+    let isFirst = true;
+    t.mock.method(h.db, method, (...args: unknown[]) => {
+      const found = original(...args);
+      if (isFirst && path.startsWith(String(args[0]))) {
+        isFirst = false;
+        queueMicrotask(() => void h.db.doc(path).update({ read: true, readByUid: 'uid_primeiro' }));
+      }
+      return found;
+    });
+  };
+  readInBetween('getRaw', one);
+  await markStoreNotificationRead(SYNTHETIC_STORE_1, one.split('/').at(-1)!, 'uid_segundo');
+  t.mock.restoreAll();
+  readInBetween('listEntries', other);
+  assert.equal(await markAllStoreNotificationsRead(SYNTHETIC_STORE_1, 'uid_segundo'), 0);
+  t.mock.restoreAll();
+  assert.deepEqual(records('notifications').map((n) => n.readByUid), ['uid_primeiro', 'uid_primeiro']);
+});
+
 test('COM-23: sem certificado, o termo do aceite automático nem abre: a loja sabe antes de ler', async () => {
   await h.db.doc(`${S}/private_secrets/fiscalCertificate`).delete();
   const res = await call('POST', '/fiscal/automation/inbound/term', {});
@@ -683,4 +712,37 @@ test('COM-30: o aviso da compra diz o que a venda vai fazer: seguir a nota ou co
   assert.equal((await enter({ xml: noteXml(300, lines) }, [], true)).status, 201);
   assert.equal(read('products/prd_segue').stPaid, false);
   assert.match(String(read('products/prd_segue').stPaidFrom), /NF-e 300/);
+});
+
+test('COM-32: o mesmo código em duas embalagens na mesma nota: as duas respostas ficam guardadas', async (t) => {
+  await turnOnAutomatic();
+  await addVariant('sache', { productName: 'Sachê Gato 85g', costPrice: 3, stockQty: 0 });
+  const box = { code: 'SACHE', name: 'SACHE GATO', unit: 'CX', qty: 1, price: 36 };
+  const bale = { ...box, unit: 'FD', price: 144 };
+  const answers = [12, 48].map((unitsPerPackage, itemIndex) => ({ itemIndex, target: 'sache', unitsPerPackage }));
+  assert.equal((await enter({ xml: noteXml(120, [box, bale]) }, answers)).status, 201);
+  const next = arrive(121, [box, bale]);
+  await nextPass(t);
+  assert.equal(entryOf(next).importedToStock, true, JSON.stringify(entryOf(next).stockQuestions));
+  assert.equal(read('productVariants/sache').stockQty, 120);
+});
+
+test('COM-33: a compra que entrou responde com sucesso mesmo que o registro de auditoria falhe', async () => {
+  await addVariant('tapete');
+  h.db.failNextCommitPathSubstring = 'auditLogs';
+  const done = await enter({ xml: noteXml(122, [{ name: 'Tapete', qty: 3, price: 10 }]) }, [{ itemIndex: 0, target: 'tapete', unitsPerPackage: 1 }]);
+  assert.equal(done.status, 201, done.text);
+  assert.equal(read('productVariants/tapete').stockQty, 8);
+});
+
+test('COM-34: saco fechado de 1 kg cobrado por quilo entra por unidade, e a nota seguinte segue a escolha', async (t) => {
+  await turnOnAutomatic();
+  const line = { code: 'ALP1', name: 'ALPISTE 1KG', unit: 'KG', qty: 10, price: 8 };
+  assert.equal((await enter({ xml: noteXml(123, [line]) }, [{ itemIndex: 0, target: 'new', unitsPerPackage: 1, isSealed: true }])).status, 201);
+  const sealed = variantNamed('ALPISTE 1KG');
+  assert.deepEqual([sealed.isBulk, sealed.packWeightKg, sealed.label, sealed.stockQty, sealed.costPrice], [false, 0, 'UN', 10, 8]);
+  const next = arrive(124, [line]);
+  await nextPass(t);
+  assert.equal(entryOf(next).importedToStock, true, JSON.stringify(entryOf(next).stockQuestions));
+  assert.equal(variantNamed('ALPISTE 1KG').stockQty, 20);
 });

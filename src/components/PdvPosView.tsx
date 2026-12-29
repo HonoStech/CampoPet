@@ -48,10 +48,12 @@ import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
   buildOutboxSyncPayload,
   clearSyncedOutbox,
+  discardRefusedSale,
   enqueueOfflineTransaction,
   listOfflineOutbox,
-  removeOutboxRecord,
+  mayHaveBeenRecorded,
   updateOfflineOutboxRecord,
+  wasSaleRefused,
   type OutboxTransactionRecord,
 } from '../lib/offlineDb.ts';
 import { parseScaleBarcodeEan13 } from '../lib/scaleBarcode.ts';
@@ -388,7 +390,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
         continue;
       }
       try {
-        await updateOfflineOutboxRecord(rec.clientTransactionId, { status: 'syncing' });
+        // Alguém pode ter tirado a venda da lista enquanto as outras eram enviadas.
+        if (!(await updateOfflineOutboxRecord(rec.clientTransactionId, { status: 'syncing' }))) continue;
         const synced = await syncPdvSaleViaServer(payload);
         for (const warning of [synced.fiscalWarning, synced.saleWarning]) {
           if (warning) syncWarnings.push(`${synced.order.orderNumber}: ${warning}`);
@@ -401,7 +404,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
         syncedCount += 1;
       } catch (err) {
         await updateOfflineOutboxRecord(rec.clientTransactionId, {
-          status: 'error',
+          status: wasSaleRefused(err) ? 'error' : 'pending',
           lastError: classifyError(err).userMessage,
         });
       }
@@ -1056,7 +1059,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       setReceipt(buildLocalReceipt(undefined, null, undefined, true));
       startNextSale();
       setFeedback(
-        'Sem internet: a venda ficou guardada neste aparelho e será enviada quando a conexão voltar.',
+        reasonNote
+          ? 'O sistema não respondeu: a venda ficou guardada neste aparelho e será enviada de novo. Não faça outra.'
+          : 'Sem internet: a venda ficou guardada neste aparelho e será enviada quando a conexão voltar.',
       );
     };
 
@@ -1090,12 +1095,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       if (err instanceof ApiEntitlementError) {
         onEntitlementError(err);
       } else {
-        const classified = classifyError(err);
-        if (classified.category === 'network' || classified.category === 'timeout') {
-          await queueOfflineFallback(classified.userMessage);
-        } else {
-          setErrorMsg(classified.userMessage);
-        }
+        const { userMessage } = classifyError(err);
+        // A venda pode ter entrado: refazer com outro código a gravaria duas vezes.
+        if (mayHaveBeenRecorded(err)) await queueOfflineFallback(userMessage);
+        else setErrorMsg(userMessage);
       }
     } finally {
       setSubmitting(false);
@@ -1509,7 +1512,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 canSend={effectiveOnline}
                 isSending={syncingOutbox}
                 onSend={() => void syncOutboxNow()}
-                onDiscard={(id) => void removeOutboxRecord(id).then(loadOutbox)}
+                onDiscard={(id) => void discardRefusedSale(id).then(loadOutbox)}
               />
             )}
 

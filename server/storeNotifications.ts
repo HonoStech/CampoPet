@@ -27,22 +27,23 @@ const reading = (actorUid: string) => ({ read: true, readAt: new Date().toISOStr
 
 export async function markStoreNotificationRead(storeId: string, id: string, actorUid: string): Promise<void> {
   const ref = notifications(storeId).doc(id);
-  const found = (await ref.get()).data() as StoreNotification | undefined;
-  if (!found) throw new FiscalError(404, 'NOTIFICATION_NOT_FOUND', 'Este aviso não existe mais.');
-  // Fica registrado quem leu primeiro.
-  if (!found.read) await ref.update(reading(actorUid));
+  await adminDb.runTransaction(async (tx) => {
+    const found = (await tx.get(ref)).data() as StoreNotification | undefined;
+    if (!found) throw new FiscalError(404, 'NOTIFICATION_NOT_FOUND', 'Este aviso não existe mais.');
+    // Fica registrado quem leu primeiro.
+    if (!found.read) tx.update(ref, reading(actorUid));
+  });
 }
 
 export async function markAllStoreNotificationsRead(storeId: string, actorUid: string): Promise<number> {
   let marked = 0;
   for (;;) {
-    const { docs } = await unread(storeId).limit(PAGE).get();
-    if (docs.length > 0) {
-      const batch = adminDb.batch();
-      for (const d of docs) batch.update(d.ref, reading(actorUid));
-      await batch.commit();
-      marked += docs.length;
-    }
-    if (docs.length < PAGE) return marked;
+    const count = await adminDb.runTransaction(async (tx) => {
+      const { docs } = await tx.get(unread(storeId).limit(PAGE));
+      for (const d of docs) tx.update(d.ref, reading(actorUid));
+      return docs.length;
+    });
+    marked += count;
+    if (count < PAGE) return marked;
   }
 }

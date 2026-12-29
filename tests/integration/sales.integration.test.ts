@@ -12,6 +12,7 @@ import {
   SYNTHETIC_TOKENS,
   type FiscalIntegrationHarness,
 } from './harness.ts';
+import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { readXmlBlock, readXmlTag } from '../support/fakeGov.ts';
 
 let h: FiscalIntegrationHarness;
@@ -497,4 +498,34 @@ test('CX-03: o caixa cheio de vendas não perde as retiradas', async () => {
   assert.equal((await sell()).status, 201);
   const kept = (await register()).movements as Json[];
   assert.deepEqual([kept.length, kept[0].id, kept[1].id, kept[2].id, kept.at(-1)?.amountBrl], [62, 'a', 's', 'v21', 100]);
+});
+
+test('PDV-29: desfazer venda feita sem internet devolve só o que ela tirou do estoque', async () => {
+  await addLot('bom', 1, '2031-01-31');
+  await h.db.doc(`${STORE}/productVariants/item_a`).update({ stockQty: 1 });
+  const sale = await sell({ items: [{ variantId: 'item_a', qty: 2, unitPrice: 100 }], createdOfflineAt: new Date(Date.now() - 60_000).toISOString() });
+  assert.deepEqual([sale.status, await stockOf('item_a')], [201, 0], sale.text);
+  assert.equal((await undo(orderOf(sale).id)).status, 200);
+  assert.deepEqual([await stockOf('item_a'), (await read('batches/bom')).quantity], [1, 1]);
+  const returned = (await rows('stockMovements')).find((move) => move.movementType === 'estorno_cancelamento');
+  assert.deepEqual([returned?.previousQty, returned?.quantityDelta, returned?.newQty], [0, 1, 1]);
+});
+
+test('PDV-30: venda do balcão com a lista de itens cortada não devolve o dinheiro deixando o estoque baixado', async () => {
+  const sale = orderOf(await sell()).id;
+  await h.db.doc(`${STORE}/orders/${sale}`).update({ itemsPayload: '[{"variantId":"item_a","qty":1,"prod' });
+  const refused = await undo(sale);
+  assert.deepEqual([refused.status, refused.json?.error], [409, 'SALE_ITEMS_UNREADABLE'], refused.text);
+  assert.deepEqual([(await register()).expectedCashBrl, (await read(`orders/${sale}`)).status], [150, 'entregue']);
+});
+
+test('PDV-31: a venda que já entrou é confirmada no reenvio mesmo que o plano tenha vencido depois', async () => {
+  const body = { clientTransactionId: 'venda-ja-gravada-01', createdOfflineAt: new Date(Date.now() - 60_000).toISOString() };
+  const first = await sell(body);
+  assert.equal(first.status, 201, first.text);
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ status: 'expired' });
+  invalidateOrganizationEntitlementCache();
+  assert.equal((await sell()).json?.error, 'SUBSCRIPTION_INACTIVE', 'venda nova é recusada');
+  const again = await sell(body);
+  assert.deepEqual([again.status, again.json?.idempotentReplay, orderOf(again).id], [200, true, orderOf(first).id], again.text);
 });
