@@ -1499,31 +1499,33 @@ test('FIS-70: venda feita no Simples não é devolvida com imposto depois da tro
   assert.equal(sentCount(), 1);
 });
 
+/** Compra que chegou, com o XML mudado por `change`, e a devolução dela ao fornecedor. */
+async function returnPurchase(number: number, change: (xml: string) => string = (xml) => xml) {
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number });
+  const xml = buildSupplierNfeXml({ accessKey: key, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number, items: [{ code: 'A', name: 'Ração Lote Ruim', ncm: '23091000', cfop: '5102', qty: 2, unitPrice: 50, icmsPct: 18 }] });
+  await h.db.doc(`${S}/fiscalInbound/n${number}`).set({ id: `n${number}`, accessKey: key, issuedAt: '2026-10-15', xmlContent: change(xml), manifestStatus: 'confirmacao' });
+  const [original] = ((await h.request('GET', `${API}/return-source/${key}`, { token: admin })).json?.source as { items: Json[] }).items;
+  const res = await nfe({ clientTransactionId: `ret_${number}`, customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerUf: 'SP', customerStateRegistration: '123456789', isReturn: true, referenceAccessKey: key, items: [{ ...original, cfop: '', qty: 1, originalItemNumber: 1 }] });
+  return { original, res };
+}
+
 test('FIS-71: devolução de compra: no Simples o ICMS volta destacado com CSOSN 900; com ST ou IPI o sistema recusa', async () => {
-  const arrive = async (number: number, change: (xml: string) => string = (xml) => xml) => {
-    const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number });
-    const xml = buildSupplierNfeXml({ accessKey: key, supplierCnpj: VALID_CNPJ, destCnpj: SYNTHETIC_STORE_1_CNPJ, number, items: [{ code: 'A', name: 'Ração Lote Ruim', ncm: '23091000', cfop: '5102', qty: 2, unitPrice: 50, icmsPct: 18 }] });
-    await h.db.doc(`${S}/fiscalInbound/n${number}`).set({ id: `n${number}`, accessKey: key, issuedAt: '2026-10-15', xmlContent: change(xml), manifestStatus: 'confirmacao' });
-    const [original] = ((await h.request('GET', `${API}/return-source/${key}`, { token: admin })).json?.source as { items: Json[] }).items;
-    const res = await nfe({ clientTransactionId: `fis71_${number}`, customerName: 'Fornecedor', customerDocument: VALID_CNPJ, customerUf: 'SP', customerStateRegistration: '123456789', isReturn: true, referenceAccessKey: key, items: [{ ...original, cfop: '', qty: 1, originalItemNumber: 1 }] });
-    return { original, res };
-  };
-  const { res } = await arrive(7201);
+  const { res } = await returnPurchase(7201);
   assert.equal(res.status, 201, res.text);
   assert.deepEqual(['CSOSN', 'vBC', 'pICMS', 'vICMS'].map((tag) => sentTag(tag, 'ICMS')), ['900', '50.00', '18.0000', '9.00']);
   assert.deepEqual([sentTag('CFOP'), sentTag('vBC', 'ICMSTot'), sentTag('vICMS', 'ICMSTot')], ['5202', '50.00', '9.00']);
 
-  const withSt = await arrive(7202, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMS10><orig>2</orig><CST>10</CST><pICMS>18.00</pICMS><vICMSST>7.20</vICMSST></ICMS10>'));
+  const withSt = await returnPurchase(7202, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMS10><orig>2</orig><CST>10</CST><pICMS>18.00</pICMS><vICMSST>7.20</vICMSST></ICMS10>'));
   assert.match(String(withSt.original.blockedReason), /ICMS-ST/);
   assert.deepEqual([withSt.res.status, withSt.res.json?.error], [422, 'FISCAL_RETURN_TAX_NOT_SUPPORTED']);
-  const withIpi = await arrive(7203, (xml) => xml.replace('<PIS>', '<IPI><cEnq>999</cEnq><IPITrib><CST>50</CST><vIPI>10.00</vIPI></IPITrib></IPI><PIS>'));
+  const withIpi = await returnPurchase(7203, (xml) => xml.replace('<PIS>', '<IPI><cEnq>999</cEnq><IPITrib><CST>50</CST><vIPI>10.00</vIPI></IPITrib></IPI><PIS>'));
   assert.match(String(withIpi.res.json?.message), /IPI/);
   assert.equal(sentCount(), 1);
 
   // Regime regular devolvendo a fornecedor do Simples, que não destaca o ICMS: nenhuma alíquota é inventada.
   await setFiscal(REGULAR);
   await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18 });
-  const fromSimples = await arrive(7204, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMSSN102><orig>0</orig><CSOSN>102</CSOSN></ICMSSN102>'));
+  const fromSimples = await returnPurchase(7204, (xml) => xml.replace('<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>', '<ICMSSN102><orig>0</orig><CSOSN>102</CSOSN></ICMSSN102>'));
   assert.match(String(fromSimples.res.json?.message), /não inventa a alíquota/);
 });
 
@@ -1940,4 +1942,95 @@ test('FIS-84: devolução de compra leva o cBenef do fornecedor do mesmo estado,
   };
   assert.deepEqual(await giveBack(8401, '35', 'SP', 'SP802001'), ['20', 'SP802001']);
   assert.deepEqual(await giveBack(8402, '41', 'PR', 'PR820001'), ['20', '']);
+});
+
+const ICMS_18 = '<ICMS00><CST>00</CST><pICMS>18.00</pICMS></ICMS00>';
+const TEST_YEAR_IBS_CBS = '<IBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><gIBSUF><pIBSUF>0.1000</pIBSUF></gIBSUF><gIBSMun><pIBSMun>0.0000</pIBSMun></gIBSMun><gCBS><pCBS>0.9000</pCBS></gCBS></gIBSCBS></IBSCBS>';
+const withPisCofins = (cst: string) => (xml: string) =>
+  xml
+    .replace('</imposto>', `${TEST_YEAR_IBS_CBS}</imposto>`)
+    .replace(/<PIS>[\s\S]*?<\/PIS>/, `<PIS><PISNT><CST>${cst}</CST></PISNT></PIS>`)
+    .replace(/<COFINS>[\s\S]*?<\/COFINS>/, `<COFINS><COFINSNT><CST>${cst}</CST></COFINSNT></COFINS>`);
+
+test('FIS-85: a devolução de compra com CST 90 repete a base reduzida do fornecedor', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  const { res } = await returnPurchase(8501, (xml) =>
+    xml.replace('</imposto>', `${TEST_YEAR_IBS_CBS}</imposto>`).replace(ICMS_18, '<ICMS90><orig>0</orig><CST>90</CST><pRedBC>50.00</pRedBC><pICMS>18.00</pICMS></ICMS90>'));
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(['CST', 'pRedBC', 'vBC', 'vICMS'].map((tag) => sentTag(tag, 'ICMS')), ['90', '50.0000', '25.00', '4.50']);
+});
+
+test('FIS-86: compra sem PIS e COFINS não volta com esses impostos; por quantidade, a devolução é recusada', async (t) => {
+  at(t, ANO_TESTE);
+  await setFiscal(REGULAR);
+  for (const [number, cst] of [[8601, '08'], [8602, '07']] as const) {
+    const { res } = await returnPurchase(number, withPisCofins(cst));
+    assert.equal(res.status, 201, res.text);
+    assert.deepEqual([sentTag('CST', 'PIS'), sentTag('CST', 'COFINS'), sentTag('vPIS', 'ICMSTot'), sentTag('vCOFINS', 'ICMSTot')], ['49', '49', '0.00', '0.00'], cst);
+  }
+  const { original, res } = await returnPurchase(8603, withPisCofins('03'));
+  assert.match(String(original.blockedReason), /PIS e COFINS por quantidade/);
+  assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_RETURN_TAX_NOT_SUPPORTED']);
+});
+
+test('FIS-87: a devolução de venda do Simples repete o IBS e a CBS da nota original, mesmo depois de a loja mudar as alíquotas', async (t) => {
+  at(t, '2027-03-05T15:00:00Z');
+  await setFiscal({ taxRegime: 'simples_nacional', crt: '1', simplesRates: { ibs: 0.0129, cbs: 1.1612 } });
+  const sale = await nfce({ clientTransactionId: 'fis87-com', items: [item({ unitPrice: 1000 })] });
+  const { simplesRates: _rates, ...withoutRates } = await settings();
+  await h.db.doc(`${S}/settings/fiscal`).set(withoutRates);
+  const bare = await nfce({ clientTransactionId: 'fis87-sem', items: [item({ unitPrice: 1000 })] });
+  await setFiscal({ simplesRates: { ibs: 0.02, cbs: 2 } });
+  const giveBack = async (id: string, original: Json) => {
+    const res = await nfe({ clientTransactionId: id, isReturn: true, referenceAccessKey: String(original.accessKey), items: [item({ unitPrice: 1000, originalItemNumber: 1 })] });
+    assert.equal(res.status, 201, res.text);
+    return readXmlBlock(readXmlItems(h.gov.lastNote)[0], 'IBSCBS');
+  };
+  const group = await giveBack('fis87-ret1', docOf(sale));
+  assert.deepEqual([readXmlTag(group, 'pIBSSN'), readXmlTag(group, 'pCBSSN')], ['0.0129', '1.1612']);
+  assert.equal(await giveBack('fis87-ret2', docOf(bare)), '', 'a venda saiu sem o grupo: a devolução também');
+});
+
+test('FIS-88: a exclusão do IBS e da CBS da base do ICMS assinada para outro estado não vale para o produto digitado', async (t) => {
+  at(t, '2027-03-02T15:00:00Z');
+  const signedElsewhere = {
+    version: 1, cnpj: SYNTHETIC_STORE_1_CNPJ, uf: 'MG', regime: 'regime_regular', confirmedAt: '2027-03-01T12:00:00.000Z', confirmedByName: 'Dono', reviewBy: '2027-09-01', hash: 'x',
+    profit: 'presumido', icmsPercent: 18, groups: {}, ncmRules: [], newProducts: { active: false }, excludeIbsCbsFromIcmsBase: true, icmsBaseProcessNumber: '0000000-00.2026.8.13.0000',
+  };
+  await setFiscal({ taxRegime: 'regime_regular', crt: '3', taxSetup: signedElsewhere });
+  await h.db.doc(`${S}/products/prod_racao_01`).update({ icmsPercent: 18, ...TAXES });
+  const sale = await nfce({ clientTransactionId: 'fis88', items: [item({ qty: 2 })] });
+  assert.equal(sale.status, 201, sale.text);
+  assert.deepEqual([sentTag('vBC', 'ICMS'), sentTag('infAdFisco')], ['300.00', '']);
+});
+
+test('FIS-89: a loja pausa a emissão ou troca de CNPJ ou de ambiente entre a conferência e a reserva do número: nada é enviado', async () => {
+  const changes: Array<[string, () => Promise<unknown>, string]> = [
+    ['pausa', () => setFiscal({ emissionPaused: true }), 'FISCAL_EMISSION_PAUSED'],
+    ['ambiente', () => setFiscal({ environment: 'producao' }), 'FISCAL_STORE_CHANGED'],
+    ['cnpj', () => h.db.doc(S).update({ cnpj: VALID_CNPJ }), 'FISCAL_STORE_CHANGED'],
+  ];
+  for (const [label, change, error] of changes) {
+    await h.resetAndSeed();
+    const { nfceNextNumber } = await settings();
+    const runTransaction = h.db.runTransaction;
+    h.db.runTransaction = async function interrupted(...args: Parameters<typeof runTransaction>) {
+      h.db.runTransaction = runTransaction;
+      await change();
+      return runTransaction.apply(h.db, args);
+    } as typeof runTransaction;
+    const res = await nfce({ clientTransactionId: `fis89-${label}` });
+    h.db.runTransaction = runTransaction;
+    assert.deepEqual([res.status, res.json?.error, sentCount(), (await settings()).nfceNextNumber], [409, error, 0, nfceNextNumber], label);
+  }
+});
+
+test('FIS-90: texto já escapado no nome do fornecedor é lido uma vez só', () => {
+  const key = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 9001 });
+  const { documents } = readDistributedDocuments(
+    [{ nsu: '000000000000001', schema: 'resNFe_v1.01', xml: `<resNFe><chNFe>${key}</chNFe><CNPJ>${VALID_CNPJ}</CNPJ><xNome>Pet &#38;lt;Sul&#38;gt; &#x26;amp; Cia</xNome><dhEmi>2026-12-20T10:00:00-03:00</dhEmi><vNF>100.00</vNF></resNFe>` }],
+    SYNTHETIC_STORE_1_CNPJ,
+  );
+  assert.equal(documents[0]?.issuerName, 'Pet &lt;Sul&gt; &amp; Cia');
 });

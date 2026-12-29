@@ -43,7 +43,9 @@ export function joinTaxTable(product: Product, setup: TaxSetup): { fields: Table
   if (isLeftoverCsosn(product, regime)) {
     notices.push(`O cadastro tinha o CSOSN ${digitsOf(product.csosn)}, que só vale no Simples. A nota passa a seguir a tabela.`);
   } else if (SPECIAL_SITUATIONS[regime].includes(situation)) choice.situation = situation;
-  else if (situation === '500' || situation === '60') Object.assign(fields, { stPaid: true, stPaidFrom: ST_FROM_OLD_RECORD });
+  else if (situation === '500' || situation === '60') {
+    if (!product.stPaid) Object.assign(fields, { stPaid: true, stPaidFrom: ST_FROM_OLD_RECORD });
+  }
   else if (situation === '40') choice.icms = 'isento';
   else if (situation === '20') choice.icms = 'reduzida';
   else if (regime !== 'mei' && situation !== '102' && situation !== '00') {
@@ -71,6 +73,8 @@ export function joinTaxTable(product: Product, setup: TaxSetup): { fields: Table
     choice.ibsCbsClass = classTrib;
   }
   if (ncm.length === 8 && Object.keys(choice).length > 0) fields.taxChoice = { ncm, ...choice };
+  // O ajuste de antes foi feito para outros códigos.
+  else if (product.taxChoice) fields.taxChoice = undefined;
   return { fields, notices };
 }
 

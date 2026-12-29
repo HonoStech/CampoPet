@@ -1,6 +1,7 @@
 /** Documentos da distribuição da SEFAZ (NF-e emitidas contra o CNPJ da loja) → notas recebidas do sistema. */
 import { isTaxCollected } from '../../src/lib/ibsCbsRates.ts';
 import { maskCnpj, maskDocument } from '../../src/lib/masking.ts';
+import { decodeXmlText } from '../../src/lib/nfeXmlParser.ts';
 import type { InboundDfeDocument } from '../../src/types/domain.ts';
 
 const tag = (xml: string, name: string) => xml.match(new RegExp(`<${name}>([^<]*)</${name}>`))?.[1]?.trim() || '';
@@ -28,19 +29,6 @@ export function isOrdinaryPurchase(xml: string): boolean {
   const cfops = [...xml.matchAll(/<prod\b[^>]*>[\s\S]*?<CFOP>(\d{4})<\/CFOP>[\s\S]*?<\/prod>/g)].map((m) => m[1]);
   return cfops.length > 0 && tag(xml, 'tpNF') !== '0' && ['', '1'].includes(tag(xml, 'finNFe')) && cfops.every((cfop) => PURCHASE_CFOP.test(cfop));
 }
-
-const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
-const decode = (text: string) =>
-  text
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#(\d+);/g, (_, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => ENTITIES[name]);
 
 function buildNote(accessKey: string, nsu: string, fields: Partial<InboundDfeDocument> & { issuer: string }): InboundDfeDocument {
   const { issuer, ...rest } = fields;
@@ -78,7 +66,7 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
       documents.push(
         buildNote(accessKey, nsu, {
           issuer: tag(xml, 'CNPJ') || tag(xml, 'CPF'),
-          issuerName: decode(tag(xml, 'xNome')) || 'Fornecedor',
+          issuerName: decodeXmlText(tag(xml, 'xNome')) || 'Fornecedor',
           issuedAt: tag(xml, 'dhEmi').slice(0, 10),
           totalBrl: Number(tag(xml, 'vNF')) || 0,
           ...deadlines(tag(xml, 'dhRecbto') || tag(xml, 'dhEmi')),
@@ -98,7 +86,7 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
       documents.push(
         buildNote(accessKey, nsu, {
           issuer: tag(issuer, 'CNPJ') || tag(issuer, 'CPF'),
-          issuerName: decode(tag(issuer, 'xNome')) || 'Fornecedor',
+          issuerName: decodeXmlText(tag(issuer, 'xNome')) || 'Fornecedor',
           destinationCnpj: storeCnpj,
           issuedAt,
           totalBrl: (isTaxCollected(issuedAt) && vNfTot > 0 ? vNfTot : vNf) || vNfTot,

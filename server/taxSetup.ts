@@ -153,7 +153,7 @@ async function joinProducts(db: Firestore, storeId: string, setup: TaxSetup): Pr
         const product = doc.data() as Product | undefined;
         const joined = product && !product.taxByTable ? joinTaxTable(product, setup) : null;
         if (!joined || 'outside' in joined) continue;
-        tx.update(doc.ref, { ...joined.fields, updatedAt: FieldValue.serverTimestamp() });
+        tx.update(doc.ref, { ...joined.fields, taxChoice: joined.fields.taxChoice ?? FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
         count += 1;
       }
       return count;
@@ -214,11 +214,12 @@ export async function setProductTaxes(
     if (scope === 'digitado') {
       // Os campos do cadastro recebem o que a tabela calculava: a nota só muda quando alguém editar os códigos.
       const taxes = resolveItemTaxes(product, setup);
-      if (ctx.taxRegime === 'regime_regular' && taxes.situation === '20') {
+      const lost = [taxes.situation === '20' && 'a redução da base do ICMS (CST 20)', taxes.fcpPercent && 'a alíquota do fundo de pobreza (FCP)', taxes.cBenef && 'o código de benefício fiscal (cBenef)'].filter(Boolean);
+      if (ctx.taxRegime === 'regime_regular' && lost.length > 0) {
         throw new FiscalError(
           422,
           'FISCAL_TAX_CHOICE_INVALID',
-          'Produto com base de ICMS reduzida (CST 20) precisa seguir a tabela: o cadastro digitado não guarda o percentual de redução.',
+          `Este produto precisa seguir a tabela: o cadastro digitado não guarda ${lost.join(' nem ')}.`,
         );
       }
       const official = ctx.taxRegime === 'regime_regular' ? officialIbsCbsRates(getCalendarDateSaoPaulo()) : undefined;

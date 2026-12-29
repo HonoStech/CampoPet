@@ -113,6 +113,20 @@ test('produto vendido por peso: o estoque conta quilos', () => {
   assert.deepEqual(weigh({ unit: 'SC', name: 'Milho moído' }, 40), { factor: 40 }, 'a resposta da loja fica valendo');
 });
 
+test('o peso que a nota traz vale mais que a resposta guardada: o saco pode ter mudado', () => {
+  const sacks = { ...firstItem({ name: 'Milho em grão', unit: 'SC', qty: 10 }), unitName: 'KG' };
+  assert.deepEqual(resolveStockWeight({ ...sacks, unitQuantity: 200 }, 20), { factor: 20 });
+  const heavier = resolveStockWeight({ ...sacks, unitQuantity: 250 }, 20);
+  assert.equal(heavier.factor, 25);
+  assert.match(String(heavier.question), /quantos quilos/);
+  // Vendido em saco e cobrado por quilo: 150 kg em 10 sacos, e a loja tinha respondido saco de 10 kg.
+  const byWeight = { ...firstItem({ name: 'Racao Premium', unit: 'KG', qty: 150 }), unitName: 'SC', unitQuantity: 10 };
+  assert.deepEqual(resolveStockUnits(byWeight, { confirmedFactor: 0.0666666667, isInStore: true }), { factor: 0.0666666667 });
+  const lighter = resolveStockUnits(byWeight, { confirmedFactor: 0.1, isInStore: true });
+  assert.equal(lighter.factor, 0.0666666667);
+  assert.match(String(lighter.question), /Quantas embalagens/);
+});
+
 test('cobrado por quilo e vendido em saco: o sistema sugere pelo peso e pergunta; sem embalagem, é venda por quilo', () => {
   const byWeight = (known: Parameters<typeof resolveStockUnits>[1], it: NoteItem = {}) => {
     const { factor, question } = resolveStockUnits(firstItem({ unit: 'KG', qty: 150, name: 'Racao caes adultos', ...it }), known);

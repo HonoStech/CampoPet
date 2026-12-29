@@ -177,3 +177,10 @@ test('desconto total com frete ou acréscimo nunca deixa vDesc maior que vProd (
   assert.deepEqual([zeroed.productCents, zeroed.discountCents, zeroed.totalCents], [500, 500, 0]);
 });
 
+test('o centavo redistribuído nunca vai para item que saiu de graça', () => {
+  const rates = { ibsState: 0.05, ibsCity: 0.05, cbs: 10.4 };
+  const free = item(100, { discountCents: 100, rates });
+  const cheap = item(5, { rates });
+  const total = splitTaxIncludedItems([free, free, free, cheap, cheap, cheap]).reduce((sum, line) => sum + line.totalCents, 0);
+  assert.equal(total, 14, 'a nota fica a um centavo dos 15 que o cliente pagou');
+});

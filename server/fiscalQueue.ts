@@ -227,7 +227,7 @@ export async function retryStoreJobs(
   actorUid: string,
 ): Promise<{ processed: number; authorized: number; remaining: number }> {
   const [snap, ctx] = await Promise.all([
-    adminDb.collection('fiscalJobs').where('storeId', '==', storeId).limit(200).get(),
+    adminDb.collection('fiscalJobs').where('storeId', '==', storeId).get(),
     loadFiscalContext(adminDb, storeId),
   ]);
   const queue = snap.docs
@@ -246,20 +246,23 @@ export async function retryStoreJobs(
   return { processed, authorized, remaining: queue.length };
 }
 
+const RESUME_AT_ONCE = 50;
 const isWaitingForTaxes = (job: FiscalJob | undefined) =>
   job?.kind === 'issue' && job.status === 'needs_action' && ['FISCAL_TAX_SETUP_REQUIRED', 'FISCAL_ITEM_TAX_PENDING'].includes(job.lastErrorCode || '');
 
 /** A loja completou os impostos: as notas que só esperavam por isso voltam para a fila. */
 export async function resumeTaxJobs(storeId: string): Promise<number> {
-  const snap = await adminDb.collection('fiscalJobs').where('storeId', '==', storeId).limit(200).get();
+  const snap = await adminDb.collection('fiscalJobs').where('storeId', '==', storeId).where('status', '==', 'needs_action').get();
   const stopped = snap.docs.filter((d) => isWaitingForTaxes(d.data() as FiscalJob));
-  await Promise.all(
-    stopped.map(({ ref }) =>
-      adminDb.runTransaction(async (tx) => {
-        if (!isWaitingForTaxes((await tx.get(ref)).data() as FiscalJob | undefined)) return;
-        tx.update(ref, { status: 'waiting', attempts: 0, nextAttemptAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp() });
-      }),
-    ),
-  );
+  for (let i = 0; i < stopped.length; i += RESUME_AT_ONCE) {
+    await Promise.all(
+      stopped.slice(i, i + RESUME_AT_ONCE).map(({ ref }) =>
+        adminDb.runTransaction(async (tx) => {
+          if (!isWaitingForTaxes((await tx.get(ref)).data() as FiscalJob | undefined)) return;
+          tx.update(ref, { status: 'waiting', attempts: 0, nextAttemptAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp() });
+        }),
+      ),
+    );
+  }
   return stopped.length;
 }

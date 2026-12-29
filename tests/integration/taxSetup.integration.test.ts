@@ -412,4 +412,32 @@ test('IMP-14: produto com base reduzida (CST 20) não pode voltar aos códigos d
   assert.equal(productOf('insumo').taxByTable, true);
 });
 
+test('IMP-15: produto com FCP ou código de benefício não volta aos códigos digitados, que não guardam os dois', async () => {
+  await goRegular();
+  await addProduct('coleira', { taxByTable: true });
+  await addProduct('isento', { ncm: '23091000', taxByTable: true });
+  const { groups } = suggestTaxSetup();
+  await configure({ ...REGULAR, fcpPercent: 2, groups: { ...groups, racao_pet: { icms: 'isento', cBenef: 'SP070001' } } });
+  for (const [id, reason] of [['coleira', /FCP/], ['isento', /benefício/]] as const) {
+    const res = await adjust(id, 'digitado', {}, 'managerS1');
+    assert.deepEqual([res.status, res.json?.error], [422, 'FISCAL_TAX_CHOICE_INVALID'], res.text);
+    assert.match(String(res.json?.message), reason);
+    assert.equal(productOf(id).taxByTable, true);
+  }
+});
 
+test('IMP-16: ao voltar para a tabela, o ajuste antigo não derruba o código novo, e a prova do ICMS-ST continua a mesma', async () => {
+  await configure({}, false);
+  await addProduct('comum', { taxByTable: false, csosn: '102', cfop: '5102', taxChoice: { ncm: '42010090', situation: '400' } });
+  await addProduct('xampu', { ncm: '33051000', taxByTable: false, csosn: '500', cfop: '5405', cest: '2001700', stPaid: true, stPaidFrom: 'NF-e 77 de Distribuidora' });
+  await configure();
+  assert.deepEqual([productOf('comum').taxByTable, productOf('comum').taxChoice, (await sentTaxes('comum'))[0]], [true, undefined, '102']);
+  assert.deepEqual([productOf('xampu').stPaid, productOf('xampu').stPaidFrom], [true, 'NF-e 77 de Distribuidora']);
+});
+
+test('IMP-17: a loja completa os impostos, e volta para a fila toda nota que esperava por eles, sem limite de 200', async () => {
+  const job = (n: number, code: string) =>
+    h.db.doc(`fiscalJobs/${SYNTHETIC_STORE_1}__p${String(n).padStart(3, '0')}`).set({ storeId: SYNTHETIC_STORE_1, orderId: `p${n}`, kind: 'issue', status: 'needs_action', attempts: 1, lastErrorCode: code, nextAttemptAtMs: null, createdAtMs: n });
+  for (let n = 0; n < 230; n += 1) await job(n, n < 210 ? '539' : 'FISCAL_ITEM_TAX_PENDING');
+  assert.equal(await queue.resumeTaxJobs(SYNTHETIC_STORE_1), 20);
+});
