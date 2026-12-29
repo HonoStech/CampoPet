@@ -295,7 +295,7 @@ export const PurchaseEntryForm: React.FC<PurchaseEntryFormProps> = ({ purchase, 
 function entryMessage(purchase: PurchasePreview, itemsCount: number, toCheck: string[]): string {
   const shown = toCheck.slice(0, 5).join(', ') + (toCheck.length > 5 ? ` e mais ${toCheck.length - 5}` : '');
   const done = itemsCount === 0 ? 'encerrada sem lançar itens' : `${itemsCount} ${itemsCount === 1 ? 'item lançado' : 'itens lançados'} no estoque`;
-  return `NF-e ${purchase.number} de ${purchase.supplierName}: ${done}.${toCheck.length > 0 ? ` Falta conferir o preço em Catálogo de: ${shown}.` : ''}`;
+  return `NF-e ${purchase.number} de ${purchase.supplierName}: ${done}.${toCheck.length > 0 ? ` Falta definir o preço de: ${shown}. O proprietário ou o gerente faz isso em Catálogo.` : ''}`;
 }
 
 interface PurchaseEntryPanelProps {

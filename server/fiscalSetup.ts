@@ -41,7 +41,7 @@ export async function readFiscalSetup(storeId: string): Promise<FiscalSetupStep[
       detail:
         config.taxSetupProblem ||
         (config.taxRegime === 'mei'
-          ? 'No MEI os códigos já vêm prontos: CSOSN 102 e CFOP 5102.'
+          ? 'O MEI não precisa configurar: o sistema já usa os códigos dele, CSOSN 102 e CFOP 5102.'
           : 'Tabela confirmada. Os produtos novos entram nela sozinhos.'),
     },
     {
@@ -76,14 +76,14 @@ export async function readFiscalSetup(storeId: string): Promise<FiscalSetupStep[
     },
     {
       id: 'issue',
-      title: 'Emitir as notas sozinho',
+      title: 'Ligar a emissão automática',
       isDone: config.automation.issue.enabled,
       isOptional: true,
       detail: config.automation.issue.suspendedReason || 'Pede a ciência do proprietário. Sem ela, alguém escolhe em cada venda.',
     },
     {
       id: 'inbound',
-      title: 'Lançar as notas de compra sozinho',
+      title: 'Ligar a entrada automática de notas',
       isDone: config.automation.inbound.enabled,
       isOptional: true,
       detail: config.automation.inbound.suspendedReason || 'Pede a ciência do proprietário. Sem ela, alguém confere e lança cada nota.',

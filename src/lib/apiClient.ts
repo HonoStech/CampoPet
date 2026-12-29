@@ -948,6 +948,7 @@ export function testFiscalConnectionViaServer(storeId: string): Promise<{
   sefazStatus: 'online' | 'unstable' | 'offline' | 'unconfigured';
   cStat: string;
   message: string;
+  services: Array<{ label: string; ok: boolean; cStat: string; message: string }>;
   latencyMs: number;
   checkedAt: string;
   mode: 'live' | 'demo';

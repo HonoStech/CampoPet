@@ -65,7 +65,7 @@ export const PlanOrder: React.FC<PlanOrderProps> = ({ selection, onChange }) => 
               <span>
                 <span className="font-semibold">{cycle === 'annual' ? 'Anual' : 'Mensal'}</span>
                 <span className={`block text-xs ${SOFT_TEXT}`}>
-                  {cycle === 'annual' ? 'Paga 12 meses de uma vez. O plano sai cerca de 2 meses mais barato.' : 'Paga um mês por vez.'}
+                  {cycle === 'annual' ? 'Paga 12 meses de uma vez. O plano sai cerca de 2 meses mais barato. Os adicionais não têm desconto.' : 'Paga um mês por vez.'}
                 </span>
               </span>
             </label>

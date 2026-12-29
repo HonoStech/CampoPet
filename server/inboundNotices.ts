@@ -16,13 +16,17 @@ export const captureScope = (ctx: FiscalContext) => `${ctx.issuer.cnpj}|${ctx.en
 /** Sem `problem`, a busca voltou a funcionar e o aviso some. `isDone`: a SEFAZ acabou de ser consultada. */
 export async function scheduleCapture(storeId: string, atMs = Date.now(), { problem = '', isDone = false } = {}): Promise<void> {
   await captureScheduleRef(storeId).set(
-    { storeId, nextAtMs: atMs, problem, ...(isDone ? { lastSearchAtMs: Date.now() } : {}), updatedAt: FieldValue.serverTimestamp() },
+    { storeId, nextAtMs: atMs, problem, ...(isDone ? { lastSearchAtMs: Date.now(), offlineSinceMs: 0 } : {}), updatedAt: FieldValue.serverTimestamp() },
     { merge: true },
   );
 }
 
 /** Antecedência do aviso de que falta confirmar ou recusar a compra. */
 const REMINDER_MS = 15 * 24 * 60 * 60 * 1000;
+/** Antecedência do aviso de que falta dar ciência. */
+const ACKNOWLEDGE_REMINDER_MS = 3 * 24 * 60 * 60 * 1000;
+/** A SEFAZ costuma voltar em poucas horas: antes disso, o aviso só assustaria. */
+const OUTAGE_MS = 6 * 60 * 60 * 1000;
 /** Faltando isto para o fim do prazo da ciência, a rotina automática já devia ter dado conta. */
 const STUCK_MS = 5 * 24 * 60 * 60 * 1000;
 const MAX_NOTES = 500;
@@ -132,6 +136,11 @@ export async function confirmInboundNotices(
 }
 
 const MESSAGES = {
+  acknowledge: {
+    one: 'O prazo da ciência está acabando',
+    many: 'O prazo da ciência está acabando',
+    action: 'Toque para dar ciência ou recusar. Depois do prazo, a SEFAZ não aceita mais a ciência.',
+  },
   awaiting: { one: 'Nova nota contra o seu CNPJ', many: 'Novas notas contra o seu CNPJ', action: 'Toque para dar ciência ou recusar.' },
   acknowledged: { one: 'Ciência registrada na SEFAZ', many: 'Ciências registradas na SEFAZ', action: 'Toque para conferir se a compra é sua.' },
   unanswered: {
@@ -182,6 +191,27 @@ export async function reportCaptureProblem(ctx: FiscalContext, atMs: number, pro
   const isKnown = (await captureScheduleRef(ctx.storeId).get()).data()?.problem === problem;
   await scheduleCapture(ctx.storeId, atMs, { problem });
   if (!isKnown) push(ctx, { title: 'A busca de notas parou', body: `${problem} Toque para abrir o sistema.`, tag: 'inbound-problem' }, correlationId);
+}
+
+/** Motivo para mostrar quando a SEFAZ está fora do ar há horas; vazio enquanto a queda é recente. */
+export async function describeOutage(storeId: string): Promise<string> {
+  const ref = captureScheduleRef(storeId);
+  const since = Number((await ref.get()).data()?.offlineSinceMs) || Date.now();
+  await ref.set({ offlineSinceMs: since }, { merge: true });
+  if (Date.now() - since < OUTAGE_MS) return '';
+  const from = new Date(since).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' });
+  return `A SEFAZ não responde desde ${from}. O sistema tenta de novo a cada 15 minutos.`;
+}
+
+/** Avisa uma vez cada nota sem ciência no fim do prazo. A que acabou de chegar já tem o próprio aviso. */
+export async function remindAcknowledgement(ctx: FiscalContext, arrived: InboundDfeDocument[], correlationId: string): Promise<void> {
+  const isNew = new Set(arrived.map((n) => n.id));
+  const limit = new Date(Date.now() + ACKNOWLEDGE_REMINDER_MS).toISOString();
+  const notes = (await listAwaitingAcknowledgement(ctx)).filter(
+    (n) => !n.acknowledgeReminderAt && !isNew.has(n.id) && String(n.acknowledgeBy) <= limit,
+  );
+  await Promise.all(notes.map((n) => inbound(ctx.storeId).doc(n.id).update({ acknowledgeReminderAt: new Date().toISOString() })));
+  announceInbound(ctx, 'acknowledge', notes, correlationId);
 }
 
 /** Avisa uma vez cada compra sem resposta que está perto do fim do prazo. */

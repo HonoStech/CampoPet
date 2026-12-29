@@ -103,7 +103,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
           {
             id: 'trial_fin',
             label: '4. Financeiro & Recompra',
-            detail: 'Contas a pagar/receber + alertas preditivos',
+            detail: 'Contas a pagar e a receber e Curva ABC',
             action: () => onNavigate('financial'),
           },
         ]
@@ -135,7 +135,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
             },
             {
               id: 'st_upsell',
-              label: '5. Add-on Fiscal / Bloqueio',
+              label: '5. Módulo fiscal / Bloqueio',
               detail: 'Mostre módulo bloqueado ou ative +Fiscal acima',
               action: () => onNavigate('fiscal'),
             },
@@ -201,7 +201,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               {
                 id: 'pro_billing',
                 label: '5. Planos & Faturamento Anual',
-                detail: 'Mostre desconto anual (~18% off) e medidores ilimitados',
+                detail: 'Mostre o preço anual e os limites do plano',
                 action: () => onNavigate('billing'),
               },
             ];

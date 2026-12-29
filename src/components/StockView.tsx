@@ -1040,10 +1040,10 @@ export const StockView: React.FC<StockViewProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-[#2C3618]">
-            Estoque, Granel, Lotes FEFO e XML
+            Estoque, Granel, Lotes e XML
           </h1>
           <p className="mt-1 text-sm text-[#4E5C2E]">
-            Conversão de saco fechado para granel, saída FEFO (primeiro que vence), entrada por XML e Curva ABC.
+            Conversão de saco fechado para granel, saída pelo lote que vence primeiro, entrada por XML e Curva ABC.
           </p>
         </div>
         {!readOnly && (
@@ -1076,7 +1076,7 @@ export const StockView: React.FC<StockViewProps> = ({
       <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-1.5">
         {[
           { id: 'balances', label: 'Saldos & Granel', icon: Scale },
-          { id: 'batches', label: 'Lotes e Validade (FEFO)', icon: CalendarClock },
+          { id: 'batches', label: 'Lotes e Validade', icon: CalendarClock },
           { id: 'xml', label: 'Importar XML Fornecedor', icon: FileSpreadsheet },
           { id: 'abc', label: 'Curva ABC & Compras', icon: TrendingUp },
           { id: 'movements', label: 'Movimentações', icon: ClipboardList },
@@ -1116,7 +1116,7 @@ export const StockView: React.FC<StockViewProps> = ({
                     Conversão rápida para venda a granel (kg)
                   </h2>
                   <p className="text-xs text-[#4E5C2E]">
-                    Abra um saco fechado do lote FEFO para abastecer o estoque fracionado por quilo.
+                    Abra um saco fechado do lote que vence primeiro para abastecer o estoque fracionado por quilo.
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1253,7 +1253,7 @@ export const StockView: React.FC<StockViewProps> = ({
             <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
               <div>
                 <h2 className="text-base font-semibold text-[#2C3618]">
-                  Gestão de lotes e validades (FEFO)
+                  Gestão de lotes e validades
                 </h2>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#4E5C2E] tabular-nums">
                   <span>{activeBatchCount} ativo(s)</span>
@@ -1307,7 +1307,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   Nenhum lote cadastrado ainda.
                 </p>
                 <p className="mt-1 text-xs text-[#4E5C2E]">
-                  Importe um XML de fornecedor ou faça um lançamento manual para acompanhar validades FEFO.
+                  Importe um XML de fornecedor ou faça um lançamento manual para acompanhar as validades.
                 </p>
                 {!readOnly && (
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
@@ -1401,7 +1401,7 @@ export const StockView: React.FC<StockViewProps> = ({
                             </span>
                           ) : expiringSoon ? (
                             <span className="font-semibold text-[#8C5310]">
-                              Prioridade FEFO ({days}d)
+                              Vender primeiro ({days}d)
                             </span>
                           ) : b.expiresAt === NO_EXPIRY_DATE ? (
                             <span className="text-[#8C5310]">Sem validade informada</span>
@@ -1652,7 +1652,7 @@ export const StockView: React.FC<StockViewProps> = ({
 
                     <div>
                       <label className="block text-xs font-medium text-[#4E5C2E]">
-                        Lote a abrir (ordem FEFO — vence antes)
+                        Lote a abrir (o que vence antes vem primeiro)
                       </label>
                       <select
                         value={selectedSourceBatchId}
@@ -2116,7 +2116,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   Fatoramento de lote (múltiplo de 5)
                 </h2>
                 <p className="text-xs text-[#4E5C2E]">
-                  Desmembre um lote ativo em múltiplos de 5, 10 ou 15 preservando a validade FEFO.
+                  Desmembre um lote ativo em múltiplos de 5, 10 ou 15 preservando a validade.
                 </p>
               </div>
               <button
@@ -2166,7 +2166,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   <>
                     <div>
                       <label className="block text-xs font-medium text-[#4E5C2E]">
-                        Lote de origem (ordem FEFO)
+                        Lote de origem (o que vence antes vem primeiro)
                       </label>
                       <select
                         value={factorSourceBatchId}

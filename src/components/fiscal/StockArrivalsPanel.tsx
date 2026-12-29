@@ -83,22 +83,22 @@ export const StockArrivalsPanel: React.FC<StockArrivalsPanelProps> = ({ storeId,
   const turnOff = () =>
     void run(async () => {
       await setFiscalAutomationViaServer(storeId, 'inbound', { enabled: false });
-      return 'Aceite manual ligado. As notas novas esperam a sua ciência e o seu lançamento.';
+      return 'Entrada manual ligada. As notas novas esperam a sua ciência e o seu lançamento.';
     });
 
   if (!arrivals) return null;
   const { automation, notifications, unreadCount } = arrivals;
   const modes = [
-    { label: 'Aceite manual', isOn: !automation.enabled, choose: turnOff },
-    { label: 'Aceite automático', isOn: automation.enabled, choose: openTerm },
+    { label: 'Entrada manual', isOn: !automation.enabled, choose: turnOff },
+    { label: 'Entrada automática', isOn: automation.enabled, choose: openTerm },
   ];
   return (
-    <section aria-label="Aceite de NF-e e entradas no estoque" className={`${CARD} space-y-4 text-[#2C3618] dark:text-[#F4F1E6]`}>
+    <section aria-label="Notas de compra e entradas no estoque" className={`${CARD} space-y-4 text-[#2C3618] dark:text-[#F4F1E6]`}>
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#DFD6BE] pb-4 dark:border-[#323A27]">
         <div className="min-w-0 max-w-2xl flex-1 basis-72 space-y-1">
           <h2 className={`${TITLE} flex flex-wrap items-center gap-2`}>
             <Bell className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" aria-hidden="true" />
-            Aceite de NF-e e entradas no estoque
+            Notas de compra e entradas no estoque
             {unreadCount > 0 && (
               <span className="rounded-md bg-[#B55835] px-2 py-0.5 text-[11px] font-bold tabular-nums text-[#FFFDF7]">{countLabel(unreadCount, 'nova', 'novas')}</span>
             )}
@@ -107,7 +107,7 @@ export const StockArrivalsPanel: React.FC<StockArrivalsPanelProps> = ({ storeId,
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {hasFiscalFeature && isOwner && (
-            <div role="group" aria-label="Modo de aceite das notas" className="inline-flex rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-0.5 dark:border-[#323A27] dark:bg-[#161A12]">
+            <div role="group" aria-label="Modo de entrada das notas" className="inline-flex rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-0.5 dark:border-[#323A27] dark:bg-[#161A12]">
               {modes.map(({ label, isOn, choose }) => (
                 <button
                   key={label}

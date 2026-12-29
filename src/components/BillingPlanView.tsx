@@ -21,6 +21,7 @@ import type { AddonId, AddonTerms, BillingCycle, BillingInvoice, OrganizationSub
 import { AddonOrderDialog } from './contracting/AddonOrderDialog.tsx';
 import { CheckoutLink } from './contracting/CheckoutLink.tsx';
 import { PlanCheckoutModal } from './contracting/PlanCheckoutModal.tsx';
+import { SupportContact } from './contracting/SupportContact.tsx';
 import { saveBlob } from './fiscal/panel.ts';
 
 interface BillingPlanViewProps {
@@ -260,6 +261,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       {checkout && (
         <PlanCheckoutModal storeId={storeId} initialSelection={checkout} onClose={() => setCheckout(null)} onOrdered={handleOrdered} />
       )}
+      <SupportContact className={SOFT} />
       {addonOrder && (
         <AddonOrderDialog
           terms={addonOrder.terms}

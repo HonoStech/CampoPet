@@ -271,7 +271,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
             >
               <CreditCard className="h-3.5 w-3.5" />
-              Meu Plano e Faturamento
+              Meu Plano &amp; Uso
             </button>
           </div>
         )}

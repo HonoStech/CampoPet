@@ -21,7 +21,7 @@ const ROLE_SCOPES: Array<{ role: UserRole; scope: string }> = [
   { role: 'admin', scope: 'Tudo, inclusive o plano, a equipe e os pagamentos.' },
   { role: 'manager', scope: 'Vendas, estoque, notas, financeiro e transferências.' },
   { role: 'cashier', scope: 'Balcão, abertura e fechamento do caixa e pedidos.' },
-  { role: 'stockist', scope: 'Catálogo, notas de compra, lotes e granel.' },
+  { role: 'stockist', scope: 'Consulta ao catálogo, notas de compra, lotes e granel. O preço fica com o proprietário e o gerente.' },
 ];
 
 export function TeamPanel({ storeId, members, invites, role, actorUid, seats, onRefresh }: TeamPanelProps) {
@@ -80,8 +80,8 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
         <h2 className={TITLE}>Equipe e convites</h2>
         {seats && (
           <p className={`${TEXT} tabular-nums`}>
-            Pessoas com acesso e convites em aberto, em todas as lojas: <strong>{seats.used}</strong> de{' '}
-            <strong>{seats.limit === -1 ? 'quantas precisar' : seats.limit}</strong>
+            Pessoas com acesso e convites em aberto, em todas as lojas: <strong>{seats.used}</strong>
+            {seats.limit === -1 ? ' (sem limite no plano)' : <> de <strong>{seats.limit}</strong></>}
           </p>
         )}
       </div>

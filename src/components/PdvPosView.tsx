@@ -1077,7 +1077,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       );
       startNextSale();
       setFeedback(
-        `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa FEFO automática.`,
+        `Venda ${res.order.orderNumber} finalizada (${formatBRL(res.order.totalBrl)}) com baixa automática no lote que vence primeiro.`,
       );
       await onRefresh();
     } catch (err) {

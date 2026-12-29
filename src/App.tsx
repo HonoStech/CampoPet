@@ -45,6 +45,7 @@ import { EntryModeSwitcher } from './components/EntryModeSwitcher.tsx';
 import type { StockTab } from './components/StockView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
+import { SupportContact } from './components/contracting/SupportContact.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
@@ -1418,6 +1419,7 @@ export default function App() {
                 <strong>Motivo:</strong> {orgBilling.suspensionReason}
               </p>
             )}
+            <SupportContact className="mt-3 text-sm text-[#2C3618]" />
             <button
               type="button"
               onClick={() => logOut()}

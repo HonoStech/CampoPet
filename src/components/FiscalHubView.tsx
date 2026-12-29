@@ -48,7 +48,7 @@ import { FiscalCompanyPanel } from './fiscal/FiscalCompanyPanel.tsx';
 import { FiscalJobsPanel } from './fiscal/FiscalJobsPanel.tsx';
 import { InboundPanel } from './fiscal/InboundPanel.tsx';
 import { LegacyNoteModal } from './fiscal/LegacyNoteModal.tsx';
-import { saveBlob } from './fiscal/panel.ts';
+import { saveBlob, SECONDARY, WARNING } from './fiscal/panel.ts';
 import { ServiceInvoicePanel } from './fiscal/ServiceInvoicePanel.tsx';
 import { SetupSteps } from './fiscal/SetupSteps.tsx';
 import { TaxSetupPanel } from './fiscal/TaxSetupPanel.tsx';
@@ -116,7 +116,7 @@ const STATUS_BADGES: Record<FiscalDocumentStatus, { label: string; cls: string }
   processing: { label: 'Processando', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200' },
   pending_contingency: { label: 'Contingência', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200' },
   canceled: { label: 'Cancelada', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-200' },
-  rejected: { label: 'Rejeitada SEFAZ', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-200' },
+  rejected: { label: 'Recusada pela SEFAZ', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-200' },
   inutilized: { label: 'Inutilizada', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
 };
 
@@ -138,13 +138,16 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const isOwner = role === 'admin';
   const canSell = SELLERS.includes(role);
   const canManage = MANAGERS.includes(role);
-  const [tab, setTab] = useState<FiscalTab>('docs');
+  const [openTab, setTab] = useState<FiscalTab>('docs');
+  /** Sem o módulo no plano, a nota já emitida continua sendo da loja: dá para consultar, baixar e cancelar. */
+  const tab: FiscalTab = hasFiscalFeature ? openTab : 'docs';
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Config sanitizada do servidor
   const [serverConfig, setServerConfig] = useState<SanitizedFiscalConfigDTO | null>(null);
+  const [isConfigMissing, setIsConfigMissing] = useState(false);
   const [jobs, setJobs] = useState<FiscalJobView[]>([]);
 
   // Status SEFAZ
@@ -206,13 +209,15 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   }, [fiscalDocuments]);
 
   const loadConfig = useCallback(async () => {
-    if (!hasFiscalFeature || !storeId) return;
+    if (!storeId) return;
+    setIsConfigMissing(false);
     try {
       setServerConfig((await fetchStoreFiscalConfig(storeId)).config);
     } catch (err) {
+      setIsConfigMissing(true);
       setErrorMsg(classifyError(err).userMessage);
     }
-  }, [hasFiscalFeature, storeId]);
+  }, [storeId]);
 
   const loadJobs = useCallback(async () => {
     if (!hasFiscalFeature || !storeId || !canSell) return;
@@ -468,29 +473,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     }
   };
 
-  if (!hasFiscalFeature) {
-    return (
-      <div className="mx-auto max-w-3xl rounded-2xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-8 text-center">
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#E6EED4] dark:bg-[#232D19] text-[#3D4C20] dark:text-[#A9C27B]">
-          <Lock className="h-6 w-6" />
-        </div>
-        <h1 className="mt-4 text-xl font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Hub Fiscal
-        </h1>
-        <p className="mt-2 text-sm text-[#5B673D] dark:text-[#A7B293]">
-          Emita notas de produto e de serviço direto na SEFAZ e no sistema nacional da NFS-e. Disponível nos planos Essential e Pro ou no adicional fiscal.
-        </p>
-        <button
-          type="button"
-          onClick={onUpgradeClick}
-          className="mt-5 inline-flex items-center gap-2 rounded-xl bg-[#3D4C20] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#2F3B18] cursor-pointer"
-        >
-          Ver planos e habilitar módulo fiscal
-        </button>
-      </div>
-    );
-  }
-
   const emittedCount = usageMeters?.fiscalDocumentsCount || docsList.length;
 
   return (
@@ -509,6 +491,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             </div>
             <p className="mt-1 text-xs text-[#5B673D] dark:text-[#A7B293]">
               CNPJ emitente: <span className="font-mono font-semibold">{serverConfig?.cnpjMasked || maskCnpj(currentStore?.cnpj)}</span>
+              {hasFiscalFeature && <>
               {' · '}Certificado A1:{' '}
               <span className="font-semibold">
                 {serverConfig?.certificate.installed
@@ -520,6 +503,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                 {serverConfig?.emissionPaused ? 'pausada' : serverConfig?.automation.issue.enabled ? 'automática' : 'manual'}
               </span>
               {' · '}Notas no mês: <span className="font-mono font-semibold">{emittedCount}/{fiscalQuota < 0 ? '∞' : fiscalQuota}</span>
+              </>}
             </p>
             {fiscalQuota > 0 && emittedCount >= fiscalQuota * 0.8 && (
               <p className="mt-1 text-xs font-semibold text-[#9A5B13] dark:text-[#E0B36A]">
@@ -566,7 +550,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               )}
             </div>
 
-            {canSell && <>
+            {canSell && hasFiscalFeature && <>
             <button
               type="button"
               disabled={busy}
@@ -590,20 +574,22 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         </div>
 
         {sefazCheck && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F7F3E7] dark:bg-[#161A12] px-3 py-2 text-xs">
-            <span className="flex items-center gap-2 font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-              {sefazCheck.ok ? (
-                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-              ) : (
-                <AlertTriangle className="h-4 w-4 text-rose-600" />
-              )}
-              SEFAZ/{sefazCheck.uf || '—'}
-              {sefazCheck.cStat ? ` [${sefazCheck.cStat}]` : ''}: {sefazCheck.message}
-            </span>
-            <span className="font-mono text-[11px] text-[#5B673D] dark:text-[#A7B293]">
-              {(sefazCheck.latencyMs / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} s
-            </span>
-          </div>
+          <ul role="status" className="mt-3 space-y-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F7F3E7] dark:bg-[#161A12] px-3 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
+            {sefazCheck.services.map((service) => (
+              <li key={service.label} className="flex items-center gap-2 font-medium">
+                {service.ok ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+                )}
+                {service.label}, SEFAZ/{sefazCheck.uf || '—'}
+                {service.cStat ? ` [${service.cStat}]` : ''}: {service.message}
+              </li>
+            ))}
+            <li className="text-[#5B673D] dark:text-[#A7B293]">
+              As abas Notas de compra e Notas de serviço usam sistemas nacionais, e cada uma avisa quando o dela não responde.
+            </li>
+          </ul>
         )}
 
         {/* Abas principais */}
@@ -617,7 +603,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             { id: 'automation', label: 'Manual ou automática', icon: Zap },
             { id: 'company', label: 'Empresa e certificado', icon: ShieldCheck },
             ...(serverConfig?.supportsInutilization ? [{ id: 'inutilizar', label: 'Inutilizar numeração', icon: Ban }] : []),
-          ].filter((item) => TAB_ROLES[item.id as FiscalTab]?.includes(role) ?? true).map((item) => {
+          ].filter((item) => (hasFiscalFeature || item.id === 'docs') && (TAB_ROLES[item.id as FiscalTab]?.includes(role) ?? true)).map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -652,7 +638,25 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
         </div>
       )}
 
-      {serverConfig && canManage && (
+      {!hasFiscalFeature && (
+        <div className={`${WARNING} flex flex-wrap items-center justify-between gap-3`}>
+          <span>
+            O plano atual não inclui a emissão de notas. As que a loja já emitiu continuam aqui para consultar, baixar e cancelar no prazo. O pacote do mês traz também as notas de serviço.
+          </span>
+          <button type="button" onClick={onUpgradeClick} className={SECONDARY}>
+            Ver planos com emissão
+          </button>
+        </div>
+      )}
+      {isConfigMissing && !serverConfig && (
+        <div className={`${WARNING} flex flex-wrap items-center justify-between gap-3`}>
+          <span>A configuração fiscal não abriu. Sem ela, as outras abas ficam vazias.</span>
+          <button type="button" onClick={() => void loadConfig()} className={SECONDARY}>
+            Tentar de novo
+          </button>
+        </div>
+      )}
+      {serverConfig && canManage && hasFiscalFeature && (
         <SetupSteps
           storeId={storeId}
           config={serverConfig}
@@ -690,11 +694,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               onChange={(e) => setFilterStatus(e.target.value as '' | FiscalDocumentStatus)}
               className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]"
             >
-              <option value="">Todos status</option>
+              <option value="">Todas as situações</option>
               <option value="authorized">Autorizada</option>
               <option value="processing">Processando</option>
               <option value="canceled">Cancelada</option>
-              <option value="rejected">Rejeitada</option>
+              <option value="rejected">Recusada</option>
               <option value="inutilized">Inutilizada</option>
             </select>
             <div className="flex gap-1.5">
@@ -804,7 +808,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                           onClick={() => handleRefreshDocStatus(doc)}
                           className="inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2 py-1 text-[11px] font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
                         >
-                          <RefreshCw className="h-3 w-3" /> Status
+                          <RefreshCw className="h-3 w-3" /> Situação
                         </button>
                         <button
                           type="button"
@@ -822,7 +826,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         >
                           <Printer className="h-3 w-3" /> DANFE PDF
                         </button>
-                        {canManage && doc.status === 'authorized' && doc.model === '55' && (
+                        {canManage && hasFiscalFeature && doc.status === 'authorized' && doc.model === '55' && (
                           <button
                             type="button"
                             disabled={busy}
@@ -832,7 +836,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                             <FileText className="h-3 w-3" /> CC-e
                           </button>
                         )}
-                        {canSell && doc.status === 'authorized' && !doc.isReturn && (
+                        {canSell && hasFiscalFeature && doc.status === 'authorized' && !doc.isReturn && (
                           <button
                             type="button"
                             disabled={busy}

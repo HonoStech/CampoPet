@@ -283,12 +283,12 @@ export const InboundPanel: React.FC<InboundPanelProps> = ({
               <button type="button" disabled={busy} onClick={turnOff} className="font-semibold underline cursor-pointer">
                 Desligar
               </button>
+            ) : isOwner ? (
+              <button type="button" disabled={busy} onClick={openTerm} className="font-semibold underline cursor-pointer">
+                Ler o termo e ligar a automática
+              </button>
             ) : (
-              isOwner && (
-                <button type="button" disabled={busy} onClick={openTerm} className="font-semibold underline cursor-pointer">
-                  Ler o termo e ligar a automática
-                </button>
-              )
+              <span className="font-normal">Só o proprietário da loja liga a entrada automática.</span>
             )}
           </p>
           {config.automation.inbound.suspendedReason && (
@@ -303,7 +303,7 @@ export const InboundPanel: React.FC<InboundPanelProps> = ({
           )}
           {isLate && (
             <p role="alert" className={WARNING}>
-              A busca automática devia ter rodado em {formatDateTimeBR(schedule!.nextSearchAt)} e não rodou. Use "Buscar e lançar no estoque" e avise o suporte do sistema.
+              A busca automática devia ter rodado em {formatDateTimeBR(schedule!.nextSearchAt)} e não rodou. Use "Buscar e lançar no estoque" e avise o CampoPet. Os contatos estão em Meu Plano & Uso.
             </p>
           )}
           {schedule?.problem && (

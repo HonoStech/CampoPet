@@ -1064,6 +1064,8 @@ export interface InboundDfeDocument {
    */
   acknowledgeBy?: string;
   answerBy?: string;
+  /** Aviso de que o prazo da ciência está acabando, enviado uma vez. */
+  acknowledgeReminderAt?: string;
   /** Aviso de que o prazo da resposta final está acabando, enviado uma vez. */
   answerReminderAt?: string;
   /** CNPJ da loja e ambiente em que a nota foi recebida. */

@@ -86,7 +86,7 @@ export const XmlEntryTab: React.FC<XmlEntryTabProps> = ({ storeId, variants, rea
           <p className={TEXT}>
             Escolha o arquivo XML da nota. O sistema acha os produtos, calcula o custo por unidade, cria os lotes com a validade e pergunta só o que a nota não prova. O que você responder vale para as próximas notas do mesmo fornecedor.
           </p>
-          <p className={TEXT}>Com o certificado A1 instalado, as notas chegam sozinhas em Hub Fiscal &gt; Notas de compra.</p>
+          <p className={TEXT}>No plano com notas fiscais e o certificado A1 instalado, as notas chegam sozinhas em Hub Fiscal &gt; Notas de compra.</p>
         </div>
         <div className="flex flex-wrap gap-2">
           {readOnly ? (

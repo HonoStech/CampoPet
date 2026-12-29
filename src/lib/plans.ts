@@ -126,7 +126,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
 export const ADDON_CATALOG: Record<AddonId, AddonDefinition> = {
   addon_fiscal: {
     id: 'addon_fiscal',
-    name: 'Add-on Fiscal NFC-e / NF-e',
+    name: 'Módulo Fiscal NFC-e / NF-e',
     description: 'Libera a emissão de notas, a busca das notas de compra e 150 notas por mês.',
     monthlyPriceBrl: FISCAL_ADDON_BRL,
     eligiblePlans: ['starter'],

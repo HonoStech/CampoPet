@@ -176,7 +176,7 @@ export function checkEntitlement(
       allowed: false,
       code: 'SUBSCRIPTION_INACTIVE',
       reason:
-        'Sua assinatura ou período de teste expirou. Regularize em "Meu Plano e Faturamento" para continuar.',
+        'Sua assinatura ou período de teste expirou. Regularize em "Meu Plano & Uso" para continuar.',
       upgradePlanId: subscription.planId,
     };
   }
@@ -189,7 +189,7 @@ export function checkEntitlement(
     return {
       allowed: false,
       code: 'FEATURE_NOT_INCLUDED',
-      reason: `Recurso disponível a partir do plano ${PLAN_CATALOG[upgradePlanId].name}${addonId ? ` ou via add-on ${ADDON_CATALOG[addonId].name}` : ''}.`,
+      reason: `Recurso disponível a partir do plano ${PLAN_CATALOG[upgradePlanId].name}${addonId ? ` ou com o adicional ${ADDON_CATALOG[addonId].name}` : ''}.`,
       upgradePlanId,
       addonId,
     };

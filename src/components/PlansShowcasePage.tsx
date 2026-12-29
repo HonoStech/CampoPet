@@ -516,12 +516,10 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                   <h3 className="text-lg font-bold">Contato enviado com sucesso!</h3>
                 </div>
                 <p className="text-sm text-[#2C3618] leading-relaxed">
-                  Obrigado, <strong>{submittedInfo.fullName}</strong>. Recebemos seu telefone (<strong>{submittedInfo.phone}</strong>) e registramos sua solicitação na aba exclusiva da CampoPet (protocolo <span className="font-mono">{submittedInfo.leadId}</span>).
+                  Obrigado, <strong>{submittedInfo.fullName}</strong>. Recebemos o seu contato e vamos responder pelo telefone <strong>{submittedInfo.phone}</strong>.
                 </p>
                 <p className="text-xs text-[#4E5C2E]">
-                  {submittedInfo.emailDelivered
-                    ? `Uma cópia também foi encaminhada por e-mail para ${submittedInfo.destinationEmail}.`
-                    : `Sua solicitação já está salva para o e-mail ${submittedInfo.destinationEmail} e no painel administrativo CampoPet.`}
+                  Protocolo: <span className="font-mono">{submittedInfo.leadId}</span>
                 </p>
                 <div className="flex flex-wrap gap-3 pt-1">
                   <a

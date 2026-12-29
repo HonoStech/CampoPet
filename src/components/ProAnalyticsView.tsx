@@ -116,7 +116,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
       setBranchName('');
       setBranchCity(EMPTY_CITY);
       setBranchCnpj('');
-      setFeedback(`Filial "${res.store.name}" criada e vinculada à organização.`);
+      setFeedback(`Filial "${res.store.name}" criada. Para entrar nela, escolha a loja no alto da tela.`);
       await onRefresh();
     } catch (err) {
       if (err instanceof ApiEntitlementError) onEntitlementError(err);

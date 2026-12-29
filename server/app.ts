@@ -2994,7 +2994,8 @@ export function createApiApp(): express.Express {
       if (webhookUrlRaw) {
         try {
           const parsedUrl = new URL(webhookUrlRaw);
-          if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:') {
+          // Nome e telefone de quem pediu contato não saem em conexão aberta.
+          if (parsedUrl.protocol === 'https:') {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 6000);
             try {

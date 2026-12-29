@@ -25,6 +25,7 @@ import {
 } from '../types/domain.ts';
 import { WARNING } from './fiscal/panel.ts';
 import { OrderNoteModal } from './OrderNoteModal.tsx';
+import { RecurringOrdersPanel } from './RecurringOrdersPanel.tsx';
 import { RegisterSelect } from './RegisterSelect.tsx';
 
 interface OrdersViewProps {
@@ -270,6 +271,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           </button>
         </div>
       )}
+
+      {!readOnly && <RecurringOrdersPanel storeId={storeId} />}
 
       {/* Filtros */}
       <div className="space-y-3">

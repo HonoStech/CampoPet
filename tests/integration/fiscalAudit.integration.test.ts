@@ -354,6 +354,16 @@ test('FIS-17: teste de conexão só informa "em operação" quando a SEFAZ confi
   };
   const online = await check('2026-12-20T10:00:00Z');
   assert.deepEqual([online.ok, online.cStat, online.sefazStatus], [true, '107', 'online']);
+  assert.deepEqual((online.services as Json[]).map((s) => [s.label, s.ok]), [['NFC-e', true], ['NF-e', true]]);
+
+  // Só a NF-e fora do ar: a tela diz qual das duas parou.
+  h.gov.handler = (request, answer) => {
+    if (request.service === 'status' && !/nfce/i.test(request.host)) throw connectionLost(false);
+    return answer();
+  };
+  const partial = await check('2026-12-20T10:30:00Z');
+  assert.deepEqual([partial.ok, partial.sefazStatus], [false, 'offline']);
+  assert.deepEqual((partial.services as Json[]).map((s) => [s.label, s.ok]), [['NFC-e', true], ['NF-e', false]]);
 
   h.gov.handler = () => soapReply('NFeStatusServico4', '<retConsStatServ><cStat>108</cStat><xMotivo>Servico Paralisado Momentaneamente</xMotivo></retConsStatServ>');
   const paused = await check('2026-12-20T11:00:00Z');

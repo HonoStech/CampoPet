@@ -96,6 +96,7 @@ import {
   listAwaitingAcknowledgement,
   listOpenInbound,
   listReview,
+  remindAcknowledgement,
   remindUnanswered,
   scheduleCapture,
 } from './inboundNotices.ts';
@@ -140,13 +141,32 @@ export interface FiscalSearchFilters {
   refresh?: boolean;
 }
 
-export interface FiscalSefazStatusResult {
+interface SefazServiceCheck {
+  label: string;
   ok: boolean;
-  environment: FiscalEnvironment;
-  uf: string;
   sefazStatus: 'online' | 'unstable' | 'offline' | 'unconfigured';
   cStat: string;
   message: string;
+}
+
+/** Cada modelo de nota tem o próprio endereço na SEFAZ: um pode cair com o outro no ar. */
+async function checkSefazService(ctx: FiscalContext, model: '55' | '65'): Promise<SefazServiceCheck> {
+  const label = model === '65' ? 'NFC-e' : 'NF-e';
+  try {
+    ctx.gateway.assertReady();
+    const { online, code, message } = await ctx.gateway.serviceStatus(model);
+    return { label, ok: online, sefazStatus: online ? 'online' : 'unstable', cStat: code, message };
+  } catch (err) {
+    if (!(err instanceof FiscalError)) throw err;
+    const sefazStatus = err instanceof GovConnectionError ? 'offline' : err.statusCode === 400 ? 'unconfigured' : 'unstable';
+    return { label, ok: false, sefazStatus, cStat: err.sefazCode || '', message: err.message };
+  }
+}
+
+export interface FiscalSefazStatusResult extends Omit<SefazServiceCheck, 'label'> {
+  environment: FiscalEnvironment;
+  uf: string;
+  services: SefazServiceCheck[];
   latencyMs: number;
   checkedAt: string;
   mode: 'live' | 'demo';
@@ -868,7 +888,7 @@ export class FiscalService {
     );
   }
 
-  /** Pergunta à SEFAZ se o serviço está no ar. O resultado vale por 3 minutos: consultas repetidas são bloqueadas. */
+  /** Pergunta à SEFAZ se a NFC-e e a NF-e estão no ar. O resultado vale por 3 minutos: consultas repetidas são bloqueadas. */
   async testConnection(storeId: string, correlationId: string): Promise<FiscalSefazStatusResult> {
     await assertStoreEntitlement(storeId, 'fiscal');
     const ctx = await this.loadStoreFiscalContext(storeId);
@@ -877,33 +897,21 @@ export class FiscalService {
     if (cached && Date.now() - cached.at < STATUS_CACHE_MS) return cached.result;
 
     const startedAt = Date.now();
-    const base = { environment: ctx.environment, uf: ctx.uf, mode: ctx.isDemo ? ('demo' as const) : ('live' as const) };
-    let result: FiscalSefazStatusResult;
-    try {
-      ctx.gateway.assertReady();
-      const status = await ctx.gateway.serviceStatus('65');
-      result = {
-        ...base,
-        ok: status.online,
-        sefazStatus: status.online ? 'online' : 'unstable',
-        cStat: status.code,
-        message: status.message,
-        latencyMs: Date.now() - startedAt,
-        checkedAt: new Date().toISOString(),
-      };
-      statusCache.set(cacheKey, { at: Date.now(), result });
-    } catch (err) {
-      if (!(err instanceof FiscalError)) throw err;
-      result = {
-        ...base,
-        ok: false,
-        sefazStatus: err instanceof GovConnectionError ? 'offline' : err.statusCode === 400 ? 'unconfigured' : 'unstable',
-        cStat: err.sefazCode || '',
-        message: err.message,
-        latencyMs: Date.now() - startedAt,
-        checkedAt: new Date().toISOString(),
-      };
-    }
+    const services = await Promise.all((['65', '55'] as const).map((model) => checkSefazService(ctx, model)));
+    const shown = services.find((s) => !s.ok) ?? services[0];
+    const result: FiscalSefazStatusResult = {
+      environment: ctx.environment,
+      uf: ctx.uf,
+      mode: ctx.isDemo ? 'demo' : 'live',
+      ok: shown.ok,
+      sefazStatus: shown.sefazStatus,
+      cStat: shown.cStat,
+      message: shown.message,
+      services,
+      latencyMs: Date.now() - startedAt,
+      checkedAt: new Date().toISOString(),
+    };
+    if (services.every((s) => s.cStat)) statusCache.set(cacheKey, { at: Date.now(), result });
     logStructured('info', 'fiscal.connection.tested', correlationId, { storeId, ok: result.ok, sefazStatus: result.sefazStatus });
     return result;
   }
@@ -2852,7 +2860,7 @@ export class FiscalService {
       const awaiting = new Set((arrived.length > 0 ? await listAwaitingAcknowledgement(ctx) : []).map((n) => n.id));
       announceInbound(ctx, 'awaiting', arrived.filter((n) => awaiting.has(n.id)), correlationId);
     }
-    if (canSearch) await remindUnanswered(ctx, correlationId);
+    if (canSearch) await Promise.all([remindAcknowledgement(ctx, arrived, correlationId), remindUnanswered(ctx, correlationId)]);
     const soonest = Date.now() + 60_000;
     if (!ctx.isDemo) await scheduleCapture(ctx.storeId, hasMoreToAcknowledge ? soonest : Math.max(nextSearchAtMs, soonest), { isDone: canSearch });
     return { nextSearchAtMs, startDate: queue.inboundStartDate };

@@ -13,7 +13,7 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
   bulk_fractioning:
     'Venda por peso e conversão de embalagem fechada em estoque a granel. O saldo a granel não guarda o lote nem a validade da embalagem de origem.',
   fefo_batches:
-    'Controle de lotes e validade, com aviso de vencidos e do que vence em até 30 dias. No caixa, sai primeiro o lote que vence antes, e lote vencido não é vendido. Pedidos do catálogo e transferências entre lojas baixam o saldo sem escolher o lote.',
+    'Controle de lotes e validade, com aviso de vencidos e do que vence em até 30 dias. No caixa, sai primeiro o lote que vence antes, e lote vencido não é vendido. Pedidos do catálogo baixam o saldo sem escolher o lote.',
   customers_pets:
     'Cadastro de clientes, pets (com a data da próxima vacina) e propriedades rurais, com exportação dos dados do cliente e anonimização a pedido. O sistema não envia lembretes ao cliente.',
   register_cash_control: 'Abertura, entradas e retiradas de dinheiro e fechamento de caixa, com o total vendido no turno.',
@@ -31,7 +31,7 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
     'Lançamento e baixa de contas a pagar e a receber da loja, junto com o fiado do caixa. Não inclui conciliação bancária nem integração contábil.',
   predictive_repurchase: 'Lista de clientes sem compra há 20 dias ou mais, ou com fiado em aberto.',
   multi_store:
-    'Mais de uma loja da mesma empresa na mesma conta. O proprietário troca de loja sem novo login. Gerente, caixa e estoquista trabalham em uma loja só. Cada loja tem estoque, caixa, clientes e notas próprios, e os números são mostrados por loja. É possível transferir saldo de estoque entre elas; a transferência não leva lote nem validade e não emite nota.',
+    'Mais de uma loja da mesma empresa na mesma conta. O proprietário troca de loja sem novo login. Gerente, caixa e estoquista trabalham em uma loja só. Cada loja tem estoque, caixa, clientes e notas próprios, e os números são mostrados por loja. É possível transferir saldo de estoque entre elas, com o lote, a validade e o custo; a transferência não emite nota.',
   tax_audit_intelligence:
     'Conferência do cadastro fiscal dos produtos: aponta NCM ausente ou inválido e itens para revisar com o contador. Não substitui o contador.',
   advanced_reports: 'Curva ABC dos produtos pelo valor em estoque e valor perdido com lotes vencidos.',
@@ -184,7 +184,7 @@ g) **mais de uma troca na resposta dada a uma nota de compra, como confirmar, re
 h) **devolução de nota com substituição tributária destacada, IPI ou adiamento do imposto (diferimento), ou emitida quando a loja estava em outro regime de impostos;**
 i) **a partir de 1º de março de 2027, venda para produtor rural ou empresa com inscrição estadual de produto que tenha adiamento do IBS e da CBS;**
 j) **os campos do preço final ao consumidor que a Nota Técnica 2026.012 passa a exigir em 2027, até o órgão publicar o formato e nós atualizarmos o sistema.**
-14.3. Nesses casos, a loja precisa usar outro meio. O sistema recusa a nota e diz o motivo.
+14.3. Nesses casos, a loja precisa usar outro meio. Quando o sistema percebe o caso pelos dados da nota, ele recusa e diz o motivo. **Se a sua loja se encaixa em algum item desta lista, fale com o contador antes de emitir.**
 14.4. Dependemos dos sistemas da SEFAZ, da Receita Federal e das prefeituras. Se eles pararem ou mudarem as regras, a emissão pode parar até o ajuste.
 14.5. Quando a lei mudar, trabalhamos para adaptar o sistema. Se a mudança impedir o uso de item contratado, vale a cláusula 2.10.
 ## 15. Disponibilidade e suporte
@@ -224,7 +224,7 @@ d) copiar, revender, alugar ou tentar extrair o código do sistema, salvo quando
 e) enviar vírus, sobrecarregar o sistema ou coletar dados com robôs;
 f) publicar na loja virtual conteúdo ilegal ou que viole direito de alguém;
 g) cadastrar dados pessoais sem motivo permitido em lei.
-19.2. **Podemos suspender o acesso em caso de uso proibido, de risco à segurança ou de ordem de autoridade.** Explicamos o motivo e damos prazo para corrigir. Em caso urgente, suspendemos primeiro e explicamos em seguida. Você pode pedir a revisão da decisão por {{prestador_contato}}. A suspensão dura só o necessário.
+19.2. **Podemos suspender o acesso em caso de uso proibido, de risco à segurança ou de ordem de autoridade.** Explicamos o motivo e damos prazo para corrigir. O motivo e o prazo aparecem na tela do proprietário. Em caso urgente, suspendemos primeiro e explicamos em seguida. Você pode pedir a revisão da decisão por {{prestador_contato}}. A suspensão dura só o necessário.
 19.3. Qualquer pessoa pode avisar sobre conteúdo ilegal em uma loja virtual por {{prestador_contato}}. Analisamos o aviso, ouvimos a loja quando for possível e informamos a decisão.
 ## 20. Dados pessoais e sigilo
 20.1. O Anexo de Segurança e Proteção de Dados explica quais dados tratamos, para quê, com quem e por quanto tempo.

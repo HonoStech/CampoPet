@@ -106,7 +106,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             Painel da Loja
           </h1>
           <p className="mt-1 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
-            Acompanhamento de PDV, clientes, estoque por lote FEFO, reposição e saúde fiscal/financeira.
+            Acompanhamento de PDV, clientes, estoque por lote, reposição e saúde fiscal/financeira.
           </p>
         </div>
 
@@ -133,7 +133,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             className="inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-4 py-2 text-sm font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F1EBDB] dark:hover:bg-[#272E20] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <CreditCard className="h-4 w-4 text-[#3D4C20] dark:text-[#A9C27B]" />
-            Meu Plano
+            Meu Plano &amp; Uso
           </button>
           <button
             type="button"
@@ -271,7 +271,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             <div className="flex items-center gap-2">
               <CalendarClock className="h-4 w-4 text-[#B55835] dark:text-[#E5987C]" />
               <h2 className="text-base font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                Lotes próximos do vencimento (FEFO)
+                Lotes próximos do vencimento
               </h2>
             </div>
             <button
@@ -314,7 +314,9 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                         <AlertTriangle className="h-3.5 w-3.5" />
                         {expired
                           ? 'Vencido (bloqueado)'
-                          : `Vence em ${days} dias`}
+                          : days === 0
+                            ? 'Vence hoje'
+                            : `Vence em ${days} ${days === 1 ? 'dia' : 'dias'}`}
                       </p>
                       <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                         {formatDateBR(b.expiresAt)}

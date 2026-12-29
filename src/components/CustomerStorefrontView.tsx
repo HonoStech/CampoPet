@@ -758,7 +758,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     }
     const nextDate = String(updates.nextDeliveryDate ?? sub.nextDeliveryDate ?? '').trim();
     if (nextDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
-      setErrorBanner('Data da próxima entrega inválida (use AAAA-MM-DD).');
+      setErrorBanner('Data da próxima compra inválida (use AAAA-MM-DD).');
       return;
     }
 
@@ -1032,7 +1032,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   Tudo para seu pet, jardim e criação com entrega na região.
                 </h1>
                 <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#4E5C2E] sm:text-base">
-                  Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e ative a entrega recorrente{recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
+                  Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e peça a compra recorrente{recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
                 </p>
                 <div className="mt-6 flex flex-wrap items-center gap-3">
                   <button
@@ -1707,8 +1707,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 Compra Recorrente e Previsão de Consumo
               </h1>
               <p className="mt-1 text-sm text-[#4E5C2E]">
-                Ajuste a frequência, pause ou antecipe suas entregas programadas
-                {recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
+                A loja vê esta lista e combina com você cada nova compra
+                {recurringDiscountPercent > 0 ? `, com ${recurringPercentLabel} de desconto` : ''}. Nada é cobrado nem enviado sozinho.
               </p>
             </div>
 
@@ -1801,7 +1801,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                         <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[#DFD6BE] pt-3 text-xs tabular-nums">
                           <div>
-                            <p className="text-[#4E5C2E]">Próxima entrega</p>
+                            <p className="text-[#4E5C2E]">Próxima compra</p>
                             <p className="font-semibold text-[#2C3618]">
                               {formatDateBR(sub.nextDeliveryDate)}
                             </p>
@@ -1849,7 +1849,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             }
                             className="rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
                           >
-                            Antecipar entrega
+                            Quero antes
                           </button>
                           <button
                             type="button"
@@ -1944,7 +1944,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
               {livePublicStore && demoAnimals.length === 0 ? (
                 <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-4 text-xs text-[#4E5C2E]">
-                  Nenhum animal vinculado ainda ao seu perfil nesta loja. Após o primeiro pedido, o lojista pode associar os pets para lembretes de ração e vacinas.
+                  Nenhum animal vinculado ainda ao seu perfil nesta loja. Depois do primeiro pedido, a loja pode cadastrar os seus pets, com a data da próxima vacina.
                 </div>
               ) : (
                 <>
@@ -2238,7 +2238,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       <span>
                         Ativar <strong>Compra Recorrente</strong>
                         {recurringDiscountPercent > 0
-                          ? ` (${recurringPercentLabel} de desconto contínuo, não cumulativo com o desconto Pix)`
+                          ? ` (${recurringPercentLabel} de desconto, não cumulativo com o desconto Pix)`
                           : ''}
                       </span>
                     </label>

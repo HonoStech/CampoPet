@@ -424,6 +424,46 @@ test('CAP-12: perto do fim dos 90 dias, a loja é avisada uma vez para confirmar
   assert.equal((await notices()).unanswered.length, 0);
 });
 
+test('CAP-29: nota sem ciência avisa uma vez, três dias antes do fim dos 10 dias', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
+  h.gov.inbound = [summary(205, { ageMs: 4 * DAY })];
+  await runClock();
+  assert.match((await received(phone, 1))[0].title, /Nova nota contra o seu CNPJ/);
+  skipTime(t, 2 * DAY);
+  await runClock();
+  await received(phone, 1);
+  skipTime(t, 1.5 * DAY);
+  await runClock();
+  const last = (await received(phone, 2)).at(-1)!;
+  assert.match(last.title, /O prazo da ciência está acabando/);
+  assert.match(last.body, /NF-e 205/);
+  skipTime(t, 4 * DAY + 2 * 3600_000);
+  await runClock();
+  await received(phone, 2);
+});
+
+test('CAP-30: SEFAZ fora do ar por 6 horas avisa uma vez, e o aviso some quando ela volta', async (t) => {
+  const phone = makeDevice();
+  await register(phone);
+  h.gov.handler = () => {
+    throw connectionLost(false);
+  };
+  await runClock();
+  assert.equal((await notices()).problem, '', 'queda recente não assusta ninguém');
+  for (const hours of [7, 8]) {
+    skipTime(t, hours * 3600_000);
+    await runClock();
+    assert.match((await notices()).problem, /A SEFAZ não responde desde/);
+  }
+  const [push] = await received(phone, 1);
+  assert.match(push.body, /tenta de novo a cada 15 minutos/);
+  h.gov.handler = null;
+  skipTime(t, 9 * 3600_000);
+  await runClock();
+  assert.equal((await notices()).problem, '');
+});
+
 test('CAP-13: se a conexão cai no meio, o que já veio fica guardado e o resto vem depois', async (t) => {
   h.gov.inbound = Array.from({ length: 70 }, (_, i) => summary(2000 + i));
   h.gov.handler = (request, answer) => {

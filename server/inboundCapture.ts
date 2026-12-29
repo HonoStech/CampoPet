@@ -4,7 +4,7 @@ import { adminDb } from './firebaseAdmin.ts';
 import { isInboundAutomatic, loadFiscalContext, type FiscalContext } from './fiscalContext.ts';
 import { fiscalService } from './fiscalProvider.ts';
 import { FiscalError } from './fiscalErrors.ts';
-import { captureScheduleRef, reportCaptureProblem, scheduleCapture } from './inboundNotices.ts';
+import { captureScheduleRef, describeOutage, reportCaptureProblem, scheduleCapture } from './inboundNotices.ts';
 import { logStructured } from './logger.ts';
 import { GovConnectionError } from './sefaz/transport.ts';
 
@@ -46,7 +46,8 @@ async function captureStore(storeId: string, correlationId: string): Promise<boo
     const nextAtMs = Date.now() + (isOffline ? 15 : 6 * 60) * MINUTE;
     let problem = '';
     if (err instanceof EntitlementError) problem = `O módulo fiscal não está ativo no plano da loja. ${err.message}`;
-    else if (err instanceof FiscalError && !isOffline) problem = err.message;
+    else if (isOffline) problem = await describeOutage(storeId);
+    else if (err instanceof FiscalError) problem = err.message;
     if (ctx && problem) await reportCaptureProblem(ctx, nextAtMs, problem, correlationId);
     else await scheduleCapture(storeId, nextAtMs);
     logStructured('warn', 'fiscal.inbound.capture_failed', correlationId, { storeId, message: err instanceof Error ? err.message : 'erro' });
