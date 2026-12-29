@@ -9,7 +9,10 @@ A contratação nasce fechada. Enquanto está fechada, a página de planos mostr
 1. **Hospedagem**: grave `APP_URL` (com `https://`), `MERCADOPAGO_SAAS_ACCESS_TOKEN` e `MERCADOPAGO_WEBHOOK_SECRET`.
 2. **Mercado Pago**: em *Suas integrações*, abra a aplicação e cadastre em *Webhooks*, no modo produção, o endereço `https://<seu site>/api/webhooks/mercadopago`. Marque **Pagamentos**, **Planos e assinaturas** e **Chargebacks (contestações)**. A chave que o painel mostrar é a `MERCADOPAGO_WEBHOOK_SECRET`.
 3. **Regras do banco**: publique com `npm run deploy:rules`.
-4. **No sistema**: entre como administrador geral e abra a aba **Contratação e cobrança**. Preencha os dados da empresa que presta o serviço, leia o contrato, marque as confirmações e abra a contratação. O sistema não abre enquanto faltar um item.
+4. **Login do Google**: no console do Firebase, em *Authentication*, autorize o domínio do site. Sem isso ninguém consegue entrar para contratar.
+5. **No sistema**: entre como administrador geral e abra a aba **Contratação e cobrança**. Preencha os dados da empresa que presta o serviço, leia o contrato, marque as confirmações e abra a contratação. O sistema não abre enquanto faltar um item.
+
+Antes de divulgar, contrate o plano mais barato de verdade, com outra conta e um CNPJ seu que ainda não tenha loja no sistema, confira se a loja foi criada e desista em **Meu Plano & Uso**: o valor volta. É a única forma de provar o caminho inteiro com o Mercado Pago real.
 
 Peça a um advogado que leia os termos antes de abrir. O texto está em `server/contractTermText.ts`. Ao mudar uma palavra, mude também `TERMS_VERSION`: quem já aceitou continua com a cópia que aceitou, e a próxima compra pede um aceite novo.
 

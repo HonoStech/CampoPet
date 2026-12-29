@@ -61,6 +61,7 @@ import {
   formatDateBR,
   formatKg,
   makeSafeId,
+  textFilter,
   todayIsoDate,
 } from '../lib/utils.ts';
 import {
@@ -315,7 +316,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   }, [products]);
 
   const filteredProducts = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const matches = textFilter(searchTerm);
     return products.filter((p) => {
       if (!p.active) return false;
       if (selectedCategoryId !== 'ALL' && p.categoryId !== selectedCategoryId) {
@@ -324,13 +325,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
       if (selectedSpecies !== 'ALL' && p.subdivision !== selectedSpecies) {
         return false;
       }
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.brand.toLowerCase().includes(q) ||
-        p.subdivision.toLowerCase().includes(q) ||
-        p.categoryName.toLowerCase().includes(q)
-      );
+      return matches(p.name, p.brand, p.subdivision, p.categoryName);
     });
   }, [products, searchTerm, selectedCategoryId, selectedSpecies]);
 

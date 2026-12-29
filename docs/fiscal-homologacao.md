@@ -4,6 +4,8 @@ Leva cerca de meia hora. Nada aqui tem valor fiscal, desde que o ambiente fique 
 
 **Nunca mande o certificado nem a senha por conversa, e-mail ou WhatsApp.** Os dois entram só na tela do sistema.
 
+O **Hub Fiscal** mostra no alto o que ainda falta, e cada item leva à tela certa. O quadro some quando tudo o que é obrigatório estiver pronto.
+
 ## Antes de começar
 
 - Certificado A1 (arquivo `.pfx` ou `.p12`) do CNPJ da loja e a senha dele.
@@ -22,6 +24,8 @@ No **Hub Fiscal**, aba **Empresa e certificado**:
 5. Envie o certificado e a senha em **Enviar certificado**.
 6. Toque em **Testar conexão com a SEFAZ**. O esperado é "serviço em operação".
 
+Na aba **Impostos**, o proprietário responde uma vez, por categoria de produto, de preferência com o contador ao lado. Antes de confirmar, o sistema mostra o que muda em cada produto. Sem a tabela confirmada a venda é feita, mas a nota espera. O MEI não configura nada.
+
 ## 2. Notas de teste
 
 | Faça | O que deve acontecer |
@@ -37,7 +41,7 @@ Se uma nota for recusada, o sistema mostra o código da SEFAZ e o que corrigir. 
 
 ## 3. Conferência do contador
 
-Baixe o XML das notas de teste e mande ao contador. Ele confere NCM, CFOP, CST ou CSOSN, ICMS, PIS/COFINS e IBS/CBS.
+Baixe o XML das notas de teste e mande ao contador. Ele confere NCM, CFOP, CST ou CSOSN, ICMS, PIS/COFINS e IBS/CBS. O que estiver errado se corrige na aba **Impostos**, na categoria, no NCM ou só naquele produto.
 
 Empresa do Simples: peça também as **alíquotas efetivas de IBS e CBS**, obrigatórias nas notas a partir de 01/03/2027.
 
@@ -54,8 +58,10 @@ Com o certificado instalado, o sistema busca de hora em hora as NF-e que os forn
 1. Em **Notas de compra**, toque em **Ativar notificações** e depois em **Enviar teste**. Repita em cada aparelho que deve avisar. No iPhone, antes é preciso adicionar o sistema à tela de início.
 2. Escolha como dar a ciência:
    - **Manual** (padrão): cada nota nova abre uma janela no sistema e uma notificação no aparelho. O lojista toca em **Dar ciência** ou **Não reconheço**.
-   - **Automática**: o proprietário lê o termo e aceita. O sistema dá a ciência, avisa, e alguém da loja toca em **Estou ciente**. Fica registrado quem leu e quando.
+   - **Automática**: o proprietário lê o termo e aceita. O sistema dá a ciência, lança a compra no estoque, avisa, e alguém da loja toca em **Estou ciente**. Fica registrado quem leu e quando.
 3. Peça a um fornecedor que emita uma NF-e de **homologação** contra o CNPJ da loja. Ela deve aparecer em até uma hora.
+
+4. Lance a compra no estoque. O sistema soma nos produtos que já existem, calcula o custo e cria os novos com os impostos pela tabela da loja. Ele só pergunta o que a nota não prova, como quantas unidades vêm na caixa, e guarda a resposta para a próxima compra. O produto novo fica fora da venda até a loja dar o preço, a menos que o proprietário tenha escolhido o contrário na aba **Impostos**.
 
 | Prazo, contado da autorização da nota | O que fazer |
 |---|---|
@@ -95,6 +101,7 @@ Em 26/12/2026, no ambiente de homologação e **sem certificado de empresa**:
 
 - `npm run fiscal:conexao` mostra quais órgãos este servidor alcança. Rode na hospedagem real: alguns órgãos só aceitam conexões do Brasil. Se um endereço aparecer como "SEM RESPOSTA", rode de novo: o do Amazonas, por exemplo, derruba parte das conexões.
 - O servidor reenvia as notas pendentes e busca as notas de compra enquanto está no ar, desde que rode com `NODE_ENV=production`. Se a hospedagem o desliga quando ninguém usa, configure `FISCAL_TICK_SECRET` e um agendador que chame `POST /api/internal/fiscal/tick` a cada 5 minutos. O mesmo endereço também confere os pagamentos do plano, repete as devoluções que falharam e apaga os registros de acesso com mais de 6 meses.
+- Loja no Paraná: a NF-e em produção exige o código do responsável técnico (CSRT). A empresa do sistema pede o código na página da SEFAZ do estado e grava em `FISCAL_TECH_CSRT_PR`, junto com os quatro campos `FISCAL_TECH_*`.
 - As notificações não precisam de conta nem de chave externa: o servidor cria as próprias chaves no primeiro uso. Ele precisa alcançar `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com` e `*.notify.windows.com`, e o sistema precisa estar em HTTPS.
 - Antes de publicar esta versão e antes de desligar um emissor antigo, rode `npm run audit:producao`. Ele lista:
   - as notas que o serviço antigo recebeu e não respondeu. Esta versão não recebe mais a resposta dele: veja no painel antigo se cada nota foi emitida e resolva em **Notas emitidas > Resolver**, com a chave de acesso ou com "A nota não existe no painel". Faça isso enquanto o painel antigo ainda abre;

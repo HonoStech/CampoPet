@@ -31,6 +31,7 @@ import {
   formatDateBR,
   lookupCep,
   makeSafeId,
+  textFilter,
   todayIsoDate,
   validateCpfOrCnpjFormat,
 } from '../lib/utils.ts';
@@ -42,6 +43,7 @@ import type {
   RuralProperty,
   UserRole,
 } from '../types/domain.ts';
+import { CUSTOMER_SEARCH } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface CustomersViewProps {
@@ -132,17 +134,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const canManageCreditAndLgpd =
     effectiveRole === 'admin' || effectiveRole === 'manager';
 
-  const filteredCustomers = customers.filter((c) => {
-    if (filterType !== 'ALL' && c.personType !== filterType) return false;
-    const q = searchTerm.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      c.name.toLowerCase().includes(q) ||
-      c.document.toLowerCase().includes(q) ||
-      c.whatsapp.toLowerCase().includes(q) ||
-      c.city.toLowerCase().includes(q)
-    );
-  });
+  const matches = textFilter(searchTerm);
+  const filteredCustomers = customers.filter(
+    (c) => (filterType === 'ALL' || c.personType === filterType) && matches(c.name, ...CUSTOMER_SEARCH.wordsOf(c)),
+  );
 
   const loadCustomerDetails = async (customer: Customer) => {
     const reqId = ++detailsReqIdRef.current;

@@ -1,0 +1,57 @@
+# Regras para quem trabalha neste projeto (pessoas e agentes de código)
+
+Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma cópia antiga já foi enviada por cima do trabalho pronto e o servidor parou de iniciar.
+
+## Antes de começar
+
+1. Trabalhe na branch `claude/sharp-sagan-2j5nn0`. A `main` está desatualizada até a junção dela.
+2. Rode `git pull` antes de editar e de novo antes de enviar.
+3. Envie só os arquivos que você mudou, em commits pequenos. Nunca exporte o projeto inteiro por cima da branch e nunca use `git push --force`.
+4. Em conflito, junte as duas versões. Não escolha a sua inteira.
+
+## O que não pode voltar
+
+- Notaas e NNotas. A nota fiscal vai direto à SEFAZ e ao sistema nacional de NFS-e (`server/sefaz/`, `server/nfse.ts`).
+- E-mail fixo de administrador geral. O acesso vem da permissão da conta (`scripts/set-super-admin.ts`).
+- Produtos, clientes ou receitas de exemplo em loja nova.
+- Chave, senha ou certificado no código.
+
+## Em andamento
+
+Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
+
+- Claude, 29/12: correções da conferência dos fiscais. Arquivos: `server/app.ts` (venda, caixa, filiais), `server/inboundEntry.ts`, `server/stockTransfer.ts`, `server/storeTeam.ts`, `server/emissionTaxes.ts`, `server/contractTermText.ts`, `src/components/` (`CatalogView`, `StockView`, `PdvPosView`, `FinancialView`, `DashboardHome`, `contracting/`), `src/lib/purchaseItem.ts`, `src/lib/nfeXmlParser.ts`, `src/lib/taxTable.ts`.
+
+## Decisões já tomadas
+
+- A partir de 01/03/2027 o IBS e a CBS entram na base do ICMS por padrão. A loja só exclui assinando a escolha na tabela de impostos, e a devolução repete a nota original.
+
+- Módulo fiscal avulso: R$ 89,90 por mês (`src/lib/plans.ts`).
+- Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
+- O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).
+- O contrato aceito no site está em `server/contractTermText.ts`. Se mudar o que o sistema faz, confira se o texto continua verdadeiro.
+- Preço, estoque, limite do plano e permissão são conferidos no servidor e em `firestore.rules`, não só na tela.
+
+## Código
+
+- O servidor roda TypeScript direto no Node (`node server.ts`): só use tipos que podem ser apagados (sem `enum`, `namespace` ou propriedade no construtor) e escreva `.ts` nos imports.
+- Textos da tela em português simples.
+- Todo erro corrigido ganha um teste em `tests/integration/` ou `src/lib/__tests__/`.
+
+## Antes de enviar
+
+```bash
+npm run lint
+npm run test:unit
+npm run test:integration
+npm run build
+npm run test:rules   # se mudou firestore.rules; precisa de Java
+```
+
+Não pule nem apague teste para passar.
+
+## Onde ler mais
+
+- Contratação e pagamento: `docs/contratacao.md`
+- Leis e fontes fiscais: `docs/fiscal-fontes.md`
+- Teste na SEFAZ antes de produção: `docs/fiscal-homologacao.md`

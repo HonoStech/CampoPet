@@ -55,7 +55,7 @@ export function cleanText(value: unknown, max: number): string {
 
 export function missingAddressFields(address: Partial<FiscalRecipientAddress> | undefined): string[] {
   return [
-    !cleanText(address?.logradouro, 60) && 'logradouro',
+    !cleanText(address?.logradouro, 60) && 'rua',
     !cleanText(address?.bairro, 60) && 'bairro',
     digitsOf(address?.codigoMunicipio).length !== 7 && 'município',
     !cleanText(address?.cidade, 60) && 'cidade',

@@ -14,7 +14,7 @@ import {
 import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { needsRecipientReview, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
-import { formatBRL, formatDateBR, formatKg } from '../lib/utils.ts';
+import { formatBRL, formatDateBR, formatKg, textFilter } from '../lib/utils.ts';
 import {
   ORDER_STATUS_LABELS,
   type FiscalDocumentStatus,
@@ -104,17 +104,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     .reduce((sum, o) => sum + (o.totalBrl || 0), 0);
 
   const filteredOrders = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
-    return orders.filter((ord) => {
-      if (statusFilter !== 'ALL' && ord.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        ord.orderNumber.toLowerCase().includes(q) ||
-        ord.customerName.toLowerCase().includes(q) ||
-        ord.customerPhone.toLowerCase().includes(q) ||
-        ord.itemsSummary.toLowerCase().includes(q)
-      );
-    });
+    const matches = textFilter(searchTerm);
+    return orders.filter(
+      (ord) =>
+        (statusFilter === 'ALL' || ord.status === statusFilter) &&
+        matches(ord.orderNumber, ord.customerName, ord.customerPhone, ord.itemsSummary),
+    );
   }, [orders, statusFilter, searchTerm]);
 
   const handleUpdateStatus = async (order: StoreOrder, nextStatus: OrderStatus) => {

@@ -81,7 +81,7 @@ export function toPublicProduct(p: Product): Product {
     name: p.name,
     sku: p.sku || '',
     categoryId: p.categoryId,
-    categoryName: p.categoryName,
+    categoryName: p.categoryName || '',
     subdivision: p.subdivision || '',
     productType: p.productType || '',
     brand: p.brand || '',
