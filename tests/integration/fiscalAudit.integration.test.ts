@@ -26,6 +26,7 @@ import {
   soapReply,
   type GovService,
 } from '../support/fakeGov.ts';
+import forge from 'node-forge';
 import { createTestPfx } from '../support/testCertificate.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encryptSecret } from '../../server/secretVault.ts';
@@ -2036,4 +2037,36 @@ test('FIS-90: texto já escapado no nome do fornecedor é lido uma vez só', () 
     SYNTHETIC_STORE_1_CNPJ,
   );
   assert.equal(documents[0]?.issuerName, 'Pet &lt;Sul&gt; &amp; Cia');
+});
+
+test('FIS-91: certificado A1 correto com senha acentuada abre em qualquer formato, e só a senha errada é chamada de senha errada', (t) => {
+  const password = 'Ação123!';
+  const dir = mkdtempSync(join(tmpdir(), 'campopet-pfx-'));
+  try {
+    const base = readA1Certificate(createTestPfx({ cnpj: SYNTHETIC_STORE_1_CNPJ, password: SYNTHETIC_PFX_PASSWORD }), SYNTHETIC_PFX_PASSWORD);
+    writeFileSync(join(dir, 'key.pem'), base.privateKeyPem);
+    writeFileSync(join(dir, 'cert.pem'), base.certPem);
+    const exportPfx = (...extra: string[]) =>
+      execFileSync('openssl', ['pkcs12', '-export', '-inkey', join(dir, 'key.pem'), '-in', join(dir, 'cert.pem'), '-passout', 'env:PASS', ...extra], {
+        env: { PATH: process.env.PATH || '/usr/bin:/bin', PASS: password },
+      });
+
+    // Só a chave cifrada: a biblioteca não abre, e a loja lia que a senha estava errada.
+    assert.equal(readA1Certificate(exportPfx('-certpbe', 'NONE'), password).cnpj, SYNTHETIC_STORE_1_CNPJ);
+
+    const pfx = exportPfx();
+    assert.throws(() => readA1Certificate(pfx, 'SenhaErrada!'), { code: 'FISCAL_CERTIFICATE_PASSWORD' });
+    assert.throws(() => readA1Certificate(Buffer.from('isto não é um certificado'), password), { code: 'FISCAL_CERTIFICATE_INVALID' });
+
+    // Em 1 a cada 256 arquivos a biblioteca "decifra" lixo, e o erro dela não fala em senha nem em cifra.
+    for (const message of ['Unparsed DER bytes remain after ASN.1 parsing.', 'Too few bytes to parse DER.', 'Only 8, 16, 24, or 32 bits supported: 248']) {
+      const failing = t.mock.method(forge.pkcs12, 'pkcs12FromAsn1', () => {
+        throw new Error(message);
+      });
+      assert.equal(readA1Certificate(pfx, password).cnpj, SYNTHETIC_STORE_1_CNPJ, message);
+      failing.mock.restore();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
