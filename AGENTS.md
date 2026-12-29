@@ -20,7 +20,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- Claude Code (29/12/2026): em `server/sefaz/nfeMapper.ts`, IBS da nota do Simples em 2027 e venda de balcão a quem mora em outro estado. Depois abre o pull request para a `main`.
+(nada em andamento)
 
 ## O que falta no código
 
@@ -34,6 +34,8 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 
 - A partir de 01/03/2027 o IBS e a CBS entram na base do ICMS por padrão. A loja só exclui assinando a escolha na tabela de impostos, e a devolução repete a nota original.
 
+- Contingência SVC-AN: o endereço certo é `sefazvirtual.fazenda.gov.br`, o que a biblioteca já usa. O governo desligou `svc.fazenda.gov.br` em 11/02/2025: não troque de volta.
+- Nota do Simples a partir de 01/03/2027: leva IBS e CBS (`gIBSSN` e `gCBSSN`). O DAS já reparte IBS em 2027 e 2028 (LC 214/2025, Anexo XVIII).
 - Módulo fiscal avulso: R$ 89,90 por mês (`src/lib/plans.ts`).
 - Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).

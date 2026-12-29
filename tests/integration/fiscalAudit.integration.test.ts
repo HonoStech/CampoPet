@@ -37,7 +37,8 @@ import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts'
 import { preparePrintableXml } from '../../server/sefaz/danfe.ts';
 import { readA1Certificate } from '../../server/sefaz/certificate.ts';
 import { isOrdinaryPurchase, readDistributedDocuments } from '../../server/sefaz/inboundXml.ts';
-import { normalizeEnvelope, resolveSvcUrl } from '../../server/sefaz/sefazGateway.ts';
+import { getSvcUrl } from '@brasil-fiscal/nfe';
+import { normalizeEnvelope } from '../../server/sefaz/sefazGateway.ts';
 
 type Json = Record<string, unknown>;
 
@@ -1586,32 +1587,35 @@ test('FIS-75: em 2027 vPag acompanha vNFTot (evita rejeição 866) e DANFE usa v
   assert.match(readXmlTag(xml, 'dhEmi'), /^2027-03-04T22:30:00-03:00$/);
 });
 
-test('FIS-76: Simples Nacional em 2027 emite gTribSN sem gIBS/gCBS no IBSCBSTot (1118), sem IBS antes de 2029 (1357) e com CST 000/000001 (1022)', async (t) => {
+test('FIS-76: Simples Nacional em 2027 informa a parte de IBS e a de CBS do DAS, sem os totais do regime regular (1118)', async (t) => {
   at(t, '2027-03-05T15:00:00Z');
-  await setFiscal({ taxRegime: 'simples_nacional', crt: '1', simplesRates: { ibs: 0.1, cbs: 0.9 } });
-  const res = await nfce({
-    clientTransactionId: 'fis76-sn2027',
-    items: [item({ unitPrice: 100, csosn: '102', ibsCbsClass: '200038' })],
-  });
-  assert.equal(res.status, 201, res.text);
-  const xml = h.gov.lastNote;
+  await setFiscal({ taxRegime: 'simples_nacional', crt: '1', simplesRates: { ibs: 0.0129, cbs: 1.1612 } });
+  const sell = async (clientTransactionId: string, ibsCbsClass: string) => {
+    const res = await nfce({ clientTransactionId, items: [item({ unitPrice: 1000, csosn: '102', ibsCbsClass })] });
+    assert.equal(res.status, 201, res.text);
+    return h.gov.lastNote;
+  };
+  const xml = await sell('fis76-sn2027', '000001');
   const [line] = readXmlItems(xml);
   const itemIbsCbs = readXmlBlock(line, 'IBSCBS');
   const totIbsCbs = readXmlBlock(xml, 'IBSCBSTot');
 
-  assert.equal(readXmlTag(itemIbsCbs, 'CST'), '000', 'gTribSN nunca usa CST 200 de redução do regime regular');
-  assert.equal(readXmlTag(itemIbsCbs, 'cClassTrib'), '000001');
-  assert.equal(itemIbsCbs.includes('<gIBSSN>'), false, 'IBS no Simples só entra a partir de 2029 (rejeição 1357)');
-  assert.equal(itemIbsCbs.includes('<gCBSSN>'), true);
+  assert.deepEqual([readXmlTag(itemIbsCbs, 'CST'), readXmlTag(itemIbsCbs, 'cClassTrib')], ['000', '000001']);
+  // O Anexo XVIII da LC 214/2025 já reparte IBS no DAS de 2027 e 2028: a nota não pode omitir.
+  assert.deepEqual([readXmlTag(itemIbsCbs, 'pIBSSN'), readXmlTag(itemIbsCbs, 'vIBSSN')], ['0.0129', '0.13']);
+  assert.deepEqual([readXmlTag(itemIbsCbs, 'pCBSSN'), readXmlTag(itemIbsCbs, 'vCBSSN')], ['1.1612', '11.61']);
   assert.equal(itemIbsCbs.includes('<gIBSCBS>'), false);
   assert.equal(totIbsCbs.includes('<gIBS>'), false, 'IBSCBSTot não pode carregar gIBS zerado do regime regular (rejeição 1118)');
   assert.equal(totIbsCbs.includes('<gCBS>'), false, 'IBSCBSTot não pode carregar gCBS zerado do regime regular (rejeição 1118)');
-  assert.equal(readXmlTag(totIbsCbs, 'vIBSSN'), '0.00');
-  assert.equal(readXmlTag(totIbsCbs, 'vCBSSN'), '0.90');
+  assert.deepEqual([readXmlTag(totIbsCbs, 'vIBSSN'), readXmlTag(totIbsCbs, 'vCBSSN')], ['0.13', '11.61']);
 
   // Na cópia de impressão, gTribSN não gera tabela RTC zerada.
   const printable = preparePrintableXml(xml, false);
   assert.equal(printable.includes('<IBSCBSTot>'), false);
+
+  // O item com redução leva o código da própria tabela, igual ao de qualquer emitente.
+  const reduced = readXmlBlock(readXmlItems(await sell('fis76-red', '200038'))[0], 'IBSCBS');
+  assert.deepEqual([readXmlTag(reduced, 'CST'), readXmlTag(reduced, 'cClassTrib')], ['200', '200038']);
 });
 
 test('FIS-77: bloqueia CST/CSOSN proibidos na NFC-e/MEI/não contribuinte (782/383/600/382), impede cBenef em CST 00 (931) e rejeita UF divergente (773/774)', async () => {
@@ -1656,10 +1660,10 @@ test('FIS-77: bloqueia CST/CSOSN proibidos na NFC-e/MEI/não contribuinte (782/3
   assert.deepEqual([mismatch.status, mismatch.json?.error], [400, 'FISCAL_RECIPIENT_UF_MISMATCH']);
 });
 
-test('FIS-78: SVC-AN aponta para svc.fazenda.gov.br, SOAP sem prefixo é aceito e inboundXml ignora retTransp e decodifica entidades numéricas', () => {
-  // SVC-AN (19 estados, ex.: SP) deve usar svc.fazenda.gov.br (nunca sefazvirtual.fazenda.gov.br).
-  assert.match(resolveSvcUrl('SP', 'producao', 'NFeAutorizacao', 'SVC-AN'), /^https:\/\/www\.svc\.fazenda\.gov\.br\//);
-  assert.match(resolveSvcUrl('SP', 'homologacao', 'NFeAutorizacao', 'SVC-AN'), /^https:\/\/hom\.svc\.fazenda\.gov\.br\//);
+test('FIS-78: SVC-AN usa o endereço unificado sefazvirtual.fazenda.gov.br, SOAP sem prefixo é aceito e inboundXml ignora retTransp e decodifica entidades numéricas', () => {
+  // O governo desligou svc.fazenda.gov.br (homologação em 16/07/2024, produção em 11/02/2025) e unificou o SVC-AN no endereço do SVAN.
+  assert.equal(new URL(getSvcUrl('SP', 'producao', 'NFeAutorizacao', 'SVC-AN')).host, 'www.sefazvirtual.fazenda.gov.br');
+  assert.equal(new URL(getSvcUrl('SP', 'homologacao', 'NFeAutorizacao', 'SVC-AN')).host, 'hom.sefazvirtual.fazenda.gov.br');
   // Envelope SOAP 1.2 sem prefixo de namespace é normalizado.
   assert.match(normalizeEnvelope('<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope"><Body><ok/></Body></Envelope>'), /<soap:Body><ok\/><\/soap:Body>/);
 
@@ -1728,4 +1732,14 @@ test('FIS-79: certificado A1 OpenSSL 3 (PBES2) com senha acentuada funciona, Uso
   assert.match(String(storedCanceled.cancellationXml || ''), /<procEventoNFe\b.*<evento\b.*<retEvento\b/s);
 });
 
+test('FIS-80: NF-e no balcão para consumidor que mora em outro estado continua sendo operação interna', async () => {
+  const customerAddress = { ...SYNTHETIC_ADDRESS, uf: 'MG', cidade: 'Belo Horizonte', codigoMunicipio: '3106200', cep: '30110000' };
+  // A emissão automática e a fila não informam a UF da operação quando o cliente não tem inscrição estadual.
+  const inStore = await nfe({ clientTransactionId: 'fis80-balcao', customerAddress });
+  assert.equal(inStore.status, 201, inStore.text);
+  assert.deepEqual([sentTag('idDest'), sentTag('indPres'), sentTag('CFOP')], ['1', '1', '5102']);
 
+  const delivered = await nfe({ clientTransactionId: 'fis80-entrega', isDelivery: true, customerUf: 'MG', customerAddress });
+  assert.equal(delivered.status, 201, delivered.text);
+  assert.deepEqual([sentTag('idDest'), sentTag('indPres'), sentTag('CFOP')], ['2', '9', '6108']);
+});

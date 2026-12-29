@@ -48,25 +48,6 @@ export function contingencyTypeForUf(uf: string): 6 | 7 {
   return UF_SVC[uf] === 'SVC-RS' ? 7 : 6;
 }
 
-/**
- * `@brasil-fiscal/nfe` 2.0.9 aponta o SVC-AN para `sefazvirtual.fazenda.gov.br` (SVAN/MA) em vez de `svc.fazenda.gov.br`.
- * Corrige o host para o endereço oficial do SVC-AN (Portal Nacional da NF-e / NT 2013.007).
- */
-export function fixSvcAnUrl(url: string): string {
-  return url.replace(/\/\/(www|hom)\.sefazvirtual\.fazenda\.gov\.br\//i, '//$1.svc.fazenda.gov.br/');
-}
-
-export function resolveSvcUrl(
-  uf: string,
-  environment: FiscalEnvironment,
-  service: Parameters<typeof getSvcUrl>[2],
-  svc?: 'SVC-AN' | 'SVC-RS',
-): string {
-  const target = svc ?? UF_SVC[uf];
-  const url = getSvcUrl(uf, environment, service, target);
-  return target === 'SVC-AN' ? fixSvcAnUrl(url) : url;
-}
-
 /** Servidores que autorizam as notas do estado, para a loja saber com quem o sistema fala. */
 export function authorizationHosts(uf: string, environment: FiscalEnvironment): { nfe: string; nfce: string } {
   const host = (service: 'NFeAutorizacao' | 'NFCeAutorizacao') => new URL(getSefazUrl(uf, environment, service)).host;
@@ -141,11 +122,7 @@ export class SefazGateway implements FiscalGateway {
   }
 
   /** Único ponto que fala com a SEFAZ: traduz falhas de rede, respostas ilegíveis e rejeições. */
-  private async call<T>(
-    run: (api: NFeCore, exchange: Exchange) => Promise<T>,
-    adapt = (xml: string) => xml,
-    options?: { isSvcAn?: boolean },
-  ): Promise<T> {
+  private async call<T>(run: (api: NFeCore, exchange: Exchange) => Promise<T>, adapt = (xml: string) => xml): Promise<T> {
     const certificate = this.certificate();
     const transport = sefazTransport(certificate);
     const exchange: Exchange = { sent: false, requestXml: '', responseXml: '' };
@@ -157,10 +134,9 @@ export class SefazGateway implements FiscalGateway {
       certificate: toCertificateProvider(certificate),
       transport: {
         send: async (request) => {
-          const url = options?.isSvcAn ? fixSvcAnUrl(request.url) : request.url;
           const xml = adapt(request.xml);
           exchange.requestXml = xml;
-          const response = await transport.send({ ...request, url, xml });
+          const response = await transport.send({ ...request, xml });
           exchange.sent = true;
           exchange.responseXml = normalizeEnvelope(response.xml);
           return { ...response, xml: exchange.responseXml };
@@ -214,7 +190,7 @@ export class SefazGateway implements FiscalGateway {
   private authorizationUrl(accessKey: string): string {
     const uf = ibgeToUf(accessKey.slice(0, 2));
     const svc = svcDoTipoEmissao(accessKey[34]);
-    if (svc) return resolveSvcUrl(uf, this.config.environment, 'NFeAutorizacao', svc);
+    if (svc) return getSvcUrl(uf, this.config.environment, 'NFeAutorizacao', svc);
     return getSefazUrl(uf, this.config.environment, accessKey.slice(20, 22) === '65' ? 'NFCeAutorizacao' : 'NFeAutorizacao');
   }
 
@@ -259,9 +235,8 @@ export class SefazGateway implements FiscalGateway {
   }
 
   async query(accessKey: string, signedXml?: string): Promise<RemoteNote | null> {
-    const isSvcAn = svcDoTipoEmissao(accessKey[34]) === 'SVC-AN';
     try {
-      const found = await this.call((api) => api.consultarProtocolo(accessKey, signedXml), undefined, { isSvcAn });
+      const found = await this.call((api) => api.consultarProtocolo(accessKey, signedXml));
       const code = found.codigoStatus;
       return {
         status: AUTHORIZED_CODES.has(code) ? 'authorized' : CANCELED_CODES.has(code) ? 'canceled' : 'rejected',
@@ -290,11 +265,10 @@ export class SefazGateway implements FiscalGateway {
   async contingencyFor(model: '55' | '65'): Promise<ContingencyType | null> {
     if (model === '65') return 9;
     const type = contingencyTypeForUf(this.uf);
-    const svc = type === 7 ? 'SVC-RS' : 'SVC-AN';
     try {
-      const status = await this.call((api) => api.statusServico({ uf: this.uf, modelo: '55', svc }), undefined, {
-        isSvcAn: svc === 'SVC-AN',
-      });
+      const status = await this.call((api) =>
+        api.statusServico({ uf: this.uf, modelo: '55', svc: type === 7 ? 'SVC-RS' : 'SVC-AN' }),
+      );
       return status.cStat === '107' ? type : null;
     } catch {
       return null;

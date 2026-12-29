@@ -164,7 +164,7 @@ export function computeCollectedItemTaxes(baseCents: number, rule: CollectedItem
 
 /**
  * O preço anunciado ao consumidor já inclui os tributos, mas a nota leva o produto sem IBS/CBS e soma os dois por fora.
- * Devolve os valores da nota cujo total é o que o cliente pagou, no máximo um centavo abaixo quando o arredondamento
+ * Devolve os valores da nota cujo total é o que o cliente pagou, um centavo abaixo (raramente dois) quando o arredondamento
  * não permite o valor exato; nunca acima, porque a SEFAZ rejeita pagamento menor que o total (rejeição 865).
  */
 export function splitTaxIncludedItems(items: TaxIncludedItem[]): TaxExclusiveItem[] {

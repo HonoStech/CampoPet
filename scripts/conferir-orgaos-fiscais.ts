@@ -13,11 +13,10 @@ import { readFileSync } from 'node:fs';
 import https from 'node:https';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { TLSSocket } from 'node:tls';
-import { getAnUrl, getSefazUrl, NFeCore } from '@brasil-fiscal/nfe';
+import { getAnUrl, getSefazUrl, getSvcUrl, NFeCore } from '@brasil-fiscal/nfe';
 import { getAdnBaseUrl, getAdnServicoUrl } from '@brasil-fiscal/nfse';
 import { UF_NAMES } from '../src/lib/ufFiscalRules.ts';
 import { readA1Certificate, toCertificateProvider } from '../server/sefaz/certificate.ts';
-import { resolveSvcUrl } from '../server/sefaz/sefazGateway.ts';
 import { sefazTransport, trustedCas, UNTRUSTED_SERVER } from '../server/sefaz/transport.ts';
 
 const TIMEOUT_MS = 15_000;
@@ -34,7 +33,7 @@ function listHosts(): Map<string, Set<string>> {
   for (const uf of Object.keys(UF_NAMES)) {
     add(getSefazUrl(uf, environment, 'NFeAutorizacao'), `NF-e ${uf}`);
     add(getSefazUrl(uf, environment, 'NFCeAutorizacao'), `NFC-e ${uf}`);
-    add(resolveSvcUrl(uf, environment, 'NFeAutorizacao'), `Contingência ${uf}`);
+    add(getSvcUrl(uf, environment, 'NFeAutorizacao'), `Contingência ${uf}`);
   }
   add(getAnUrl(environment, 'NFeDistribuicaoDFe'), 'Notas recebidas');
   add(getAnUrl(environment, 'RecepcaoEvento'), 'Manifestação');

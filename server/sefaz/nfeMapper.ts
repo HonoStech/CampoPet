@@ -319,23 +319,16 @@ interface IbsCbsAmounts {
 }
 
 /**
- * Simples sem opção pelo regime regular: a nota informa a parte de IBS e CBS que já está dentro do DAS. Nada soma
- * ao total. O grupo exige as alíquotas da loja; sem elas a nota sai sem ele, o que a SEFAZ ainda aceita.
- * Pela LC 214/2025 e NT 2026.005 (rejeição 1357), o IBS só entra no DAS a partir de 2029, e o gTribSN usa CST 000/000001
- * (nunca CST 200 de redução do regime regular sem gIBSCBS/gRed, rejeição 1022).
+ * Simples sem opção pelo regime regular (CRT 1): a nota informa a parte de IBS e CBS que já está dentro do DAS. Nada
+ * soma ao total. Vão sempre os dois: o Anexo XVIII da LC 214/2025 já reparte IBS no DAS de 2027 e 2028. O grupo exige
+ * as alíquotas da loja; sem elas a nota sai sem ele, o que a SEFAZ ainda aceita.
  */
-function buildSimplesIbsCbs(input: FiscalEmissionInput, baseCents: number, date: string): IBSCBSProps | null {
+function buildSimplesIbsCbs(input: FiscalEmissionInput, item: FiscalEmissionItem, baseCents: number, date: string): IBSCBSProps | null {
   if (input.taxRegime !== 'simples_nacional' || !input.simplesRates || !isTaxCollected(date)) return null;
+  const classTrib = isValidCClassTrib(item.ibsCbsClass) ? String(item.ibsCbsClass).trim() : '000001';
   const { ibs, cbs } = input.simplesRates;
-  const includeIbs = date >= '2029-01-01' && ibs > 0;
-  if (!includeIbs && cbs <= 0) return null;
   const share = (percent: number) => ({ aliquota: percent, valor: fromCents(percentOf(baseCents, percent)) });
-  return {
-    cst: '000',
-    cClassTrib: '000001',
-    baseCalculo: 0,
-    simplesNacional: { ...(includeIbs ? { ibs: share(ibs) } : {}), cbs: share(cbs) },
-  };
+  return { cst: classTrib.slice(0, 3), cClassTrib: classTrib, baseCalculo: 0, simplesNacional: { ibs: share(ibs), cbs: share(cbs) } };
 }
 
 function buildIbsCbs(item: FiscalEmissionItem, baseCents: number, reductionPercent: number, date: string): IbsCbsAmounts | null {
@@ -441,7 +434,9 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
   }
   const declaredUf = upper(input.customerUf);
   const addressUf = upper(input.customerAddress?.uf);
-  const isInPersonForeignConsumer = !isReturn && !input.isDelivery && recipient?.indicadorIE === 9 && declaredUf === originUf;
+  // Quem compra no balcão sem inscrição estadual faz operação interna, mesmo que more em outro estado. A emissão automática não informa a UF nesse caso.
+  const isInPersonForeignConsumer =
+    !isReturn && !input.isDelivery && recipient?.indicadorIE === 9 && (declaredUf || originUf) === originUf;
   if (input.model === '55' && declaredUf && addressUf && declaredUf !== addressUf && !isInPersonForeignConsumer) {
     throw new FiscalError(
       400,
@@ -510,7 +505,7 @@ export function buildNfe(input: FiscalEmissionInput, options: NfeBuildOptions): 
     );
     const itemCents = baseCents + (taxesOnTop ? ibsCbs?.totalCents ?? 0 : 0);
     noteCents += itemCents;
-    const simples = buildSimplesIbsCbs(input, baseCents, taxDate);
+    const simples = buildSimplesIbsCbs(input, it, baseCents, taxDate);
 
     const isTestNfce = environment === 'homologacao' && input.model === '65' && idx === 0;
     const cest = digitsOf(it.cest);
