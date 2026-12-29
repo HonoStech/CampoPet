@@ -9,8 +9,8 @@ import {
 } from '../../lib/apiClient.ts';
 import type { PlanSelection } from '../../lib/contracting.ts';
 import { AppOperationalError, classifyError, describeSignInError } from '../../lib/errorHandling.ts';
-import { signInWithGoogle } from '../../lib/firebase.ts';
 import { formatCnpj, isValidCnpj } from '../../lib/fiscalIdentifiers.ts';
+import { signInWithGoogle } from '../../lib/signIn.ts';
 import { redirectToMercadoPagoCheckout } from '../../lib/utils.ts';
 import type { ContractTerms } from '../../types/domain.ts';
 import { BrandLogo } from '../BrandLogo.tsx';

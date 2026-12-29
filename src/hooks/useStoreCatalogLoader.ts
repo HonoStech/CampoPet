@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { collection, doc, limit, orderBy, query, where, type Timestamp } from 'firebase/firestore';
 import type { AdminSection } from '../components/DashboardHome.tsx';
-import {
-  getOrLoadStoreCatalog,
-  invalidateStoreCatalogCache,
-} from '../lib/catalogCache.ts';
+import { getOrLoadStoreCatalog } from '../lib/catalogCache.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { saveOfflineStoreSnapshot } from '../lib/offlineDb.ts';
@@ -14,7 +11,7 @@ import {
   trackedGetDoc,
   trackedGetDocs,
 } from '../lib/queryMetrics.ts';
-import { clearStoreLists, readStoreList } from '../lib/storeLists.ts';
+import { readStoreList } from '../lib/storeLists.ts';
 import { sortNewestOrders } from '../lib/utils.ts';
 import {
   STAFF_ROLES,
@@ -93,34 +90,6 @@ export function useStoreCatalogLoader({
 
   /** A resposta de uma loja que já não é a da tela não pode aparecer na outra. */
   const isActiveStore = (storeId: string) => activeContextKeyRef.current === storeId;
-
-  const clearWorkspaceState = useCallback(() => {
-    loadedSectionsRef.current.clear();
-    activeContextKeyRef.current = '';
-    invalidateStoreCatalogCache();
-    clearStoreLists();
-    setCurrentStore(null);
-    setMainSettings(null);
-    setCategories([]);
-    setProducts([]);
-    setVariants([]);
-    setBatches([]);
-    setMovements([]);
-    setCustomers([]);
-    setControlledRecords([]);
-    setUsersList([]);
-    setStoreInvites([]);
-    setAuditLogs([]);
-    setCustomerSubscriptions([]);
-    setDemoAnimals([]);
-    setRegisterSessions([]);
-    setFiscalDocuments([]);
-    setFinancialEntries([]);
-    setStockTransfers([]);
-    setNeedsSeed(false);
-    setOfflineSnapshotAt(null);
-    setLoadingData(false);
-  }, []);
 
   const fetchCatalogBundleSingleFlight = useCallback(
     async (storeId: string, forceRefresh: boolean, moduleName: string) => {
@@ -587,6 +556,5 @@ export function useStoreCatalogLoader({
     loadSectionOnDemand,
     loadStoreWorkspaceData,
     resetLoadedSections,
-    clearWorkspaceState,
   };
 }

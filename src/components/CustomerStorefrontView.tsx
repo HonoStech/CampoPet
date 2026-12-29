@@ -2,11 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { HERO_IMAGE_ASSET, PRODUCT_IMAGE_ASSETS, resolveProductImage } from '../lib/imageAssets.ts';
 import { OptimizedImage } from './OptimizedImage.tsx';
 import {
-  doc,
-  serverTimestamp,
-  updateDoc,
-} from 'firebase/firestore';
-import {
   ArrowLeft,
   CalendarClock,
   CheckCircle2,
@@ -55,7 +50,6 @@ import { BrandLogo } from './BrandLogo.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { db } from '../lib/firebase.ts';
 import {
   addDaysIsoDate,
   formatBRL,
@@ -768,11 +762,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     setSaving(true);
     setErrorBanner(null);
     try {
-      await updateDoc(doc(db, 'stores', storeId, 'subscriptions', sub.id), {
+      const { saveSubscription } = await import('../lib/customerSubscription.ts');
+      await saveSubscription(storeId, sub.id, {
         status: nextStatus,
         frequencyDays: Math.round(nextFrequency),
         nextDeliveryDate: nextDate,
-        updatedAt: serverTimestamp(),
       });
       setFeedback(`Assinatura de "${sub.productName}" atualizada.`);
       await onRefresh();

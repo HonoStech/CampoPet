@@ -2,22 +2,27 @@ import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { registerSW } from 'virtual:pwa-register';
 
+/** A cópia para uso sem internet passa de 2 MB: espera a primeira tela e as fotos dela terminarem. */
+const COPY_DELAY_MS = 5_000;
+
 export const PwaUpdatePrompt: React.FC = () => {
   const [needRefresh, setNeedRefresh] = useState(false);
   const [updating, setUpdating] = useState(false);
   const updateSwRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
 
   useEffect(() => {
-    const updateSW = registerSW({
-      immediate: true,
-      onNeedRefresh() {
-        setNeedRefresh(true);
-      },
-      onRegisterError(error) {
-        console.warn('CampoPet PWA register skipped:', error);
-      },
-    });
-    updateSwRef.current = updateSW;
+    const timer = window.setTimeout(() => {
+      updateSwRef.current = registerSW({
+        immediate: true,
+        onNeedRefresh() {
+          setNeedRefresh(true);
+        },
+        onRegisterError(error) {
+          console.warn('CampoPet PWA register skipped:', error);
+        },
+      });
+    }, COPY_DELAY_MS);
+    return () => window.clearTimeout(timer);
   }, []);
 
   if (!needRefresh) return null;

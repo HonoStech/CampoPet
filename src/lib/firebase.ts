@@ -1,10 +1,5 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import {
-  getAuth,
-  GoogleAuthProvider,
-  signInWithPopup,
-  signOut,
-} from 'firebase/auth';
+/** Banco de dados. As telas públicas não importam este arquivo: ele traz a biblioteca mais pesada do sistema. */
+import { signOut } from 'firebase/auth';
 import {
   clearIndexedDbPersistence,
   doc,
@@ -23,8 +18,8 @@ import {
   createCorrelationId,
   type ErrorCategory,
 } from './errorHandling.ts';
-
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+import { app, auth } from './firebaseApp.ts';
+import { askToClearCopy, takeClearCopyMark } from './session.ts';
 
 function createFirestoreDb(): Firestore {
   try {
@@ -43,26 +38,10 @@ function createFirestoreDb(): Firestore {
   }
 }
 
-/** Deixada na saída da conta: ao recomeçar a página, a cópia local do banco é apagada antes da primeira leitura. */
-const CLEAR_COPY_MARK = 'campopet_clear_local_copy';
 const PENDING_WRITES_WAIT_MS = 3000;
-
-function takeClearCopyMark(): boolean {
-  try {
-    const marked = localStorage.getItem(CLEAR_COPY_MARK) !== null;
-    if (marked) localStorage.removeItem(CLEAR_COPY_MARK);
-    return marked;
-  } catch {
-    return false;
-  }
-}
 
 export const db = createFirestoreDb();
 if (takeClearCopyMark()) void clearIndexedDbPersistence(db).catch(() => undefined);
-export const auth = getAuth(app);
-export const googleAuthProvider = new GoogleAuthProvider();
-
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 
 export async function logOut(): Promise<void> {
   // O que foi gravado sem conexão ainda vai ao banco: enquanto não vai, a cópia fica.
@@ -70,11 +49,7 @@ export async function logOut(): Promise<void> {
     waitForPendingWrites(db).then(() => true, () => false),
     new Promise<boolean>((resolve) => setTimeout(resolve, PENDING_WRITES_WAIT_MS, false)),
   ]);
-  try {
-    if (allSent) localStorage.setItem(CLEAR_COPY_MARK, '1');
-  } catch {
-    // Navegador sem armazenamento local também não guarda a cópia.
-  }
+  if (allSent) askToClearCopy();
   await signOut(auth);
 }
 

@@ -50,18 +50,6 @@ export function useOrdersListener({
   const dismissedPopupIdsRef = useRef<Set<string>>(new Set());
   const ordersInitialLoadedRef = useRef(false);
 
-  const clearOrdersState = useCallback(() => {
-    seenOrderIdsRef.current.clear();
-    dismissedPopupIdsRef.current.clear();
-    ordersInitialLoadedRef.current = false;
-    lastOrderDocRef.current = null;
-    setStoreOrders([]);
-    setExtraStoreOrders([]);
-    setCustomerOrders([]);
-    setHasMoreOrders(false);
-    setOrderPopupQueue([]);
-  }, [setCustomerOrders]);
-
   const dismissOrderPopup = useCallback((orderId: string) => {
     dismissedPopupIdsRef.current.add(orderId);
     setOrderPopupQueue((prev) => prev.filter((item) => item.id !== orderId));
@@ -261,6 +249,5 @@ export function useOrdersListener({
     setOrderPopupQueue,
     dismissOrderPopup,
     handleLoadMoreOrders,
-    clearOrdersState,
   };
 }
