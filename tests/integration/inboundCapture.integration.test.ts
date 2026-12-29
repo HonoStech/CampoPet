@@ -916,3 +916,25 @@ test('PUSH-07: aparelho que se inscreve de novo enquanto o serviço responde "in
   await call('POST', '/push/test', {});
   assert.equal(h.db.dumpDoc(path), undefined, 'a que não mudou sai');
 });
+
+test('CAP-28: procNFe de 01/03/2027 em diante usa vNFTot no total; antes disso usa vNF', async () => {
+  const { readDistributedDocuments } = await import('../../server/sefaz/inboundXml.ts');
+  const note2027 = fullNote(3100, 'Ração 2027');
+  const note2026 = fullNote(3101, 'Ração 2026');
+  const withTotals = (xml: string, date: string) =>
+    xml
+      .replace(/<dhEmi>[^<]+<\/dhEmi>/, `<dhEmi>${date}T10:00:00-03:00</dhEmi>`)
+      .replace(/<vNF>[^<]+<\/vNF>/, '<vNF>1000.00</vNF>')
+      .replace('</ICMSTot></total>', '</ICMSTot><vNFTot>1105.00</vNFTot></total>');
+  const { documents } = readDistributedDocuments(
+    [
+      { nsu: '000000000000001', schema: note2027.schema, xml: withTotals(note2027.xml, '2027-03-10') },
+      { nsu: '000000000000002', schema: note2026.schema, xml: withTotals(note2026.xml, '2026-12-10') },
+    ],
+    SYNTHETIC_STORE_1_CNPJ,
+  );
+  const byNumber = new Map(documents.map((d) => [d.number, d.totalBrl]));
+  assert.equal(byNumber.get('3100'), 1105);
+  assert.equal(byNumber.get('3101'), 1000);
+});
+

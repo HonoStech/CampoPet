@@ -1,5 +1,6 @@
 /** Equipe: convites, perfis e acesso, só para quem administra a loja, e a aceitação do convite por quem foi convidado. */
 import type { Express, Response } from 'express';
+import { OrderValidationError } from '../../src/lib/orderDomain.ts';
 import { verifyBearerToken } from '../firebaseAdmin.ts';
 import { newCorrelationId } from '../logger.ts';
 import { acceptInvite, inviteMember, setInvite, updateMember, type TeamActor } from '../storeTeam.ts';
@@ -11,7 +12,11 @@ export function registerTeamRoutes(app: Express, ctx: RouteContext): void {
   async function openRequest(req: RequestWithCorrelation) {
     const storeId = String(req.params.storeId || '').trim();
     const { decoded, access } = await requireStoreAccess(ctx, req, storeId, ['admin'], 'Só quem administra a loja muda a equipe.');
-    const actor: TeamActor = { uid: decoded.uid, email: decoded.email || '', role: access.effectiveRole };
+    const actor: TeamActor = {
+      uid: decoded.uid,
+      email: decoded.email || '',
+      role: decoded.super_admin === true ? 'super_admin' : access.effectiveRole,
+    };
     return { store: access.store, actor, body: (req.body || {}) as Record<string, unknown> };
   }
 
@@ -29,7 +34,10 @@ export function registerTeamRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const { store, actor, body } = await openRequest(req);
-      await setInvite(store, readId(req.params.inviteId), body.active === true, actor);
+      if (typeof body.active !== 'boolean') {
+        throw new OrderValidationError('TEAM_INVITE_ACTIVE_INVALID', 'Informe se o convite deve ficar ativo ou cancelado.', 400);
+      }
+      await setInvite(store, readId(req.params.inviteId), body.active, actor);
       res.status(200).json({ ok: true, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'TEAM_INVITE_ERROR', 'Não foi possível mudar o convite.', correlationId);

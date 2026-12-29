@@ -1,4 +1,5 @@
 /** Documentos da distribuição da SEFAZ (NF-e emitidas contra o CNPJ da loja) → notas recebidas do sistema. */
+import { isTaxCollected } from '../../src/lib/ibsCbsRates.ts';
 import { maskCnpj, maskDocument } from '../../src/lib/masking.ts';
 import type { InboundDfeDocument } from '../../src/types/domain.ts';
 
@@ -81,13 +82,16 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
       const recipient = xml.match(/<dest>.*?<\/dest>/s)?.[0] || '';
       // A distribuição também traz notas em que a loja é só transportadora ou autorizada a baixar.
       if (accessKey.length !== 44 || tag(recipient, 'CNPJ') !== storeCnpj) continue;
+      const issuedAt = tag(xml, 'dhEmi').slice(0, 10);
+      const vNf = Number(tag(xml.match(/<ICMSTot>.*?<\/ICMSTot>/s)?.[0] || '', 'vNF')) || 0;
+      const vNfTot = Number(tag(xml.match(/<total>.*?<\/total>/s)?.[0] || '', 'vNFTot')) || 0;
       documents.push(
         buildNote(accessKey, nsu, {
           issuer: tag(issuer, 'CNPJ') || tag(issuer, 'CPF'),
           issuerName: decode(tag(issuer, 'xNome')) || 'Fornecedor',
           destinationCnpj: storeCnpj,
-          issuedAt: tag(xml, 'dhEmi').slice(0, 10),
-          totalBrl: Number(tag(xml.match(/<ICMSTot>.*?<\/ICMSTot>/s)?.[0] || '', 'vNF')) || 0,
+          issuedAt,
+          totalBrl: (isTaxCollected(issuedAt) && vNfTot > 0 ? vNfTot : vNf) || vNfTot,
           ...deadlines(tag(xml.match(/<infProt\b.*?<\/infProt>/s)?.[0] || '', 'dhRecbto') || tag(xml, 'dhEmi')),
           xmlAvailable: true,
           xmlContent: xml,

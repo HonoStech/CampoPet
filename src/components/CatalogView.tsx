@@ -732,6 +732,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           variants={variants}
           categories={categories}
           taxes={taxes}
+          isLoadingTaxes={readsTaxes && !taxes && !taxesProblem}
           onSaved={finishSave}
           onClose={() => setEditing(null)}
         />

@@ -485,6 +485,7 @@ export default function App() {
             query(
               collection(db, 'storeInvites'),
               where('email', '==', emailLower),
+              where('active', '==', true),
               limit(10),
             ),
             'authProfile',
@@ -492,7 +493,9 @@ export default function App() {
           for (const invite of invSnap.docs) {
             if (invite.get('active') !== true || invite.id === usedInviteId) continue;
             try {
-              return (await acceptInviteViaServer(invite.id)).profile;
+              const accepted = (await acceptInviteViaServer(invite.id)).profile;
+              setActionError(null);
+              return accepted;
             } catch (err) {
               setActionError(classifyError(err).userMessage);
             }

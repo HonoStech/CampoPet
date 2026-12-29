@@ -143,6 +143,19 @@ function typedDoubts(product: Product, regime: TaxRegime): Doubts {
   if (isLeftoverCsosn(product, regime)) {
     alerts.push(`Está com o CSOSN ${digitsOf(product.csosn)}, que só vale no Simples. Sem o CST certo, a nota não sai.`);
   }
+  if (regime === 'regime_regular') {
+    if (typed.situation === '20') {
+      alerts.push('Está com CST 20 (base reduzida), que o cadastro digitado não calcula. Passe este produto para a tabela de impostos.');
+    }
+    if (['00', '20', '90'].includes(typed.situation) && !(typeof typed.icmsPercent === 'number' && typed.icmsPercent > 0)) {
+      alerts.push(`Está com CST ${typed.situation}, mas falta a alíquota de ICMS. Sem ela, a nota não sai.`);
+    }
+    if (!typed.ibsCbsClass) {
+      alerts.push('Falta a classificação do IBS e da CBS (cClassTrib). Sem ela, a nota do regime regular não sai.');
+    } else if (ibsCbsReductionPercent(typed.ibsCbsClass) === undefined) {
+      alerts.push(`A classificação ${typed.ibsCbsClass} do IBS e da CBS ainda não é calculada pelo sistema. Confirme com o contador.`);
+    }
+  }
   if (regime === 'mei') return { alerts, notes };
   if (isStPaid && typed.cest.length === 7) notes.push('Está como ICMS-ST já pago pelo código digitado. Confirme com o contador se o estado ainda cobra ST deste produto.');
   const group = taxGroupsForNcm(ncm)[0];

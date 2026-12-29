@@ -456,6 +456,32 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await testEnv.withSecurityRulesDisabled((context) => setDoc(doc(context.firestore(), 'users', 'gerente'), accepted));
       await assertSucceeds(getDoc(doc(gerente, 'stores', 'org_outra', 'orders', 'ord_1')));
       await readsNothingOf('gerente', 'org_matriz', 'org_1');
+
+      // Ex-funcionário rebaixado para customer não lê os metadados privados da loja.
+      await testEnv.withSecurityRulesDisabled((context) =>
+        setDoc(doc(context.firestore(), 'users', 'ex_staff'), profile('ex_staff', 'customer', 'org_matriz')),
+      );
+      await assertFails(getDoc(doc(as('ex_staff'), 'stores', 'org_matriz')));
+
+      // Convite já aceito (com acceptedByUid e acceptedAt) continua válido nas regras para manutenção do super_admin.
+      const superDb = testEnv
+        .authenticatedContext('super_1', { email: 'superadmin@campopet.example', email_verified: true, super_admin: true })
+        .firestore();
+      await testEnv.withSecurityRulesDisabled((context) =>
+        setDoc(doc(context.firestore(), 'storeInvites', 'inv_aceito'), {
+          email: 'gerente@x.com',
+          storeId: 'org_outra',
+          storeName: 'Outra',
+          role: 'manager',
+          active: false,
+          acceptedByUid: 'gerente',
+          acceptedAt: now,
+          createdByUid: 'intruso',
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+      await assertSucceeds(updateDoc(doc(superDb, 'storeInvites', 'inv_aceito'), { active: false, updatedAt: serverTimestamp() }));
     });
 
     it('dona e gerente listam a equipe da própria loja; o caixa e outra empresa, não', async () => {

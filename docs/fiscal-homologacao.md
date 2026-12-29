@@ -24,7 +24,7 @@ No **Hub Fiscal**, aba **Empresa e certificado**:
 5. Envie o certificado e a senha em **Enviar certificado**.
 6. Toque em **Testar conexão com a SEFAZ**. O esperado é "serviço em operação".
 
-Na aba **Impostos**, o proprietário responde uma vez, por categoria de produto, de preferência com o contador ao lado. Antes de confirmar, o sistema mostra o que muda em cada produto. Sem a tabela confirmada a venda é feita, mas a nota espera. O MEI não configura nada.
+Na aba **Impostos**, o proprietário responde uma vez, por categoria de produto, de preferência com o contador ao lado (no regime regular, incluindo a regra da base do ICMS a partir de 01/03/2027). Antes de confirmar, o sistema mostra o que muda em cada produto. Sem a tabela confirmada a venda é feita, mas a nota espera. O MEI não configura nada.
 
 ## 2. Notas de teste
 

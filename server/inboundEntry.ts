@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { buildInboundAcceptanceNotificationPayload, inferUfFromAccessKey } from '../src/lib/fiscalAutomation.ts';
 import { normalizeCnpj, normalizeNfeAccessKey } from '../src/lib/fiscalIdentifiers.ts';
+import { isTaxCollected } from '../src/lib/ibsCbsRates.ts';
 import { describeItemTaxes, digitsOf, productItemTaxes, resolveItemTaxes, ST_FROM_OLD_RECORD, TAX_GROUPS, taxGroupsForNcm, type ItemTaxes } from '../src/lib/itemTaxes.ts';
 import { parseNfeSupplierXml, type ParsedNfeDocument, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
 import {
@@ -343,7 +344,9 @@ export function enterPurchase(
   });
 }
 
-const noteTotal = (parsed: ParsedNfeDocument) => parsed.totalsBrl[0] ?? round(parsed.items.reduce((sum, item) => sum + item.totalBrl, 0), 2);
+const noteTotal = (parsed: ParsedNfeDocument) =>
+  (isTaxCollected(parsed.issuedAt) ? parsed.totalsBrl.at(-1) : parsed.totalsBrl[0]) ??
+  round(parsed.items.reduce((sum, item) => sum + item.totalBrl, 0), 2);
 
 /** Grava produtos, saldos, lotes, movimentos e o aviso do painel. Todas as leituras já foram feitas. */
 function writePurchase(

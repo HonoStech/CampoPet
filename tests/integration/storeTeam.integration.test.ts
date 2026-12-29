@@ -217,3 +217,108 @@ test('EQP-10: dois proprietários que se tiram ao mesmo tempo não deixam a loja
   const active = ['uid_admin_s1', 'uid_admin2_s1'].filter((uid) => read(`users/${uid}`)?.active);
   assert.equal(active.length, 1);
 });
+
+test('EQP-11: e-mail com maiúsculas, convite já usado por outro UID, super_admin e troca de organização', async () => {
+  // Perfil legado com e-mail misto: convidar novamente recusa e desligar desativa os convites em minúsculas.
+  await h.db.doc('users/uid_cashier_s1').update({ email: 'Cashier.Alpha@Test.CampoPet.Local' });
+  await h.db.doc('storeInvites/inv_mix').set({
+    email: 'cashier.alpha@test.campopet.local',
+    storeId: SYNTHETIC_STORE_1,
+    storeName: 'Loja',
+    role: 'admin',
+    active: true,
+    createdByUid: 'x',
+  });
+  assert.equal((await invite('cashier.alpha@test.campopet.local', 'cashier')).json?.error, 'TEAM_ALREADY_MEMBER');
+  assert.equal((await setMember('uid_cashier_s1', { role: 'customer' })).status, 200);
+  assert.equal(read('storeInvites/inv_mix')?.active, false, 'convite em minúsculas é desligado mesmo com perfil em maiúsculas');
+  assert.equal((await accept(SYNTHETIC_TOKENS.cashierS1, 'inv_mix')).status, 404);
+
+  // Convite legado ainda ativo mas referenciado por outro membro ou com acceptedByUid não volta a valer.
+  await h.db.doc('storeInvites/inv_legacy_used').set({
+    email: 'outra@x.com',
+    storeId: SYNTHETIC_STORE_1,
+    storeName: 'Loja',
+    role: 'cashier',
+    active: true,
+    acceptedByUid: 'uid_antigo',
+    createdByUid: 'x',
+  });
+  assert.equal((await accept(account('uid_nova2', 'outra@x.com'), 'inv_legacy_used')).json?.error, 'INVITE_NOT_FOUND');
+
+  await h.db.doc('storeInvites/inv_ref_used').set({
+    email: 'cashier.alpha@test.campopet.local',
+    storeId: SYNTHETIC_STORE_1,
+    storeName: 'Loja',
+    role: 'manager',
+    active: true,
+    createdByUid: 'x',
+  });
+  await h.db.doc('users/uid_cashier_s1').update({ inviteId: 'inv_ref_used' });
+  assert.equal(
+    (await accept(account('uid_nova_conta_mesmo_email', 'cashier.alpha@test.campopet.local'), 'inv_ref_used')).json?.error,
+    'INVITE_NOT_FOUND',
+  );
+
+  // Conta super_admin não aceita convite de loja.
+  const supInvite = invitedId(await invite('sup@x.com', 'admin'));
+  assert.equal((await accept(account('uid_sup', 'sup@x.com', { super_admin: true }), supInvite)).status, 403);
+
+  // Ex-funcionário de outra empresa atualiza organizationId ao entrar nesta.
+  await setPlan('pro');
+  await h.db.doc('users/uid_admin_s2').update({ active: false, organizationId: 'org_antiga' });
+  const moveInvite = invitedId(await invite('admin.beta@test.campopet.local', 'manager'));
+  assert.equal((await accept(SYNTHETIC_TOKENS.adminS2, moveInvite)).status, 200);
+  assert.equal(read('users/uid_admin_s2')?.organizationId, SYNTHETIC_ORG_1);
+});
+
+test('EQP-12: nem super_admin consegue deixar a organização sem nenhum admin ativo', async () => {
+  const { updateMember } = await import('../../server/storeTeam.ts');
+  const store = { id: SYNTHETIC_STORE_1, ...read(`stores/${SYNTHETIC_STORE_1}`) } as Parameters<typeof updateMember>[0];
+  await assert.rejects(
+    () => updateMember(store, 'uid_admin_s1', { active: false }, { uid: 'uid_super', email: 'super@x.com', role: 'super_admin' }),
+    (err: { code?: string; statusCode?: number }) => err.code === 'TEAM_LAST_ADMIN' && err.statusCode === 409,
+  );
+});
+
+test('EQP-13: setInvite valida boolean, recusa convite vencido ou de quem já está na equipe e não cobra vaga de cliente', async () => {
+  const firstId = invitedId(await invite('um@x.com', 'cashier'));
+  // active ausente ou não-booleano não cancela silenciosamente.
+  const bad = await h.request('PUT', `${team(SYNTHETIC_STORE_1)}/invites/${firstId}`, {
+    token: SYNTHETIC_TOKENS.adminS1,
+    body: { active: 'true' },
+  });
+  assert.equal(bad.status, 400);
+  assert.equal(read(`storeInvites/${firstId}`)?.active, true);
+
+  // Convite vencido não pode ser reativado.
+  await setInvite(firstId, false);
+  await h.db.doc(`storeInvites/${firstId}`).update({ expiresAt: { toMillis: () => Date.now() - 60_000 } });
+  assert.deepEqual([(await setInvite(firstId, true)).status, (await setInvite(firstId, true)).json?.error], [409, 'INVITE_EXPIRED']);
+
+  // Convite antigo cancelado de quem já entrou na equipe não pode ser reativado.
+  await h.db.doc('storeInvites/inv_cancelado_staff').set({
+    email: 'cashier.alpha@test.campopet.local',
+    storeId: SYNTHETIC_STORE_1,
+    storeName: 'Loja',
+    role: 'cashier',
+    active: false,
+    createdByUid: 'x',
+  });
+  const staffAgain = await setInvite('inv_cancelado_staff', true);
+  assert.deepEqual([staffAgain.status, staffAgain.json?.error], [409, 'TEAM_ALREADY_MEMBER']);
+
+  // Convite de cliente pode ser reativado mesmo com todas as vagas da equipe ocupadas.
+  assert.equal((await invite('vaga5@x.com', 'cashier')).status, 201);
+  assert.equal(await seats(), 5);
+  await h.db.doc('storeInvites/inv_cliente_off').set({
+    email: 'cliente@x.com',
+    storeId: SYNTHETIC_STORE_1,
+    storeName: 'Loja',
+    role: 'customer',
+    active: false,
+    createdByUid: 'x',
+  });
+  assert.equal((await setInvite('inv_cliente_off', true)).status, 200);
+  assert.equal(await seats(), 5);
+});

@@ -68,18 +68,29 @@ interface ProductEditorProps {
   categories: CatalogCategory[];
   /** `null` sem o módulo fiscal ou enquanto não foi lida. */
   taxes: StoreTaxes | null;
+  isLoadingTaxes?: boolean;
   onSaved: (message: string) => void;
   onClose: () => void;
 }
 
 /** Cadastro de um produto. Os impostos saem da tabela da loja; sem ela, os códigos são digitados aqui. */
-export const ProductEditor: React.FC<ProductEditorProps> = ({ storeId, product, variants, categories, taxes, onSaved, onClose }) => {
+export const ProductEditor: React.FC<ProductEditorProps> = ({
+  storeId,
+  product,
+  variants,
+  categories,
+  taxes,
+  isLoadingTaxes = false,
+  onSaved,
+  onClose,
+}) => {
   const [form, setForm] = useState(() => openForm(product, categories[0]));
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const category = categories.find((c) => c.id === form.categoryId);
   const change = (values: Partial<ProductForm>) => setForm({ ...form, ...values });
 
+  const waitingTaxes = !product && isLoadingTaxes;
   const setup = taxes?.setup;
   const isByTable = product ? product.taxByTable === true : Boolean(setup);
   const isRegular = taxes?.regime === 'regime_regular';
@@ -89,6 +100,7 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({ storeId, product, 
       : null;
 
   const save = async () => {
+    if (waitingTaxes) return;
     if (!category) return setErrorMsg('Selecione uma categoria válida.');
     if (form.name.trim().length < 2 || !form.sku.trim()) return setErrorMsg('Informe o nome e o SKU do produto.');
     const typedRates = !isByTable && isRegular ? { icmsPercent: readPercent(form.icmsPercent), pisPercent: readPercent(form.pisPercent), cofinsPercent: readPercent(form.cofinsPercent) } : {};
@@ -251,11 +263,12 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({ storeId, product, 
             {text('gtin', 'GTIN / EAN', { inputMode: 'numeric' })}
           </div>
 
-          {tableTaxes && setup && <TaxResult taxes={tableTaxes} regime={setup.regime} product={product ?? undefined} />}
-          {isByTable && taxes && !setup && <p className={WARNING}>{taxes.problem} Até lá, a nota deste produto não sai. O proprietário resolve em Hub Fiscal, aba Impostos.</p>}
-          {isByTable && product && setup && <p className={TEXT}>Para mudar algum imposto, salve e use o botão Impostos do produto.</p>}
+          {waitingTaxes && <p className={TEXT}>Carregando a configuração fiscal da loja...</p>}
+          {!waitingTaxes && tableTaxes && setup && <TaxResult taxes={tableTaxes} regime={setup.regime} product={product ?? undefined} />}
+          {!waitingTaxes && isByTable && taxes && !setup && <p className={WARNING}>{taxes.problem} Até lá, a nota deste produto não sai. O proprietário resolve em Hub Fiscal, aba Impostos.</p>}
+          {!waitingTaxes && isByTable && product && setup && <p className={TEXT}>Para mudar algum imposto, salve e use o botão Impostos do produto.</p>}
 
-          {!isByTable && (
+          {!waitingTaxes && !isByTable && (
             <>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 {text('cfop', 'CFOP', { inputMode: 'numeric' })}
@@ -292,8 +305,8 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({ storeId, product, 
           <button type="button" disabled={isSaving} onClick={onClose} className={SECONDARY}>
             Cancelar
           </button>
-          <button type="submit" disabled={isSaving} className={PRIMARY}>
-            {isSaving ? 'Salvando...' : 'Salvar produto'}
+          <button type="submit" disabled={isSaving || waitingTaxes} className={PRIMARY}>
+            {isSaving ? 'Salvando...' : waitingTaxes ? 'Carregando...' : 'Salvar produto'}
           </button>
         </div>
       </form>

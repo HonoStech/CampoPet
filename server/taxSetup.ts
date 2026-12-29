@@ -97,9 +97,17 @@ interface VersionRecord {
 }
 
 /** Troca a tabela inteira e guarda a versão. Falha se outra pessoa a mudou no meio. */
-async function writeSetup(db: Firestore, tx: Transaction, storeId: string, setup: TaxSetup, actor: SigningActor, record: VersionRecord): Promise<void> {
+async function writeSetup(
+  db: Firestore,
+  tx: Transaction,
+  storeId: string,
+  setup: TaxSetup,
+  actor: SigningActor,
+  record: VersionRecord,
+  preloadedSettings?: FirebaseFirestore.DocumentSnapshot,
+): Promise<void> {
   const ref = settingsRef(db, storeId);
-  const settings = await tx.get(ref);
+  const settings = preloadedSettings ?? (await tx.get(ref));
   const saved = (settings.data() as { taxSetup?: TaxSetup } | undefined)?.taxSetup;
   if ((saved?.version ?? 0) + 1 !== setup.version) throw new FiscalError(409, 'FISCAL_CONSENT_TERM_CHANGED', CHANGED);
   const change = { taxSetup: setup, updatedAt: FieldValue.serverTimestamp() };
@@ -194,7 +202,11 @@ export async function setProductTaxes(
   const ref = productsRef(db, storeId).doc(productId);
 
   await db.runTransaction(async (tx) => {
-    const product = (await tx.get(ref)).data() as Product | undefined;
+    const [productSnap, settingsSnap] = await Promise.all([
+      tx.get(ref),
+      scope === 'ncm' ? tx.get(settingsRef(db, storeId)) : Promise.resolve(null),
+    ]);
+    const product = productSnap.data() as Product | undefined;
     if (!product) throw new FiscalError(404, 'PRODUCT_NOT_FOUND', 'Este produto não existe mais. Atualize a tela.');
     const audit = (summary: string) =>
       writeAudit(db, tx, storeId, actor, { action: `fiscal.tax_choice.${scope}`, entityType: 'product', entityId: productId, summary });
@@ -202,6 +214,13 @@ export async function setProductTaxes(
     if (scope === 'digitado') {
       // Os campos do cadastro recebem o que a tabela calculava: a nota só muda quando alguém editar os códigos.
       const taxes = resolveItemTaxes(product, setup);
+      if (ctx.taxRegime === 'regime_regular' && taxes.situation === '20') {
+        throw new FiscalError(
+          422,
+          'FISCAL_TAX_CHOICE_INVALID',
+          'Produto com base de ICMS reduzida (CST 20) precisa seguir a tabela: o cadastro digitado não guarda o percentual de redução.',
+        );
+      }
       const official = ctx.taxRegime === 'regime_regular' ? officialIbsCbsRates(getCalendarDateSaoPaulo()) : undefined;
       const orRemove = (percent: number | undefined) => percent ?? FieldValue.delete();
       tx.update(ref, {
@@ -232,14 +251,22 @@ export async function setProductTaxes(
     const facts = joined && 'fields' in joined ? joined.fields : { taxByTable: true };
     const own = scope === 'produto' && hasChoice ? { ncm, ...choice } : undefined;
     if (scope === 'ncm') {
-      const saved = ctx.settings.taxSetup;
+      const saved = (settingsSnap?.data() as { taxSetup?: TaxSetup } | undefined)?.taxSetup;
       if (!saved) throw new FiscalError(409, 'FISCAL_TAX_SETUP_REQUIRED', 'Confirme a tabela de impostos antes de criar uma regra por NCM.');
       const ncmRules = [...saved.ncmRules.filter((rule) => rule.ncm !== ncm), ...(hasChoice ? [{ ncm, ...choice }] : [])];
       if (ncmRules.length > MAX_NCM_RULES) throw new FiscalError(422, 'FISCAL_TAX_CHOICE_INVALID', `A tabela aceita até ${MAX_NCM_RULES} regras por NCM.`);
-      await writeSetup(db, tx, storeId, { ...saved, ncmRules, version: saved.version + 1 }, actor, {
-        action: 'ncm_rule',
-        summary: hasChoice ? `Impostos do NCM ${ncm} ajustados em todos os produtos.` : `Regra do NCM ${ncm} retirada da tabela de impostos.`,
-      });
+      await writeSetup(
+        db,
+        tx,
+        storeId,
+        { ...saved, ncmRules, version: saved.version + 1 },
+        actor,
+        {
+          action: 'ncm_rule',
+          summary: hasChoice ? `Impostos do NCM ${ncm} ajustados em todos os produtos.` : `Regra do NCM ${ncm} retirada da tabela de impostos.`,
+        },
+        settingsSnap ?? undefined,
+      );
     }
     tx.update(ref, { ...facts, ncm, taxChoice: own ?? FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
     if (scope === 'produto') audit(`${product.name}: ${hasChoice ? 'impostos ajustados só neste produto' : 'segue a tabela de impostos da loja'}.`);

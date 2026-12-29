@@ -35,7 +35,7 @@ export function readTechnicalContact(uf: string, env: NodeJS.ProcessEnv = proces
     telefone: String(env.FISCAL_TECH_PHONE || '').replace(/\D/g, ''),
   };
   if (!Object.values(contact).every(Boolean)) return undefined;
-  const [, idCSRT, csrt] = String(env[`FISCAL_TECH_CSRT_${uf}`] || '').trim().match(/^(\d{2}):(\S+)$/) ?? [];
+  const [, idCSRT, csrt] = String(env[`FISCAL_TECH_CSRT_${uf.trim().toUpperCase()}`] || '').trim().match(/^(\d{2}):(\S+)$/) ?? [];
   return csrt ? { ...contact, idCSRT, csrt } : contact;
 }
 

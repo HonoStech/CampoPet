@@ -14,7 +14,8 @@ Quando uma regra mudar, é o arquivo da coluna "Onde está" que precisa ser atua
 | QR Code da NFC-e, versão 3 (sem CSC) | Manual do DANFE NFC-e e QR Code v6.1, Ato Técnico Conjunto 14/2026 | 6.1 | `server/sefaz/nfeXml.ts` |
 | Alíquotas de IBS e CBS por vigência | LC 214/2025, arts. 343 a 347; Resolução do Senado 61/2026; NT 2025.002 v1.61 | dez/2026 | `src/lib/ibsCbsRates.ts` |
 | Início da cobrança de IBS e CBS em 01/03/2027 | [Comunicado conjunto RFB/CGIBS de 23/12/2026](https://cgibs.gov.br/comite-gestor-do-ibs-e-receita-federal-emitem-comunicado-conjunto-sobre-adiamento-da-reforma-tributaria) | 23/12/2026 | `src/lib/ibsCbsRates.ts` |
-| IBS e CBS dentro da base do ICMS a partir da cobrança | Respostas à Consulta da SEFAZ-SP 32303/2025, 32931/2025 e [33083/2026](https://legislacao.fazenda.sp.gov.br/Paginas/RC33083_2026.aspx); Consulta PR 48/2026; Aviso SUREC-DF de 02/03/2026; Parecer Normativo ES 770/2026. Não há lei federal sobre o ponto: a loja com decisão judicial marca a exclusão na aba Impostos, com o número do processo | 29/12/2026, por busca | `src/lib/ibsCbsRates.ts` |
+| IBS e CBS dentro da base do ICMS a partir da cobrança | Respostas à Consulta da SEFAZ-SP 32303/2025, 32931/2025 e [33083/2026](https://legislacao.fazenda.sp.gov.br/Paginas/RC33083_2026.aspx); Consulta PR 48/2026; Aviso SUREC-DF de 02/03/2026; Parecer Normativo ES 770/2026. Não há lei federal sobre o ponto: a loja com decisão judicial marca a exclusão na aba Impostos, com o número do processo | 29/12/2026, por busca | `src/lib/ibsCbsRates.ts`, `server/sefaz/nfeMapper.ts`, `server/taxSetup.ts` |
+| Valor do produto sem IBS e CBS, e total da nota com eles (`vNFTot`) | [NT 2026.008](https://www.reformatributaria.com/wp-content/uploads/2026/12/NT_2026.008_v1.02_RTC_ValorLiquido.pdf) v1.02, lida só em resumo | 29/12/2026, por busca | `server/sefaz/nfeMapper.ts`, `server/sefaz/inboundXml.ts` |
 | IBS e CBS no Simples Nacional | NT 2026.005 v1.01 | 1.01 | `server/sefaz/nfeMapper.ts` |
 | Classificação de IBS/CBS (`cClassTrib`) e reduções | Informe Técnico 2025.002 v1.80 | 1.80 | `src/lib/ibsCbsRates.ts` |
 | ICMS entre estados | Resoluções do Senado 22/1989 e 13/2012 | em vigor | `src/lib/ufFiscalRules.ts` |
@@ -71,7 +72,10 @@ Consultadas só para comparação, sem copiar código: sped-nfe, node-sped-nfe, 
 
 ## O que o sistema não faz
 
-- ICMS-ST calculado na venda e DIFAL do regime regular: a nota é recusada com a explicação, em vez de sair errada.
+- Valor final do produto, o preço de gôndola com IBS e CBS (`vUnComFinal` e `vProdFinal`): criado pela NT 2026.012, de 23/12/2026, com produção em 15/03/2027 e uso obrigatório em 05/04/2027 ([resumo](https://spedy.com.br/blog/valor-liquido-do-produto-na-nf-e)). O governo ainda não publicou o esquema do XML. **Precisa entrar no sistema antes de 05/04/2027.**
+- ICMS-ST calculado na venda e DIFAL do regime regular: a nota é recusada com a explicação, em vez de sair errada. Vale também para produto com ICMS-ST pago no estado da loja e vendido para outro estado.
+- Devolução ao fornecedor de compra com ICMS-ST, IPI ou ICMS adiado, e devolução de venda feita em outro regime: recusadas com a explicação.
+- IBS e CBS adiados do insumo agropecuário vendido a quem tem inscrição estadual (LC 214/2025, art. 138, § 2º), a partir de 01/03/2027: a nota é recusada com a explicação.
 - Simples acima do sublimite estadual (CRT 2).
 - NFS-e de município que só aceita o sistema da própria prefeitura, quando a loja é do regime regular.
 - NFS-e do Simples a partir de 01/03/2027: o leiaute oficial de 08/12/2026 (versão 1.02) ainda não tem os campos de IBS e CBS do Simples. Até o governo publicá-los, a loja emite pelo portal nfse.gov.br.

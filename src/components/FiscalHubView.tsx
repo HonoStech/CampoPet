@@ -152,6 +152,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
 
   // Busca & Consulta de Notas
   const [docsList, setDocsList] = useState<FiscalDocument[]>(fiscalDocuments);
+  const [devicesVersion, setDevicesVersion] = useState(0);
   const [filterModel, setFilterModel] = useState<'' | '55' | '65'>('');
   const [filterStatus, setFilterStatus] = useState<'' | FiscalDocumentStatus>('');
   const [filterQuery, setFilterQuery] = useState('');
@@ -656,6 +657,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           storeId={storeId}
           config={serverConfig}
           notesVersion={docsList}
+          devicesVersion={devicesVersion}
           onOpen={(step) => {
             setTab(STEP_TABS[step]);
             if (step === 'test_note') setShowEmitModal(true);
@@ -874,6 +876,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           signal={inboundSignal}
           onStockChanged={onRefresh}
           onReturnNote={canSell ? setReturnNoteId : undefined}
+          onDevicesChanged={() => setDevicesVersion((n) => n + 1)}
         />
       )}
       {serverConfig && tab === 'taxes' && (

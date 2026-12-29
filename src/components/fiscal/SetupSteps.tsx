@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Circle } from 'lucide-react';
 import { fetchFiscalSetupViaServer } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
@@ -24,15 +24,18 @@ interface SetupStepsProps {
   config: SanitizedFiscalConfigDTO;
   /** Muda quando uma nota sai ou é resolvida. */
   notesVersion: unknown;
+  /** Muda quando as notificações do aparelho são ligadas ou desligadas. */
+  devicesVersion?: number;
   onOpen: (step: FiscalSetupStepId) => void;
 }
 
 /** O que falta para a loja emitir notas. Some quando todos os passos obrigatórios estão prontos. */
-export const SetupSteps: React.FC<SetupStepsProps> = ({ storeId, config, notesVersion, onOpen }) => {
+export const SetupSteps: React.FC<SetupStepsProps> = ({ storeId, config, notesVersion, devicesVersion = 0, onOpen }) => {
   const [steps, setSteps] = useState<FiscalSetupStep[]>([]);
   const [problem, setProblem] = useState('');
+  const [attempt, setAttempt] = useState(0);
 
-  const load = useCallback(() => {
+  useEffect(() => {
     let isStale = false;
     fetchFiscalSetupViaServer(storeId)
       .then((res) => {
@@ -44,14 +47,13 @@ export const SetupSteps: React.FC<SetupStepsProps> = ({ storeId, config, notesVe
     return () => {
       isStale = true;
     };
-  }, [storeId]);
-  useEffect(load, [load, config, notesVersion]);
+  }, [storeId, config, notesVersion, devicesVersion, attempt]);
 
   if (problem) {
     return (
       <div role="alert" className={`${WARNING} flex flex-wrap items-center justify-between gap-3`}>
         <span>Não foi possível conferir o que falta para emitir. {problem}</span>
-        <button type="button" onClick={load} className={SECONDARY}>
+        <button type="button" onClick={() => setAttempt((n) => n + 1)} className={SECONDARY}>
           Conferir de novo
         </button>
       </div>

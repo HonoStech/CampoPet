@@ -646,6 +646,24 @@ test('COM-25: a SEFAZ entrega a mesma nota outra vez: a entrada, a resposta da l
   assert.deepEqual([notifications.length, unreadCount, records('fiscalInbound').length], [1, 0, 1]);
 });
 
+test('COM-31: nota de compra a partir de 01/03/2027 usa vNFTot no total; em 2026 continua usando vNF', async () => {
+  const xml2027 = noteXml(260, [{ name: 'Ração 2027', qty: 10, price: 100 }])
+    .replace(/<dhEmi>[^<]+<\/dhEmi>/, '<dhEmi>2027-03-10T10:00:00-03:00</dhEmi>')
+    .replace('</ICMSTot></total>', '</ICMSTot><vNFTot>1105.00</vNFTot></total>');
+  const res2027 = await enter({ xml: xml2027 });
+  assert.equal(res2027.status, 201, res2027.text);
+
+  const xml2026 = noteXml(261, [{ name: 'Ração 2026', qty: 10, price: 100 }])
+    .replace(/<dhEmi>[^<]+<\/dhEmi>/, '<dhEmi>2026-12-10T10:00:00-03:00</dhEmi>')
+    .replace('</ICMSTot></total>', '</ICMSTot><vNFTot>1105.00</vNFTot></total>');
+  const res2026 = await enter({ xml: xml2026 });
+  assert.equal(res2026.status, 201, res2026.text);
+
+  const byNumber = new Map((await arrivals()).notifications.map((n) => [n.nfeNumber, n.totalBrl]));
+  assert.equal(byNumber.get('260'), 1105);
+  assert.equal(byNumber.get('261'), 1000);
+});
+
 test('COM-30: o aviso da compra diz o que a venda vai fazer: seguir a nota ou continuar como a loja definiu', async () => {
   const table = suggestTaxSetup();
   table.groups.racao_pet.icms = 'st_paga';
