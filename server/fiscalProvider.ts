@@ -1635,8 +1635,18 @@ export class FiscalService {
       const reserve = (canReuse: boolean, docId: string, attempt: number, previousDoc?: FiscalDocument) => {
         // A loja pode ter mudado depois da conferência. A nota que já saiu é concluída mesmo assim.
         if (!lock?.sentNotes?.length) {
+          const store = (storeSnap.data() || {}) as Record<string, unknown>;
+          if (store.status === 'suspended') {
+            throw new FiscalError(403, 'FISCAL_STORE_SUSPENDED', 'A loja está suspensa. A nota sai quando ela for reativada.');
+          }
           if (settings.emissionPaused) throw emissionPaused();
-          const isSameStore = normalizeCnpj(String(storeSnap.data()?.cnpj || '')) === ctx.issuer.cnpj && normalizeFiscalEnvironment(settings.environment) === ctx.environment;
+          const isSameStore =
+            normalizeCnpj(String(store.cnpj || '')) === ctx.issuer.cnpj &&
+            normalizeFiscalEnvironment(settings.environment) === ctx.environment &&
+            resolveStoreTaxRegime(settings, store) === ctx.taxRegime &&
+            String(settings.cityCode || '') === String(ctx.settings.cityCode || '') &&
+            String(settings.uf || '').trim().toUpperCase() === String(ctx.settings.uf || '').trim().toUpperCase() &&
+            String(store.cityUf || '') === String(ctx.storeData.cityUf || '');
           if (!isSameStore) throw storeChanged();
         }
         // Com um envio ainda sem resposta, o número dele fica até se saber se outra nota vai mesmo sair.

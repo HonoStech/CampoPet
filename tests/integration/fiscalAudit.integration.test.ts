@@ -2005,13 +2005,16 @@ test('FIS-88: a exclusão do IBS e da CBS da base do ICMS assinada para outro es
   assert.deepEqual([sentTag('vBC', 'ICMS'), sentTag('infAdFisco')], ['300.00', '']);
 });
 
-test('FIS-89: a loja pausa a emissão ou troca de CNPJ ou de ambiente entre a conferência e a reserva do número: nada é enviado', async () => {
-  const changes: Array<[string, () => Promise<unknown>, string]> = [
-    ['pausa', () => setFiscal({ emissionPaused: true }), 'FISCAL_EMISSION_PAUSED'],
-    ['ambiente', () => setFiscal({ environment: 'producao' }), 'FISCAL_STORE_CHANGED'],
-    ['cnpj', () => h.db.doc(S).update({ cnpj: VALID_CNPJ }), 'FISCAL_STORE_CHANGED'],
+test('FIS-89: a loja pausa, suspende ou troca CNPJ, ambiente, regime ou município entre a conferência e a reserva do número: nada é enviado', async () => {
+  const changes: Array<[string, () => Promise<unknown>, number, string]> = [
+    ['pausa', () => setFiscal({ emissionPaused: true }), 409, 'FISCAL_EMISSION_PAUSED'],
+    ['suspensa', () => h.db.doc(S).update({ status: 'suspended' }), 403, 'FISCAL_STORE_SUSPENDED'],
+    ['ambiente', () => setFiscal({ environment: 'producao' }), 409, 'FISCAL_STORE_CHANGED'],
+    ['cnpj', () => h.db.doc(S).update({ cnpj: VALID_CNPJ }), 409, 'FISCAL_STORE_CHANGED'],
+    ['regime', () => setFiscal({ taxRegime: 'regime_regular', crt: '3' }), 409, 'FISCAL_STORE_CHANGED'],
+    ['municipio', () => setFiscal({ uf: 'MG', cityCode: '3106200' }), 409, 'FISCAL_STORE_CHANGED'],
   ];
-  for (const [label, change, error] of changes) {
+  for (const [label, change, status, error] of changes) {
     await h.resetAndSeed();
     const { nfceNextNumber } = await settings();
     const runTransaction = h.db.runTransaction;
@@ -2022,7 +2025,7 @@ test('FIS-89: a loja pausa a emissão ou troca de CNPJ ou de ambiente entre a co
     } as typeof runTransaction;
     const res = await nfce({ clientTransactionId: `fis89-${label}` });
     h.db.runTransaction = runTransaction;
-    assert.deepEqual([res.status, res.json?.error, sentCount(), (await settings()).nfceNextNumber], [409, error, 0, nfceNextNumber], label);
+    assert.deepEqual([res.status, res.json?.error, sentCount(), (await settings()).nfceNextNumber], [status, error, 0, nfceNextNumber], label);
   }
 });
 
