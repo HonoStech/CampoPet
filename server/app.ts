@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -99,6 +98,7 @@ import { cityUfLabel, requireMunicipio } from './municipios.ts';
 import { readDeliveryAddress } from './recipientAddress.ts';
 import { useProductionHeaders } from './securityHeaders.ts';
 import { makeServerId } from './serverIds.ts';
+import { sendPage, servePublicPages } from './publicPages.ts';
 import { isStaticFilePath, serveImages, setImageCache } from './staticImages.ts';
 import { transferStock } from './stockTransfer.ts';
 import { categoriesRef, toCategories, writeCategories } from './storeCategories.ts';
@@ -3319,6 +3319,7 @@ export async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
+    servePublicPages(app, distDir);
     app.use(
       express.static(distDir, {
         maxAge: '7d',
@@ -3348,13 +3349,7 @@ export async function startServer(): Promise<void> {
         res.status(404).end();
         return;
       }
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.setHeader('Cache-Control', 'no-cache');
-        res.sendFile(indexFile);
-        return;
-      }
-      res.status(404).send('Build dist/ não encontrado.');
+      sendPage(res, distDir);
     });
   }
 
