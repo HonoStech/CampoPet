@@ -7,8 +7,8 @@ export function useProductionHeaders(app: Express): void {
   app.use(compression());
   app.use(
     helmet({
-      // A prévia do AI Studio abre o sistema dentro de um quadro da página dela.
-      frameguard: false,
+      // Outro site não abre o sistema em um quadro para induzir cliques. Vale também para a prévia do AI Studio.
+      frameguard: { action: 'sameorigin' },
       crossOriginEmbedderPolicy: false,
       // A janela de entrada do Google precisa conversar com a página que a abriu.
       crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },

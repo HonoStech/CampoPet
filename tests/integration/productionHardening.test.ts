@@ -229,3 +229,18 @@ test('A4 Passo 1: claim super_admin exige email_verified=true e libera acesso se
     resetFirebaseAdminForTests();
   }
 });
+
+test('Publicado, o sistema não abre dentro de outro site', async () => {
+  const previousEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  const srv = await startTestServer().finally(() => {
+    process.env.NODE_ENV = previousEnv;
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/health`);
+    // A política de conteúdo só avisa: quem bloqueia o quadro é este cabeçalho.
+    assert.equal(res.headers.get('x-frame-options'), 'SAMEORIGIN');
+  } finally {
+    await srv.close();
+  }
+});

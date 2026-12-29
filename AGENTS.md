@@ -21,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- 29/12, branch `claude/conferencia-179857175715871`: bloquear a abertura do sistema dentro de outros sites (`server/securityHeaders.ts`).
+(nada em andamento)
 
 ## O que falta no código
 
@@ -41,6 +41,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).
 - O contrato aceito no site está em `server/contractTermText.ts`. Se mudar o que o sistema faz, confira se o texto continua verdadeiro.
+- O sistema publicado não abre dentro de outro site (`frameguard` em `server/securityHeaders.ts`). A prévia com `npm run dev` continua abrindo: não desligue por causa dela.
 - Preço, estoque, limite do plano e permissão são conferidos no servidor e em `firestore.rules`, não só na tela.
 
 ## Código
