@@ -104,6 +104,40 @@ test('PRO-05: saldo insuficiente, fração de unidade, quantidade inválida e lo
   assert.deepEqual([stockOf(SOURCE, 'guia'), stockOf(SOURCE, 'granel')], [10, 8.5]);
 });
 
+test('PRO-07: a transferência leva o lote que vence antes, com validade e custo, e deixa o vencido para trás', async () => {
+  const there = `stores/${branch}`;
+  const barcode = '7891234567895';
+  await addProduct('racao', {}, { barcode, costPrice: 100, stockQty: 20 });
+  await addProduct('racao_filial', {}, { barcode, costPrice: 80, stockQty: 10 }, there);
+  const lot = (id: string, quantity: number, expiresAt: string, costPrice: number) =>
+    h.db.doc(`${SOURCE}/batches/${id}`).set({
+      variantId: 'racao', productId: 'prd_racao', productName: 'Produto racao', variantLabel: 'UN', batchCode: id.toUpperCase(), expiresAt, quantity, initialQty: quantity, costPrice, supplierName: 'Atacado', nfeNumber: '7', status: 'ativo',
+    });
+  await lot('vencido', 4, '2020-01-31', 60);
+  await lot('longe', 6, '2031-01-31', 110);
+  await lot('perto', 5, '2030-01-31', 90);
+
+  const res = await transfer('racao', 13);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual([stockOf(SOURCE, 'racao'), stockOf(there, 'racao_filial'), read(`${there}/productVariants/racao_filial`)?.costPrice], [7, 23, 80]);
+  assert.deepEqual(['vencido', 'longe', 'perto'].map((id) => [read(`${SOURCE}/batches/${id}`)?.quantity, read(`${SOURCE}/batches/${id}`)?.status]), [[4, 'ativo'], [0, 'esgotado'], [0, 'esgotado']]);
+  assert.deepEqual(
+    list(`${there}/batches`).map((b) => [b.batchCode, b.quantity, b.costPrice, b.expiresAt, b.supplierName, b.variantId]).sort(),
+    [
+      ['LONGE', 6, 110, '2031-01-31', 'Atacado', 'racao_filial'],
+      ['PERTO', 5, 90, '2030-01-31', 'Atacado', 'racao_filial'],
+      ['TRANSFERENCIA', 2, 100, '9999-12-31', '', 'racao_filial'],
+    ],
+  );
+  const received = list(`${there}/stockMovements`).filter((m) => m.movementType === 'transferencia_entrada');
+  assert.deepEqual(received.map((m) => [m.previousQty, m.newQty]).sort(), [[10, 15], [15, 21], [21, 23]]);
+
+  const refused = await transfer('racao', 5);
+  assert.deepEqual([refused.status, refused.json?.error], [409, 'EXPIRED_STOCK']);
+  assert.match(String(refused.json?.message), /lote vencido.*transferir 3\./);
+  assert.equal((await transfer('racao', 3)).status, 201);
+});
+
 test('PRO-06: a conferência passa por todo o catálogo com as listas da lei', async () => {
   for (const id of ['prod_racao_01', 'prod_entrada_cfop', 'prod_sem_ncm']) await h.db.doc(`${SOURCE}/products/${id}`).delete();
   for (let i = 0; i < 150; i += 1) await addProduct(`ok${i}`, { cfop: '5102', csosn: '102' });

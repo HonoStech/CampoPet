@@ -1,9 +1,9 @@
-/** Transferência de saldo entre lojas da mesma empresa. Não leva lote nem validade e não emite nota. */
+/** Transferência de saldo entre lojas da mesma empresa. Leva o lote que vence antes, com validade e custo. Não emite nota. */
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
-import { roundQty3 } from '../src/lib/fefoEngine.ts';
+import { allocateBatchesFEFO, roundQty3 } from '../src/lib/fefoEngine.ts';
 import { OrderValidationError } from '../src/lib/orderDomain.ts';
-import { formatQty } from '../src/lib/utils.ts';
-import type { Product, ProductVariant, StockMovement, StockTransfer, StoreTenant } from '../src/types/domain.ts';
+import { formatQty, NO_EXPIRY_DATE, todayIsoDate } from '../src/lib/utils.ts';
+import type { Product, ProductBatch, ProductVariant, StockMovement, StockTransfer, StoreTenant } from '../src/types/domain.ts';
 import { makeServerId } from './serverIds.ts';
 
 export interface StockTransferInput {
@@ -46,6 +46,8 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
     const there = to.exists ? (to.data() as ProductVariant) : variant;
     const productPath = `products/${there.productId}`;
     const [product, productThere] = await tx.getAll(inStore(source, productPath), inStore(target, productPath));
+    const lotSnaps = await tx.get(db.collection(`stores/${source.id}/batches`).where('variantId', '==', variantId));
+    const lots = lotSnaps.docs.map((snap) => ({ ...(snap.data() as Omit<ProductBatch, 'id'>), id: snap.id }));
 
     if (!variant.isBulk && !Number.isInteger(quantity)) {
       throw new OrderValidationError('INVALID_QUANTITY', `${variant.productName} (${variant.label}) sai por unidade inteira.`, 400);
@@ -53,6 +55,16 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
     const available = roundQty3(variant.stockQty - (variant.reservedQty || 0));
     if (quantity > available) {
       throw new OrderValidationError('INSUFFICIENT_STOCK', `Saldo insuficiente de ${variant.productName} (${variant.label}): há ${formatQty(available)} na loja de origem.`, 409);
+    }
+
+    const picked = allocateBatchesFEFO(lots, variantId, quantity, todayIsoDate());
+    const withoutLot = roundQty3(variant.stockQty - lots.reduce((sum, lot) => sum + Math.max(0, lot.quantity), 0));
+    if (picked.remainingUnallocated > Math.max(0, withoutLot)) {
+      throw new OrderValidationError(
+        'EXPIRED_STOCK',
+        `Parte do saldo de ${variant.productName} (${variant.label}) está em lote vencido, que não é transferido. Dê baixa nele em Estoque & Lotes. Dá para transferir ${formatQty(roundQty3(picked.allocatedQty + Math.max(0, withoutLot)))}.`,
+        409,
+      );
     }
 
     const now = FieldValue.serverTimestamp();
@@ -71,35 +83,70 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
     const move = (
       store: StoreTenant,
       moved: Pick<ProductVariant, 'id' | 'productId' | 'productName' | 'label'>,
-      details: Pick<StockMovement, 'movementType' | 'quantityDelta' | 'previousQty' | 'newQty' | 'reason'>,
+      details: Pick<StockMovement, 'batchId' | 'batchCode' | 'movementType' | 'quantityDelta' | 'previousQty' | 'newQty' | 'reason'>,
     ) =>
       tx.set(inStore(store, `stockMovements/${makeServerId('mov')}`), {
         variantId: moved.id,
         productId: moved.productId,
         productName: moved.productName,
         variantLabel: moved.label,
-        batchId: '',
-        batchCode: '',
         nfeKey: '',
         actorUid: actor.uid,
         actorName: actor.name,
         createdAt: now,
         ...details,
       });
-    move(source, { ...variant, id: from.id }, {
-      movementType: 'transferencia_saida',
-      quantityDelta: -quantity,
-      previousQty: variant.stockQty,
-      newQty: left,
-      reason: `Transferência para ${target.name}`,
-    });
-    move(target, { ...there, id: to.id }, {
-      movementType: 'transferencia_entrada',
-      quantityDelta: quantity,
-      previousQty: before,
-      newQty: after,
-      reason: `Transferência recebida de ${source.name}`,
-    });
+    let sourceBalance = variant.stockQty;
+    let targetBalance = before;
+    const parts = [
+      ...picked.allocations.map(({ batchId, deductedQty }) => ({ lot: lots.find((lot) => lot.id === batchId), qty: deductedQty })),
+      ...(picked.remainingUnallocated > 0 ? [{ lot: undefined, qty: picked.remainingUnallocated }] : []),
+    ];
+    for (const { lot, qty } of parts) {
+      if (lot) {
+        const rest = roundQty3(lot.quantity - qty);
+        tx.update(inStore(source, `batches/${lot.id}`), { quantity: rest, status: rest > 0 ? lot.status : 'esgotado', updatedAt: now });
+      }
+      // O saldo sem lote também chega como lote, para a filial não o avaliar pelo custo dela.
+      const batchId = makeServerId('lot');
+      const batchCode = lot?.batchCode || 'TRANSFERENCIA';
+      const { id: _id, ...origin } = lot ?? { id: '', supplierName: '', nfeNumber: '', expiresAt: NO_EXPIRY_DATE, costPrice: Number(variant.costPrice) || 0 };
+      tx.set(inStore(target, `batches/${batchId}`), {
+        ...origin,
+        batchCode,
+        variantId: to.id,
+        productId: there.productId,
+        productName: there.productName,
+        variantLabel: there.label,
+        quantity: qty,
+        initialQty: qty,
+        status: 'ativo',
+        createdAt: now,
+        updatedAt: now,
+      });
+      const sourceNext = roundQty3(sourceBalance - qty);
+      const targetNext = roundQty3(targetBalance + qty);
+      move(source, { ...variant, id: from.id }, {
+        batchId: lot?.id ?? '',
+        batchCode: lot?.batchCode ?? '',
+        movementType: 'transferencia_saida',
+        quantityDelta: -qty,
+        previousQty: sourceBalance,
+        newQty: sourceNext,
+        reason: `Transferência para ${target.name}`,
+      });
+      move(target, { ...there, id: to.id }, {
+        batchId,
+        batchCode,
+        movementType: 'transferencia_entrada',
+        quantityDelta: qty,
+        previousQty: targetBalance,
+        newQty: targetNext,
+        reason: `Transferência recebida de ${source.name}`,
+      });
+      sourceBalance = sourceNext;
+      targetBalance = targetNext;
+    }
 
     const record: StockTransfer = {
       id: transferId,
@@ -111,7 +158,7 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
       variantId,
       productName: variant.productName,
       variantLabel: variant.label,
-      batchCode: '',
+      batchCode: picked.allocations.map((part) => part.batchCode).join(', ').slice(0, 120),
       quantity,
       status: 'completed',
       actorUid: actor.uid,
