@@ -903,6 +903,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           errorMsg={errorMsg}
           run={runPanelAction}
           jobs={jobs}
+          canCancel={canManage}
           onChanged={async () => {
             await Promise.all([loadJobs(), loadDocuments()]);
             await onRefresh();
@@ -914,6 +915,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             void runPanelAction(async () => {
               const { document } = await fetchStoredFiscalDocumentViaServer(storeId, fiscalDocId);
               if (document.status !== 'authorized') return `A nota nº ${document.number} está como "${STATUS_BADGES[document.status].label}".`;
+              if (!canManage) return `A nota nº ${document.number} está autorizada. Quem cancela é o gerente ou o proprietário.`;
               setCancelTarget(document);
             });
           }}

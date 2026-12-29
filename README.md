@@ -42,7 +42,7 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 - `BILLING_SANDBOX_ENABLED`: simula a cobrança da assinatura sem Mercado Pago (somente desenvolvimento).
 - `BILLING_ENFORCE_ALL_PLANS`: com `true`, planos antigos e de cortesia também vencem. Sem ela, só vence quem já teve um pagamento confirmado por esta versão. Há 5 dias de tolerância.
 - `FISCAL_TICK_SECRET`: protege `POST /api/internal/fiscal/tick`. Enquanto está no ar, o servidor reenvia as notas pendentes a cada minuto, busca as de compra a cada hora, confere os pagamentos do plano a cada 10 minutos, repete as devoluções que falharam e apaga os registros de acesso com mais de 6 meses. Se a hospedagem o desliga quando ninguém usa (Cloud Run com mínimo zero), configure um agendador externo (Cloud Scheduler, cron) para chamar esse endereço a cada poucos minutos: ele faz tudo isso, não só a parte fiscal.
-- `PAYMENT_WEBHOOK_BASE_URL`: endereço público que os bancos das lojas chamam quando um Pix é pago. Sem ela, vale o endereço por onde a loja acessou o sistema.
+- `PAYMENT_WEBHOOK_BASE_URL`: endereço público que os bancos das lojas chamam quando um Pix é pago. Sem ela, vale o `APP_URL`; sem os dois, o endereço por onde a loja acessou o sistema.
 - `CAMPOPET_CONTACT_EMAIL`: e-mail mostrado ao administrador geral como destino dos contatos da página de planos.
 - `CONTACT_EMAIL_WEBHOOK_URL`: opcional; serviço que envia esses contatos por e-mail. Só aceita endereço `https://`, porque leva nome e telefone. Sem ela, os contatos ficam só no painel do administrador geral.
 - `FISCAL_HTTP_TIMEOUT_MS`: espera máxima por uma resposta da SEFAZ (padrão 30000).

@@ -244,15 +244,17 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
         ? extRef.split('::').pop() || ''
         : '';
     const returnedOrderId = params.get('pedido') || params.get('order_id') || extOrderId;
-    if (mpStatus) {
+    if (mpStatus || returnedOrderId) {
       setSection('orders');
       if (returnedOrderId) setTrackedOrderId(returnedOrderId);
       setFeedback(
-        mpStatus === 'approved'
-          ? 'Pagamento enviado! Assim que a agência confirmar, o pedido avança automaticamente.'
-          : mpStatus === 'pending' || mpStatus === 'in_process'
-            ? 'Pagamento em processamento. Assim que compensar, o pedido avançará automaticamente.'
-            : 'Pagamento não concluído. Você pode tentar novamente abaixo.',
+        !mpStatus
+          ? 'Você voltou do pagamento. Assim que ele for confirmado, o pedido avança sozinho. Se você não pagou, gere a cobrança de novo em Meus Pedidos.'
+          : mpStatus === 'approved'
+            ? 'Pagamento enviado! Assim que a agência confirmar, o pedido avança automaticamente.'
+            : mpStatus === 'pending' || mpStatus === 'in_process'
+              ? 'Pagamento em processamento. Assim que compensar, o pedido avançará automaticamente.'
+              : 'Pagamento não concluído. Você pode tentar novamente abaixo.',
       );
       const storeParam = params.get('loja') || params.get('store');
       const cleanUrl = storeParam

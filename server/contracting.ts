@@ -10,6 +10,7 @@ import type {
   BillingInvoice,
   ContractAcceptance,
   ContractCompany,
+  ContractProvider,
   ContractTerms,
   ContractView,
   OrganizationSubscription,
@@ -344,6 +345,17 @@ async function assertUsageFits(subscription: OrganizationSubscription, store: St
   }
 }
 
+/** Quem presta o serviço, para cobrar uma loja que já existe. Com a contratação fechada, ninguém é cobrado. */
+async function requireProviderToCharge(): Promise<ContractProvider> {
+  const provider = await openProvider();
+  if (provider) return provider;
+  throw new PaymentError(
+    503,
+    'CONTRACTING_NOT_CONFIGURED',
+    'O pagamento do plano pelo site ainda não está aberto, porque os termos de uso não foram publicados. Nada foi cobrado. Fale com o CampoPet.',
+  );
+}
+
 /** Termo que a loja precisa aceitar antes de pagar; nulo quando já aceitou o mesmo texto e na demonstração. */
 export async function termsToAccept(
   subscription: OrganizationSubscription,
@@ -353,15 +365,7 @@ export async function termsToAccept(
 ): Promise<ContractTerms | null> {
   if (store.isDemo) return null;
   await assertUsageFits(subscription, store, selection);
-  const provider = await openProvider();
-  if (!provider) {
-    throw new PaymentError(
-      503,
-      'CONTRACTING_NOT_CONFIGURED',
-      'O pagamento do plano pelo site ainda não está aberto, porque os termos de uso não foram publicados. Nada foi cobrado. Fale com o CampoPet.',
-    );
-  }
-  const terms = buildContractTerms(selection, paymentMethod, provider);
+  const terms = buildContractTerms(selection, paymentMethod, await requireProviderToCharge());
   return (await hasAcceptedSameTerms(subscription, terms.hash)) ? null : terms;
 }
 
@@ -438,6 +442,7 @@ export async function changeAddon(params: {
   if (params.delta === -1) return { subscription: await removeAddon(request) };
   if (params.delta !== 1) throw new PaymentError(400, 'INVALID_ADDON', 'Adicional ou quantidade inválida.');
   if (store.isDemo) return { subscription: await addDemoAddon(request) };
+  await requireProviderToCharge();
 
   const order = priceAddonOrder(request);
   const terms = buildAddonTerms(order, subscription, hasActiveRecurrence(subscription));

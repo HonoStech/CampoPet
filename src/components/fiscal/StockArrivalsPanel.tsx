@@ -9,7 +9,7 @@ import {
   setFiscalAutomationViaServer,
 } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
-import type { FiscalAutomationTerm } from '../../types/domain.ts';
+import type { FiscalAutomationTerm, SanitizedFiscalConfigDTO } from '../../types/domain.ts';
 import type { AdminSection } from '../DashboardHome.tsx';
 import { AutomationTermModal } from './AutomationTermModal.tsx';
 import { CARD, countLabel, describeEntry, formatDateTimeBR, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
@@ -65,6 +65,7 @@ export const StockArrivalsPanel: React.FC<StockArrivalsPanelProps> = ({ storeId,
     }
   };
 
+  const showMode = ({ automation }: SanitizedFiscalConfigDTO) => setArrivals((shown) => shown && { ...shown, automation: automation.inbound });
   const search = async () => {
     const res = await autoIntegrateInboundDfeViaServer(storeId);
     if (res.integratedNotesCount > 0) await onStockChanged();
@@ -75,14 +76,15 @@ export const StockArrivalsPanel: React.FC<StockArrivalsPanelProps> = ({ storeId,
     void run(async () => {
       const { config } = await setFiscalAutomationViaServer(storeId, 'inbound', { enabled: true, termHash: accepted.hash, confirmations, declaredName });
       setTerm(null);
-      setArrivals((shown) => shown && { ...shown, automation: config.automation.inbound });
+      showMode(config);
       // Já está ligado. Se a SEFAZ não responder agora, a busca de hora em hora continua o trabalho.
       const found = await search().catch((err: unknown) => `A primeira busca não terminou: ${classifyError(err).userMessage}`);
       return `Entrada automática ligada. ${found}`;
     });
   const turnOff = () =>
     void run(async () => {
-      await setFiscalAutomationViaServer(storeId, 'inbound', { enabled: false });
+      const { config } = await setFiscalAutomationViaServer(storeId, 'inbound', { enabled: false });
+      showMode(config);
       return 'Entrada manual ligada. As notas novas esperam a sua ciência e o seu lançamento.';
     });
 
