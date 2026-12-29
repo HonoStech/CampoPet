@@ -42,6 +42,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).
 - O contrato aceito no site está em `server/contractTermText.ts`. Se mudar o que o sistema faz, confira se o texto continua verdadeiro.
 - O sistema publicado não abre dentro de outro site (`frameguard` em `server/securityHeaders.ts`). A prévia com `npm run dev` continua abrindo: não desligue por causa dela.
+- A entrada, o link da loja e a contratação ficam prontos em menos de 2 s no celular. Por isso `src/Entrance.tsx` não traz o banco, o login do Google nem o painel (`src/App.tsx`): quem importar um deles ali derruba o teste LOJ-05.
 - Preço, estoque, limite do plano e permissão são conferidos no servidor e em `firestore.rules`, não só na tela.
 
 ## Código
