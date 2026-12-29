@@ -21,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- 29/12, branch `claude/conferencia-179857175715871`: bloquear a abertura do sistema dentro de outros sites (`server/securityHeaders.ts`).
 
 ## O que falta no código
 
