@@ -38,6 +38,7 @@ import {
   syncPdvSaleViaServer,
 } from '../lib/apiClient.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
+import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { countLabel, saveBlob } from './fiscal/panel.ts';
 import { PendingSalesPanel } from './PendingSalesPanel.tsx';
@@ -345,6 +346,11 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     for (const p of products) map.set(p.id, p);
     return map;
   }, [products]);
+
+  const recipeItems = cart.flatMap((line) => {
+    const product = productMap.get(line.variant.productId);
+    return product && needsRecipe(product.restrictionType) ? [product.name] : [];
+  });
 
   const loadOutbox = useCallback(async () => {
     if (!storeId || publicDemo) return;
@@ -2209,6 +2215,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 )}
               </div>
             </div>
+
+            {recipeItems.length > 0 && (
+              <p
+                role="status"
+                className="border-b border-[#B55835]/30 bg-[#F8E9DF] px-3 py-2 text-xs text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+              >
+                <strong>Exige receita:</strong> {[...new Set(recipeItems)].join(', ')}. Confira a receita antes de vender. Depois,
+                registre em Controle Especial e responda que a venda já passou pelo caixa.
+              </p>
+            )}
 
             {/* Tabela de Itens no estilo Cupom Frente de Caixa */}
             <div className="flex-1 overflow-y-auto min-h-[260px] max-h-[420px]">

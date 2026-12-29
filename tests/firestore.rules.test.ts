@@ -721,4 +721,23 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await assertFails(updateDoc(target, { salePrice: 1, updatedAt: serverTimestamp() }));
     await assertFails(updateDoc(target, { costPrice: -1, updatedAt: serverTimestamp() }));
   });
+
+  it('RECEITA: o caixa registra a receita de uma venda já feita sem mexer no estoque, e o livro não muda depois', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'stores', 'store_a', 'products', 'p_receita'), { name: 'Fenobarbital' });
+      await setDoc(doc(db, 'stores', 'store_a', 'customers', 'c_receita'), { name: 'Ana Souza' });
+    });
+    const cashier = testEnv.authenticatedContext('cashier_a', { email: 'caixa@alpha.com', email_verified: true }).firestore();
+    const target = doc(cashier, 'stores', 'store_a', 'controlledDispensing', 'ctrl_venda');
+    const recipe = {
+      productId: 'p_receita', productName: 'Fenobarbital', batchCode: 'L1', quantity: 1, restrictionType: 'controle_especial',
+      sipeagroNumber: 'SIP-1', recipeNumber: 'R-1', continuousUse: false, recipeIssuedAt: '2026-12-20', recipeExpiresAt: '2027-01-19',
+      professionalName: 'Dra. Lia', professionalRegistry: 'CRMV-SP 1', customerId: 'c_receita', customerName: 'Ana Souza',
+      customerDocument: '52998224725', actorUid: 'cashier_a', createdAt: serverTimestamp(),
+    };
+    await assertSucceeds(setDoc(target, recipe));
+    await assertFails(updateDoc(target, { quantity: 2 }));
+    await assertFails(deleteDoc(target));
+  });
 });

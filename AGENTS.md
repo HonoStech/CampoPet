@@ -20,7 +20,15 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- Claude, 29/12: receita de produto controlado que baixa o estoque duas vezes. Arquivos: `src/components/ControlledView.tsx`, `src/components/PdvPosView.tsx`, `firestore.rules`.
+(nada em andamento)
+
+## O que falta no código
+
+Só o que depende de fora. O resto está pronto e testado: não refaça.
+
+- Campos de preço final da NT 2026.012 (`vUnComFinal`, `vProdFinal`), até 05/04/2027. Espere o esquema oficial.
+- NFS-e das lojas do Simples a partir de 01/03/2027. Espere o leiaute nacional com IBS e CBS.
+- As dúvidas da aba "Dúvidas a responder" de `docs/entrega-contratacao-e-impostos.xlsx`. Não escolha no lugar do dono, do contador ou do advogado.
 
 ## Decisões já tomadas
 

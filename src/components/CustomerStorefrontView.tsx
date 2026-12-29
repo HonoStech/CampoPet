@@ -53,6 +53,7 @@ import {
 import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
+import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import {
@@ -1146,10 +1147,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   {filteredProducts.slice(0, shownCount).map((product, idx) => {
                     const pVariants = getProductVariants(product.id);
                     const activeVariant = getActiveVariant(product.id);
-                    const isRestricted =
-                      product.restrictionType === 'controle_especial' ||
-                      product.restrictionType === 'prescricao_veterinaria' ||
-                      product.restrictionType === 'agrotoxico';
+                    const isRestricted = needsRecipe(product.restrictionType);
                     const step = activeVariant?.isBulk ? 0.5 : 1;
                     const chosenQty = getSelectedQty(product.id, activeVariant);
                     const photo = resolveProductImage(product.imageUrl, product);

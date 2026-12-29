@@ -6,6 +6,7 @@ import type {
   StoreOrder,
   UserRole,
 } from '../types/domain.ts';
+import { needsRecipe } from './controlledSale.ts';
 
 export interface RequestedOrderItemInput {
   variantId: string;
@@ -145,11 +146,7 @@ export function normalizeAndValidateOrderItems(
       );
     }
 
-    if (
-      product.restrictionType === 'controle_especial' ||
-      product.restrictionType === 'prescricao_veterinaria' ||
-      product.restrictionType === 'agrotoxico'
-    ) {
+    if (needsRecipe(product.restrictionType)) {
       throw new OrderValidationError(
         'RESTRICTED_PRODUCT',
         `O item "${product.name}" exige retenção presencial de receita e não pode ser comprado on-line.`,
