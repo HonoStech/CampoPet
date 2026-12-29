@@ -61,10 +61,12 @@ export async function issueOrResumeOrderNote(
   const { document } = await withResendConfirmation((confirmResend) =>
     issueFiscalDocViaServer({
       storeId,
+      model: recipient?.model || '65',
       orderOrSaleId: order.id,
-      customerName: order.noteRecipientName || order.customerName || 'Consumidor Final',
+      customerName: recipient?.customerName || order.noteRecipientName || order.customerName || 'Consumidor Final',
+      customerDocument: recipient?.customerDocument,
+      customerAddress: recipient?.customerAddress,
       paymentMethod: order.paymentMethod,
-      ...recipient,
       confirmResend,
     }),
   );

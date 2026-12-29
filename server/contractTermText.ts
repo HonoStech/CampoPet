@@ -35,6 +35,12 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
   tax_audit_intelligence:
     'Conferência do cadastro fiscal dos produtos: aponta NCM ausente ou inválido e itens para revisar com o contador. Não substitui o contador.',
   advanced_reports: 'Curva ABC dos produtos pelo valor em estoque e valor perdido com lotes vencidos.',
+  rbac_granular:
+    'Quatro perfis de acesso com permissões fixas por módulo: administrador, gerente, caixa e estoquista.',
+  api_webhooks:
+    'Chaves de API e webhooks para integração com sistemas externos, quando habilitados na conta.',
+  priority_support:
+    'Atendimento prioritário pelos canais oficiais de suporte do CampoPet.',
 };
 
 /** Recursos que todo plano tem e que não dependem de uma chave no sistema. */

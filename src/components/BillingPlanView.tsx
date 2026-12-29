@@ -148,7 +148,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
     );
   }
 
-  const { subscription, usage, quotas, invoices, contracts, organization } = overview;
+  const { subscription, usage, quotas, invoices, contracts = [], organization } = overview;
   const notice = describePlanNotice(subscription);
   const isPaidPeriod = subscription.status === 'active' && (hasCardRecurrence(subscription) || subscription.expirationEnforced === true);
   const canManage = isOwner || Boolean(isDemo);
