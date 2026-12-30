@@ -66,6 +66,31 @@ O Firestore não usa SQL, e o equivalente são as regras de `firestore.rules`: n
 loja, função e formato em cada leitura e gravação. `npm run test:rules` testa ataques entre lojas. A lista de ataques está em
 `security_spec.md`.
 
+**Cargos da loja.** A separação está em `src/lib/permissions.ts`. O servidor e as telas leem dali, e `firestore.rules` repete a
+mesma divisão.
+
+| Tarefa | Dono | Gerente | Caixa | Estoque |
+| --- | --- | --- | --- | --- |
+| Vender, abrir e fechar o caixa, pedidos do site e nota da venda | Sim | Sim | Sim | Não |
+| Consultar estoque e validades | Sim | Sim | Sim | Sim |
+| Receber nota de compra | Sim | Sim | Não | Sim |
+| Dar baixa no fiado | Sim | Sim | Sim | Não |
+| Ver e lançar no financeiro, cadastro de clientes e limite do fiado | Sim | Sim | Não | Não |
+| Cadastrar produto e mudar preço | Sim | Sim | Não | Não |
+| Cancelar, corrigir e devolver nota; nota avulsa e de serviço | Sim | Sim | Não | Não |
+| Registrar venda com receita | Sim | Sim | Não | Não |
+| Equipe | Todos | Só caixa e estoque | Não | Não |
+| Ajustar saldo e lote à mão | Sim | Não | Não | Não |
+| Plano, dados da loja, pagamentos, impostos da loja, outras lojas e registro de ações | Sim | Não | Não | Não |
+
+**Dados pessoais na tela.** CPF, CNPJ, nome, telefone, e-mail e endereço aparecem cobertos (`src/lib/masking.ts`). Dono, gerente e
+administrador geral têm o botão "Mostrar dados", que cobre de novo sozinho em 5 minutos. O caixa e o estoquista não têm o botão, e a lista
+de fiado do caixa já sai coberta do servidor. As chaves de pagamento nunca voltam ao navegador. Ficam sem máscara: o cupom e a nota,
+a ficha do cliente aberta para editar, a planilha do livro de receitas e o nome de quem está usando o sistema.
+
+A máscara cobre a tela, não o dado. Para vender e emitir a nota, o navegador do caixa ainda recebe do banco os clientes e os pedidos da
+loja dele. Quem sabe usar as ferramentas do navegador consegue ver. O que o cargo não alcança, o banco não entrega.
+
 ### 2. Rate limit
 
 `server/requestGuard.ts` conta os pedidos por minuto e por endereço de internet: 600 no geral, 240 nas páginas públicas, 120 no
