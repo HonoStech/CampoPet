@@ -8,6 +8,8 @@ import {
 import {
   CheckCircle2,
   CreditCard,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   KeyRound,
   Lock,
@@ -16,17 +18,16 @@ import {
   Store,
   Users,
 } from 'lucide-react';
-import { Eye, EyeOff } from 'lucide-react';
 import { fetchStoreFiscalConfig, updateStoreFiscalConfig } from '../lib/apiClient.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db } from '../lib/firebase.ts';
 import { maskCnpj } from '../lib/masking.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { can } from '../lib/permissions.ts';
 import { trackedGetDoc } from '../lib/queryMetrics.ts';
 import { AuditList } from './AuditList.tsx';
 import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
 import { PaymentGatewaySelectorPanel } from './PaymentGatewaySelectorPanel.tsx';
-import { can } from '../lib/permissions.ts';
 import { SecondFactorPanel } from './SecondFactorPanel.tsx';
 import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
 import { TeamPanel } from './TeamPanel.tsx';
@@ -110,7 +111,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   const [revealCnpj, setRevealCnpj] = useState(false);
 
   const handleRevealCnpjTemporarily = async () => {
-    if (!isAdmin) return;
     if (revealCnpj) {
       setRevealCnpj(false);
       return;
@@ -187,7 +187,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
 
   const handleSaveStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) return;
     setFeedback(null);
     setErrorBanner(null);
     if (!city.code) {
@@ -280,14 +279,16 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               <FileSpreadsheet className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
               Hub Fiscal
             </button>
-            {isAdmin && <button
-              type="button"
-              onClick={() => onNavigate('billing')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
-            >
-              <CreditCard className="h-3.5 w-3.5" />
-              Meu Plano &amp; Uso
-            </button>}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => onNavigate('billing')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                Meu Plano &amp; Uso
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -377,7 +378,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               ) : (
                 <input
                   type="text"
-                    value={storeForm.cnpj}
+                  value={storeForm.cnpj}
                   onChange={(e) =>
                     setStoreForm({ ...storeForm, cnpj: e.target.value })
                   }
@@ -449,15 +450,15 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             </div>
           </div>
 
-            <div className="flex justify-end border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
-              <button
-                type="submit"
-                disabled={saving}
-                className="rounded-lg bg-[#3D4C20] px-5 py-2.5 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-              >
-                {saving ? 'Salvando...' : 'Salvar configurações'}
-              </button>
-            </div>
+          <div className="flex justify-end border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-[#3D4C20] px-5 py-2.5 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+            >
+              {saving ? 'Salvando...' : 'Salvar configurações'}
+            </button>
+          </div>
           </form>
         </div>
       )}
@@ -477,7 +478,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       {/* ABA 3: Pagamentos */}
       {activeTab === 'payments' && (
         <div className="space-y-6">
-          <PaymentGatewaySelectorPanel storeId={storeId} isAdmin={isAdmin} onChanged={onRefresh} />
+          <PaymentGatewaySelectorPanel storeId={storeId} onChanged={onRefresh} />
         </div>
       )}
 
