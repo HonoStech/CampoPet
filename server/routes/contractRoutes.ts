@@ -184,7 +184,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
       }
     });
 
-  documentRoute('/api/contracts/:contractId/document', async (req, correlationId) =>
+  documentRoute('/api/contracts/:contractId/document', async (req) =>
     readContractAcceptance((await requireContract(req)).id),
   );
 

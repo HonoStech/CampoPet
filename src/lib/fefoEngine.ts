@@ -1,4 +1,5 @@
 import type { ProductBatch, ProductVariant } from '../types/domain.ts';
+import { roundBrl } from './utils.ts';
 
 export interface BatchAllocation {
   batchId: string;
@@ -101,9 +102,7 @@ export function computeBulkConversion(params: {
   const kgAdded = roundQty3(bags * weightPerBag);
   const newSourceStock = roundQty3(Math.max(0, params.sourceVariant.stockQty - bags));
   const newBulkStock = roundQty3(params.bulkVariant.stockQty + kgAdded);
-  const unitBulkCost =
-    Math.round(((params.sourceVariant.costPrice / weightPerBag) + Number.EPSILON) * 100) /
-    100;
+  const unitBulkCost = roundBrl(params.sourceVariant.costPrice / weightPerBag);
 
   return {
     bagsDeducted: bags,

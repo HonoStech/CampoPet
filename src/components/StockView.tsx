@@ -41,6 +41,7 @@ import {
   isBatchExpired,
   makeSafeId,
   NO_EXPIRY_DATE,
+  roundBrl,
   sortBatchesFefo,
   textFilter,
 } from '../lib/utils.ts';
@@ -2167,14 +2168,7 @@ export const StockView: React.FC<StockViewProps> = ({
                   : 0;
                 const targetUnitLabel = targetVar?.isBulk ? 'kg' : 'un';
                 const estFactoredCost = sourceBatch
-                  ? Math.round(
-                      (((Number(sourceBatch.costPrice) ||
-                        Number(sourceVar?.costPrice) ||
-                        0) /
-                        factorMultiple) +
-                        Number.EPSILON) *
-                        100,
-                    ) / 100
+                  ? roundBrl((Number(sourceBatch.costPrice) || Number(sourceVar?.costPrice) || 0) / factorMultiple)
                   : 0;
 
                 return (

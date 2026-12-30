@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { getFiscalReturnSourceViaServer } from '../lib/apiClient.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AppOperationalError } from '../lib/errorHandling.ts';
-import { describeFiscalOutcome } from '../lib/fiscalAutomation.ts';
+import { describeFiscalOutcome, toCents } from '../lib/fiscalAutomation.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { formatBRL } from '../lib/utils.ts';
 import type { FiscalDocument, FiscalReturnSource } from '../types/domain.ts';
@@ -12,8 +12,6 @@ import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
 
 const INPUT =
   'rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-2.5 py-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]';
-
-const toCents = (value: number) => Math.round((value + Number.EPSILON) * 100);
 
 /** Quantidade em kg pode ter três casas: "1.250" aqui é 1,25 kg, não mil duzentos e cinquenta. */
 const parseQty = (text: string) => Number(text.trim().replace(',', '.')) || 0;

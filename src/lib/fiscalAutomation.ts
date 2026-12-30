@@ -1,5 +1,5 @@
 import { officialIbsCbsRates } from './ibsCbsRates.ts';
-import { formatBRL, todayIsoDate } from './utils.ts';
+import { formatBRL, roundBrl, todayIsoDate } from './utils.ts';
 import type { FiscalDocument, InboundAcceptanceMode, StoreNotification, TaxRegime } from '../types/domain.ts';
 
 const IBGE_UF_BY_CODE: Record<string, string> = {
@@ -128,19 +128,9 @@ export function filterFiscalEligibleItems<
   }
 
   const clampedDiscount = Math.min(50, Math.max(0, Number(discountPercent) || 0));
-  const fiscalSubtotalBrl =
-    Math.round(
-      (fiscalItems.reduce((acc, item) => acc + item.qty * item.unitPrice, 0) +
-        Number.EPSILON) *
-        100,
-    ) / 100;
-  const fiscalDiscountBrl =
-    Math.round(((fiscalSubtotalBrl * clampedDiscount) / 100 + Number.EPSILON) * 100) /
-    100;
-  const fiscalTotalBrl = Math.max(
-    0,
-    Math.round((fiscalSubtotalBrl - fiscalDiscountBrl + Number.EPSILON) * 100) / 100,
-  );
+  const fiscalSubtotalBrl = roundBrl(fiscalItems.reduce((acc, item) => acc + item.qty * item.unitPrice, 0));
+  const fiscalDiscountBrl = roundBrl((fiscalSubtotalBrl * clampedDiscount) / 100);
+  const fiscalTotalBrl = Math.max(0, roundBrl(fiscalSubtotalBrl - fiscalDiscountBrl));
 
   return {
     fiscalItems,

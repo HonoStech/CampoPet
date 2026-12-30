@@ -18,6 +18,7 @@ import {
   readPurchaseTaxes,
   resolveStockUnits,
   resolveStockWeight,
+  roundTo,
   sameBarcode,
   stockBarcode,
   type PurchaseTaxes,
@@ -72,7 +73,6 @@ const fromTransaction = (tx: FirebaseFirestore.Transaction): Reader => ({
   docs: async (refs) => (refs.length ? tx.getAll(...refs) : []),
 });
 
-const round = (value: number, places: number) => Math.round((value + Number.EPSILON) * 10 ** places) / 10 ** places;
 const hashOf = (text: string, size: number) => crypto.createHash('sha256').update(text).digest('hex').slice(0, size);
 const sameText = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 const isCatalogued = (ncm: string) => digitsOf(ncm).length === 8;
@@ -134,8 +134,8 @@ function splitLots(item: ParsedNfeItem, factor: number): { lots: PlannedItem['lo
   let counted = 0;
   const lots = item.batches.map((lot) => {
     received += lot.quantity * factor;
-    const quantity = round(received - counted, 3);
-    counted = round(counted + quantity, 3);
+    const quantity = roundTo(received - counted, 3);
+    counted = roundTo(counted + quantity, 3);
     return { batchCode: lot.batchCode.slice(0, 60), expiresAt: lot.expiresAt || NO_EXPIRY_DATE, quantity };
   });
   const filled = lots.filter((lot) => lot.quantity > 0);
@@ -348,7 +348,7 @@ export function enterPurchase(
 
 const noteTotal = (parsed: ParsedNfeDocument) =>
   (isTaxCollected(parsed.issuedAt) ? parsed.totalsBrl.at(-1) : parsed.totalsBrl[0]) ??
-  round(parsed.items.reduce((sum, item) => sum + item.totalBrl, 0), 2);
+  roundTo(parsed.items.reduce((sum, item) => sum + item.totalBrl, 0), 2);
 
 /** Grava produtos, saldos, lotes, movimentos e o aviso do painel. Todas as leituras já foram feitas. */
 function writePurchase(
@@ -375,7 +375,7 @@ function writePurchase(
   }
   for (const group of groups.values()) {
     const [first] = group;
-    const units = round(group.reduce((sum, entry) => sum + entry.units, 0), 3);
+    const units = roundTo(group.reduce((sum, entry) => sum + entry.units, 0), 3);
     const unitCost = roundCost(group.reduce((sum, entry) => sum + entry.costBrl, 0) / units);
     const target = first.variant
       ? updateVariant(tx, store, first.variant, units, unitCost, now)
@@ -389,7 +389,7 @@ function writePurchase(
       entry.lots.forEach((lot, lotIndex) => {
         const suffix = `${accessKey}_i${entry.index}_r${lotIndex}`;
         const place = { variantId: target.id, productId: target.productId, productName: target.productName, variantLabel: target.label, batchCode: lot.batchCode };
-        const nextBalance = round(balance + lot.quantity, 3);
+        const nextBalance = roundTo(balance + lot.quantity, 3);
         tx.set(store.collection('batches').doc(`lot_dfe_${suffix}`), {
           ...place,
           expiresAt: lot.expiresAt,
@@ -470,7 +470,7 @@ type StoreRef = FirebaseFirestore.DocumentReference;
 
 function updateVariant(tx: FirebaseFirestore.Transaction, store: StoreRef, variant: ProductVariant, units: number, unitCost: number, now: FieldValue): Target {
   tx.update(store.collection('productVariants').doc(variant.id), {
-    stockQty: round((Number(variant.stockQty) || 0) + units, 3),
+    stockQty: roundTo((Number(variant.stockQty) || 0) + units, 3),
     ...(unitCost > 0 ? { costPrice: unitCost, marginPercent: computeMarginPercent(unitCost, Number(variant.salePrice) || 0) } : {}),
     updatedAt: now,
   });
@@ -512,7 +512,7 @@ function createProduct(
   const category = categoryForPurchase(plan.categories, digitsOf(item.ncm), group);
   const rule = problem ? undefined : setup?.newProducts;
   const isReady = Boolean(rule?.active && taxes && taxes.missing.length === 0 && unitCost > 0 && !NEEDS_CHECK.test(digitsOf(item.ncm)));
-  const salePrice = isReady ? round(unitCost * (1 + (rule?.markupPercent ?? 0) / 100), 2) : 0;
+  const salePrice = isReady ? roundTo(unitCost * (1 + (rule?.markupPercent ?? 0) / 100), 2) : 0;
   const isBulk = isWeight(item.unit) && !entry.isSealed;
   const unit = entry.isSealed ? 'UN' : item.unit;
   const barcode = stockBarcode(item, entry.unitsPerPackage).slice(0, 20);
@@ -711,7 +711,7 @@ function standingError(standing: Exclude<Standing, 'open'>): FiscalError {
 export function readAnswers(raw: unknown, itemsCount: number): PurchaseAnswer[] {
   const answers = (Array.isArray(raw) ? raw : []).map((entry): PurchaseAnswer => {
     const { itemIndex, target, unitsPerPackage, isSealed } = (entry ?? {}) as Partial<PurchaseAnswer>;
-    return { itemIndex: Number(itemIndex), target: String(target ?? ''), unitsPerPackage: round(Number(unitsPerPackage), FACTOR_PLACES), isSealed: isSealed === true };
+    return { itemIndex: Number(itemIndex), target: String(target ?? ''), unitsPerPackage: roundTo(Number(unitsPerPackage), FACTOR_PLACES), isSealed: isSealed === true };
   });
   const isValid = answers.every(
     ({ itemIndex, target, unitsPerPackage }) =>
