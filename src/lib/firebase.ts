@@ -2,8 +2,6 @@
 import { signOut } from 'firebase/auth';
 import {
   clearIndexedDbPersistence,
-  doc,
-  getDocFromServer,
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
@@ -101,31 +99,4 @@ export function handleFirestoreError(
     operationType,
     path,
   });
-}
-
-export async function runHealthCheck(): Promise<{
-  ok: boolean;
-  latencyMs: number;
-  category?: ErrorCategory;
-  message: string;
-}> {
-  const started = performance.now();
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    const latencyMs = Math.round(performance.now() - started);
-    return {
-      ok: true,
-      latencyMs,
-      message: `Firestore acessível (${latencyMs} ms).`,
-    };
-  } catch (error) {
-    const latencyMs = Math.round(performance.now() - started);
-    const classified = classifyError(error);
-    return {
-      ok: false,
-      latencyMs,
-      category: classified.category,
-      message: classified.userMessage,
-    };
-  }
 }

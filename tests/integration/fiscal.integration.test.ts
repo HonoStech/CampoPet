@@ -15,7 +15,6 @@ import {
   SYNTHETIC_PFX_PASSWORD,
   SYNTHETIC_STORE_1,
   SYNTHETIC_STORE_1_CNPJ,
-  SYNTHETIC_STORE_2,
   SYNTHETIC_TOKENS,
   type FiscalIntegrationHarness,
 } from './harness.ts';

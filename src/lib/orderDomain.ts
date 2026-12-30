@@ -8,6 +8,7 @@ import type {
 } from '../types/domain.ts';
 import { needsRecipe } from './controlledSale.ts';
 import { roundQty3 } from './fefoEngine.ts';
+import { can } from './permissions.ts';
 import { roundBrl } from './utils.ts';
 
 export interface RequestedOrderItemInput {
@@ -271,12 +272,12 @@ export function canTransitionOrderStatus(params: {
   }
 
   if (isCounterSale && currentStatus === 'entregue' && nextStatus === 'cancelado') {
-    return actorRole === 'admin' || actorRole === 'manager'
+    return can(actorRole, 'manageNotes')
       ? { allowed: true }
       : { allowed: false, reason: 'Peça ao gerente ou ao proprietário para desfazer esta venda.' };
   }
 
-  if (actorRole === 'admin' || actorRole === 'manager' || actorRole === 'cashier') {
+  if (can(actorRole, 'sell')) {
     const allowedNext = getAllowedNextStatusesForStaff(currentStatus, fulfillmentType);
     if (!allowedNext.includes(nextStatus)) {
       return {

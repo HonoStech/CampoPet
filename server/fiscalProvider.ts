@@ -102,7 +102,7 @@ import {
   scheduleCapture,
 } from './inboundNotices.ts';
 import { openInboundQueue, saveInboundQueue } from './inboundQueue.ts';
-import { logStructured, newCorrelationId } from './logger.ts';
+import { logStructured } from './logger.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
 import { listServiceInvoiceXmls } from './nfse.ts';
 import { assertCertificateBelongsToStore, assertCertificateInForce, readA1Certificate, type A1Certificate } from './sefaz/certificate.ts';
@@ -3292,8 +3292,6 @@ export class FiscalService {
       (err as Error & { statusCode?: number; code?: string }).code = 'MONTHLY_XML_LOCKED';
       throw err;
     }
-
-    const ctx = await this.loadStoreFiscalContext(storeId);
 
     // F23: paginação completa sem truncar em 500 documentos
     const PAGE_SIZE = 300;

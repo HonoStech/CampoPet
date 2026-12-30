@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { FieldValue } from 'firebase-admin/firestore';
-import { isMaskedValue, maskApiKey } from '../src/lib/masking.ts';
+import { isMaskedValue } from '../src/lib/masking.ts';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -115,10 +115,6 @@ export function preserveSecretIfMasked(
   return encryptSecret(str);
 }
 
-export function maskSecretTail(plaintext: string | null | undefined, visibleTail = 4): string {
-  return maskApiKey(plaintext, visibleTail);
-}
-
 export async function readPrivateSecrets(
   db: Firestore,
   storeId: string,
@@ -151,16 +147,4 @@ export async function writePrivateSecrets(
     },
     { merge: true },
   );
-}
-
-export async function deletePrivateSecrets(
-  db: Firestore,
-  storeId: string,
-  docId: string,
-  legacySecretsDocId?: string,
-): Promise<void> {
-  await db.doc(`stores/${storeId}/private_secrets/${docId}`).delete().catch(() => undefined);
-  if (legacySecretsDocId) {
-    await db.doc(`stores/${storeId}/secrets/${legacySecretsDocId}`).delete().catch(() => undefined);
-  }
 }
