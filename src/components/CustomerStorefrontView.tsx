@@ -1026,7 +1026,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                   {storeTitle} · {cityUf}
                 </p>
                 <h1 className="mt-2 max-w-xl text-3xl font-bold leading-tight text-[#2C3618] sm:text-4xl">
-                  Tudo para seu pet, jardim e criação com entrega na região.
+                  Tudo para seu pet, jardim e criação.
                 </h1>
                 <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#4E5C2E] sm:text-base">
                   Compre rações em saco fechado ou fracionado por quilo (a granel), acompanhe a validade dos medicamentos veterinários e peça a compra recorrente{recurringDiscountPercent > 0 ? ` com ${recurringPercentLabel} de desconto` : ''}.
@@ -1712,7 +1712,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="space-y-1">
                     <p className="text-xs font-semibold text-[#3D4C20]">
-                      Previsão inteligente de término da ração · {primaryPet.name} ({primaryPet.breed})
+                      Estimativa de quando a ração acaba · {primaryPet.name} ({primaryPet.breed})
                     </p>
                     <p className="text-sm text-[#2C3618] tabular-nums">
                       Saco de 15 kg ÷ consumo de {primaryPet.dailyFeedGrams} g/dia = duração estimada de{' '}

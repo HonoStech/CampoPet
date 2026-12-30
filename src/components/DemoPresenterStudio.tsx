@@ -162,7 +162,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               },
               {
                 id: 'es_fin',
-                label: '4. Financeiro & Recompra Preditiva',
+                label: '4. Financeiro e clientes sem compra',
                 detail: 'Fluxo de caixa completo + radar de clientes',
                 action: () => onNavigate('financial'),
               },

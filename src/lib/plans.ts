@@ -45,7 +45,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     id: 'essential',
     name: 'Essential',
     tagline: 'Para agropecuárias e pet shops que emitem NFC-e e NF-e.',
-    badge: 'Mais Popular',
+    badge: 'Para quem emite nota',
     monthlyPriceBrl: 144.4,
     annualMonthlyPriceBrl: 118.9,
     annualTotalBrl: 1426.8,
