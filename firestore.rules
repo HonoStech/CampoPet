@@ -734,7 +734,8 @@ service cloud.firestore {
         (isVerifiedUser() && resource.data.storeId is string && isStoreAdmin(resource.data.storeId));
       allow create: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
-        && exists(/databases/$(database)/documents/stores/$(incoming().storeId))
+        // A loja nova pode vir no mesmo lote que o convite do dono.
+        && existsAfter(/databases/$(database)/documents/stores/$(incoming().storeId))
         && incoming().createdByUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time

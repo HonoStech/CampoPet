@@ -798,6 +798,17 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
 
     await assertSucceeds(save('store.create', 'store_trilha', (batch) => batch.set(storeRef, { ...store, ...stamps })));
     await assertSucceeds(save('invite.create', 'inv_trilha', (batch) => batch.set(inviteRef, { ...invite, ...stamps })));
+    // Loja nova com o convite do dono: entra tudo de uma vez, para uma falha no meio não deixar a loja sem convite.
+    const newStore = { ...store, name: 'Loja com Convite', ...stamps };
+    const inviteTo = (storeId: string) => ({ ...invite, storeId, storeName: newStore.name, ...stamps });
+    await assertSucceeds(save('store.create', 'store_convite', (batch) => {
+      batch.set(doc(db, 'stores', 'store_convite'), newStore);
+      batch.set(doc(db, 'storeInvites', 'inv_convite'), inviteTo('store_convite'));
+      batch.set(doc(db, 'platformAuditLogs', 'aud_convite'), {
+        action: 'invite.create', entityType: 'storeInvite', entityId: 'inv_convite', summary: 'Convite pelo painel', actorUid: 'super_1', actorEmail: email, createdAt: serverTimestamp(),
+      });
+    }));
+    await assertFails(save('invite.create', 'inv_perdido', (batch) => batch.set(doc(db, 'storeInvites', 'inv_perdido'), inviteTo('store_que_nao_existe'))));
     await assertSucceeds(save('store.status', 'store_trilha', (batch) =>
       batch.update(storeRef, { status: 'suspended', suspensionReason: 'Sem pagamento', updatedAt: serverTimestamp() })));
     await assertSucceeds(save('invite.status', 'inv_trilha', (batch) => batch.update(inviteRef, { active: false, updatedAt: serverTimestamp() })));
