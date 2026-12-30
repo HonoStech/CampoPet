@@ -96,9 +96,13 @@ import { activateDemoPlan, processSaasWebhook } from './saasSettlement.ts';
 import { verifySaasMercadoPagoWebhookSignature } from './mercadoPagoSaas.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
 import { readDeliveryAddress } from './recipientAddress.ts';
-import { useProductionHeaders } from './securityHeaders.ts';
+import { findSecretProblems } from './secretCheck.ts';
+import { receiveCspReports, useProductionHeaders } from './securityHeaders.ts';
 import { makeServerId } from './serverIds.ts';
+import { recordPlatformAction } from './platformAudit.ts';
+import { hasSecondFactor, isSecondFactorRequired, saveSecondFactorRequired } from './platformSecurity.ts';
 import { sendPage, servePublicPages } from './publicPages.ts';
+import { blockSuspiciousRequests, limitRequestRate, rejectUnsafeBody } from './requestGuard.ts';
 import { isStaticFilePath, serveImages, setImageCache } from './staticImages.ts';
 import { transferStock } from './stockTransfer.ts';
 import { categoriesRef, toCategories, writeCategories } from './storeCategories.ts';
@@ -546,7 +550,8 @@ type PublicCatalogCacheItem =
 export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  // Quantos intermediários ficam na frente do servidor. Com Cloudflare ou outro WAF na frente do Cloud Run, são 2.
+  app.set('trust proxy', Math.max(1, Number(process.env.TRUSTED_PROXY_HOPS) || 1));
   if (process.env.NODE_ENV === 'production') useProductionHeaders(app);
 
   const publicCatalogCache = createPublicCatalogCache<PublicCatalogCacheItem>({
@@ -585,6 +590,10 @@ export function createApiApp(): express.Express {
     next();
   });
 
+  app.use(blockSuspiciousRequests());
+  app.use('/api', limitRequestRate());
+  receiveCspReports(app);
+
   app.use('/api', recordAccess);
   app.use(
     '/api',
@@ -607,6 +616,8 @@ export function createApiApp(): express.Express {
       correlationId: req.correlationId || newCorrelationId(),
     });
   });
+
+  app.use('/api', rejectUnsafeBody);
 
   // 1. Health check explicito
   app.get('/api/health', async (req: RequestWithCorrelation, res: Response) => {
@@ -2973,7 +2984,7 @@ export function createApiApp(): express.Express {
   const ALLOWED_LEAD_PLANS = new Set(['starter', 'essential', 'pro', 'indeciso']);
   const ALLOWED_LEAD_STATUSES = new Set(['novo', 'contatado', 'fechado']);
 
-  async function requireSuperAdminCaller(authHeader: string | undefined) {
+  async function identifySuperAdmin(authHeader: string | undefined) {
     const decoded = await verifyBearerToken(authHeader);
     if (!decoded.email_verified) throw accessError(403, 'E-mail não verificado.');
     const profile = (await adminDb.doc(`users/${decoded.uid}`).get()).data() as Partial<UserProfile> | undefined;
@@ -2982,6 +2993,58 @@ export function createApiApp(): express.Express {
     }
     return decoded;
   }
+
+  async function requireSuperAdminCaller(authHeader: string | undefined) {
+    const decoded = await identifySuperAdmin(authHeader);
+    if (!hasSecondFactor(decoded) && (await isSecondFactorRequired())) {
+      throw Object.assign(accessError(403, 'Entre de novo com o código do aplicativo autenticador. Ligue o código na aba Segurança.'), {
+        code: 'SECOND_FACTOR_REQUIRED',
+      });
+    }
+    return decoded;
+  }
+
+  // Sem exigir o código: é aqui que o administrador descobre que precisa ligá-lo.
+  app.get('/api/super-admin/security', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const decoded = await identifySuperAdmin(req.headers.authorization);
+      res.status(200).json({ isRequired: await isSecondFactorRequired(), hasSecondFactor: hasSecondFactor(decoded), correlationId });
+    } catch (err) {
+      sendErrorResponse(res, err, 'SECURITY_READ_ERROR', 'Não consegui ler a configuração de segurança.', correlationId);
+    }
+  });
+
+  app.put('/api/super-admin/security', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const decoded = await requireSuperAdminCaller(req.headers.authorization);
+      const isRequired = (req.body || {}).isRequired;
+      if (typeof isRequired !== 'boolean') {
+        res.status(400).json({ error: 'INVALID_INPUT', message: 'Informe se o código passa a ser obrigatório.', correlationId });
+        return;
+      }
+      // Quem não entrou com o código ficaria trancado do lado de fora ao ligar a exigência.
+      if (isRequired && !hasSecondFactor(decoded)) {
+        res.status(409).json({
+          error: 'SECOND_FACTOR_MISSING',
+          message: 'Ligue o código na sua conta, saia e entre de novo com ele. Depois torne o código obrigatório.',
+          correlationId,
+        });
+        return;
+      }
+      await saveSecondFactorRequired(isRequired, decoded.uid);
+      await recordPlatformAction(decoded, {
+        action: 'platform.second_factor',
+        entityType: 'platformSettings',
+        entityId: 'security',
+        summary: isRequired ? 'Código de verificação passou a ser obrigatório para administradores gerais' : 'Código de verificação deixou de ser obrigatório',
+      });
+      res.status(200).json({ isRequired, hasSecondFactor: hasSecondFactor(decoded), correlationId });
+    } catch (err) {
+      sendErrorResponse(res, err, 'SECURITY_SAVE_ERROR', 'Não consegui guardar a configuração de segurança.', correlationId);
+    }
+  });
 
   app.post('/api/public/contact-lead', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
@@ -3157,7 +3220,7 @@ export function createApiApp(): express.Express {
   app.patch('/api/super-admin/leads/:leadId', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      await requireSuperAdminCaller(req.headers.authorization);
+      const decoded = await requireSuperAdminCaller(req.headers.authorization);
       const leadId = String(req.params.leadId || '').trim();
       const status = String((req.body || {}).status || '').trim();
       if (!VALID_ID_RE.test(leadId) || !ALLOWED_LEAD_STATUSES.has(status)) {
@@ -3184,6 +3247,7 @@ export function createApiApp(): express.Express {
         status,
         updatedAt: FieldValue.serverTimestamp(),
       });
+      await recordPlatformAction(decoded, { action: 'lead.status', entityType: 'lead', entityId: leadId, summary: `Contato marcado como ${status}` });
 
       res.status(200).json({ ok: true, correlationId });
     } catch (err) {
@@ -3270,6 +3334,12 @@ export function createApiApp(): express.Express {
         clearedSecretsCount,
         resetIntegrationsCount,
         revokedApiKeysCount,
+      });
+      await recordPlatformAction(decoded, {
+        action: 'platform.api_keys_reset',
+        entityType: 'platform',
+        entityId: 'api_keys',
+        summary: `Chaves apagadas: ${clearedSecretsCount} cofres de pagamento, ${resetIntegrationsCount} integrações e ${revokedApiKeysCount} chaves de API`,
       });
 
       res.status(200).json({
@@ -3381,6 +3451,10 @@ export async function startServer(): Promise<void> {
       message: credentials.message,
       projectId: FIREBASE_PROJECT_ID,
     });
+  }
+
+  if (isProduction) {
+    for (const problem of findSecretProblems()) logStructured('warn', 'security.secret_problem', 'boot', { ...problem });
   }
 
   await new Promise<void>((resolve) => {
