@@ -35,7 +35,7 @@ import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
 import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
-import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
+import { maskCnpj, maskEmail, maskName, maskPhone } from '../lib/masking.ts';
 import { usePrivacy } from './Privacy.tsx';
 import { addPlatformAudit } from '../lib/platformAudit.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
@@ -774,7 +774,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                         <div>
                           <p className="text-[#687745]">Responsável</p>
                           <p className="font-medium text-[#2C3618]">
-                            {store.ownerName}
+                            {revealedStoreId === store.id ? store.ownerName : maskName(store.ownerName)}
                           </p>
                           <p className="truncate text-[#4E5C2E]">
                             {revealedStoreId === store.id ? store.ownerEmail : maskEmail(store.ownerEmail)}

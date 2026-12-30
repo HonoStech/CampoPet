@@ -11,6 +11,7 @@ import { FiscalHubView } from '../../components/FiscalHubView.tsx';
 import { OrdersView } from '../../components/OrdersView.tsx';
 import { SettingsAccessView } from '../../components/SettingsAccessView.tsx';
 import { StockView } from '../../components/StockView.tsx';
+import { SuperAdminView } from '../../components/SuperAdminView.tsx';
 import { TeamPanel } from '../../components/TeamPanel.tsx';
 import type { UserRole } from '../../types/domain.ts';
 import { can } from '../permissions.ts';
@@ -153,4 +154,19 @@ test('MASCARA-02: clientes, pedidos, financeiro, receitas e auditoria abrem com 
   );
   hidesPerson(audit, 'auditoria');
   has(audit, ['ma***@exemplo.com'], 'auditoria');
+});
+
+test('MASCARA-03: a lista de lojas do administrador geral abre com o nome, o e-mail e o telefone do responsável escondidos', () => {
+  const html = show(
+    createElement(SuperAdminView, {
+      stores: [{
+        id: 'loja', name: 'Loja Teste', status: 'active', plan: 'pro', cityUf: 'Goiânia/GO', ownerName: PERSON.name, ownerEmail: 'maria.souza@exemplo.com',
+        contactPhone: PERSON.phone, cnpj: '11.222.333/0001-81', maxUsers: 5,
+      }],
+      invites: [], usersList: [], actorUid: 'u', onRefresh: done, onOpenDemoStore: done, onOpenCustomerDemo: done, openingDemo: false,
+    } as unknown as ComponentProps<typeof SuperAdminView>),
+  );
+  has(html, ['Loja Teste', 'M•••• S••••'], 'lojas');
+  hidesPerson(html, 'lojas');
+  lacks(html, ['11.222.333'], 'lojas');
 });
