@@ -6,7 +6,9 @@ import React, {
   useEffectEvent,
   useImperativeHandle,
   useState,
+  type ComponentProps,
   type Dispatch,
+  type ReactNode,
   type Ref,
   type SetStateAction,
 } from 'react';
@@ -155,6 +157,7 @@ import {
 import {
   DEMO_STORE_ID,
   ROLE_LABELS,
+  STAFF_ROLES,
   type AddonId,
   type BillingCycle,
   type FeatureKey,
@@ -164,7 +167,6 @@ import {
   type StoreTenant,
   type UserProfile,
   type UserRole,
-  STAFF_ROLES,
 } from './types/domain.ts';
 
 export interface PanelHandle {
@@ -186,6 +188,14 @@ interface PanelProps {
   /** Só para quem ainda não trabalha em uma loja. */
   onOpenPlans?: () => void;
   logOut: () => Promise<void>;
+}
+
+function PanelFrame({ privacy, children }: { privacy: ComponentProps<typeof PrivacyProvider>['value']; children: ReactNode }) {
+  return (
+    <ErrorBoundary>
+      <PrivacyProvider value={privacy}>{children}</PrivacyProvider>
+    </ErrorBoundary>
+  );
 }
 
 /** Painel de quem já entrou. As telas abertas a todos e a conferência da conta ficam em `Entrance.tsx`. */
@@ -261,13 +271,14 @@ export default function App({
       ? simulatedRole
       : workspaceBaseRole;
 
-  const isStoreStaff = (STAFF_ROLES as readonly UserRole[]).includes(effectiveRole);
+  const isOwner = can(effectiveRole, 'ownStore');
+  const isStoreStaff = STAFF_ROLES.includes(effectiveRole);
   // A visita à demonstração passeia por todas as telas, sem gravar.
   const homeId = isDemoReadonly ? 'dashboard' : homeSection(effectiveRole);
   const openableSection = (id: StoreSection): StoreSection => (isDemoReadonly || canOpenSection(effectiveRole, id) ? id : homeId);
   const section = openableSection(requestedSection);
   const canSell = isDemoReadonly || can(effectiveRole, 'sell');
-  const openBilling = isDemoReadonly || can(effectiveRole, 'ownStore') ? () => handleNavigate('billing') : undefined;
+  const openBilling = isDemoReadonly || isOwner ? () => handleNavigate('billing') : undefined;
 
   const handleEntitlementError = useCallback((err: ApiEntitlementError) => {
     setEntitlementModal({
@@ -770,7 +781,7 @@ export default function App({
   // Painel exclusivo do Administrador Geral (gestão apenas de lojas, sem acesso fiscal, exceto quando abrir a Loja Demonstracao)
   if (isSuperAdmin && userProfile.active && demoMode !== 'presenter') {
     return (
-      <ErrorBoundary>
+      <PanelFrame privacy={privacy}>
         <div className="min-h-screen bg-[#FAF6EC] flex flex-col lg:flex-row">
           <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7]">
             <div className="border-b border-[#DFD6BE] px-5 py-5">
@@ -857,7 +868,6 @@ export default function App({
                     </div>
                   }
                 >
-                  <PrivacyProvider value={privacy}>
                   <SuperAdminView
                     stores={storesList}
                     invites={platformInvites}
@@ -868,13 +878,12 @@ export default function App({
                     onOpenCustomerDemo={handleOpenCustomerDemo}
                     openingDemo={openingDemo}
                   />
-                  </PrivacyProvider>
                 </Suspense>
               )}
             </main>
           </div>
         </div>
-      </ErrorBoundary>
+      </PanelFrame>
     );
   }
 
@@ -946,7 +955,7 @@ export default function App({
   if (!loadingData && (!currentStore || currentStore.status === 'suspended')) {
     const isSuspended = currentStore?.status === 'suspended' || orgBilling?.isStoreSuspended;
     // Suspensa por falta de pagamento, a loja paga por aqui e volta a funcionar.
-    const canPayHere = effectiveRole === 'admin' && orgBilling !== null;
+    const canPayHere = isOwner && orgBilling !== null;
     return (
       <ErrorBoundary>
         <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#FAF6EC] p-6 dark:bg-[#141710]">
@@ -1123,8 +1132,7 @@ export default function App({
     : 0;
 
   return (
-    <ErrorBoundary>
-      <PrivacyProvider value={privacy}>
+    <PanelFrame privacy={privacy}>
       <div className="min-h-screen bg-[#FAF6EC] text-[#2C3618] flex flex-col lg:flex-row dark:bg-[#141710] dark:text-[#F4F1E6]">
         {/* Barra lateral desktop */}
         <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7] dark:lg:border-[#323A27] dark:lg:bg-[#1D2218]">
@@ -1164,32 +1172,34 @@ export default function App({
           </nav>
 
           <div className="border-t border-[#DFD6BE] p-4 space-y-3 dark:border-[#323A27]">
-            {openBilling && <button
-              type="button"
-              onClick={openBilling}
-              className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-left text-xs hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:hover:bg-[#242C1B] cursor-pointer"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-[#3D4C20] dark:text-[#A9BD78]">
-                  Plano {activePlanLabel}
-                </span>
-                {orgBilling?.subscription.status === 'trialing' && (
-                  <span className="tabular-nums text-[10px] font-semibold text-[#964427] dark:text-[#F0997B]">
-                    Trial {trialDaysLeft}d
+            {openBilling && (
+              <button
+                type="button"
+                onClick={openBilling}
+                className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-left text-xs hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:hover:bg-[#242C1B] cursor-pointer"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                    Plano {activePlanLabel}
                   </span>
+                  {orgBilling?.subscription.status === 'trialing' && (
+                    <span className="tabular-nums text-[10px] font-semibold text-[#964427] dark:text-[#F0997B]">
+                      Trial {trialDaysLeft}d
+                    </span>
+                  )}
+                </div>
+                {orgBilling && (
+                  <p className="mt-0.5 tabular-nums text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    PDVs: {orgBilling.usage.activeRegistersCount}/
+                    {orgBilling.quotas.maxRegisters === -1
+                      ? '∞'
+                      : orgBilling.quotas.maxRegisters}{' '}
+                    · Notas: {orgBilling.usage.fiscalDocumentsCount}/
+                    {orgBilling.quotas.fiscalMonthlyQuota}
+                  </p>
                 )}
-              </div>
-              {orgBilling && (
-                <p className="mt-0.5 tabular-nums text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  PDVs: {orgBilling.usage.activeRegistersCount}/
-                  {orgBilling.quotas.maxRegisters === -1
-                    ? '∞'
-                    : orgBilling.quotas.maxRegisters}{' '}
-                  · Notas: {orgBilling.usage.fiscalDocumentsCount}/
-                  {orgBilling.quotas.fiscalMonthlyQuota}
-                </p>
-              )}
-            </button>}
+              </button>
+            )}
 
             {workspaceBaseRole === 'admin' && (
               <div>
@@ -1468,7 +1478,7 @@ export default function App({
               </div>
             )}
 
-            {needsSeed && effectiveRole === 'admin' && (
+            {needsSeed && isOwner && (
               <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/30 bg-[#EBF0DB] p-5 sm:flex-row sm:items-center sm:justify-between dark:border-[#6A8339]/40 dark:bg-[#242C1B]">
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
@@ -1521,7 +1531,7 @@ export default function App({
                     hasFiscalFeature={hasFiscalFeature}
                     arrivals={
                       !isDemoReadonly && can(effectiveRole, 'receiveNotes')
-                        ? { isOwner: effectiveRole === 'admin', refreshSignal: inboundRefresh, onStockChanged: refreshActiveWorkspace }
+                        ? { isOwner, refreshSignal: inboundRefresh, onStockChanged: refreshActiveWorkspace }
                         : undefined
                     }
                     onNavigate={handleNavigate}
@@ -1540,7 +1550,6 @@ export default function App({
                     customers={customers}
                     registerSessions={registerSessions}
                     effectiveFeatures={effectiveFeatures}
-                    billingStatus={orgBilling?.subscription.status}
                     actorUid={firebaseUser.uid}
                     actorName={userProfile.displayName}
                     readOnly={isDemoReadonly}
@@ -1571,7 +1580,6 @@ export default function App({
                     storeId={activeStoreId}
                     customers={customers}
                     effectiveRole={effectiveRole}
-                    actorUid={firebaseUser.uid}
                     readOnly={isDemoReadonly}
                     onRefresh={refreshActiveWorkspace}
                   />
@@ -1609,7 +1617,6 @@ export default function App({
                   <ControlledView
                     storeId={activeStoreId}
                     products={products}
-                    variants={variants}
                     batches={batches}
                     customers={customers}
                     records={controlledRecords}
@@ -1665,7 +1672,6 @@ export default function App({
                   <ProAnalyticsView
                     storeId={activeStoreId}
                     overview={orgBilling}
-                    products={products}
                     variants={variants}
                     batches={batches}
                     stockTransfers={stockTransfers}
@@ -1695,7 +1701,7 @@ export default function App({
                     overview={orgBilling}
                     loading={loadingBilling}
                     isDemo={Boolean(currentStore?.isDemo)}
-                    isOwner={effectiveRole === 'admin'}
+                    isOwner={isOwner}
                     isReturning={isReturningToPlan}
                     onRefresh={(checkPayment) => refreshOrgBilling(activeStoreId, checkPayment)}
                     onUpdated={refreshActiveWorkspace}
@@ -1823,7 +1829,6 @@ export default function App({
           </div>
         </div>
       )}
-      </PrivacyProvider>
-    </ErrorBoundary>
+    </PanelFrame>
   );
 }

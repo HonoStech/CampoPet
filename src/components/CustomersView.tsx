@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
-import { maskDocument } from '../lib/masking.ts';
+import { can } from '../lib/permissions.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import {
   formatBRL,
@@ -51,7 +51,6 @@ interface CustomersViewProps {
   storeId: string;
   customers: Customer[];
   effectiveRole: UserRole;
-  actorUid: string;
   readOnly?: boolean;
   onRefresh: () => Promise<void>;
 }
@@ -133,8 +132,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [showPropertyForm, setShowPropertyForm] = useState(false);
   const [propertyForm, setPropertyForm] = useState(EMPTY_PROPERTY_FORM);
 
-  const canManageCreditAndLgpd =
-    effectiveRole === 'admin' || effectiveRole === 'manager';
+  const canManageCreditAndLgpd = can(effectiveRole, 'customers');
 
   const matches = textFilter(searchTerm);
   const filteredCustomers = customers.filter(

@@ -20,13 +20,12 @@ import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { calculateAbcCurve, daysUntil, formatBRL, formatQty, parseDecimalInput, todayIsoDate } from '../lib/utils.ts';
 import { maskCnpj } from '../lib/masking.ts';
-import type { Product, ProductBatch, ProductVariant, StockTransfer, TaxAudit } from '../types/domain.ts';
+import type { ProductBatch, ProductVariant, StockTransfer, TaxAudit } from '../types/domain.ts';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface ProAnalyticsViewProps {
   storeId: string;
   overview: OrgBillingOverviewResponse | null;
-  products: Product[];
   variants: ProductVariant[];
   batches: ProductBatch[];
   stockTransfers: StockTransfer[];

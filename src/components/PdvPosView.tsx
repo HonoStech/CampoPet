@@ -125,7 +125,6 @@ interface PdvPosViewProps {
   customers: Customer[];
   registerSessions: RegisterSession[];
   effectiveFeatures: FeatureKey[];
-  billingStatus?: string;
   actorUid: string;
   actorName: string;
   readOnly?: boolean;
