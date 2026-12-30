@@ -46,7 +46,7 @@
     "firebase": "^13.5.0",
     "firebase-admin": "^14.7.0",
     "helmet": "^9.0.0",
-    "lucide-react": "^0.546.0",
+    "lucide-react": "^1.96.0",
     "node-forge": "1.5.0",
     "pdfkit": "0.21.0",
     "qrcode": "1.5.4",
