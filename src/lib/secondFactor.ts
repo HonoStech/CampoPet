@@ -52,3 +52,20 @@ export function askForCode<T>(check: (code: string) => Promise<T>): Promise<T> {
     setPending(request);
   });
 }
+
+/**
+ * Faz a mudança na conta. Se o Google exigir confirmar a conta antes, devolve o que fazer depois da confirmação:
+ * `afterConfirm`, ou a própria mudança quando repeti-la adianta.
+ */
+export async function doOrConfirmAccount(
+  action: () => Promise<void>,
+  afterConfirm: () => Promise<void> = action,
+): Promise<(() => Promise<void>) | null> {
+  try {
+    await action();
+    return null;
+  } catch (error) {
+    if (errorCode(error) !== 'auth/requires-recent-login') throw error;
+    return afterConfirm;
+  }
+}

@@ -12,7 +12,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { applicationDefault } from 'firebase-admin/app';
-import type { MultiFactorConfig, ProjectConfigManager } from 'firebase-admin/auth';
+import type { BaseAuth, MultiFactorConfig, ProjectConfigManager } from 'firebase-admin/auth';
 
 type Json = Record<string, unknown>;
 
@@ -98,6 +98,21 @@ export async function reviewProtections(project: GoogleProject, { shouldTurnOn }
   return results;
 }
 
+/** `adminUids`: quem é administrador geral pelo cadastro em `users`, e não pela permissão da conta. */
+export async function findAdminsWithoutCode(auth: Pick<BaseAuth, 'listUsers'>, adminUids: string[]): Promise<string[]> {
+  const found: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const page = await auth.listUsers(1000, pageToken);
+    for (const user of page.users) {
+      const isAdmin = user.customClaims?.super_admin === true || adminUids.includes(user.uid);
+      if (isAdmin && !user.multiFactor?.enrolledFactors?.length) found.push(user.email || user.uid);
+    }
+    pageToken = page.pageToken;
+  } while (pageToken);
+  return found;
+}
+
 const LABELS: Record<ProtectionResult['status'], string> = { on: 'ligada', off: 'DESLIGADA', turned_on: 'ligada agora', failed: 'NÃO CONSEGUI CONFERIR' };
 
 async function connect(): Promise<GoogleProject> {
@@ -140,16 +155,12 @@ async function main() {
   const results = await reviewProtections(project, { shouldTurnOn });
   for (const { name, status, error } of results) console.log(`${LABELS[status]}: ${name}${error ? ` (${error})` : ''}`);
 
-  const { adminAuth } = await import('../server/firebaseAdmin.ts');
-  let pageToken: string | undefined;
-  do {
-    const page = await adminAuth.listUsers(1000, pageToken);
-    for (const user of page.users) {
-      if (user.customClaims?.super_admin !== true || user.multiFactor?.enrolledFactors?.length) continue;
-      console.log(`SEM O CÓDIGO: administrador geral ${user.email || user.uid}. Ele liga na aba Segurança do painel.`);
-    }
-    pageToken = page.pageToken;
-  } while (pageToken);
+  const { adminAuth, adminDb } = await import('../server/firebaseAdmin.ts');
+  const profiles = await adminDb.collection('users').where('role', '==', 'super_admin').get();
+  const adminUids = profiles.docs.filter((profile) => profile.data().active === true).map((profile) => profile.id);
+  for (const admin of await findAdminsWithoutCode(adminAuth, adminUids)) {
+    console.log(`SEM O CÓDIGO: administrador geral ${admin}. A pessoa liga na aba Segurança do painel.`);
+  }
 
   if (results.some(({ status }) => status === 'off')) console.log('\nPara ligar o que falta: npm run seguranca:ligar');
   if (results.some(({ status }) => status === 'off' || status === 'failed')) process.exitCode = 1;

@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findSecrets, findSecretsInProject } from '../../../scripts/procurar-segredos.ts';
-import { PROTECTIONS, reviewProtections, type GoogleProject } from '../../../scripts/seguranca-producao.ts';
+import { findAdminsWithoutCode, PROTECTIONS, reviewProtections, type GoogleProject } from '../../../scripts/seguranca-producao.ts';
 import { describeSignInError } from '../errorHandling.ts';
-import { askForCode, readCodeRequest, watchCodeRequest } from '../secondFactor.ts';
+import { askForCode, doOrConfirmAccount, readCodeRequest, watchCodeRequest } from '../secondFactor.ts';
 
 test('SEG-11: nenhum arquivo do projeto traz chave, senha ou certificado', () => {
   assert.deepEqual(findSecretsInProject(), []);
@@ -60,6 +60,26 @@ test('SEG-12: código errado pode ser digitado de novo; o certo termina o login,
   }
 });
 
+test('SEG-16: depois de confirmar a conta, o CampoPet pede o código de novo em vez de mandar o que já venceu', async () => {
+  const done: string[] = [];
+  let isAccountConfirmed = false;
+  const googleAction = (name: string) => async () => {
+    if (!isAccountConfirmed) throw Object.assign(new Error('login antigo'), { code: 'auth/requires-recent-login' });
+    done.push(name);
+  };
+  const askAgain = async () => void done.push('pediu o código');
+
+  const afterCode = await doOrConfirmAccount(googleAction('mandou o código antigo'), askAgain);
+  const afterTurnOff = await doOrConfirmAccount(googleAction('desligou'));
+  isAccountConfirmed = true;
+  await afterCode?.();
+  await afterTurnOff?.();
+  assert.deepEqual(done, ['pediu o código', 'desligou'], 'o que não depende de código continua de onde parou');
+
+  assert.equal(await doOrConfirmAccount(googleAction('direto')), null, 'com o login recente, não há o que confirmar');
+  await assert.rejects(doOrConfirmAccount(async () => Promise.reject(new Error('sem internet'))), /sem internet/);
+});
+
 /** Imita as duas APIs do Google guardando o que foi ligado. */
 function fakeGoogle({ failing = '' } = {}) {
   const calls: string[] = [];
@@ -108,4 +128,19 @@ test('SEG-13: conferir não muda nada no Google; ligar liga só o que falta, e u
   const results = await reviewProtections(broken.project, { shouldTurnOn: true });
   assert.deepEqual(results.map(({ status }) => status), ['failed', 'failed', 'turned_on', 'turned_on', 'turned_on']);
   assert.equal(results[0].error, 'billing');
+});
+
+test('SEG-17: o aviso de quem está sem o código vale para os dois jeitos de ser administrador geral', async () => {
+  const user = (uid: string, isAdmin: boolean, hasCode: boolean) => ({
+    uid,
+    email: `${uid}@plataforma.example`,
+    customClaims: isAdmin ? { super_admin: true } : undefined,
+    multiFactor: { enrolledFactors: hasCode ? [{ factorId: 'totp' }] : [] },
+  });
+  const pages: Record<string, object> = {
+    '': { users: [user('permissao', true, false), user('permissao_com_codigo', true, true), user('lojista', false, false)], pageToken: 'p2' },
+    p2: { users: [user('cadastro', false, false), user('cadastro_com_codigo', false, true)] },
+  };
+  const auth = { listUsers: async (_max: number, pageToken = '') => pages[pageToken] } as unknown as Parameters<typeof findAdminsWithoutCode>[0];
+  assert.deepEqual(await findAdminsWithoutCode(auth, ['cadastro', 'cadastro_com_codigo']), ['permissao@plataforma.example', 'cadastro@plataforma.example']);
 });
