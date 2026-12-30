@@ -1807,7 +1807,7 @@ test('FIS-82: gerente não rebaixa produção para teste, downloadXml serve dene
   // 1. Apenas proprietário (admin) pode sair de produção; número acima de 999.999.999 é recusado.
   await setFiscal({ environment: 'producao' });
   const mgrDowngrade = await h.request('PUT', `${API}/config`, { token: SYNTHETIC_TOKENS.managerS1, body: { environment: 'homologacao' } });
-  assert.deepEqual([mgrDowngrade.status, mgrDowngrade.json?.error], [403, 'FISCAL_PRODUCTION_OWNER_ONLY']);
+  assert.deepEqual([mgrDowngrade.status, mgrDowngrade.json?.error], [403, 'FORBIDDEN']);
   const tooHigh = await h.request('PUT', `${API}/config`, { token: admin, body: { nfceNextNumber: 1_000_000_000 } });
   assert.deepEqual([tooHigh.status, tooHigh.json?.error], [400, 'FISCAL_NUMBER_INVALID']);
   const ownerDowngrade = await h.request('PUT', `${API}/config`, { token: admin, body: { environment: 'homologacao' } });

@@ -45,8 +45,8 @@ const seats = async (token: string = SYNTHETIC_TOKENS.adminS1) => {
   return (json?.usage as Json).activeUsersCount;
 };
 
-test('EQP-01: só quem administra convida; e-mail e perfil são conferidos, e repetir o convite só troca o perfil', async () => {
-  for (const token of [SYNTHETIC_TOKENS.managerS1, SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.adminS2]) {
+test('EQP-01: caixa e outra empresa não convidam; e-mail e perfil são conferidos, e repetir o convite só troca o perfil', async () => {
+  for (const token of [SYNTHETIC_TOKENS.stockistS1, SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.adminS2]) {
     assert.equal((await invite('novo@x.com', 'cashier', token)).status, 403);
   }
   assert.equal((await invite('sem-arroba')).json?.error, 'TEAM_EMAIL_INVALID');

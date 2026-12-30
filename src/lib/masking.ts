@@ -91,3 +91,20 @@ export function maskPhone(phone: string | null | undefined): string {
   }
   return `***-${tail}`;
 }
+
+/** Primeira letra de cada palavra do nome: "Maria da Silva" vira "M•••• S••••". */
+export function maskName(name: string | null | undefined): string {
+  const trimmed = String(name ?? '').trim();
+  if (!trimmed) return '—';
+  if (isMaskedValue(trimmed)) return trimmed;
+  const words = trimmed.split(/\s+/);
+  const ends = words.length > 1 ? [words[0], words[words.length - 1]] : words;
+  return ends.map((word) => `${word[0].toUpperCase()}••••`).join(' ');
+}
+
+/** Endereço some por inteiro: rua, número e bairro juntos já dizem onde a pessoa mora. */
+export function maskAddress(address: string | null | undefined): string {
+  const trimmed = String(address ?? '').trim();
+  if (!trimmed) return '—';
+  return isMaskedValue(trimmed) ? trimmed : '••••••••';
+}

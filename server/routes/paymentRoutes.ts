@@ -2,6 +2,7 @@
  * Rotas Multi-Provedor de Pagamentos das Vendas da Loja (Vitrine & PDV).
  * Assinaturas do SaaS permanecem isoladas em `server/saasBilling.ts`.
  */
+import { can } from '../../src/lib/permissions.ts';
 import { loadIssueSettings } from '../fiscalSales.ts';
 import type { Express, Response } from 'express';
 import type { PaymentMethodKey, PaymentProviderId, UserRole } from '../../src/types/domain.ts';
@@ -25,10 +26,6 @@ function normalizeHeaders(req: RequestWithCorrelation): Record<string, string | 
 
 const PAYMENT_METHODS: ReadonlySet<string> = new Set(['pix', 'credit_card', 'debit_card', 'boleto', 'pay_on_delivery']);
 
-function isStoreStaff(role: UserRole): boolean {
-  return role === 'admin' || role === 'manager' || role === 'cashier';
-}
-
 export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
   // 1. GET /api/stores/:storeId/payments/providers — catálogo das 15 agências + config sanitizada da loja
   app.get('/api/stores/:storeId/payments/providers', async (req: RequestWithCorrelation, res: Response) => {
@@ -41,7 +38,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
       const access = await ctx.resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager' && access.effectiveRole !== 'cashier') {
+      if (!can(access.effectiveRole, 'sell')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
@@ -68,7 +65,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
       const access = await ctx.resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole !== 'admin') {
+      if (!can(access.effectiveRole, 'ownStore')) {
         res.status(403).json({
           error: 'FORBIDDEN',
           message: 'Apenas o Proprietário / Admin pode alterar a agência pagadora e credenciais da loja.',
@@ -137,7 +134,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
       const access = await ctx.resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager') {
+      if (!can(access.effectiveRole, 'ownStore')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
@@ -159,7 +156,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
       const access = await ctx.resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole !== 'admin') {
+      if (!can(access.effectiveRole, 'ownStore')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
@@ -190,7 +187,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
       const access = await ctx.resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+      if (!can(access.effectiveRole, 'sell')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
@@ -278,7 +275,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         payerEmail: decoded.email || 'cliente@campopet.com.br',
         payerDocument: body.payerDocument ? String(body.payerDocument).slice(0, 20) : undefined,
         callerUid: decoded.uid,
-        isStaff: isStoreStaff(access.effectiveRole),
+        isStaff: can(access.effectiveRole, 'sell'),
         originUrl: ctx.extractRequestOrigin(req),
         correlationId,
       });
@@ -302,7 +299,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       const access = await ctx.resolveStorefrontCustomerAccess(decoded, storeId);
       const status = await paymentOrchestrator.getIntentStatus(storeId, intentId, {
         uid: decoded.uid,
-        isStaff: isStoreStaff(access.effectiveRole),
+        isStaff: can(access.effectiveRole, 'sell'),
       });
       res.status(200).json({ ok: true, ...status, correlationId });
     } catch (err) {
@@ -328,7 +325,7 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         orderId,
         intentId,
         callerUid: decoded.uid,
-        isStaff: isStoreStaff(access.effectiveRole),
+        isStaff: can(access.effectiveRole, 'sell'),
         originUrl: ctx.extractRequestOrigin(req),
       });
       res.status(200).json({ ...result, correlationId });

@@ -1286,6 +1286,9 @@ export interface FinancialEntry {
   updatedAt?: unknown;
 }
 
+/** Fiado em aberto como o caixa vê: o nome já vem mascarado do servidor. */
+export type OpenCredit = Pick<FinancialEntry, 'id' | 'description' | 'amountBrl' | 'dueDate'> & { customerName: string };
+
 /** Como uma conta foi paga e, se foi em dinheiro, em qual caixa ele entrou. */
 export type SettlePayment = {
   paymentMethod: Exclude<FinancialEntry['paymentMethod'], 'crediario'>;

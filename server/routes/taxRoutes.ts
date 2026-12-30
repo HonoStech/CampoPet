@@ -1,4 +1,5 @@
 /** Tabela de impostos da loja: situação, prévia, confirmação e ajuste por produto ou por NCM. */
+import { ROLES_WITH } from '../../src/lib/permissions.ts';
 import type { Express, Response } from 'express';
 import type { TaxChoiceScope, UserRole } from '../../src/types/domain.ts';
 import { assertEntitlementForStore } from '../entitlementGuard.ts';
@@ -25,7 +26,7 @@ export function registerTaxRoutes(app: Express, ctx: RouteContext): void {
   app.get(`${base}/tax-setup`, async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const { storeId } = await openRequest(req, ['admin', 'manager']);
+      const { storeId } = await openRequest(req, ROLES_WITH.editCatalog);
       res.status(200).json({ ok: true, status: await readTaxSetupStatus(adminDb, storeId), correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_TAX_SETUP_ERROR', 'Não foi possível abrir os impostos da loja.', correlationId);
@@ -35,7 +36,7 @@ export function registerTaxRoutes(app: Express, ctx: RouteContext): void {
   app.post(`${base}/tax-setup/preview`, async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const { storeId, body } = await openRequest(req, ['admin']);
+      const { storeId, body } = await openRequest(req, ROLES_WITH.ownStore);
       const preview = await previewTaxSetup(adminDb, storeId, { draft: body.draft, includeExisting: body.includeExisting === true });
       res.status(200).json({ ok: true, preview, correlationId });
     } catch (err) {
@@ -46,7 +47,7 @@ export function registerTaxRoutes(app: Express, ctx: RouteContext): void {
   app.put(`${base}/tax-setup`, async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const { storeId, body, caller } = await openRequest(req, ['admin']);
+      const { storeId, body, caller } = await openRequest(req, ROLES_WITH.ownStore);
       const { joinedCount } = await confirmTaxSetup(adminDb, {
         storeId,
         draft: body.draft,
@@ -66,7 +67,7 @@ export function registerTaxRoutes(app: Express, ctx: RouteContext): void {
   app.put(`${base}/products/:productId/taxes`, async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const { storeId, body, caller } = await openRequest(req, ['admin', 'manager']);
+      const { storeId, body, caller } = await openRequest(req, ROLES_WITH.editCatalog);
       const productId = String(req.params.productId || '').trim();
       const scope = SCOPES.find((s) => s === body.scope);
       if (!ctx.validIdRe.test(productId) || !scope) {
@@ -91,7 +92,7 @@ export function registerTaxRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.query.storeId || '').trim();
-      const { access } = await requireStoreAccess(ctx, req, storeId, ['admin', 'manager'], 'Só o proprietário e o gerente conferem os impostos do catálogo.');
+      const { access } = await requireStoreAccess(ctx, req, storeId, ROLES_WITH.editCatalog, 'Só o proprietário e o gerente conferem os impostos do catálogo.');
       await assertEntitlementForStore(storeId, { feature: 'tax_audit_intelligence' }, access.store);
       res.status(200).json({ ok: true, ...(await readTaxAudit(adminDb, storeId)), correlationId });
     } catch (err) {

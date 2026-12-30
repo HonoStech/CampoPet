@@ -4,6 +4,7 @@ import type { DecodedIdToken } from 'firebase-admin/auth';
 import { validateEmail } from '../src/lib/authValidation.ts';
 import { checkEntitlement, computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { OrderValidationError } from '../src/lib/orderDomain.ts';
+import { rolesManagedBy } from '../src/lib/permissions.ts';
 import { normalizeEmail } from '../src/lib/utils.ts';
 import { ROLE_LABELS, STAFF_ROLES, type StoreInvite, type StoreTenant, type UserProfile, type UserRole } from '../src/types/domain.ts';
 import { ensureOrganizationStateForStore, EntitlementError } from './entitlementGuard.ts';
@@ -78,12 +79,20 @@ function assertRoom({ subscription, usage }: Company, team: Team): void {
   }
 }
 
-/** Quem perdeu o acesso enquanto o pedido estava a caminho não muda mais a equipe. */
-function assertStillAdmin(team: Team, actor: TeamActor): void {
+/**
+ * Confere quem pede e em quais perfis essa pessoa mexe: o dono, em todos; o gerente, em caixa e estoquista da loja dele.
+ * Lê o cargo de agora: quem perdeu o acesso enquanto o pedido estava a caminho não muda mais a equipe.
+ */
+function assertCanManage(team: Team, actor: TeamActor, storeId: string, roles: readonly UserRole[]): void {
   if (actor.role === 'super_admin') return;
   const self = team.members.find((member) => member.id === actor.uid);
-  if (!self || !(self.active && ['admin', 'super_admin'].includes(self.role))) {
-    throw new OrderValidationError('FORBIDDEN', 'O seu acesso de proprietário foi retirado. Entre de novo no sistema.', 403);
+  const managed = self?.active && (self.role !== 'manager' || self.storeId === storeId) ? rolesManagedBy(self.role) : [];
+  if (managed.length === 0) {
+    throw new OrderValidationError('FORBIDDEN', 'O seu acesso à equipe foi retirado. Entre de novo no sistema.', 403);
+  }
+  // "Cliente" é quem sai da equipe: não sobe ninguém.
+  if (!roles.every((role) => role === 'customer' || managed.includes(role))) {
+    throw new OrderValidationError('TEAM_ROLE_FORBIDDEN', 'O gerente muda só o acesso de caixas e estoquistas. Peça ao proprietário.', 403);
   }
 }
 
@@ -108,7 +117,7 @@ export async function inviteMember(store: StoreTenant, input: { email: unknown; 
 
   return adminDb.runTransaction(async (tx) => {
     const team = await readTeam(company.organization.id, store.id, (query) => tx.get(query));
-    assertStillAdmin(team, actor);
+    assertCanManage(team, actor, store.id, [role]);
     const member = team.members.find((person) => sameEmail(person.email, email) && isStaff(person.role));
     if (member) {
       const place = member.storeId === store.id ? 'nesta loja' : 'em outra loja da empresa';
@@ -119,7 +128,8 @@ export async function inviteMember(store: StoreTenant, input: { email: unknown; 
       );
     }
     const open = team.openInvites.find((invite) => sameEmail(invite.email, email) && invite.storeId === store.id);
-    if (!open) assertRoom(company, team);
+    if (open) assertCanManage(team, actor, store.id, [open.role]);
+    else assertRoom(company, team);
     const inviteId = open?.id || makeServerId('inv');
     const updatedAt = FieldValue.serverTimestamp();
     if (open) tx.update(inviteRef(inviteId), { role, updatedAt });
@@ -151,9 +161,10 @@ export async function setInvite(store: StoreTenant, inviteId: string, isActive: 
   const company = await loadCompany(store);
   await adminDb.runTransaction(async (tx) => {
     const [snap, team] = await Promise.all([tx.get(inviteRef(inviteId)), readTeam(company.organization.id, store.id, (query) => tx.get(query))]);
-    assertStillAdmin(team, actor);
+    assertCanManage(team, actor, store.id, []);
     const invite = snap.data() as StoredInvite | undefined;
     if (!invite || invite.storeId !== store.id) throw new OrderValidationError('INVITE_NOT_FOUND', 'Este convite não existe mais.', 404);
+    assertCanManage(team, actor, store.id, [invite.role]);
     if (isActive) {
       if (invite.acceptedByUid || team.members.some((member) => member.inviteId === inviteId)) {
         throw new OrderValidationError('INVITE_USED', 'Este convite já foi usado. Para dar acesso de novo, crie outro.', 409);
@@ -191,9 +202,10 @@ export async function updateMember(store: StoreTenant, uid: string, patch: { rol
   const company = await loadCompany(store);
   await adminDb.runTransaction(async (tx) => {
     const team = await readTeam(company.organization.id, store.id, (query) => tx.get(query));
-    assertStillAdmin(team, actor);
+    assertCanManage(team, actor, store.id, []);
     const member = team.members.find((person) => person.id === uid && person.storeId === store.id && isStaff(person.role));
     if (!member) throw new OrderValidationError('TEAM_MEMBER_NOT_FOUND', 'Esta pessoa não está mais na equipe desta loja.', 404);
+    assertCanManage(team, actor, store.id, [member.role, newRole || member.role]);
     const next = { role: newRole || member.role, active: typeof patch.active === 'boolean' ? patch.active : member.active };
     const losesAdmin = member.active === true && member.role === 'admin' && !(next.active === true && next.role === 'admin');
     if (losesAdmin) {

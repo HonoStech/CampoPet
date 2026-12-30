@@ -21,7 +21,7 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-(nada em andamento)
+- Permissões por cargo (dono, gerente, caixa, estoque), máscara de dados pessoais na tela e revisão fiscal: branch `claude/optimistic-curie-olomlj`.
 
 ## O que falta no código
 

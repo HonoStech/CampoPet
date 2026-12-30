@@ -1,6 +1,7 @@
-/** Equipe: convites, perfis e acesso, só para quem administra a loja, e a aceitação do convite por quem foi convidado. */
+/** Equipe: convites, perfis e acesso, para o dono e o gerente, e a aceitação do convite por quem foi convidado. */
 import type { Express, Response } from 'express';
 import { OrderValidationError } from '../../src/lib/orderDomain.ts';
+import { ROLES_WITH } from '../../src/lib/permissions.ts';
 import { verifyBearerToken } from '../firebaseAdmin.ts';
 import { newCorrelationId } from '../logger.ts';
 import { acceptInvite, inviteMember, setInvite, updateMember, type TeamActor } from '../storeTeam.ts';
@@ -11,7 +12,7 @@ export function registerTeamRoutes(app: Express, ctx: RouteContext): void {
   const base = '/api/stores/:storeId/team';
   async function openRequest(req: RequestWithCorrelation) {
     const storeId = String(req.params.storeId || '').trim();
-    const { decoded, access } = await requireStoreAccess(ctx, req, storeId, ['admin'], 'Só quem administra a loja muda a equipe.');
+    const { decoded, access } = await requireStoreAccess(ctx, req, storeId, ROLES_WITH.team, 'Só o proprietário e o gerente mudam a equipe.');
     const actor: TeamActor = {
       uid: decoded.uid,
       email: decoded.email || '',

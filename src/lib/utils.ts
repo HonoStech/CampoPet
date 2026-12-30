@@ -63,6 +63,12 @@ export function todayIsoDate(): string {
   }).format(new Date());
 }
 
+/** `true` só para um dia que existe no calendário: 2027-02-30 não passa. */
+export function isRealIsoDate(value: string): boolean {
+  const time = /^\d{4}-\d{2}-\d{2}$/.test(value) ? Date.parse(value) : NaN;
+  return !Number.isNaN(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
 export function addDaysIsoDate(baseIso: string, days: number): string {
   const [y, m, d] = baseIso.slice(0, 10).split('-').map(Number);
   const date = new Date(Date.UTC(y, (m || 1) - 1, d || 1));

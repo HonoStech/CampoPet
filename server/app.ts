@@ -20,8 +20,9 @@ import {
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
 import { sortNewestOrders } from '../src/lib/utils.ts';
+import { can } from '../src/lib/permissions.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
-import { formatBRL, formatDateBR, formatQty } from '../src/lib/utils.ts';
+import { formatBRL, formatDateBR, formatQty, isRealIsoDate } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
@@ -85,6 +86,7 @@ import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
 import { registerPurchaseRoutes } from './routes/purchaseRoutes.ts';
 import { registerTaxRoutes } from './routes/taxRoutes.ts';
+import { registerCreditRoutes } from './routes/creditRoutes.ts';
 import { registerTeamRoutes } from './routes/teamRoutes.ts';
 import { registerPushRoutes } from './routes/pushRoutes.ts';
 import type { CallerAccessResult, RouteContext } from './routes/routeContext.ts';
@@ -742,6 +744,7 @@ export function createApiApp(): express.Express {
   registerPurchaseRoutes(app, routeContext);
   registerTaxRoutes(app, routeContext);
   registerTeamRoutes(app, routeContext);
+  registerCreditRoutes(app, routeContext);
   registerPaymentRoutes(app, routeContext);
   registerContractRoutes(app, routeContext);
 
@@ -762,12 +765,12 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'FORBIDDEN', message: 'Loja temporariamente suspensa.', correlationId });
         return;
       }
-      // Cliente da loja virtual não vê nada da empresa. Da equipe, só quem administra vê as cobranças.
+      // Cliente da loja virtual não vê nada da empresa. Da equipe, só o dono vê cobranças, preço e filiais.
       if (effectiveRole === 'customer' && !store.isDemo) {
         res.status(403).json({ error: 'FORBIDDEN', message: 'Só a equipe da loja vê o plano.', correlationId });
         return;
       }
-      const isManaging = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
+      const isManaging = store.isDemo || can(effectiveRole, 'ownStore');
       if (req.query.check === '1' && isManaging && store.organizationId) await refreshOpenInvoices(store.organizationId, correlationId);
 
       const state = await ensureOrganizationStateForStore(storeId);
@@ -783,7 +786,7 @@ export function createApiApp(): express.Express {
               .then((s) => s.docs)
           : [],
         effectiveRole === 'admin' && !store.isDemo ? listContracts(state.organization.id) : [],
-        isManaging ? readTeam(state.organization.id, storeId) : null,
+        isManaging || can(effectiveRole, 'team') ? readTeam(state.organization.id, storeId) : null,
         isManaging
           ? adminDb
               .collection('stores')
@@ -796,11 +799,12 @@ export function createApiApp(): express.Express {
       const activeStores = storeDocs
         .map((d) => ({ ...(d.data() as Omit<StoreTenant, 'id'>), id: d.id }))
         .filter((s) => s.status !== 'suspended');
-      // Caixa e estoquista precisam saber se o plano está em dia, e não quanto a empresa paga.
+      // O resto da equipe precisa saber se o plano está em dia, e não quanto a empresa paga nem os dados do dono.
+      const { id, name, slug, isDemo, pricingMode } = state.organization;
       const { monthlyRecurringBrl, addonsBrl, endRequest, replaced, ...planOnly } = state.subscription;
 
       res.status(200).json({
-        organization: state.organization,
+        organization: isManaging ? state.organization : { id, name, slug, isDemo, pricingMode },
         subscription: isManaging ? { ...planOnly, monthlyRecurringBrl, addonsBrl, endRequest, replaced } : planOnly,
         usage: team ? { ...state.usage, activeUsersCount: countSeats(team) } : state.usage,
         quotas: {
@@ -814,8 +818,7 @@ export function createApiApp(): express.Express {
         contracts,
         isStoreSuspended: store.status === 'suspended',
         suspensionReason: store.status === 'suspended' ? store.suspensionReason || '' : '',
-        // Só o administrador entra nas filiais. O gerente transfere estoque para elas: basta saber o nome.
-        stores: store.isDemo || effectiveRole === 'admin' ? activeStores : [store],
+        stores: isManaging ? activeStores : [store],
         transferTargets: activeStores.filter((s) => s.id !== storeId).map(({ id, name }) => ({ id, name })),
         correlationId,
       });
@@ -1346,11 +1349,7 @@ export function createApiApp(): express.Express {
       }
 
       const access = await resolveCallerAccess(decoded, storeId);
-      if (
-        access.effectiveRole !== 'admin' &&
-        access.effectiveRole !== 'manager' &&
-        access.effectiveRole !== 'cashier'
-      ) {
+      if (!can(access.effectiveRole, 'sell')) {
         res.status(403).json({
           error: 'FORBIDDEN',
           message: 'Seu perfil não tem permissão para abrir caixa PDV.',
@@ -1441,7 +1440,7 @@ export function createApiApp(): express.Express {
           return;
         }
         const access = await resolveCallerAccess(decoded, storeId);
-        if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+        if (!can(access.effectiveRole, 'sell')) {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
@@ -1520,7 +1519,7 @@ export function createApiApp(): express.Express {
           return;
         }
         const access = await resolveCallerAccess(decoded, storeId);
-        if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+        if (!can(access.effectiveRole, 'sell')) {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
@@ -1617,7 +1616,7 @@ export function createApiApp(): express.Express {
       }
 
       const access = await resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+      if (!can(access.effectiveRole, 'sell')) {
         res.status(403).json({
           error: 'FORBIDDEN',
           message: 'Apenas operadores de PDV, gerentes ou administradores finalizam vendas no balcão.',
@@ -2523,7 +2522,7 @@ export function createApiApp(): express.Express {
         return;
       }
       const access = await resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+      if (!can(access.effectiveRole, 'finance')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
@@ -2543,7 +2542,7 @@ export function createApiApp(): express.Express {
         return;
       }
       const dueDate = String(body.dueDate || todayIsoSaoPaulo()).slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || Number.isNaN(Date.parse(dueDate))) {
+      if (!isRealIsoDate(dueDate)) {
         res.status(400).json({ error: 'INVALID_DUE_DATE', message: 'Data de vencimento inválida.', correlationId });
         return;
       }
@@ -2615,7 +2614,7 @@ export function createApiApp(): express.Express {
         }
         const isOutsideRegister = req.body?.isOutsideRegister === true;
         const access = await resolveCallerAccess(decoded, storeId);
-        if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+        if (!can(access.effectiveRole, 'settleCredit')) {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
@@ -2626,6 +2625,11 @@ export function createApiApp(): express.Express {
           return;
         }
         const entryData = entrySnap.data() as FinancialEntry;
+        // O caixa recebe o fiado do cliente. Conta da loja, a pagar ou a receber, é com a gerência.
+        if (entryData.type !== 'crediario' && !can(access.effectiveRole, 'finance')) {
+          res.status(403).json({ error: 'FORBIDDEN', message: 'O caixa dá baixa só no fiado.', correlationId });
+          return;
+        }
         await assertEntitlementForStore(
           storeId,
           {
@@ -2777,7 +2781,7 @@ export function createApiApp(): express.Express {
       }
 
       const access = await resolveCallerAccess(decoded, sourceStoreId);
-      if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager') {
+      if (!can(access.effectiveRole, 'ownStore')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }

@@ -1004,12 +1004,12 @@ test('SER-04: município que não usa o emissor nacional barra só o regime regu
 test('SER-05: regra do município traz o ISS de cada serviço e respeita a permissão da tela', async () => {
   h.gov.issRate = 3;
   await setFiscal({ cityCode: '3518800' });
-  const res = await call('GET', `${API}/services/city`, undefined, 'cashierS1');
+  const res = await call('GET', `${API}/services/city`, undefined, 'managerS1');
   const rules = res.json?.rules as { cityUf: string; blockedReason: string; services: { issRate: number }[] };
   assert.match(rules.cityUf, /Guarulhos/);
   assert.deepEqual([rules.blockedReason, rules.services.every((s) => s.issRate === 3)], ['', true], res.text);
   assert.equal((await call('GET', `${API}/services`, undefined, 'adminS2')).status, 403);
-  assert.equal((await call('GET', `${API}/services`, undefined, 'stockistS1')).status, 403);
+  for (const role of ['cashierS1', 'stockistS1'] as const) assert.equal((await call('GET', `${API}/services`, undefined, role)).status, 403);
 });
 
 test('SER-07: a identificação de um envio não serve para outro serviço', async (t) => {
