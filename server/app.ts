@@ -20,6 +20,7 @@ import {
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
 import { sortNewestOrders } from '../src/lib/utils.ts';
+import { maskApiKey } from '../src/lib/masking.ts';
 import { can } from '../src/lib/permissions.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
 import { formatBRL, formatDateBR, formatQty, isRealIsoDate } from '../src/lib/utils.ts';
@@ -801,11 +802,15 @@ export function createApiApp(): express.Express {
         .filter((s) => s.status !== 'suspended');
       // O resto da equipe precisa saber se o plano está em dia, e não quanto a empresa paga nem os dados do dono.
       const { id, name, slug, isDemo, pricingMode } = state.organization;
-      const { monthlyRecurringBrl, addonsBrl, endRequest, replaced, ...planOnly } = state.subscription;
+      const {
+        monthlyRecurringBrl, addonsBrl, endRequest, replaced, mpPreapprovalId, mpLastPaymentId, preapprovalsToCancel, contractId, chainId,
+        ...planOnly
+      } = state.subscription;
 
       res.status(200).json({
         organization: isManaging ? state.organization : { id, name, slug, isDemo, pricingMode },
-        subscription: isManaging ? { ...planOnly, monthlyRecurringBrl, addonsBrl, endRequest, replaced } : planOnly,
+        // O aviso de vencimento só precisa saber se há cobrança automática no cartão, não qual é.
+        subscription: isManaging ? state.subscription : { ...planOnly, mpPreapprovalId: maskApiKey(mpPreapprovalId) },
         usage: team ? { ...state.usage, activeUsersCount: countSeats(team) } : state.usage,
         quotas: {
           ...quotas,
@@ -818,7 +823,7 @@ export function createApiApp(): express.Express {
         contracts,
         isStoreSuspended: store.status === 'suspended',
         suspensionReason: store.status === 'suspended' ? store.suspensionReason || '' : '',
-        stores: isManaging ? activeStores : [store],
+        stores: isManaging ? activeStores : [{ id: storeId, name: store.name }],
         transferTargets: activeStores.filter((s) => s.id !== storeId).map(({ id, name }) => ({ id, name })),
         correlationId,
       });

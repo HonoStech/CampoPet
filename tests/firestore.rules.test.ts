@@ -522,6 +522,12 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
         }
         const plan = getDoc(doc(db, 'organizations', 'org_1', 'subscriptions', 'current'));
         await (uid === 'dona' ? assertSucceeds(plan) : assertFails(plan));
+        // O cadastro da empresa traz o e-mail e o CNPJ do dono, e o uso faz parte do plano.
+        const reads: Array<Promise<unknown>> = [
+          getDoc(doc(db, 'organizations', 'org_1')),
+          getDocs(collection(db, 'organizations', 'org_1', 'usageMeters')),
+        ];
+        for (const read of reads) await (uid === 'dona' ? assertSucceeds(read) : assertFails(read));
       }
     });
 

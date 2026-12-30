@@ -139,8 +139,8 @@ export interface OrgBillingOverviewResponse {
   isStoreSuspended: boolean;
   /** Motivo escrito por quem suspendeu a loja, com o prazo para corrigir. */
   suspensionReason: string;
-  /** Lojas em que a pessoa pode entrar: todas as da empresa para o administrador, só a própria para o resto da equipe. */
-  stores: StoreTenant[];
+  /** Lojas em que a pessoa pode entrar: todas as da empresa para o administrador, só o nome da própria para o resto da equipe. */
+  stores: Array<Pick<StoreTenant, 'id' | 'name'> & Partial<StoreTenant>>;
   /** Outras lojas da empresa, para onde o administrador e o gerente transferem estoque. */
   transferTargets: Array<Pick<StoreTenant, 'id' | 'name'>>;
   correlationId: string;

@@ -685,13 +685,13 @@ service cloud.firestore {
     match /organizations/{orgId} {
       allow get: if isValidId(orgId) && (
         isSuperAdmin() ||
-        isSameOrganization(orgId) ||
+        (isSameOrganization(orgId) && userDoc().role == 'admin') ||
         (orgId == 'org_demo_campopet' && isVerifiedUser())
       );
       allow list: if isSuperAdmin();
       allow write: if false;
 
-      // O plano traz quanto a empresa paga: a equipe recebe do servidor só o que precisa.
+      // O cadastro da empresa e o plano trazem os dados do dono e quanto ele paga: a equipe recebe do servidor só o que precisa.
       match /subscriptions/{subId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
@@ -704,7 +704,7 @@ service cloud.firestore {
       match /usageMeters/{meterId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          isSameOrganization(orgId) ||
+          (isSameOrganization(orgId) && userDoc().role == 'admin') ||
           (orgId == 'org_demo_campopet' && isVerifiedUser())
         );
         allow write: if false;

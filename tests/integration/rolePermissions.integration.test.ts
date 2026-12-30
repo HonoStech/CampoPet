@@ -156,8 +156,12 @@ test('CARGO-14: o gerente cuida de caixas e estoquistas da loja, e não sobe nin
 
 test('CARGO-15: só o dono recebe cobranças, preço e dados da empresa no plano', async () => {
   await h.db.doc(`organizations/${SYNTHETIC_ORG_1}`).update({ ownerEmail: 'dona@exemplo.com', primaryCnpj: '11222333000181' });
+  await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).set(
+    { mpPreapprovalId: 'preapproval-secreto-1234', mpLastPaymentId: 'pay_1', chainId: 'fat_1', contractId: 'ctr_1' }, { merge: true });
+  await h.db.doc(`stores/${SYNTHETIC_STORE_1}`).set({ ownerEmail: 'dona@exemplo.com', contactPhone: '17998887766' }, { merge: true });
   const read = async (token: string) => (await h.request('GET', `/api/org/billing?storeId=${SYNTHETIC_STORE_1}`, { token })).json as {
     organization: Record<string, unknown>; subscription: Record<string, unknown>; transferTargets: unknown[]; usage: Record<string, unknown>;
+    stores: Array<Record<string, unknown>>;
   };
   assert.equal((await read(SYNTHETIC_TOKENS.adminS1)).organization.ownerEmail, 'dona@exemplo.com');
   for (const token of [SYNTHETIC_TOKENS.managerS1, SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) {
@@ -165,7 +169,10 @@ test('CARGO-15: só o dono recebe cobranças, preço e dados da empresa no plano
     assert.equal(plan.organization.ownerEmail, undefined);
     assert.equal(plan.organization.primaryCnpj, undefined);
     assert.equal('monthlyRecurringBrl' in plan.subscription, false);
+    for (const field of ['mpLastPaymentId', 'chainId', 'contractId']) assert.equal(field in plan.subscription, false, field);
+    assert.equal(plan.subscription.mpPreapprovalId, '••••••••1234', 'o aviso ainda sabe que há cobrança no cartão');
     assert.deepEqual(plan.transferTargets, []);
+    assert.deepEqual(plan.stores.map((s) => Object.keys(s).sort()), [['id', 'name']]);
   }
 });
 
