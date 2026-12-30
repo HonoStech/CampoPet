@@ -84,12 +84,15 @@ const ORDER_METHOD_BY_KEY: Record<PaymentMethodKey, StoreOrder['paymentMethod']>
   pay_on_delivery: 'dinheiro',
 };
 
+const hasPaymentRecorded = (order: StoreOrder) => order.paymentStatus === 'paid' || order.paymentStatus === 'refunded';
+const isOrderPayable = (order: StoreOrder) => !hasPaymentRecorded(order) && order.status !== 'cancelado' && order.status !== 'entregue';
+
 /** Situação do pedido que ainda aceita cobrança. */
 function assertOrderPayable(order: StoreOrder): void {
-  if (order.paymentStatus === 'paid' || order.paymentStatus === 'refunded') {
+  if (hasPaymentRecorded(order)) {
     throw new PaymentError(409, 'ORDER_ALREADY_PAID', 'Este pedido já teve o pagamento registrado.');
   }
-  if (order.status === 'cancelado' || order.status === 'entregue') {
+  if (!isOrderPayable(order)) {
     throw new PaymentError(409, 'ORDER_NOT_PAYABLE', 'Este pedido foi encerrado e não aceita novos pagamentos.');
   }
 }
@@ -665,15 +668,14 @@ export class PaymentOrchestrator {
       createdAtMs: Date.now(),
     };
 
-    await adminDb.runTransaction(async (tx) => {
+    const current = await adminDb.runTransaction(async (tx) => {
       const fresh = (await tx.get(orderRef)).data() as StoredOrder;
       tx.set(adminDb.doc(`stores/${input.storeId}/paymentIntents/${intentId}`), {
         ...withoutUndefined(intentDoc),
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       });
-      // Outra cobrança pode ter sido paga enquanto esta era criada.
-      if (fresh.paymentStatus === 'paid') return;
+      if (!isOrderPayable(fresh)) return fresh;
       tx.set(
         orderRef,
         {
@@ -690,7 +692,11 @@ export class PaymentOrchestrator {
         },
         { merge: true },
       );
+      return fresh;
     });
+    // O pedido pode ter sido pago, estornado ou cancelado enquanto a agência criava a cobrança. Ela fica
+    // guardada, para um pagamento tardio ainda achar o pedido, mas o cliente não recebe o código.
+    assertOrderPayable(current);
 
     logStructured('info', 'payments.intent.created', input.correlationId, {
       storeId: input.storeId,

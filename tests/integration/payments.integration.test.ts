@@ -731,3 +731,32 @@ test('PAG-33: o mesmo pagamento da InfinitePay não quita dois pedidos', async (
   for (const reference of [...references, references[0]]) assert.equal((await hook(reference)).status, 200);
   assert.deepEqual([getOrder('ord_inf_a').paymentStatus, getOrder('ord_inf_b').paymentStatus], ['paid', 'pending']);
 });
+
+test('PAG-34: pedido encerrado enquanto a cobrança era criada não volta a ficar em aberto nem mostra o QR Code', async () => {
+  await configure('mercadopago', 'production', { credentials: { accessToken: 'APP_USR-synthetic', publicKey: 'pub' } });
+  for (const [id, closed, error] of [
+    ['ord_corrida_cancelado', { status: 'cancelado' }, 'ORDER_NOT_PAYABLE'],
+    ['ord_corrida_estornado', { paymentStatus: 'refunded' }, 'ORDER_ALREADY_PAID'],
+    ['ord_corrida_pago', { paymentStatus: 'paid', status: 'em_preparo' }, 'ORDER_ALREADY_PAID'],
+  ] as const) {
+    await seedOrder(id);
+    stub.handler = async (call) => {
+      await h.db.doc(`stores/${SYNTHETIC_STORE_1}/orders/${id}`).update(closed);
+      return mpPixOk(call);
+    };
+    const res = await createIntent(id, { method: 'pix' });
+    assert.deepEqual([res.status, res.json?.error], [409, error], `${id}: ${res.text}`);
+    assert.ok(!res.text.includes('000201MPQR'), 'o cliente não recebe o código para pagar');
+    const order = getOrder(id);
+    assert.deepEqual({ ...order, ...closed }, order, 'a situação gravada continua valendo');
+    assert.equal(order.mpQrCode, undefined);
+  }
+
+  // A cobrança já existe na agência: se for paga assim mesmo, o aviso ainda precisa achar o pedido.
+  const saved = (await h.db.collection(`stores/${SYNTHETIC_STORE_1}/paymentIntents`).get()).docs.map((d) => d.data());
+  const canceled = saved.find((intent) => intent?.orderId === 'ord_corrida_cancelado');
+  assert.ok(canceled, 'a cobrança fica guardada');
+  stub.handler = () => ({ body: { id: 777001, status: 'approved', transaction_amount: canceled.amountBrl, external_reference: canceled.intentId } });
+  assert.equal((await mpWebhook(777001)).status, 200);
+  assert.equal(getOrder('ord_corrida_cancelado').mpPaymentStatusDetail, 'paid_after_cancel');
+});
