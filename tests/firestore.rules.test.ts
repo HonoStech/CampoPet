@@ -418,6 +418,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
         await setDoc(doc(db, 'users', 'dona'), profile('dona', 'admin', 'org_matriz'));
         await setDoc(doc(db, 'users', 'caixa'), profile('caixa', 'cashier', 'org_matriz'));
         await setDoc(doc(db, 'users', 'gerencia'), profile('gerencia', 'manager', 'org_matriz'));
+        await setDoc(doc(db, 'users', 'estoque'), profile('estoque', 'stockist', 'org_matriz'));
         // Cadastro adulterado antes da correção: continua no banco e não pode abrir a outra empresa.
         await setDoc(doc(db, 'users', 'intruso'), profile('intruso', 'admin', 'org_outra', { organizationId: 'org_1' }));
         await setDoc(doc(db, 'contracts', 'ctr_1'), { organizationId: 'org_1', uid: 'dona' });
@@ -505,13 +506,13 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
         getDocs(query(collection(as(uid), 'users'), where('storeId', '==', 'org_matriz'), where('role', 'in', STAFF_ROLES)));
       for (const uid of ['dona', 'gerencia']) {
         await assertSucceeds(team(uid));
-        assert.deepEqual((await team(uid)).docs.map((d) => d.id).sort(), ['caixa', 'dona', 'gerencia']);
+        assert.deepEqual((await team(uid)).docs.map((d) => d.id).sort(), ['caixa', 'dona', 'estoque', 'gerencia']);
       }
       await assertFails(team('caixa'));
       await assertFails(team('intruso'));
     });
 
-    it('contrato e aceite só passam pelo servidor, e o valor do plano só chega a quem administra', async () => {
+    it('contrato e aceite só passam pelo servidor, e o valor do plano só chega ao dono', async () => {
       for (const uid of ['dona', 'gerencia', 'caixa', 'intruso']) {
         const db = as(uid);
         for (const name of ['contracts', 'contractAcceptances']) {
@@ -520,7 +521,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
           await assertFails(setDoc(doc(db, name, 'ctr_1'), { organizationId: 'org_1', uid }));
         }
         const plan = getDoc(doc(db, 'organizations', 'org_1', 'subscriptions', 'current'));
-        await (['dona', 'gerencia'].includes(uid) ? assertSucceeds(plan) : assertFails(plan));
+        await (uid === 'dona' ? assertSucceeds(plan) : assertFails(plan));
       }
     });
 
@@ -542,6 +543,55 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await assertFails(updateDoc(doc(as('cliente'), ...ref), { ...served, unitPriceBrl: 1 }));
       await assertFails(updateDoc(doc(as('intruso'), ...ref), served));
       await assertFails(active('intruso'));
+    });
+
+    it('CARGO: cada cargo lê só as coleções do trabalho dele', async () => {
+      const everyone = ['dona', 'gerencia', 'caixa', 'estoque'];
+      const sellers = ['dona', 'gerencia', 'caixa'];
+      const receivers = ['dona', 'gerencia', 'estoque'];
+      const managers = ['dona', 'gerencia'];
+      const readers: Record<string, string[]> = {
+        products: everyone, productVariants: everyone, batches: everyone, stockMovements: everyone, catalogCategories: everyone,
+        orders: sellers, customers: sellers, registerSessions: sellers, fiscalDocuments: sellers, subscriptions: sellers,
+        fiscalInbound: receivers, notifications: receivers,
+        financialEntries: managers, controlledDispensing: managers, taxSetupVersions: managers,
+        auditLogs: ['dona'],
+      };
+      for (const [name, allowed] of Object.entries(readers)) {
+        for (const uid of [...everyone, 'intruso']) {
+          const read = getDocs(collection(as(uid), 'stores', 'org_matriz', name));
+          await (allowed.includes(uid) ? assertSucceeds(read) : assertFails(read)).catch((err) => {
+            throw new Error(`${name} para ${uid}: ${String(err)}`);
+          });
+        }
+      }
+      for (const uid of everyone) {
+        for (const path of [['subscriptions', 'current'], ['invoices', 'inv_1'], ['stockTransfers', 'tr_1']]) {
+          const read = getDoc(doc(as(uid), 'organizations', 'org_1', path[0], path[1]));
+          await (uid === 'dona' ? assertSucceeds(read) : assertFails(read));
+        }
+        for (const [customer, name] of [['c1', 'animals'], ['c1', 'ruralProperties']]) {
+          const read = getDocs(collection(as(uid), 'stores', 'org_matriz', 'customers', customer, name));
+          await (managers.includes(uid) ? assertSucceeds(read) : assertFails(read));
+        }
+      }
+    });
+
+    it('CARGO: o gerente vê os convites de caixa e estoquista da loja dele, e não os de gerente ou dono', async () => {
+      const invite = (role: string) => ({
+        email: `${role}@y.com`, storeId: 'org_matriz', storeName: 'M', role, active: true, createdByUid: 'dona', createdAt: now, updatedAt: now,
+      });
+      await testEnv.withSecurityRulesDisabled(async (context) => {
+        for (const role of ['cashier', 'admin']) await setDoc(doc(context.firestore(), 'storeInvites', `inv_c_${role}`), invite(role));
+      });
+      const list = (uid: string, roles: string[]) =>
+        getDocs(query(collection(as(uid), 'storeInvites'), where('storeId', '==', 'org_matriz'), where('role', 'in', roles)));
+      await assertSucceeds(list('dona', ['admin', 'manager', 'cashier', 'stockist']));
+      await assertSucceeds(list('gerencia', ['cashier', 'stockist']));
+      await assertFails(list('gerencia', ['admin', 'cashier']));
+      await assertSucceeds(getDoc(doc(as('gerencia'), 'storeInvites', 'inv_c_cashier')));
+      for (const uid of ['gerencia', 'caixa', 'estoque']) await assertFails(getDoc(doc(as(uid), 'storeInvites', 'inv_c_admin')));
+      for (const uid of ['caixa', 'estoque']) await assertFails(list(uid, ['cashier', 'stockist']));
     });
 
     it('só o administrador geral suspende a loja, com o motivo em até 500 letras', async () => {
@@ -716,39 +766,65 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await assertFails(updateDoc(lot(adminA), { expiresAt: 'sem data', updatedAt: serverTimestamp() }));
   });
 
-  it('CUSTO: o estoquista muda saldo, custo e margem da embalagem, mas nunca o preço', async () => {
+  it('CARGO: o dono ajusta o saldo; o gerente cadastra e muda preço sem mexer no saldo; caixa e estoquista só consultam', async () => {
     const variant = {
       productId: 'p1', productName: 'Ração', label: 'Saco 15 kg', sku: 'R15', barcode: '', packWeightKg: 15, isBulk: false,
       bulkSourceVariantId: '', costPrice: 100, salePrice: 160, marginPercent: 60, stockQty: 10, reservedQty: 0, minStock: 1, active: true,
     };
+    const lot = {
+      variantId: 'v_cargo', productId: 'p1', productName: 'Ração', variantLabel: 'Saco', batchCode: 'L1', expiresAt: '2027-06-30',
+      quantity: 10, initialQty: 10, costPrice: 100, supplierName: 'Fornecedor', nfeNumber: '1', manualEntry: true, excludeFromFiscal: true,
+      status: 'ativo',
+    };
+    const roles = { stock_a: 'stockist', manager_a: 'manager' };
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const db = ctx.firestore();
-      await setDoc(doc(db, 'users', 'stock_a'), {
-        uid: 'stock_a', email: 'estoque@alpha.com', displayName: 'Estoque', role: 'stockist', storeId: 'store_a', active: true,
-      });
-      await setDoc(doc(db, 'stores', 'store_a', 'productVariants', 'v_custo'), { ...variant, createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
+      for (const [uid, role] of Object.entries(roles)) {
+        await setDoc(doc(db, 'users', uid), { uid, email: `${uid}@alpha.com`, displayName: uid, role, storeId: 'store_a', active: true });
+      }
+      await setDoc(doc(db, 'stores', 'store_a', 'products', 'p1'), { name: 'Ração' });
+      await setDoc(doc(db, 'stores', 'store_a', 'productVariants', 'v_cargo'), { ...variant, createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
+      await setDoc(doc(db, 'stores', 'store_a', 'batches', 'l_cargo'), { ...lot, createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
     });
-    const stock = testEnv.authenticatedContext('stock_a', { email: 'estoque@alpha.com', email_verified: true }).firestore();
-    const target = doc(stock, 'stores', 'store_a', 'productVariants', 'v_custo');
-    await assertSucceeds(updateDoc(target, { stockQty: 20, costPrice: 110, marginPercent: 45.45, updatedAt: serverTimestamp() }));
-    await assertFails(updateDoc(target, { salePrice: 1, updatedAt: serverTimestamp() }));
-    await assertFails(updateDoc(target, { costPrice: -1, updatedAt: serverTimestamp() }));
+    const store = (uid: string) =>
+      doc(testEnv.authenticatedContext(uid, { email: `${uid}@alpha.com`, email_verified: true }).firestore(), 'stores', 'store_a');
+    const change = (uid: string, id: string, data: Record<string, unknown>) =>
+      updateDoc(doc(store(uid), id), { ...data, updatedAt: serverTimestamp() });
+    const create = (uid: string, id: string, data: Record<string, unknown>) =>
+      setDoc(doc(store(uid), id), { ...data, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+
+    await assertSucceeds(change('admin_a', 'productVariants/v_cargo', { stockQty: 20 }));
+    await assertSucceeds(change('admin_a', 'batches/l_cargo', { quantity: 9 }));
+    await assertSucceeds(change('manager_a', 'productVariants/v_cargo', { salePrice: 170, costPrice: 110, marginPercent: 54.5 }));
+    await assertFails(change('manager_a', 'productVariants/v_cargo', { costPrice: -1 }));
+    await assertFails(change('manager_a', 'productVariants/v_cargo', { salePrice: 170, stockQty: 99 }));
+    await assertSucceeds(create('manager_a', 'productVariants/v_novo', { ...variant, stockQty: 0 }));
+    await assertFails(create('manager_a', 'productVariants/v_saldo', variant));
+    await assertSucceeds(create('admin_a', 'productVariants/v_saldo', variant));
+    for (const uid of ['manager_a', 'cashier_a', 'stock_a']) await assertFails(change(uid, 'batches/l_cargo', { quantity: 1 }));
+    for (const uid of ['cashier_a', 'stock_a']) {
+      await assertFails(change(uid, 'productVariants/v_cargo', { salePrice: 1 }));
+      await assertFails(change(uid, 'productVariants/v_cargo', { stockQty: 1 }));
+      await assertFails(create(uid, 'batches/l_novo', lot));
+    }
   });
 
-  it('RECEITA: o caixa registra a receita de uma venda já feita sem mexer no estoque, e o livro não muda depois', async () => {
+  it('RECEITA: o gerente registra a receita de uma venda já feita, o caixa não, e o livro não muda depois', async () => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const db = ctx.firestore();
       await setDoc(doc(db, 'stores', 'store_a', 'products', 'p_receita'), { name: 'Fenobarbital' });
       await setDoc(doc(db, 'stores', 'store_a', 'customers', 'c_receita'), { name: 'Ana Souza' });
     });
-    const cashier = testEnv.authenticatedContext('cashier_a', { email: 'caixa@alpha.com', email_verified: true }).firestore();
-    const target = doc(cashier, 'stores', 'store_a', 'controlledDispensing', 'ctrl_venda');
+    const book = (uid: string) =>
+      doc(testEnv.authenticatedContext(uid, { email: `${uid}@alpha.com`, email_verified: true }).firestore(), 'stores', 'store_a', 'controlledDispensing', 'ctrl_venda');
+    const target = book('manager_a');
     const recipe = {
       productId: 'p_receita', productName: 'Fenobarbital', batchCode: 'L1', quantity: 1, restrictionType: 'controle_especial',
       sipeagroNumber: 'SIP-1', recipeNumber: 'R-1', continuousUse: false, recipeIssuedAt: '2026-12-20', recipeExpiresAt: '2027-01-19',
       professionalName: 'Dra. Lia', professionalRegistry: 'CRMV-SP 1', customerId: 'c_receita', customerName: 'Ana Souza',
-      customerDocument: '52998224725', actorUid: 'cashier_a', createdAt: serverTimestamp(),
+      customerDocument: '52998224725', actorUid: 'manager_a', createdAt: serverTimestamp(),
     };
+    await assertFails(setDoc(book('cashier_a'), { ...recipe, actorUid: 'cashier_a' }));
     await assertSucceeds(setDoc(target, recipe));
     await assertFails(updateDoc(target, { quantity: 2 }));
     await assertFails(deleteDoc(target));
