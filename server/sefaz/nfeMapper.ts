@@ -28,7 +28,7 @@ import {
   splitTaxIncludedItems,
   type TaxExclusiveItem,
 } from '../../src/lib/ibsCbsRates.ts';
-import { FARM_INPUT_CLASS } from '../../src/lib/itemTaxes.ts';
+import { digitsOf, FARM_INPUT_CLASS } from '../../src/lib/itemTaxes.ts';
 import { interstateIcmsPercent } from '../../src/lib/ufFiscalRules.ts';
 import { FiscalError } from '../fiscalErrors.ts';
 import type { FiscalEmissionInput, FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
@@ -48,7 +48,6 @@ export interface FiscalIssuer {
   address: FiscalIssuerAddress;
 }
 
-const digitsOf = (value: unknown) => String(value ?? '').replace(/\D/g, '');
 const upper = (value: unknown) => String(value ?? '').trim().toUpperCase();
 
 export function cleanText(value: unknown, max: number): string {

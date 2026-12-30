@@ -1,8 +1,8 @@
 /** Dinheiro e fiado do balcão: o que entra e sai da gaveta do caixa e da caderneta do cliente. */
 import { FieldValue, type DocumentReference, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import { getCalendarDateSaoPaulo } from '../src/lib/fiscalAutomation.ts';
-import { OrderValidationError, roundBrl } from '../src/lib/orderDomain.ts';
-import { formatBRL } from '../src/lib/utils.ts';
+import { OrderValidationError } from '../src/lib/orderDomain.ts';
+import { formatBRL, roundBrl } from '../src/lib/utils.ts';
 import type { Customer, FinancialEntry, RegisterCashMovement, RegisterSession, StoreOrder } from '../src/types/domain.ts';
 import { makeServerId } from './serverIds.ts';
 

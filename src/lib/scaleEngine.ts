@@ -3,6 +3,7 @@
  * Compatível com protocolos Toledo/Prix (ST/US/GS/NT), Filizola, Urano, Elgin e USB HID POS Scale (Usage Page 0x8D).
  * Insere automaticamente na nota quando o peso permanece estável por 1,5 s (1500 ms).
  */
+import { roundQty3 } from './fefoEngine.ts';
 
 export const SCALE_STABILITY_MS = 1500;
 export const SCALE_WEIGHT_TOLERANCE_KG = 0.005;
@@ -49,16 +50,12 @@ export interface ScaleConnectionHandle {
   disconnect: () => Promise<void>;
 }
 
-export function roundWeightKg(value: number): number {
-  return Math.round((value + Number.EPSILON) * 1000) / 1000;
-}
-
 export function parseManualWeightKg(raw: string): number | null {
   const cleaned = raw.trim().replace(/\s+/g, '').replace(',', '.');
   if (!cleaned) return null;
   const num = Number(cleaned);
   if (!Number.isFinite(num) || num <= 0 || num > SCALE_MAX_WEIGHT_KG) return null;
-  return roundWeightKg(num);
+  return roundQty3(num);
 }
 
 /**
@@ -101,7 +98,7 @@ export function parseScaleFrame(
   if (/^\d{5,6}$/.test(cleaned)) {
     const grams = Number(cleaned);
     if (!Number.isFinite(grams) || grams < 0) return null;
-    const weightKg = roundWeightKg(grams / 1000);
+    const weightKg = roundQty3(grams / 1000);
     if (weightKg > SCALE_MAX_WEIGHT_KG) return null;
     return {
       weightKg,
@@ -120,7 +117,7 @@ export function parseScaleFrame(
   if (!Number.isFinite(value) || value < 0) return null;
 
   const detectedUnit = (match[2] || unitHint).toLowerCase() === 'g' ? 'g' : 'kg';
-  const weightKg = roundWeightKg(detectedUnit === 'g' ? value / 1000 : value);
+  const weightKg = roundQty3(detectedUnit === 'g' ? value / 1000 : value);
 
   if (weightKg > SCALE_MAX_WEIGHT_KG) return null;
 
@@ -172,18 +169,18 @@ export function parseHidScaleReport(bytes: Uint8Array): ParsedScaleReading | nul
 
   if (unitByte === 0x02) {
     unit = 'g';
-    weightKg = roundWeightKg(scaled / 1000);
+    weightKg = roundQty3(scaled / 1000);
   } else if (unitByte === 0x03) {
     unit = 'kg';
-    weightKg = roundWeightKg(scaled);
+    weightKg = roundQty3(scaled);
   } else {
     // Fallback conservador: assume kg se <= 300, senão gramas
     if (scaled > SCALE_MAX_WEIGHT_KG) {
       unit = 'g';
-      weightKg = roundWeightKg(scaled / 1000);
+      weightKg = roundQty3(scaled / 1000);
     } else {
       unit = 'kg';
-      weightKg = roundWeightKg(scaled);
+      weightKg = roundQty3(scaled);
     }
   }
 
@@ -229,7 +226,7 @@ export function createScaleStabilityTracker(options: ScaleStabilityOptions = {})
     stableFlag?: boolean;
     nowMs: number;
   }): ScaleStabilityState {
-    const weightKg = roundWeightKg(Math.max(0, reading.weightKg));
+    const weightKg = roundQty3(Math.max(0, reading.weightKg));
     const stableFlag = reading.stableFlag !== false;
     lastWeightKg = weightKg;
 

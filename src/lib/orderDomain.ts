@@ -7,6 +7,8 @@ import type {
   UserRole,
 } from '../types/domain.ts';
 import { needsRecipe } from './controlledSale.ts';
+import { roundQty3 } from './fefoEngine.ts';
+import { roundBrl } from './utils.ts';
 
 export interface RequestedOrderItemInput {
   variantId: string;
@@ -34,17 +36,8 @@ export class OrderValidationError extends Error {
   }
 }
 
-export function roundBrl(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
-
-/** Balança pesa em gramas: com 2 casas, o saldo a granel se afastaria do real. */
-export function roundQty(value: number): number {
-  return Math.round((value + Number.EPSILON) * 1000) / 1000;
-}
-
-export function formatKgSafe(qty: number): string {
-  return `${roundQty(qty).toLocaleString('pt-BR', { maximumFractionDigits: 3 })} kg`;
+function formatKgSafe(qty: number): string {
+  return `${roundQty3(qty).toLocaleString('pt-BR', { maximumFractionDigits: 3 })} kg`;
 }
 
 /** Desconto da vitrine para Pix e para compra recorrente enquanto a loja não define o dela. */
@@ -120,7 +113,7 @@ export function normalizeAndValidateOrderItems(
     }
     mergedQtyByVariant.set(
       variantId,
-      roundQty((mergedQtyByVariant.get(variantId) || 0) + qty),
+      roundQty3((mergedQtyByVariant.get(variantId) || 0) + qty),
     );
   }
 
@@ -189,7 +182,7 @@ export function normalizeAndValidateOrderItems(
       );
     }
 
-    const availableStock = roundQty(variant.stockQty - (variant.reservedQty || 0));
+    const availableStock = roundQty3(variant.stockQty - (variant.reservedQty || 0));
     if (qty > availableStock) {
       throw new OrderValidationError(
         'INSUFFICIENT_STOCK',

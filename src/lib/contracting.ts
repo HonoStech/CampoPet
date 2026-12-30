@@ -5,6 +5,7 @@
 import type { AddonId, BillingCycle, BillingInvoice, OrganizationSubscription, PlanId, UserProfile } from '../types/domain.ts';
 import { calculateRecurringMonthlyBrl } from './entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from './plans.ts';
+import { roundBrl } from './utils.ts';
 
 export type SelectedAddons = Partial<Record<AddonId, number>>;
 /** Preço mensal de cada adicional, somando as unidades. */
@@ -31,8 +32,6 @@ export interface PlanQuote {
   monthlyBrl: number;
   chargeBrl: number;
 }
-
-const cents = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 
 export function isPlanId(value: unknown): value is PlanId {
   return typeof value === 'string' && Object.hasOwn(PLAN_CATALOG, value);
@@ -61,23 +60,23 @@ export function quotePlan({ planId, billingCycle, addons }: PlanSelection): Plan
   const plan = PLAN_CATALOG[planId];
   const months = billingCycle === 'annual' ? 12 : 1;
   const planMonthly = billingCycle === 'annual' ? plan.annualMonthlyPriceBrl : plan.monthlyPriceBrl;
-  const lines: QuoteLine[] = [{ label: `Plano ${plan.name}`, amountBrl: cents(planMonthly * months) }];
+  const lines: QuoteLine[] = [{ label: `Plano ${plan.name}`, amountBrl: roundBrl(planMonthly * months) }];
   for (const def of Object.values(ADDON_CATALOG)) {
     const qty = addons[def.id] || 0;
     if (qty > 0) {
-      lines.push({ label: qty > 1 ? `${def.name} (${qty})` : def.name, amountBrl: cents(def.monthlyPriceBrl * qty * months) });
+      lines.push({ label: qty > 1 ? `${def.name} (${qty})` : def.name, amountBrl: roundBrl(def.monthlyPriceBrl * qty * months) });
     }
   }
   const monthlyBrl = calculateRecurringMonthlyBrl(planId, billingCycle, addons);
-  return { lines, months, monthlyBrl, chargeBrl: cents(monthlyBrl * months) };
+  return { lines, months, monthlyBrl, chargeBrl: roundBrl(monthlyBrl * months) };
 }
 
-export const sumAddonPrices = (prices: AddonPrices): number => cents(Object.values(prices).reduce((sum, brl) => sum + Number(brl || 0), 0));
+export const sumAddonPrices = (prices: AddonPrices): number => roundBrl(Object.values(prices).reduce((sum, brl) => sum + Number(brl || 0), 0));
 
 /** Preço de hoje, ou o de uma tabela antiga. O que já foi contratado vale pelo preço gravado na assinatura e na fatura. */
 export function priceAddons(addons: SelectedAddons | undefined, formerPrices: AddonPrices = {}): AddonPrices {
   const known = Object.entries(sanitizeAddons(addons)) as Array<[AddonId, number]>;
-  return Object.fromEntries(known.map(([id, qty]) => [id, cents((formerPrices[id] ?? ADDON_CATALOG[id].monthlyPriceBrl) * qty)]));
+  return Object.fromEntries(known.map(([id, qty]) => [id, roundBrl((formerPrices[id] ?? ADDON_CATALOG[id].monthlyPriceBrl) * qty)]));
 }
 
 type PricedSubscription = Pick<OrganizationSubscription, 'planId' | 'billingCycle' | 'addons' | 'addonsBrl' | 'monthlyRecurringBrl'>;
@@ -88,13 +87,13 @@ const PRICES_BEFORE_RECORD: AddonPrices = { addon_fiscal: 39.9, addon_extra_regi
 /** Preço contratado de cada adicional. No registro anterior a esse campo, é a tabela que explica o que ele paga além do plano. */
 export function contractedAddonPrices(sub: PricedSubscription): AddonPrices {
   if (sub.addonsBrl) return sub.addonsBrl;
-  const paid = cents(Math.max(0, sub.monthlyRecurringBrl - calculateRecurringMonthlyBrl(sub.planId, sub.billingCycle)));
+  const paid = roundBrl(Math.max(0, sub.monthlyRecurringBrl - calculateRecurringMonthlyBrl(sub.planId, sub.billingCycle)));
   const today = priceAddons(sub.addons);
   const exact = [today, priceAddons(sub.addons, PRICES_BEFORE_RECORD)].find((prices) => sumAddonPrices(prices) === paid);
   if (exact) return exact;
   // Valor combinado à parte: reparte na proporção dos preços de hoje.
   const total = sumAddonPrices(today);
-  return Object.fromEntries(Object.entries(today).map(([id, brl]) => [id, cents((brl * paid) / total)]));
+  return Object.fromEntries(Object.entries(today).map(([id, brl]) => [id, roundBrl((brl * paid) / total)]));
 }
 
 /** A assinatura depois de um adicional entrar ou sair. O plano e os outros adicionais continuam pelo preço contratado. */
@@ -107,17 +106,17 @@ export function changeAddonUnits(
   const { [id]: had = 0, ...addons } = sub.addons || {};
   const { [id]: paid = 0, ...addonsBrl } = contractedAddonPrices(sub);
   const qty = had + units;
-  const brl = qty > 0 ? Math.max(0, cents(paid + unitsBrl)) : 0;
+  const brl = qty > 0 ? Math.max(0, roundBrl(paid + unitsBrl)) : 0;
   return {
     addons: qty > 0 ? { ...addons, [id]: qty } : addons,
     addonsBrl: qty > 0 ? { ...addonsBrl, [id]: brl } : addonsBrl,
-    monthlyRecurringBrl: cents(sub.monthlyRecurringBrl - paid + brl),
+    monthlyRecurringBrl: roundBrl(sub.monthlyRecurringBrl - paid + brl),
   };
 }
 
 /** Quanto o cartão cobra por período: o valor contratado, e não o preço de hoje. */
 export const recurringChargeBrl = (sub: Pick<OrganizationSubscription, 'billingCycle' | 'monthlyRecurringBrl'>): number =>
-  sub.billingCycle === 'annual' ? cents(sub.monthlyRecurringBrl * 12) : sub.monthlyRecurringBrl;
+  sub.billingCycle === 'annual' ? roundBrl(sub.monthlyRecurringBrl * 12) : sub.monthlyRecurringBrl;
 
 /** Escolha na URL e entre o login e a volta: `essential.annual.addon_extra_register-2`. */
 export function encodeSelection({ planId, billingCycle, addons }: PlanSelection): string {

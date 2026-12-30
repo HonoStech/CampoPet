@@ -14,21 +14,17 @@ import {
   normalizeAndValidateOrderItems,
   OrderValidationError,
   resolveStoreDiscounts,
-  roundBrl,
-  roundQty,
   type RequestedOrderItemInput,
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
-import { sortNewestOrders } from '../src/lib/utils.ts';
 import { can } from '../src/lib/permissions.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
-import { formatBRL, formatDateBR, formatQty, isRealIsoDate } from '../src/lib/utils.ts';
+import { addDaysIsoDate, formatBRL, formatDateBR, formatQty, isRealIsoDate, roundBrl, sortNewestOrders, todayIsoDate } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
   BillingInvoice,
   CatalogCategory,
-  Customer,
   FinancialEntry,
   FiscalDocument,
   OrderLineItem,
@@ -43,9 +39,7 @@ import type {
   StoreMainSettings,
   StoreOrder,
   StoreTenant,
-  TaxRegime,
   UserProfile,
-  UserRole,
 } from '../src/types/domain.ts';
 import {
   assertEntitlementForStore,
@@ -171,21 +165,6 @@ function orderForCustomer(id: string, order: Omit<StoreOrder, 'id'>): StoreOrder
 /** Sem índice composto, a consulta não vem em ordem: lê bastante e mostra os mais novos. */
 const MY_ORDERS_READ = 300;
 const MY_ORDERS_SHOWN = 30;
-
-function todayIsoSaoPaulo(date = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date);
-}
-
-function addDaysIso(iso: string, days: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days));
-  return dt.toISOString().slice(0, 10);
-}
 
 /** Número de venda com data: quatro dígitos aleatórios sozinhos se repetiam em poucas centenas de vendas. */
 function makeOrderNumber(prefix: 'PDV' | 'PED', isoDate: string): string {
@@ -404,7 +383,7 @@ async function restoreOrderStockInTx(
     const current = snap.data() as ProductVariant;
     const previousQty = Number(current.stockQty || 0);
     const returnedQty = Number(line.stockTaken ?? line.qty ?? 0);
-    const newQty = roundQty(previousQty + returnedQty);
+    const newQty = roundQty3(previousQty + returnedQty);
     tx.update(snap.ref, {
       stockQty: newQty,
       updatedAt: FieldValue.serverTimestamp(),
@@ -914,16 +893,8 @@ export function createApiApp(): express.Express {
           addons: sanitizedAddons,
         });
 
-        const todayIso = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'America/Sao_Paulo',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-        }).format(new Date());
-        const [ty, tm, td] = todayIso.split('-').map(Number);
-        const trialEndIso = new Date(Date.UTC(ty, (tm || 1) - 1, (td || 1) + 20))
-          .toISOString()
-          .slice(0, 10);
+        const todayIso = todayIsoDate();
+        const trialEndIso = addDaysIsoDate(todayIso, 20);
 
         if (status === 'trialing') {
           await adminDb.doc(`organizations/${organization.id}/subscriptions/current`).update({
@@ -1085,15 +1056,8 @@ export function createApiApp(): express.Express {
     actorName: string,
     forceReset: boolean,
   ): Promise<void> {
-    const todayIso = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date());
-    const [ty, tm, td] = todayIso.split('-').map(Number);
-    const addDays = (delta: number) =>
-      new Date(Date.UTC(ty, (tm || 1) - 1, (td || 1) + delta)).toISOString().slice(0, 10);
+    const todayIso = todayIsoDate();
+    const addDays = (delta: number) => addDaysIsoDate(todayIso, delta);
 
     const [finSnap, fiscSnap, regSnap, trfSnap] = await Promise.all([
       adminDb.collection(`stores/${storeId}/financialEntries`).limit(1).get(),
@@ -1690,7 +1654,7 @@ export function createApiApp(): express.Express {
       // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
       const soldAt = offlineSaleTime(body.createdOfflineAt);
       const isOfflineReplay = soldAt !== null;
-      const today = soldAt ? todayIsoSaoPaulo(soldAt) : todayIsoSaoPaulo();
+      const today = soldAt ? todayIsoDate(soldAt) : todayIsoDate();
 
       const txRes = await adminDb.runTransaction(async (tx) => {
         const idempSnap = await tx.get(idempRef);
@@ -1966,7 +1930,7 @@ export function createApiApp(): express.Express {
             saleId: orderId,
             paymentMethod: 'crediario',
             amountBrl: totalBrl,
-            dueDate: addDaysIso(today, 30),
+            dueDate: addDaysIsoDate(today, 30),
             status: 'pendente',
             createdByUid: decoded.uid,
           };
@@ -2144,7 +2108,7 @@ export function createApiApp(): express.Express {
           ? `Retirada na loja · ${store.cityUf}`.slice(0, 240)
           : rawAddress;
 
-      const today = todayIsoSaoPaulo();
+      const today = todayIsoDate();
       const orderNumber = makeOrderNumber('PED', today);
       const paymentSettings = await adminDb.doc(`stores/${storeId}/settings/payments`).get();
       const { pixDiscountPercent, recurringDiscountPercent } = resolveStoreDiscounts(paymentSettings.data());
@@ -2232,7 +2196,7 @@ export function createApiApp(): express.Express {
 
         for (const line of pricing.lineItems) {
           const variant = variantsById.get(line.variantId)!;
-          const newQty = roundQty(variant.stockQty - line.qty);
+          const newQty = roundQty3(variant.stockQty - line.qty);
           tx.update(adminDb.doc(`stores/${storeId}/productVariants/${line.variantId}`), {
             stockQty: newQty,
             updatedAt: FieldValue.serverTimestamp(),
@@ -2304,7 +2268,7 @@ export function createApiApp(): express.Express {
             frequencyDays,
             status: 'ativa',
             paymentMethod: paymentMethod === 'pix' ? 'pix_automatico' : 'cartao',
-            nextDeliveryDate: addDaysIso(today, frequencyDays),
+            nextDeliveryDate: addDaysIsoDate(today, frequencyDays),
             isDemoShowcase: false,
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
@@ -2542,7 +2506,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Informe um valor maior que zero.', correlationId });
         return;
       }
-      const dueDate = String(body.dueDate || todayIsoSaoPaulo()).slice(0, 10);
+      const dueDate = String(body.dueDate || todayIsoDate()).slice(0, 10);
       if (!isRealIsoDate(dueDate)) {
         res.status(400).json({ error: 'INVALID_DUE_DATE', message: 'Data de vencimento inválida.', correlationId });
         return;
@@ -2573,7 +2537,7 @@ export function createApiApp(): express.Express {
         amountBrl,
         dueDate,
         status: body.status === 'pago' ? 'pago' : 'pendente',
-        ...(body.status === 'pago' ? { paidAt: todayIsoSaoPaulo() } : {}),
+        ...(body.status === 'pago' ? { paidAt: todayIsoDate() } : {}),
         createdByUid: decoded.uid,
       };
       await adminDb.runTransaction(async (tx) => {
@@ -2666,7 +2630,7 @@ export function createApiApp(): express.Express {
           tx.update(entryRef, {
             status: 'pago',
             paymentMethod: paidWith,
-            paidAt: todayIsoSaoPaulo(),
+            paidAt: todayIsoDate(),
             updatedAt: FieldValue.serverTimestamp(),
           });
           // O caixa também dá baixa, e Pix ou cartão não passam pela gaveta: sem isto não se sabia quem recebeu.

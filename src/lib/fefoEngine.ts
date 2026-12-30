@@ -17,6 +17,7 @@ export interface FefoAllocationResult {
   allocations: BatchAllocation[];
 }
 
+/** Balança pesa em gramas: com 2 casas, o saldo a granel se afastaria do real. */
 export function roundQty3(n: number): number {
   return Math.round((n + Number.EPSILON) * 1000) / 1000;
 }

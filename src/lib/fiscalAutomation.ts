@@ -1,5 +1,5 @@
 import { officialIbsCbsRates } from './ibsCbsRates.ts';
-import { formatBRL } from './utils.ts';
+import { formatBRL, todayIsoDate } from './utils.ts';
 import type { FiscalDocument, InboundAcceptanceMode, StoreNotification, TaxRegime } from '../types/domain.ts';
 
 const IBGE_UF_BY_CODE: Record<string, string> = {
@@ -52,30 +52,10 @@ export interface MonthlyXmlAvailability {
   reason: string;
 }
 
-export function getCalendarDateSaoPaulo(now: Date = new Date()): string {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(now);
-    const y = parts.find((p) => p.type === 'year')?.value;
-    const m = parts.find((p) => p.type === 'month')?.value;
-    const d = parts.find((p) => p.type === 'day')?.value;
-    if (y && m && d) return `${y}-${m}-${d}`;
-  } catch {
-    // Fallback para ambiente sem ICU completa
-  }
-  return now.toISOString().slice(0, 10);
-}
-
-export function getCurrentYearMonth(now: Date = new Date()): string {
-  return getCalendarDateSaoPaulo(now).slice(0, 7);
-}
+export { todayIsoDate as getCalendarDateSaoPaulo };
 
 export function getPreviousClosedMonth(now: Date = new Date()): string {
-  const today = getCalendarDateSaoPaulo(now);
+  const today = todayIsoDate(now);
   const year = Number(today.slice(0, 4));
   const month = Number(today.slice(5, 7));
   if (month === 1) {
@@ -105,7 +85,7 @@ export function getMonthlyXmlAvailability(
 
   const availableFromIso = `${nextYear}-${nextMonthStr}-01`;
   const availableFromBr = `01/${nextMonthStr}/${nextYear}`;
-  const todayIso = getCalendarDateSaoPaulo(now);
+  const todayIso = todayIsoDate(now);
   const isAvailable = todayIso >= availableFromIso;
 
   return {
@@ -578,7 +558,7 @@ export function getYearMonthSaoPaulo(issuedAt: string | Date | null | undefined)
   if (!issuedAt) return '';
   if (issuedAt instanceof Date) {
     if (Number.isNaN(issuedAt.getTime())) return '';
-    return getCalendarDateSaoPaulo(issuedAt).slice(0, 7);
+    return todayIsoDate(issuedAt).slice(0, 7);
   }
   const raw = String(issuedAt).trim();
   if (!raw) return '';
@@ -588,7 +568,7 @@ export function getYearMonthSaoPaulo(issuedAt: string | Date | null | undefined)
   }
   const parsed = new Date(raw);
   if (!Number.isNaN(parsed.getTime())) {
-    return getCalendarDateSaoPaulo(parsed).slice(0, 7);
+    return todayIsoDate(parsed).slice(0, 7);
   }
   if (/^\d{4}-\d{2}/.test(raw)) {
     return raw.slice(0, 7);
@@ -705,7 +685,7 @@ export function getDateSaoPaulo(iso: string | null | undefined): string {
   if (!iso) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? '' : getCalendarDateSaoPaulo(date);
+  return Number.isNaN(date.getTime()) ? '' : todayIsoDate(date);
 }
 
 /** Frase para o operador: "emitida" só quando a SEFAZ autorizou. */
