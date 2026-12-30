@@ -6,10 +6,9 @@ import test, { after, before, beforeEach } from 'node:test';
 import express from 'express';
 import type { Firestore } from 'firebase-admin/firestore';
 import { rotateVault } from '../../scripts/trocar-chave-do-cofre.ts';
-import { forgetPlatformSecurity } from '../../server/platformSecurity.ts';
 import { clientKey, findBlockedRequest, isUnsafeBody, limitRequestRate } from '../../server/requestGuard.ts';
 import { findSecretProblems } from '../../server/secretCheck.ts';
-import { decryptSecret, encryptSecret } from '../../server/secretVault.ts';
+import { decryptSecret, encryptSecret, reencryptFromPreviousKey } from '../../server/secretVault.ts';
 import { useProductionHeaders } from '../../server/securityHeaders.ts';
 import { startFiscalIntegrationHarness, SYNTHETIC_STORE_1, SYNTHETIC_TOKENS, type FiscalIntegrationHarness } from './harness.ts';
 
@@ -20,10 +19,7 @@ let h: FiscalIntegrationHarness;
 before(async () => {
   h = await startFiscalIntegrationHarness();
 });
-beforeEach(async () => {
-  await h.resetAndSeed();
-  forgetPlatformSecurity();
-});
+beforeEach(() => h.resetAndSeed());
 after(() => h.close());
 
 const auditOf = async (path: string) =>
@@ -164,6 +160,26 @@ test('SEG-05: o código do administrador só vira obrigatório por quem entrou c
   assert.deepEqual((await auditOf('platformAuditLogs')).map((entry) => entry.action), ['platform.second_factor', 'platform.second_factor']);
 });
 
+test('SEG-14: o código obrigatório vale também na loja de demonstração e no mesmo instante em todos os servidores', async () => {
+  await h.db.doc('stores/demo_campopet').set({ name: 'CampoPet Demo', organizationId: 'org_demo_campopet', status: 'active', isDemo: true });
+  const [plain, coded] = [superAdmin(false), superAdmin(true)];
+  const demoRoutes = ['/api/stores/demo_campopet/payments/providers', '/api/stores/demo_campopet/fiscal/config'];
+  const open = async (token: string, path: string) => {
+    const res = await h.request('GET', path, { token });
+    return [res.status, res.json?.error];
+  };
+  for (const path of demoRoutes) assert.deepEqual(await open(plain, path), [200, undefined], path);
+  assert.deepEqual(await open(plain, '/api/super-admin/leads'), [200, undefined]);
+
+  // Outro servidor ligou a exigência: este só fica sabendo pelo banco.
+  await h.db.doc('platformSettings/security').set({ isSecondFactorRequired: true });
+  for (const path of [...demoRoutes, '/api/super-admin/leads']) {
+    assert.deepEqual(await open(plain, path), [403, 'SECOND_FACTOR_REQUIRED'], path);
+    assert.deepEqual(await open(coded, path), [200, undefined], path);
+  }
+  assert.deepEqual(await open(SYNTHETIC_TOKENS.adminS1, `/api/stores/${SYNTHETIC_STORE_1}/payments/providers`), [200, undefined], 'a loja não depende disso');
+});
+
 test('SEG-06: o que o administrador geral faz fica na trilha da plataforma, com quem fez', async () => {
   const token = superAdmin(false);
   await h.db.doc('platformLeads/lead_1').set({ fullName: 'Ana', status: 'novo' });
@@ -200,6 +216,20 @@ test('SEG-07: trocar a chave Pix ou a credencial da loja fica na trilha, sem mos
   assert.equal(all.length, 2);
   assert.equal(all.filter((entry) => /trocad/.test(String(entry.summary))).length, 1);
   assert.doesNotMatch(JSON.stringify(all), /APP_USR|dona@loja/, 'a trilha não guarda a chave');
+
+  // Com a trilha fora do ar, o que já foi gravado continua valendo e a tela não mostra falha.
+  const originalDoc = h.db.doc;
+  h.db.doc = function (this: typeof h.db, path: string) {
+    if (path.includes('/auditLogs/')) throw new Error('trilha fora do ar');
+    return originalDoc.call(this, path);
+  } as typeof originalDoc;
+  try {
+    const unlogged = await save({ pixDiscountPercent: 4 });
+    assert.equal(unlogged.status, 200, unlogged.text);
+  } finally {
+    h.db.doc = originalDoc;
+  }
+  assert.equal((await payments()).length, 2);
 });
 
 test('SEG-08: a chave do cofre é trocada sem perder credencial, e a antiga deixa de servir no fim', async () => {
@@ -235,13 +265,46 @@ test('SEG-08: a chave do cofre é trocada sem perder credencial, e a antiga deix
   }
 });
 
+test('SEG-15: sem a chave atual, a antiga não abre nem troca nada, e o erro mostrado é o da chave atual', () => {
+  const { APP_ENCRYPTION_KEY: currentKey, NODE_ENV: mode } = process.env;
+  const secret = encryptSecret('token-da-loja');
+  try {
+    // Nenhuma das duas chaves abre: o erro é o da chave atual, e não o da tentativa com a antiga.
+    process.env.APP_ENCRYPTION_KEY = 'a1b2c3d4e5f60718a1b2c3d4e5f60718';
+    const currentError = (() => {
+      try {
+        return decryptSecret(secret);
+      } catch (err) {
+        return (err as Error).message;
+      }
+    })();
+    process.env.APP_ENCRYPTION_KEY_PREVIOUS = '18f7e6d5c4b3a29018f7e6d5c4b3a290';
+    assert.throws(() => decryptSecret(secret), { message: currentError });
+    assert.equal(reencryptFromPreviousKey(secret), null, 'segredo de outra chave não conta como pendente');
+
+    delete process.env.APP_ENCRYPTION_KEY;
+    process.env.APP_ENCRYPTION_KEY_PREVIOUS = currentKey;
+    process.env.NODE_ENV = 'production';
+    assert.throws(() => decryptSecret(secret), /APP_ENCRYPTION_KEY obrigatoria/);
+    assert.throws(() => reencryptFromPreviousKey(secret), /APP_ENCRYPTION_KEY obrigatoria/, 'nulo diria que não há nada para trocar');
+  } finally {
+    process.env.APP_ENCRYPTION_KEY = currentKey;
+    process.env.NODE_ENV = mode;
+    delete process.env.APP_ENCRYPTION_KEY_PREVIOUS;
+  }
+});
+
 test('SEG-09: o servidor avisa segredo ausente, curto ou repetido pelo nome, sem mostrar o valor', () => {
   const strong = 'k3Zx9QmB7vLw2TnR8sYc4HdF6gJp1WqA';
   assert.deepEqual(findSecretProblems({ APP_ENCRYPTION_KEY: strong, FISCAL_TICK_SECRET: 'Zp8vQ2mL9xRt4Kw7' }), []);
   const names = (env: Record<string, string>) => findSecretProblems(env).map(({ name }) => name);
   assert.deepEqual(names({}), ['APP_ENCRYPTION_KEY']);
   assert.deepEqual(names({ APP_ENCRYPTION_KEY: 'curta' }), ['APP_ENCRYPTION_KEY']);
-  assert.deepEqual(names({ APP_ENCRYPTION_KEY: 'a'.repeat(40) }), ['APP_ENCRYPTION_KEY']);
+  for (const weak of ['a'.repeat(40), '0'.repeat(64), 'x'.repeat(32), '1234567890'.repeat(4), '0123456789abcdef'.repeat(4), `troque-por-${strong}`, `xxxxxxxx-${strong}`]) {
+    assert.deepEqual(names({ APP_ENCRYPTION_KEY: weak }), ['APP_ENCRYPTION_KEY'], weak);
+  }
+  // Uma em cada dezesseis chaves sorteadas começa com zero.
+  for (const start of ['0', '00', 'x', '1234']) assert.deepEqual(names({ APP_ENCRYPTION_KEY: start + strong }), [], `chave sorteada que começa com ${start}`);
   assert.deepEqual(names({ APP_ENCRYPTION_KEY: strong, FISCAL_TICK_SECRET: strong }), ['FISCAL_TICK_SECRET']);
   assert.deepEqual(names({ APP_ENCRYPTION_KEY: strong, MERCADOPAGO_SAAS_ACCESS_TOKEN: 'x' }), ['MERCADOPAGO_WEBHOOK_SECRET']);
   assert.doesNotMatch(JSON.stringify(findSecretProblems({ APP_ENCRYPTION_KEY: 'curta-demais' })), /curta-demais/);

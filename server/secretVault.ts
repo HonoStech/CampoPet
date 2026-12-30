@@ -68,12 +68,18 @@ export function decryptSecret(ciphertext: string): string {
   if (!clean) return '';
   const raw = Buffer.from(clean, 'base64');
   if (raw.length <= IV_LENGTH + AUTH_TAG_LENGTH) return '';
+  // Fora do `try`: sem a chave atual, a antiga não pode manter o servidor de pé como se estivesse tudo certo.
+  const currentKey = resolveEncryptionKey();
   try {
-    return openWith(resolveEncryptionKey(), raw);
+    return openWith(currentKey, raw);
   } catch (err) {
     const older = previousKey();
     if (!older) throw err;
-    return openWith(older, raw);
+    try {
+      return openWith(older, raw);
+    } catch {
+      throw err;
+    }
   }
 }
 
@@ -82,11 +88,13 @@ export function reencryptFromPreviousKey(ciphertext: string): string | null {
   const older = previousKey();
   const raw = Buffer.from(ciphertext.trim(), 'base64');
   if (!older || raw.length <= IV_LENGTH + AUTH_TAG_LENGTH) return null;
+  let plaintext: string;
   try {
-    return encryptSecret(openWith(older, raw));
+    plaintext = openWith(older, raw);
   } catch {
     return null;
   }
+  return encryptSecret(plaintext);
 }
 
 /**

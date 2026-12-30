@@ -4,7 +4,8 @@ export interface SecretProblem {
   problem: string;
 }
 
-const PLACEHOLDER_RE = /^(?:changeme|change-me|troque|exemplo|example|teste?|senha|password|secret|segredo|x+|0+|1234\d*)/i;
+// Uma chave sorteada pode começar com um zero ou com "1234"; com oito zeros seguidos, não.
+const PLACEHOLDER_RE = /^(?:changeme|change-me|troque|exemplo|example|teste?|senha|password|secret|segredo|x{8}|0{8}|0?1234567)/i;
 
 export function findSecretProblems(env: Record<string, string | undefined> = process.env): SecretProblem[] {
   const read = (name: string) => (env[name] || '').trim();
