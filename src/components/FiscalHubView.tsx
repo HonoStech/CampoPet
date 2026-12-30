@@ -37,9 +37,10 @@ import {
   sendStoreFiscalCceViaServer,
   testFiscalConnectionViaServer,
 } from '../lib/apiClient.ts';
-import { AppOperationalError, classifyError } from '../lib/errorHandling.ts';
+import { classifyError } from '../lib/errorHandling.ts';
 import { describeFiscalOutcome, getMonthlyXmlAvailability, getPreviousClosedMonth, isUnansweredLegacyNote } from '../lib/fiscalAutomation.ts';
-import { maskCnpj, maskDocument } from '../lib/masking.ts';
+import { maskCnpj } from '../lib/masking.ts';
+import { can, type Permission } from '../lib/permissions.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
 import { FiscalAutomationPanel } from './fiscal/FiscalAutomationPanel.tsx';
@@ -66,20 +67,20 @@ import type {
   UsageMeters,
   UserRole,
 } from '../types/domain.ts';
+import { usePrivacy } from './Privacy.tsx';
 
 type FiscalTab = 'docs' | 'jobs' | 'services' | 'inbound' | 'taxes' | 'automation' | 'company' | 'inutilizar';
 
 /** Cada perfil vê as abas que o servidor aceita dele: nas outras, a tela só mostraria uma recusa. */
-const SELLERS: readonly UserRole[] = ['admin', 'manager', 'cashier'];
-const MANAGERS: readonly UserRole[] = ['admin', 'manager'];
-const TAB_ROLES: Partial<Record<FiscalTab, readonly UserRole[]>> = {
-  jobs: SELLERS,
-  services: SELLERS,
-  inbound: ['admin', 'manager', 'stockist'],
-  taxes: MANAGERS,
-  automation: MANAGERS,
-  company: MANAGERS,
-  inutilizar: MANAGERS,
+const TAB_PERMISSIONS: Record<FiscalTab, Permission> = {
+  docs: 'sell',
+  jobs: 'sell',
+  services: 'manageNotes',
+  inbound: 'receiveNotes',
+  taxes: 'editCatalog',
+  automation: 'manageNotes',
+  company: 'manageNotes',
+  inutilizar: 'manageNotes',
 };
 
 const STEP_TABS: Record<FiscalSetupStepId, FiscalTab> = {
@@ -106,7 +107,8 @@ interface FiscalHubViewProps {
   usageMeters?: UsageMeters | null;
   fiscalQuota: number;
   hasFiscalFeature: boolean;
-  onUpgradeClick: () => void;
+  /** Falta para quem não cuida do plano. */
+  onUpgradeClick?: () => void;
   onEntitlementError: (err: ApiEntitlementError) => void;
   onRefresh: () => Promise<void>;
 }
@@ -135,12 +137,14 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   onRefresh,
 }) => {
   /** Só o proprietário liga a automática e passa a loja para produção. */
-  const isOwner = role === 'admin';
-  const canSell = SELLERS.includes(role);
-  const canManage = MANAGERS.includes(role);
-  const [openTab, setTab] = useState<FiscalTab>('docs');
+  const isOwner = can(role, 'ownStore');
+  const canSell = can(role, 'sell');
+  const canManage = can(role, 'manageNotes');
+  const privacy = usePrivacy();
+  const [openTab, setTab] = useState<FiscalTab>(canSell ? 'docs' : 'inbound');
   /** Sem o módulo no plano, a nota já emitida continua sendo da loja: dá para consultar, baixar e cancelar. */
-  const tab: FiscalTab = hasFiscalFeature ? openTab : 'docs';
+  const isTabOpen = (id: FiscalTab) => (hasFiscalFeature || id === 'docs') && can(role, TAB_PERMISSIONS[id]);
+  const tab = isTabOpen(openTab) ? openTab : canSell ? 'docs' : null;
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -515,61 +519,65 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {/* Download mensal de XMLs emitidos: ícone exibido SOMENTE a partir do 1º dia do mês subsequente */}
-            <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] px-2.5 py-1.5">
-              <CalendarClock className="h-3.5 w-3.5 text-[#4E5C2E] dark:text-[#A9C27B]" />
-              <label htmlFor="fiscal-monthly-xml-month" className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3] whitespace-nowrap">
-                XMLs do mês:
-              </label>
-              <input
-                id="fiscal-monthly-xml-month"
-                type="month"
-                value={selectedXmlMonth}
-                onChange={(e) => setSelectedXmlMonth(e.target.value)}
-                className="bg-transparent font-mono text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] focus:outline-none tabular-nums"
-              />
-              {monthlyXmlAvailability?.isAvailable ? (
+            {canManage && (
+              <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FAF6EC] dark:bg-[#161A12] px-2.5 py-1.5">
+                <CalendarClock className="h-3.5 w-3.5 text-[#4E5C2E] dark:text-[#A9C27B]" />
+                <label htmlFor="fiscal-monthly-xml-month" className="text-[11px] font-medium text-[#4E5C2E] dark:text-[#B4BEA3] whitespace-nowrap">
+                  XMLs do mês:
+                </label>
+                <input
+                  id="fiscal-monthly-xml-month"
+                  type="month"
+                  value={selectedXmlMonth}
+                  onChange={(e) => setSelectedXmlMonth(e.target.value)}
+                  className="bg-transparent font-mono text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] focus:outline-none tabular-nums"
+                />
+                {monthlyXmlAvailability?.isAvailable ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDownloadMonthlyXmlZip()}
+                    title={`Baixar pacote ZIP dos XMLs emitidos em ${selectedXmlMonth}`}
+                    aria-label={`Baixar pacote ZIP dos XMLs emitidos em ${selectedXmlMonth}`}
+                    className="inline-flex items-center gap-1 rounded-md bg-[#3D4C20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#2E3A17] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <FolderDown className="h-3.5 w-3.5" />
+                    Baixar ZIP
+                  </button>
+                ) : (
+                  <span
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#964427] dark:text-[#F0997B] whitespace-nowrap"
+                    title={monthlyXmlAvailability?.reason}
+                  >
+                    <Lock className="h-3 w-3" />
+                    Libera em {monthlyXmlAvailability?.availableFromBr || '01/mês seg.'}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {canManage && hasFiscalFeature && (
+              <>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void handleDownloadMonthlyXmlZip()}
-                  title={`Baixar pacote ZIP dos XMLs emitidos em ${selectedXmlMonth}`}
-                  aria-label={`Baixar pacote ZIP dos XMLs emitidos em ${selectedXmlMonth}`}
-                  className="inline-flex items-center gap-1 rounded-md bg-[#3D4C20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#2E3A17] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  onClick={handleTestConnection}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F3ECE0] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
                 >
-                  <FolderDown className="h-3.5 w-3.5" />
-                  Baixar ZIP
+                  <Activity className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
+                  Testar conexão com a SEFAZ
                 </button>
-              ) : (
-                <span
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#964427] dark:text-[#F0997B] whitespace-nowrap"
-                  title={monthlyXmlAvailability?.reason}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setShowEmitModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2E3A17] cursor-pointer whitespace-nowrap"
                 >
-                  <Lock className="h-3 w-3" />
-                  Libera em {monthlyXmlAvailability?.availableFromBr || '01/mês seg.'}
-                </span>
-              )}
-            </div>
-
-            {canSell && hasFiscalFeature && <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleTestConnection}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] dark:border-[#323A27] px-3 py-2 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#F3ECE0] dark:hover:bg-[#252B1E] cursor-pointer whitespace-nowrap"
-            >
-              <Activity className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
-              Testar conexão com a SEFAZ
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setShowEmitModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2E3A17] cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Emitir NFC-e / NF-e
-            </button>
-            </>}
+                  <Plus className="h-3.5 w-3.5" />
+                  Emitir NFC-e / NF-e
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -603,7 +611,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
             { id: 'automation', label: 'Manual ou automática', icon: Zap },
             { id: 'company', label: 'Empresa e certificado', icon: ShieldCheck },
             ...(serverConfig?.supportsInutilization ? [{ id: 'inutilizar', label: 'Inutilizar numeração', icon: Ban }] : []),
-          ].filter((item) => (hasFiscalFeature || item.id === 'docs') && (TAB_ROLES[item.id as FiscalTab]?.includes(role) ?? true)).map((item) => {
+          ].filter((item) => isTabOpen(item.id as FiscalTab)).map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -641,11 +649,15 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       {!hasFiscalFeature && (
         <div className={`${WARNING} flex flex-wrap items-center justify-between gap-3`}>
           <span>
-            O plano atual não inclui a emissão de notas. As que a loja já emitiu continuam aqui para consultar, baixar e cancelar no prazo. O pacote do mês traz também as notas de serviço.
+            {canSell
+              ? 'O plano atual não inclui a emissão de notas. As que a loja já emitiu continuam aqui para consultar, baixar e cancelar no prazo. O pacote do mês traz também as notas de serviço.'
+              : 'O plano atual não busca as notas de compra. Receba pelo arquivo XML em Estoque.'}
           </span>
-          <button type="button" onClick={onUpgradeClick} className={SECONDARY}>
-            Ver planos com emissão
-          </button>
+          {onUpgradeClick && (
+            <button type="button" onClick={onUpgradeClick} className={SECONDARY}>
+              Ver planos com emissão
+            </button>
+          )}
         </div>
       )}
       {isConfigMissing && !serverConfig && (
@@ -768,7 +780,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                           )}
                         </div>
                         <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {doc.customerName} {doc.customerDocument ? `· ${maskDocument(doc.customerDocument)}` : ''} ·{' '}
+                          {privacy.name(doc.customerName)} {doc.customerDocument ? `· ${privacy.document(doc.customerDocument)}` : ''} ·{' '}
                           <span className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">{formatBRL(doc.totalBrl)}</span> ·{' '}
                           {formatDateBR(doc.issuedAt)}
                         </p>
@@ -836,7 +848,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                             <FileText className="h-3 w-3" /> CC-e
                           </button>
                         )}
-                        {canSell && hasFiscalFeature && doc.status === 'authorized' && !doc.isReturn && (
+                        {canManage && hasFiscalFeature && doc.status === 'authorized' && !doc.isReturn && (
                           <button
                             type="button"
                             disabled={busy}
@@ -879,7 +891,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           variants={variants}
           signal={inboundSignal}
           onStockChanged={onRefresh}
-          onReturnNote={canSell ? setReturnNoteId : undefined}
+          onReturnNote={canManage ? setReturnNoteId : undefined}
           onDevicesChanged={() => setDevicesVersion((n) => n + 1)}
         />
       )}

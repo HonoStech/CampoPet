@@ -35,7 +35,8 @@ import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
 import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
-import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
+import { maskCnpj, maskEmail, maskName, maskPhone } from '../lib/masking.ts';
+import { usePrivacy } from './Privacy.tsx';
 import { addPlatformAudit } from '../lib/platformAudit.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
 import { BrandLogo } from './BrandLogo.tsx';
@@ -89,6 +90,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   onOpenCustomerDemo,
   openingDemo,
 }) => {
+  const privacy = usePrivacy();
   const [activeTab, setActiveTab] = useState<SuperTab>('stores');
   // Sem o código obrigatório, o banco não entrega as lojas: a pessoa cai na aba em que resolve isso.
   useEffect(() => {
@@ -138,9 +140,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const [inviteStoreId, setInviteStoreId] = useState(
     realStores[0]?.id || stores[0]?.id || '',
   );
-  const [inviteRole, setInviteRole] = useState<
-    'admin' | 'manager' | 'cashier' | 'stockist' | 'customer'
-  >('admin');
+  const [inviteRole, setInviteRole] = useState<StoreInvite['role']>('admin');
 
   const storeUsers = usersList.filter((u) => u.role !== 'super_admin');
   const activeStoresCount = realStores.filter((s) => s.status === 'active').length;
@@ -356,7 +356,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       await batch.commit();
       setInviteEmail('');
       setFeedback(
-        `Convite criado para ${email} acessar "${targetStore.name}" como ${ROLE_LABELS[inviteRole]}.`,
+        `Convite criado para ${privacy.email(email)} acessar "${targetStore.name}" como ${ROLE_LABELS[inviteRole]}.`,
       );
       await onRefresh();
     } catch (err) {
@@ -411,7 +411,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         summary: `Acesso de ${targetUser.email}: ${ROLE_LABELS[next.role]}, loja ${next.storeId || 'nenhuma'}, ${next.active ? 'ativo' : 'bloqueado'}`,
       });
       await batch.commit();
-      setFeedback(`Acesso de ${targetUser.displayName} atualizado.`);
+      setFeedback(`Acesso de ${privacy.name(targetUser.displayName)} atualizado.`);
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -772,7 +772,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                         <div>
                           <p className="text-[#687745]">Responsável</p>
                           <p className="font-medium text-[#2C3618]">
-                            {store.ownerName}
+                            {revealedStoreId === store.id ? store.ownerName : maskName(store.ownerName)}
                           </p>
                           <p className="truncate text-[#4E5C2E]">
                             {revealedStoreId === store.id ? store.ownerEmail : maskEmail(store.ownerEmail)}
@@ -921,9 +921,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                 <select
                   value={inviteRole}
                   onChange={(e) =>
-                    setInviteRole(
-                      e.target.value as 'admin' | 'manager' | 'cashier' | 'stockist' | 'customer',
-                    )
+                    setInviteRole(e.target.value as StoreInvite['role'])
                   }
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-sm text-[#2C3618]"
                 >
@@ -972,7 +970,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     {invites.map((inv) => (
                       <tr key={inv.id}>
                         <td className="py-2.5 pr-3 font-medium text-[#2C3618]">
-                          {maskEmail(inv.email)}
+                          {privacy.email(inv.email)}
                         </td>
                         <td className="py-2.5 pr-3 text-[#4E5C2E]">
                           {inv.storeName}
@@ -1027,9 +1025,9 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                       <tr key={u.id}>
                         <td className="py-2.5 pr-3">
                           <p className="font-medium text-[#2C3618]">
-                            {u.displayName}
+                            {privacy.name(u.displayName)}
                           </p>
-                          <p className="text-[#4E5C2E]">{maskEmail(u.email)}</p>
+                          <p className="text-[#4E5C2E]">{privacy.email(u.email)}</p>
                         </td>
                         <td className="py-2.5 pr-3">
                           <select
@@ -1173,12 +1171,12 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                       return (
                         <tr key={lead.id}>
                           <td className="py-2.5 pr-3 font-medium text-[#2C3618]">
-                            {lead.fullName}
+                            {privacy.name(lead.fullName)}
                           </td>
                           <td className="py-2.5 pr-3 text-[#2C3618] tabular-nums whitespace-nowrap">
                             <span className="inline-flex items-center gap-1">
                               <Phone className="h-3 w-3 text-[#556B2F]" />
-                              {lead.phone}
+                              {privacy.phone(lead.phone)}
                             </span>
                           </td>
                           <td className="py-2.5 pr-3 text-[#4E5C2E]">{planLabel}</td>

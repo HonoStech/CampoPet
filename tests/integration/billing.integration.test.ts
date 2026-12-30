@@ -283,7 +283,7 @@ const patchSubscription = async (data: Record<string, unknown>) => {
 /** Recurso do plano Pro: com o plano vencido, responde SUBSCRIPTION_INACTIVE. */
 const usePaidFeature = () =>
   h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: `saas_${Math.random().toString(36).slice(2)}`,
       paymentMethod: 'dinheiro',

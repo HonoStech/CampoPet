@@ -27,6 +27,7 @@ import { WARNING } from './fiscal/panel.ts';
 import { OrderNoteModal } from './OrderNoteModal.tsx';
 import { RecurringOrdersPanel } from './RecurringOrdersPanel.tsx';
 import { RegisterSelect } from './RegisterSelect.tsx';
+import { usePrivacy } from './Privacy.tsx';
 
 interface OrdersViewProps {
   storeId: string;
@@ -88,6 +89,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   onIssueFiscalForOrder,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
   const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
@@ -351,13 +353,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       )}
                     </div>
                     <p className="text-sm font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {ord.customerName}
+                      {privacy.name(ord.customerName)}
                     </p>
                     <div className="flex flex-wrap items-center gap-3 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                       {ord.customerPhone && (
                         <span className="inline-flex items-center gap-1">
                           <Phone className="h-3.5 w-3.5" />
-                          {ord.customerPhone}
+                          {privacy.phone(ord.customerPhone)}
                         </span>
                       )}
                       <span className="inline-flex items-center gap-1">
@@ -369,7 +371,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         {ord.fulfillmentType === 'retirada'
                           ? 'Retirada na loja'
                           : 'Entrega local'}{' '}
-                        · {ord.deliveryAddress}
+                        · {ord.fulfillmentType === 'retirada' ? ord.deliveryAddress : privacy.address(ord.deliveryAddress)}
                       </span>
                     </div>
                   </div>

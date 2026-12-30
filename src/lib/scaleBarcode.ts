@@ -1,4 +1,5 @@
 import type { ProductVariant } from '../types/domain.ts';
+import { roundQty3 } from './fefoEngine.ts';
 
 export interface ParsedScaleBarcode {
   isScaleBarcode: boolean;
@@ -56,7 +57,7 @@ export function parseScaleBarcodeEan13(
     const totalBrl = Math.round((numericMeasure / 100) * 100) / 100;
     const kg =
       matchedVariant && matchedVariant.salePrice > 0
-        ? Math.round((totalBrl / matchedVariant.salePrice + Number.EPSILON) * 1000) / 1000
+        ? roundQty3(totalBrl / matchedVariant.salePrice)
         : 1;
     return {
       isScaleBarcode: true,
@@ -70,7 +71,7 @@ export function parseScaleBarcodeEan13(
   }
 
   // Peso em gramas (divide por 1000 -> kg)
-  const weightKg = Math.round(((numericMeasure / 1000) + Number.EPSILON) * 1000) / 1000;
+  const weightKg = roundQty3(numericMeasure / 1000);
 
   return {
     isScaleBarcode: true,

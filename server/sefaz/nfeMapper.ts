@@ -8,6 +8,7 @@ import type {
   ProdutoProps,
 } from '@brasil-fiscal/nfe';
 import {
+  allocateByWeight,
   fromCents,
   getCalendarDateSaoPaulo,
   isValidCClassTrib,
@@ -27,7 +28,7 @@ import {
   splitTaxIncludedItems,
   type TaxExclusiveItem,
 } from '../../src/lib/ibsCbsRates.ts';
-import { FARM_INPUT_CLASS } from '../../src/lib/itemTaxes.ts';
+import { digitsOf, FARM_INPUT_CLASS } from '../../src/lib/itemTaxes.ts';
 import { interstateIcmsPercent } from '../../src/lib/ufFiscalRules.ts';
 import { FiscalError } from '../fiscalErrors.ts';
 import type { FiscalEmissionInput, FiscalEmissionItem, FiscalRecipientAddress } from '../fiscalTypes.ts';
@@ -47,7 +48,6 @@ export interface FiscalIssuer {
   address: FiscalIssuerAddress;
 }
 
-const digitsOf = (value: unknown) => String(value ?? '').replace(/\D/g, '');
 const upper = (value: unknown) => String(value ?? '').trim().toUpperCase();
 
 export function cleanText(value: unknown, max: number): string {
@@ -118,19 +118,6 @@ function buildRecipient(input: FiscalEmissionInput): DestinatarioProps | undefin
     ...(stateRegistration ? { inscricaoEstadual: stateRegistration } : {}),
     endereco: toAddress(input.customerAddress),
   };
-}
-
-/** Divide um valor entre os itens na proporção do total de cada um, sem perder centavos. Itens sem preço dividem por igual. */
-export function allocateByWeight(amountBrl: number, weights: number[]): number[] {
-  const parts = weights.some((w) => toCents(w) > 0) ? weights.map(toCents) : weights.map(() => 1);
-  let remaining = toCents(amountBrl);
-  let weightLeft = parts.reduce((acc, w) => acc + w, 0);
-  return parts.map((w) => {
-    const cents = weightLeft > 0 ? Math.round((remaining * w) / weightLeft) : 0;
-    remaining -= cents;
-    weightLeft -= w;
-    return fromCents(cents);
-  });
 }
 
 /** CST de ICMS que destaca imposto e por isso exige alíquota. */

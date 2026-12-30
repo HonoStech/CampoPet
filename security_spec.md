@@ -8,6 +8,8 @@
    - Only the explicitly flagged fictional presentation sandbox `/stores/demo_campopet` (`isDemo == true`) allows preview reads.
 2. **Strict Cross-Store Fiscal & Inventory Isolation**:
    - Store personnel (`admin`, `manager`, `cashier`, `stockist`) are bound to `userDoc().storeId` (or `organizationId` for multi-store Pro managers/admins) and cannot access any other tenant's subcollections.
+   - **Role matrix** (`src/lib/permissions.ts`, mirrored in `firestore.rules`): `admin` does everything; `manager` sells, issues, receives and cancels notes, edits products and prices, runs credit and finance, reads stock without adjusting it, and invites or changes only `cashier` and `stockist`; `cashier` sells, issues the note of a registered sale, reads stock and settles open credit through the server; `stockist` reads stock and receives purchase notes.
+   - **Screen masking** (`src/lib/masking.ts`): personal data is covered for every role. `admin`, `manager` and `super_admin` can reveal it for 5 minutes. Masking is a screen measure, not an access control: `cashier` still reads `customers` and `orders` of its own store.
 3. **Server-Authoritative Order Creation & Role-Based Status Machine**:
    - Direct client `create` on `/stores/{storeId}/orders/{orderId}` by customers is **permanently denied**; customer orders must pass through the transactional backend (`POST /api/orders`), which resolves prices/discounts/stock strictly on the server.
    - Customer `update` on `orders` is allowed **exclusively** on their own non-showcase order (`customerUid == request.auth.uid && !isDemoShowcase`) to transition `aguardando_pagamento` -> `cancelado` (only `status` and `updatedAt` fields).
@@ -18,7 +20,7 @@
    - Unprivileged customer self-signup on `/users/{uid}` requires `incoming().email.lower() == authEmailLower()`, `role == 'customer'`, `storeId == ''`, and `inviteId == ''`.
    - Staff onboarding requires an active `/storeInvites/{inviteId}` matching `authEmailLower()`, `role`, `storeId`, and (when `expiresAt` is set) `expiresAt > request.time`.
 6. **Batch Integrity & Cashier Restrictions**:
-   - Non-manager stock editors (`cashier`, `stockist`) cannot change a batch `status` from `'vencido'` back to `'ativo'` and cannot raise `quantity` above `existing().initialQty`.
+   - Only the store `admin` writes `/batches` from the client. Sales and purchase notes change batches through the server.
 7. **Immutable Audit & Regulatory Trails**:
    - `stockMovements`, `controlledDispensing`, and `auditLogs` are append-only (`update` and `delete` permanently `false`).
    - `auditLogs` creation verifies `actorUid == request.auth.uid`, `actorEmail.lower() == authEmailLower()`, and `actorRole` matching `userDoc().role` on all real stores.

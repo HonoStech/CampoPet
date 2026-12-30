@@ -15,7 +15,6 @@ import {
   SYNTHETIC_PFX_PASSWORD,
   SYNTHETIC_STORE_1,
   SYNTHETIC_STORE_1_CNPJ,
-  SYNTHETIC_STORE_2,
   SYNTHETIC_TOKENS,
   type FiscalIntegrationHarness,
 } from './harness.ts';
@@ -69,7 +68,7 @@ function knownNote(accessKey: string, overrides: Partial<FakeNote> = {}): FakeNo
 test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência e refresh de processing', async () => {
   // F01: emissão autorizada
   const res1 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f01_0001',
       orderOrSaleId: 'sale_f01_0001',
@@ -90,7 +89,7 @@ test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência 
 
   // F01b: repetição com mesmo clientTransactionId não chama a SEFAZ novamente
   const res2 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f01_0001',
       orderOrSaleId: 'sale_f01_0001',
@@ -147,7 +146,7 @@ test('F01 + F01b + F01c: emissão NFC-e autorizada sem undefined, idempotência 
 // =============================================================================
 test('F02: XML enviado à SEFAZ leva natureza, pagamento, emitente e itens da venda', async () => {
   const res = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f02_0001',
       customerName: 'Maria Teste',
@@ -185,7 +184,7 @@ test('F02: XML enviado à SEFAZ leva natureza, pagamento, emitente e itens da ve
 test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com granel e desconto', async () => {
   // Divergência explícita (inclusive totalBrl = 0 ou diferente)
   const badRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f03_mismatch',
       paymentMethod: 'dinheiro',
@@ -199,7 +198,7 @@ test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com g
 
   // Granel 0.333 kg * R$ 19,99 = R$ 6,66 + R$ 10,00 - desconto R$ 1,00 = R$ 15,66
   const okRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f03_bulk_ok',
       paymentMethod: 'debito',
@@ -224,7 +223,7 @@ test('F03: bloqueia total divergente (400) e aceita soma exata em centavos com g
 test('F04: produto cadastrado com CFOP de entrada (1403/1102) emite CFOP de saída (5405, 6404 para empresa e 6108 para consumidor de fora)', async () => {
   // Venda interna SP -> SP (produto tem cfop='1403' no cadastro)
   const internalRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f04_internal',
       paymentMethod: 'credito',
@@ -348,11 +347,11 @@ test('F06: duas emissões simultâneas com mesmo clientTransactionId geram exata
 
   const [r1, r2] = await Promise.all([
     h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-      token: SYNTHETIC_TOKENS.cashierS1,
+      token: SYNTHETIC_TOKENS.managerS1,
       body: payload,
     }),
     h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-      token: SYNTHETIC_TOKENS.cashierS1,
+      token: SYNTHETIC_TOKENS.managerS1,
       body: payload,
     }),
   ]);
@@ -379,7 +378,7 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
 
   // 1ª tentativa -> rejeitada pela SEFAZ
   const rejRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f07_retry',
       paymentMethod: 'dinheiro',
@@ -394,7 +393,7 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
 
   // 2ª tentativa com MESMO payload -> bloqueada com 409 sem chamar a SEFAZ
   const sameRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f07_retry',
       paymentMethod: 'dinheiro',
@@ -408,7 +407,7 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
 
   // 3ª tentativa com NCM corrigido -> autorizada sem duplicar documento
   const fixedRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f07_retry',
       paymentMethod: 'dinheiro',
@@ -431,7 +430,7 @@ test('F07: rejeição SEFAZ exige correção de payload (409) e preserva histór
 test('F08: envio sem resposta fica pendente e a recuperação consulta a chave antes de reemitir com o mesmo número', async () => {
   const emit = (clientTransactionId: string) =>
     h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-      token: SYNTHETIC_TOKENS.cashierS1,
+      token: SYNTHETIC_TOKENS.managerS1,
       body: { clientTransactionId, paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
     });
 
@@ -484,7 +483,7 @@ test('F08: envio sem resposta fica pendente e a recuperação consulta a chave a
 test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rejeições, duplicidades e notas de teste', async () => {
   const getQuota = () => Number(h.db.dumpDoc(`organizations/${SYNTHETIC_ORG_1}/usageMeters/current`)?.fiscalDocumentsCount || 0);
   const tested = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f09_teste', paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
   });
   assert.equal((tested.json?.document as Record<string, unknown>).status, 'authorized', tested.text);
@@ -494,7 +493,7 @@ test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rej
   // 1) Emissão rejeitada -> cota permanece 0
   h.gov.onAuthorization((call) => authorizationReply('778', 'Rejeicao: Informado NCM inexistente', call.accessKey));
   const rej = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f09_rej', paymentMethod: 'dinheiro', totalBrl: 150, items: [sampleItem()] },
   });
   assert.equal((rej.json?.document as Record<string, unknown>).status, 'rejected', rej.text);
@@ -503,14 +502,14 @@ test('F09: cota mensal fiscal incrementa 1x por documento autorizado e 0x em rej
   // 2) Emissão autorizada + replay idempotente -> cota = 1
   h.gov.handler = null;
   const ok1 = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f09_ok1', paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
   });
   assert.equal(ok1.status, 201);
   assert.equal(getQuota(), 1);
 
   await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f09_ok1', paymentMethod: 'pix', totalBrl: 150, items: [sampleItem()] },
   });
   assert.equal(getQuota(), 1);
@@ -564,7 +563,7 @@ test('F10: NF-e 55 exige CPF/CNPJ válido; NFC-e 65 aceita anônimo mas bloqueia
 
   // NFC-e 65 com CPF inválido -> 400
   const nfceBadCpf = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f10_nfce_badcpf',
       customerName: 'Cliente',
@@ -578,7 +577,7 @@ test('F10: NF-e 55 exige CPF/CNPJ válido; NFC-e 65 aceita anônimo mas bloqueia
 
   // NFC-e 65 sem CPF/CNPJ -> 201
   const nfceAnon = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f10_nfce_anon',
       customerName: 'CONSUMIDOR FINAL',
@@ -596,7 +595,7 @@ test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando c
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-10T15:00:00Z') });
   // 1) Simples Nacional -> omite ibsCbs
   const snRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f11_simples',
       paymentMethod: 'pix',
@@ -611,7 +610,7 @@ test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando c
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/main`).update({ taxRegime: 'regime_regular' });
 
   const regUnconf = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f11_reg_unconf',
       paymentMethod: 'pix',
@@ -623,7 +622,7 @@ test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando c
 
   // 3) Configura alíquotas IBS/CBS no item -> envia IBSCBS no item e IBSCBSTot no total
   const regConf = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: {
       clientTransactionId: 'tx_f11_reg_conf',
       paymentMethod: 'pix',
@@ -644,7 +643,7 @@ test('F11: regime_regular bloqueia sem alíquotas IBS/CBS, envia grupos quando c
 // =============================================================================
 test('F12: cancelamento recusado pela SEFAZ preserva a autorização e grava o erro; cStat 135 cancela', async () => {
   const emitRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f12_doc', paymentMethod: 'pix', items: [sampleItem()] },
   });
   const docId = (emitRes.json?.document as Record<string, unknown>).id as string;
@@ -725,7 +724,7 @@ test('F13: inutilização de faixa 10..15 avança contador, impede sobreposiçã
 
   // Próxima emissão DEVE usar número 16
   const emitRes = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f13_after_inut', paymentMethod: 'dinheiro', items: [sampleItem()] },
   });
   assert.equal(emitRes.status, 201, emitRes.text);
@@ -750,7 +749,7 @@ test('F14: o endereço de avisos do serviço antigo não existe mais e não alte
 
 test('F17: a consulta nunca faz a nota autorizada voltar atrás e traz o cancelamento feito fora do sistema', async () => {
   const emitted = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_f17_refresh', paymentMethod: 'pix', items: [sampleItem()] },
   });
   const doc = emitted.json?.document as { id: string; accessKey: string; protocol: string };
@@ -1085,7 +1084,7 @@ test('F25 + F26: CNPJ alfanumérico válido preservado em config, certificado, n
   // O certificado da loja anterior não serve para o CNPJ novo: nada é emitido até trocar.
   const emit = () =>
     h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-      token: SYNTHETIC_TOKENS.cashierS1,
+      token: SYNTHETIC_TOKENS.managerS1,
       body: { clientTransactionId: 'tx_f26_alpha', paymentMethod: 'pix', items: [sampleItem()] },
     });
   const mismatched = await emit();
@@ -1186,7 +1185,7 @@ test('Segurança e RBAC: 401 sem token, 403 cross-store, 403 cashier, segredos o
 
   // Emite um doc para testar RBAC e validação de justificativa no cancelamento
   const emitted = await h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token: SYNTHETIC_TOKENS.managerS1,
     body: { clientTransactionId: 'tx_sec_cancel', paymentMethod: 'dinheiro', items: [sampleItem()] },
   });
   const docId = (emitted.json?.document as Record<string, unknown>).id as string;

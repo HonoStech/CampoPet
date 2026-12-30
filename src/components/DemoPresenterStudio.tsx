@@ -13,7 +13,7 @@ import type { OrgBillingOverviewResponse } from '../lib/apiClient.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../lib/plans.ts';
 import { formatBRL } from '../lib/utils.ts';
 import type { AddonId, BillingCycle, PlanId } from '../types/domain.ts';
-import type { AdminSection } from './DashboardHome.tsx';
+import type { StoreSection } from '../lib/permissions.ts';
 
 interface TourStep {
   id: string;
@@ -33,7 +33,7 @@ interface DemoPresenterStudioProps {
     cycle: BillingCycle,
     addons?: Partial<Record<AddonId, number>>,
   ) => Promise<void>;
-  onNavigate: (target: AdminSection, subTab?: string) => void;
+  onNavigate: (target: StoreSection, subTab?: string) => void;
   onSwitchToCustomer: () => void;
   onResetDemo: () => void;
   onExitDemo: () => void;
@@ -162,7 +162,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               },
               {
                 id: 'es_fin',
-                label: '4. Financeiro & Recompra Preditiva',
+                label: '4. Financeiro e clientes sem compra',
                 detail: 'Fluxo de caixa completo + radar de clientes',
                 action: () => onNavigate('financial'),
               },

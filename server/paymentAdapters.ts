@@ -15,6 +15,7 @@ import type {
   UnifiedCheckoutIntentResponse,
 } from '../src/types/domain.ts';
 import { getPaymentProviderSpec } from '../src/lib/paymentProvidersCatalog.ts';
+import { addDaysIsoDate, todayIsoDate } from '../src/lib/utils.ts';
 import { logStructured } from './logger.ts';
 import { buildPixTxid, generatePixEmvBrCode } from './pixBrCode.ts';
 
@@ -167,14 +168,7 @@ export function timingSafeStringEq(a: string, b: string): boolean {
 
 const httpsOnly = (url: string): string | undefined => (url.startsWith('https://') ? url : undefined);
 
-function saoPauloDateIso(daysAhead = 0): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date(Date.now() + daysAhead * 86_400_000));
-}
+const saoPauloDateIso = (daysAhead = 0): string => addDaysIsoDate(todayIsoDate(), daysAhead);
 
 /** ISO 8601 com deslocamento explícito de Brasília, exigido por alguns provedores. */
 function saoPauloDateTime(minutesAhead: number): string {

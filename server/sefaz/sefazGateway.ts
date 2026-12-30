@@ -29,7 +29,7 @@ import type {
   RemoteNote,
 } from '../fiscalTypes.ts';
 import { assertCertificateBelongsToStore, assertCertificateInForce, toCertificateProvider, type A1Certificate } from './certificate.ts';
-import { readDistributedDocuments, type DistributedDocument } from './inboundXml.ts';
+import { readDistributedDocuments } from './inboundXml.ts';
 import { buildNfe, missingIssuerFields, type FiscalIssuer } from './nfeMapper.ts';
 import { buildSignedNote } from './nfeXml.ts';
 import { officialText } from './officialText.ts';

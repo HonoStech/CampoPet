@@ -1,18 +1,8 @@
 /** Datas de cobrança no calendário de Brasília, escritas como "AAAA-MM-DD". */
 
-export function isoToday(): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date());
-}
+import { addDaysIsoDate as addDaysIso, todayIsoDate as isoToday } from '../src/lib/utils.ts';
 
-export function addDaysIso(iso: string, days: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days)).toISOString().slice(0, 10);
-}
+export { addDaysIso, isoToday };
 
 /** Soma meses mantendo o dia; 31/01 + 1 mês vira o último dia de fevereiro. */
 export function addMonthsIso(iso: string, months: number): string {

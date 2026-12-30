@@ -2,10 +2,18 @@
 import crypto from 'node:crypto';
 import type { Express, Response } from 'express';
 import { apportionFiscalAdjustments, filterFiscalEligibleItems } from '../../src/lib/fiscalAutomation.ts';
-import type { FiscalAlerts, FiscalDocumentStatus, ServiceInvoice, TaxRegime, UserRole } from '../../src/types/domain.ts';
+import {
+  STAFF_ROLES,
+  type FiscalAlerts,
+  type FiscalDocumentStatus,
+  type ServiceInvoice,
+  type TaxRegime,
+  type UserRole,
+} from '../../src/types/domain.ts';
+import { can, ROLES_WITH } from '../../src/lib/permissions.ts';
 import { adminDb } from '../firebaseAdmin.ts';
 import { buildAutomationTerm, readTriggers, setAutomation, type AutomationKind } from '../fiscalConsent.ts';
-import { loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
+import { fiscalConfigForRole, loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
 import { FiscalError } from '../fiscalErrors.ts';
 import { listFiscalJobs } from '../fiscalJobs.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
@@ -87,9 +95,10 @@ function isTickAuthorized(header: string | undefined): boolean {
 
 /**
  * Itens marcados para ficar fora da nota levam junto sua parte de desconto, frete e acréscimos;
- * sem exclusões, vale exatamente o que foi enviado.
+ * sem exclusões, vale exatamente o que foi enviado. O caixa não envia itens nem valores: vale o que a venda gravou.
  */
-function resolveEmissionAmounts(body: Record<string, unknown>) {
+function resolveEmissionAmounts(role: UserRole, sent: Record<string, unknown>) {
+  const body = can(role, 'manageNotes') ? sent : {};
   const rawItems = Array.isArray(body.items) ? (body.items as FiscalEmissionItem[]) : [];
   const split = filterFiscalEligibleItems(rawItems, 0);
   if (split.allExcluded) {
@@ -115,6 +124,16 @@ function resolveEmissionAmounts(body: Record<string, unknown>) {
   };
 }
 
+/** O caixa emite a nota da venda. Nota avulsa e devolução ficam com a gerência. */
+async function assertCanIssue(role: UserRole, storeId: string, orderOrSaleId: unknown, isReturn = false): Promise<void> {
+  if (can(role, 'manageNotes')) return;
+  const saleId = String(orderOrSaleId || '').trim();
+  const isSale = !isReturn && Boolean(saleId) && !saleId.includes('/') && (await adminDb.doc(`stores/${storeId}/orders/${saleId}`).get()).exists;
+  if (!isSale) {
+    throw new FiscalError(403, 'FISCAL_SALE_REQUIRED', 'O caixa emite só a nota de uma venda registrada. Peça ao gerente a nota avulsa ou de devolução.');
+  }
+}
+
 export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
   const requireStoreRole = (req: RequestWithCorrelation, storeId: string, roles: readonly UserRole[]) =>
     requireStoreAccess(ctx, req, storeId, roles, 'Sem permissão para operar o módulo fiscal desta loja.');
@@ -124,8 +143,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
-      const config = await fiscalService.getSanitizedConfig(storeId);
+      const { access } = await requireStoreRole(req, storeId, STAFF_ROLES);
+      const config = fiscalConfigForRole(await fiscalService.getSanitizedConfig(storeId), access.effectiveRole);
       res.status(200).json({ ok: true, config, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_CONFIG_READ_ERROR', 'Erro ao consultar configuração fiscal.', correlationId);
@@ -137,7 +156,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager']);
+      await requireStoreRole(req, storeId, ROLES_WITH.ownStore);
       await assertStoreEntitlement(storeId, 'fiscal');
       res.status(200).json({ ok: true, steps: await readFiscalSetup(storeId), correlationId });
     } catch (err) {
@@ -162,7 +181,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.ownStore);
       const config = await fiscalService.updateConfig({
         storeId,
         ...readConfigBody((req.body || {}) as Record<string, unknown>),
@@ -183,7 +202,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin']);
+      await requireStoreRole(req, storeId, ROLES_WITH.ownStore);
       const fiscal = await loadFiscalContext(adminDb, storeId);
       // O que impede de ligar aparece antes da leitura, e não depois do nome digitado.
       fiscal.gateway.assertReady();
@@ -198,7 +217,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const caller = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      // O gerente só desliga: ligar pede a ciência do dono, conferida em `setAutomation`.
+      const caller = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as Record<string, unknown>;
       const kind = automationKind(req.params.kind);
       await setAutomation(adminDb, {
@@ -224,7 +244,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.sell);
       res.status(200).json({ ok: true, jobs: await listFiscalJobs(adminDb, storeId), correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_JOBS_ERROR', 'Erro ao listar as pendências de nota.', correlationId);
@@ -236,7 +256,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const [jobs, config] = await Promise.all([listFiscalJobs(adminDb, storeId), fiscalService.getSanitizedConfig(storeId)]);
       if (jobs.some((j) => j.status === 'waiting')) {
         void runDueFiscalJobs(correlationId, { storeId }).catch((err: unknown) =>
@@ -260,7 +280,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const body = (req.body || {}) as { jobId?: unknown; confirmedScope?: unknown };
       const jobId = String(body.jobId || '');
       if (!jobId) {
@@ -287,7 +307,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const job = await dismissFiscalJob(storeId, String(req.params.jobId || ''));
       await fiscalService.writeAudit(storeId, decoded.uid, {
         action: 'fiscal.job.dismiss',
@@ -325,7 +345,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      // O contrato (server/contractTermText.ts) diz que o gerente também envia o certificado.
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as { pfxBase64?: string; password?: string };
       const certificate = await fiscalService.uploadCertificate({
         storeId,
@@ -345,7 +366,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.ownStore);
       await fiscalService.removeCertificate(storeId, decoded.uid);
       res.status(200).json({ ok: true, config: await fiscalService.getSanitizedConfig(storeId), correlationId });
     } catch (err) {
@@ -358,7 +379,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const status = await fiscalService.testConnection(storeId, correlationId);
       res.status(200).json({ ...status, correlationId });
     } catch (err) {
@@ -371,7 +392,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const body = (req.body || {}) as {
         orderOrSaleId?: string;
         clientTransactionId?: string;
@@ -388,7 +409,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         confirmResend?: boolean;
         items?: FiscalEmissionItem[];
       };
-      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      await assertCanIssue(access.effectiveRole, storeId, body.orderOrSaleId || body.clientTransactionId);
+      const amounts = resolveEmissionAmounts(access.effectiveRole, body as Record<string, unknown>);
 
       const document = await fiscalService.emitDocument({
         storeId,
@@ -427,7 +449,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const body = (req.body || {}) as {
         orderOrSaleId?: string;
         clientTransactionId?: string;
@@ -448,7 +470,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         confirmResend?: boolean;
         items?: FiscalEmissionItem[];
       };
-      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      await assertCanIssue(access.effectiveRole, storeId, body.orderOrSaleId || body.clientTransactionId, Boolean(body.isReturn || body.referenceAccessKey));
+      const amounts = resolveEmissionAmounts(access.effectiveRole, body as Record<string, unknown>);
 
       const document = await fiscalService.emitDocument({
         storeId,
@@ -466,7 +489,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         additionsBrl: amounts.additionsBrl,
         totalBrl: amounts.totalBrl,
         confirmResend: body.confirmResend === true,
-        operationNature: body.operationNature ? String(body.operationNature) : undefined,
+        operationNature: body.operationNature && can(access.effectiveRole, 'manageNotes') ? String(body.operationNature) : undefined,
         isReturn: Boolean(body.isReturn),
         referenceAccessKey: body.referenceAccessKey ? String(body.referenceAccessKey) : undefined,
         customerAddress: pickRecipientAddress(body.customerAddress),
@@ -491,7 +514,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const source = await fiscalService.getReturnSource(storeId, String(req.params.idOrKey || '').trim());
       res.status(200).json({ ok: true, source, correlationId });
     } catch (err) {
@@ -504,7 +527,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const q = req.query;
       const result = await fiscalService.listDocuments(
         storeId,
@@ -536,7 +559,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const month = String(req.query.month || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const zip = await fiscalService.downloadMonthlyXmlZip(storeId, month, correlationId);
       res.setHeader('Content-Type', zip.contentType);
       res.setHeader('Content-Disposition', `attachment; filename="${zip.filename}"`);
@@ -559,7 +582,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const document = await fiscalService.getDocumentDetail(
         storeId,
         idOrKey,
@@ -577,7 +600,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
+      await requireStoreRole(req, storeId, ROLES_WITH.receiveNotes);
       const result = await fiscalService.searchInboundDfe(storeId, correlationId);
       res.status(200).json({ ok: true, ...result, correlationId });
     } catch (err) {
@@ -591,7 +614,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const chave = String(req.params.chave || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.receiveNotes);
       const body = (req.body || {}) as {
         eventType?: 'ciencia' | 'confirmacao' | 'desconhecimento' | 'nao_realizada';
         justification?: string;
@@ -619,7 +642,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'stockist']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.receiveNotes);
       const result = await fiscalService.autoIntegrateInboundNfe({ storeId, actorUid: decoded.uid, actorName: access.displayName, correlationId });
       if (result.integratedNotesCount > 0) ctx.invalidatePublicCatalogCache(storeId);
       res.status(200).json({ ok: true, ...result, correlationId });
@@ -634,7 +657,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const file = await fiscalService.downloadXml(storeId, idOrKey);
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
@@ -650,7 +673,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      await requireStoreRole(req, storeId, ROLES_WITH.sell);
       const file = await fiscalService.downloadPdf(storeId, idOrKey);
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `inline; filename="${file.filename}"`);
@@ -665,7 +688,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as { accessKey?: string; notIssued?: boolean };
       const document = await fiscalService.settleLegacyNote({
         storeId,
@@ -687,7 +710,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as { reason?: string; justification?: string };
       const result = await fiscalService.cancelDocument({
         storeId,
@@ -708,7 +731,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const storeId = String(req.params.storeId || '').trim();
       const idOrKey = String(req.params.idOrKey || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as { text?: string; correctionText?: string };
       const result = await fiscalService.sendCorrectionLetter({
         storeId,
@@ -728,7 +751,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as {
         model?: '55' | '65';
         serie?: string;
@@ -758,7 +781,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier', 'stockist']);
+      await requireStoreRole(req, storeId, STAFF_ROLES);
       const status = await fiscalService.testConnection(storeId, correlationId);
       res.status(200).json({ ...status, correlationId });
     } catch (err) {
@@ -773,7 +796,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       res.status(200).json({ ok: true, rules: await getCityServiceRules(adminDb, storeId), correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_CITY_ERROR', 'Erro ao consultar as regras do município.', correlationId);
@@ -784,7 +807,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       res.status(200).json({ ok: true, invoices: await listServiceInvoices(adminDb, storeId), correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_NFSE_LIST_ERROR', 'Erro ao listar as notas de serviço.', correlationId);
@@ -795,7 +818,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as Record<string, unknown>;
       const text = (field: string) => (typeof body[field] === 'string' ? String(body[field]).trim() : '');
       const requestId = text('requestId');
@@ -823,7 +846,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const invoice = await checkServiceInvoice(adminDb, storeId, readId(req.params.id));
       await recordServiceInvoice(storeId, decoded.uid, access.store.organizationId, invoice, 'fiscal.nfse.check');
       res.status(200).json({ ok: true, invoice, correlationId });
@@ -836,7 +859,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const body = (req.body || {}) as { reasonCode?: unknown; reason?: unknown };
       const invoice = await cancelServiceInvoice(adminDb, {
         storeId,
@@ -855,7 +878,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
+      await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const file = await downloadServiceInvoice(adminDb, storeId, readId(req.params.id), req.params.kind === 'pdf' ? 'pdf' : 'xml');
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `inline; filename="${file.filename}"`);
@@ -888,8 +911,9 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const storeId = String(body.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager', 'cashier']);
-      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
+      await assertCanIssue(access.effectiveRole, storeId, body.orderOrSaleId || body.clientTransactionId, Boolean(body.isReturn || body.referenceAccessKey));
+      const amounts = resolveEmissionAmounts(access.effectiveRole, body as Record<string, unknown>);
       const orderOrSaleId = String(body.orderOrSaleId || body.clientTransactionId || `manual_${Date.now()}`);
       const doc = await fiscalService.emitDocument({
         storeId,
@@ -923,7 +947,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const body = (req.body || {}) as { storeId?: string; fiscalDocId?: string; reason?: string };
       const storeId = String(body.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const out = await fiscalService.cancelDocument({
         storeId,
         idOrKey: String(body.fiscalDocId || ''),
@@ -942,7 +966,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     try {
       const body = (req.body || {}) as { storeId?: string; fiscalDocId?: string; correctionText?: string };
       const storeId = String(body.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const out = await fiscalService.sendCorrectionLetter({
         storeId,
         idOrKey: String(body.fiscalDocId || ''),
@@ -968,7 +992,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         reason?: string;
       };
       const storeId = String(body.storeId || '').trim();
-      const { decoded, access } = await requireStoreRole(req, storeId, ['admin', 'manager']);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
       const out = await fiscalService.inutilizeRange({
         storeId,
         organizationId: access.store.organizationId || `org_${storeId}`,

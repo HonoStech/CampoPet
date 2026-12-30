@@ -19,6 +19,7 @@ import {
   formatKg,
   isBatchExpired,
 } from '../lib/utils.ts';
+import type { StoreSection } from '../lib/permissions.ts';
 import type {
   Customer,
   Product,
@@ -28,20 +29,7 @@ import type {
 } from '../types/domain.ts';
 import { StockArrivalsPanel } from './fiscal/StockArrivalsPanel.tsx';
 import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
-
-export type AdminSection =
-  | 'dashboard'
-  | 'pdv'
-  | 'orders'
-  | 'customers'
-  | 'catalog'
-  | 'stock'
-  | 'controlled'
-  | 'fiscal'
-  | 'financial'
-  | 'pro'
-  | 'billing'
-  | 'settings';
+import { usePrivacy } from './Privacy.tsx';
 
 interface DashboardHomeProps {
   storeId?: string;
@@ -55,7 +43,7 @@ interface DashboardHomeProps {
   hasFiscalFeature: boolean;
   /** Vazio para quem não cuida das compras da loja. */
   arrivals?: Pick<React.ComponentProps<typeof StockArrivalsPanel>, 'isOwner' | 'refreshSignal' | 'onStockChanged'>;
-  onNavigate: (section: AdminSection, subTab?: string) => void;
+  onNavigate: (section: StoreSection, subTab?: string) => void;
 }
 
 export const DashboardHome: React.FC<DashboardHomeProps> = ({
@@ -71,6 +59,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   arrivals,
   onNavigate,
 }) => {
+  const privacy = usePrivacy();
   const activeCustomers = customers.filter((c) => !c.anonymized);
   const activeProducts = products.filter((p) => p.active);
 
@@ -362,7 +351,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                       {m.productName} ({m.variantLabel})
                     </p>
                     <p className="truncate text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {m.reason} · por {m.actorName}
+                      {m.reason} · por {privacy.name(m.actorName)}
                     </p>
                   </div>
                   <span

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { collection, doc, limit, orderBy, query, where, type Timestamp } from 'firebase/firestore';
-import type { AdminSection } from '../components/DashboardHome.tsx';
 import { getOrLoadStoreCatalog } from '../lib/catalogCache.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { saveOfflineStoreSnapshot } from '../lib/offlineDb.ts';
 import { resolveOfflineWorkspaceFallback } from '../lib/offlineWorkspaceFallback.ts';
+import { can, homeSection, rolesManagedBy, type StoreSection } from '../lib/permissions.ts';
 import {
   recordCacheHit,
   trackedGetDoc,
@@ -244,7 +244,7 @@ export function useStoreCatalogLoader({
 
   const loadSectionOnDemand = useCallback(
     async (
-      targetSection: AdminSection,
+      targetSection: StoreSection,
       storeId: string,
       role: UserRole,
       readOnlyPreview = false,
@@ -289,6 +289,9 @@ export function useStoreCatalogLoader({
           const byId = new Map([...recent.docs, ...open.docs].map((d) => [d.id, { id: d.id, ...d.data() } as RegisterSession]));
           show(() => setRegisterSessions([...byId.values()]));
         } else if (targetSection === 'fiscal') {
+          if (!readOnlyPreview) void refreshOrgBilling(storeId);
+          // O estoquista recebe notas de compra; as emitidas são de quem vende.
+          if (!readOnlyPreview && !can(role, 'sell')) return show();
           const fiscSnap = await trackedGetDocs(
             query(
               collection(db, 'stores', storeId, 'fiscalDocuments'),
@@ -300,11 +303,10 @@ export function useStoreCatalogLoader({
               logicalPath: 'stores/{storeId}/fiscalDocuments',
             },
           );
-          show(() => {
-            setFiscalDocuments(fiscSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as FiscalDocument));
-            if (!readOnlyPreview) void refreshOrgBilling(storeId);
-          });
+          show(() => setFiscalDocuments(fiscSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as FiscalDocument)));
         } else if (targetSection === 'financial') {
+          // O caixa recebe do servidor só o fiado em aberto.
+          if (!readOnlyPreview && !can(role, 'finance')) return show();
           const entries = await readStoreList<FinancialEntry>(storeId, 'financialEntries');
           show(() => setFinancialEntries(entries.sort((a, b) => b.dueDate.localeCompare(a.dueDate))));
         } else if (targetSection === 'pro') {
@@ -336,7 +338,9 @@ export function useStoreCatalogLoader({
           const madeAt = (record: ControlledDispensing) => (record.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
           show(() => setControlledRecords(records.sort((a, b) => madeAt(b) - madeAt(a))));
         } else if (targetSection === 'settings') {
-          if (!readOnlyPreview && (role === 'admin' || role === 'manager')) {
+          const seesTeam = !readOnlyPreview && can(role, 'team');
+          const managed = rolesManagedBy(role);
+          if (seesTeam) {
             const usersSnap = await trackedGetDocs(
               // Sem o perfil na consulta, as regras negam a lista inteira.
               query(
@@ -360,42 +364,29 @@ export function useStoreCatalogLoader({
             setUsersList([]);
           }
 
-          if (!readOnlyPreview && role === 'admin') {
-            const [auditSnap, invitesSnap] = await Promise.all([
-              trackedGetDocs(
-                query(
-                  collection(db, 'stores', storeId, 'auditLogs'),
-                  orderBy('createdAt', 'desc'),
-                  limit(25),
-                ),
-                {
-                  module: 'settings',
-                  logicalPath: 'stores/{storeId}/auditLogs',
-                },
-              ),
-              trackedGetDocs(
-                query(
-                  collection(db, 'storeInvites'),
-                  where('storeId', '==', storeId),
-                  limit(200),
-                ),
-                {
-                  module: 'settings',
-                  logicalPath: 'storeInvites',
-                },
-              ),
-            ]);
-            show(() => {
-              setAuditLogs(auditSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog));
+          if (seesTeam) {
+            const invitesSnap = await trackedGetDocs(
+              // As regras só mostram ao gerente os convites dos cargos que ele cuida: a consulta precisa pedir o mesmo.
+              query(collection(db, 'storeInvites'), where('storeId', '==', storeId), where('role', 'in', managed), limit(200)),
+              { module: 'settings', logicalPath: 'storeInvites' },
+            );
+            show(() =>
               setStoreInvites(
-                invitesSnap.docs
-                  .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
-                  .sort((a, b) => a.email.localeCompare(b.email)),
-              );
-            });
+                invitesSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StoreInvite).sort((a, b) => a.email.localeCompare(b.email)),
+              ),
+            );
+          } else {
+            setStoreInvites([]);
+          }
+
+          if (!readOnlyPreview && can(role, 'ownStore')) {
+            const auditSnap = await trackedGetDocs(
+              query(collection(db, 'stores', storeId, 'auditLogs'), orderBy('createdAt', 'desc'), limit(25)),
+              { module: 'settings', logicalPath: 'stores/{storeId}/auditLogs' },
+            );
+            show(() => setAuditLogs(auditSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog)));
           } else {
             setAuditLogs([]);
-            setStoreInvites([]);
           }
         }
       } catch (err) {
@@ -417,7 +408,7 @@ export function useStoreCatalogLoader({
         allowSuperAdminDemo?: boolean;
         readOnlyPreview?: boolean;
         forceRefresh?: boolean;
-        initialSection?: AdminSection;
+        initialSection?: StoreSection;
       },
     ) => {
       if (!storeId) return;
@@ -462,9 +453,10 @@ export function useStoreCatalogLoader({
         const seeded = bundle.categories.length > 0 ? true : await isDatabaseSeeded(storeId);
         setNeedsSeed(!seeded);
 
+        const seesCustomers = Boolean(options?.readOnlyPreview) || can(role, 'sell');
         const [loadedBatches, loadedCusts] = await Promise.all([
           readStoreList<ProductBatch>(storeId, 'batches'),
-          readStoreList<Customer>(storeId, 'customers'),
+          seesCustomers ? readStoreList<Customer>(storeId, 'customers') : [],
         ]);
         if (!isActiveStore(storeId)) return;
         loadedBatches.sort(byText((b) => b.expiresAt));
@@ -492,7 +484,7 @@ export function useStoreCatalogLoader({
         }
 
         await loadSectionOnDemand(
-          options?.initialSection || 'dashboard',
+          options?.initialSection || (options?.readOnlyPreview ? 'dashboard' : homeSection(role)),
           storeId,
           role,
           Boolean(options?.readOnlyPreview),
@@ -508,7 +500,8 @@ export function useStoreCatalogLoader({
           setProducts(offlineCopy.snapshot.products);
           setVariants(offlineCopy.snapshot.variants);
           setBatches(offlineCopy.snapshot.batches);
-          setCustomers(offlineCopy.snapshot.customers);
+          // A cópia pode ter sido gravada por quem vende, no mesmo aparelho.
+          setCustomers(can(role, 'sell') ? offlineCopy.snapshot.customers : []);
           setOfflineSnapshotAt(offlineCopy.updatedAtIso);
           setCurrentStore((shown) =>
             shown?.id === storeId

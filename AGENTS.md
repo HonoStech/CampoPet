@@ -37,6 +37,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 
 - Contingência SVC-AN: o endereço certo é `sefazvirtual.fazenda.gov.br`, o que a biblioteca já usa. O governo desligou `svc.fazenda.gov.br` em 11/02/2025: não troque de volta.
 - Nota do Simples a partir de 01/03/2027: leva IBS e CBS (`gIBSSN` e `gCBSSN`). O DAS já reparte IBS em 2027 e 2028 (LC 214/2025, Anexo XVIII).
+- Curva ABC: só no plano Pro (`advanced_reports`), no estoque e na tela de várias lojas. A sugestão de compra é de todos os planos.
 - Módulo fiscal avulso: R$ 89,90 por mês (`src/lib/plans.ts`).
 - Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).
@@ -45,6 +46,8 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - A entrada, o link da loja e a contratação ficam prontos em menos de 2 s no celular. Por isso `src/Entrance.tsx` não traz o banco, o login do Google nem o painel (`src/App.tsx`): quem importar um deles ali derruba o teste LOJ-05.
 - Preço, estoque, limite do plano e permissão são conferidos no servidor e em `firestore.rules`, não só na tela.
 
+- Cargos: a divisão está em `src/lib/permissions.ts`, lida pelo servidor e pelas telas e repetida em `firestore.rules`. Mudou um, mude os dois e rode `npm run test:rules`. O gerente só cuida de caixa e estoque na equipe e não ajusta saldo à mão; o caixa só dá baixa no fiado (`src/components/OpenCreditPanel.tsx`).
+- Dado pessoal na tela passa por `usePrivacy()` (`src/components/Privacy.tsx`). Tela nova que mostra nome, CPF, CNPJ, telefone, e-mail ou endereço usa o mesmo caminho.
 - O administrador geral pode exigir o código do aplicativo autenticador. O servidor e `firestore.rules` conferem, e só quem entrou com o código liga a exigência. O próprio perfil (`users/{uid}`) não pede o código: sem isso, ninguém conseguiria entrar para ligá-lo.
 - Mudança feita pelo administrador geral grava `platformAuditLogs`: na tela, no mesmo lote (`src/lib/platformAudit.ts`); no servidor, logo depois (`server/platformAudit.ts`).
 - A cópia de segurança semanal fica por 4 semanas, não por 14: o contrato promete apagar os dados em até 60 dias.

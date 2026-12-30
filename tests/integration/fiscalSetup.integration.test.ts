@@ -25,9 +25,9 @@ const setFiscal = (patch: Record<string, unknown>) => h.db.doc(`${base}/settings
 const note = (id: string, data: Record<string, unknown>) =>
   h.db.doc(`${base}/fiscalDocuments/${id}`).set({ id, storeId: SYNTHETIC_STORE_1, model: '65', environment: 'homologation', ...data });
 
-test('PAS-01: só dono e gerente da loja veem os passos, e só com o módulo fiscal', async () => {
-  assert.equal((await setup(SYNTHETIC_TOKENS.managerS1)).status, 200);
-  for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1, SYNTHETIC_TOKENS.customerS1, SYNTHETIC_TOKENS.adminS2]) {
+test('PAS-01: só o dono da loja vê os passos, e só com o módulo fiscal', async () => {
+  assert.equal((await setup(SYNTHETIC_TOKENS.adminS1)).status, 200);
+  for (const token of [SYNTHETIC_TOKENS.managerS1, SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1, SYNTHETIC_TOKENS.customerS1, SYNTHETIC_TOKENS.adminS2]) {
     assert.equal((await setup(token)).status, 403);
   }
   await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ planId: 'starter', effectivePlanId: 'starter', addons: {} });

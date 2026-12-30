@@ -54,13 +54,24 @@ export function describeBatchExpiry(expiresAt: string): string {
   return !expiresAt || expiresAt === NO_EXPIRY_DATE ? 'Sem validade informada' : `Vence ${formatDateBR(expiresAt)}`;
 }
 
-export function todayIsoDate(): string {
+/** O dia em Brasília, "AAAA-MM-DD". */
+export function todayIsoDate(now = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Sao_Paulo',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(new Date());
+  }).format(now);
+}
+
+/** `true` só para um dia que existe no calendário: 2027-02-30 não passa. */
+export function isRealIsoDate(value: string): boolean {
+  const time = /^\d{4}-\d{2}-\d{2}$/.test(value) ? Date.parse(value) : NaN;
+  return !Number.isNaN(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
+export function roundBrl(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
 export function addDaysIsoDate(baseIso: string, days: number): string {

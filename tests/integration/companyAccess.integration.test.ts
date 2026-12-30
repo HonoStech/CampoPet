@@ -49,13 +49,13 @@ test('ACC-02: o administrador abre a filial sem nada no cadastro; gerente e caix
   assert.equal((await billing(SYNTHETIC_TOKENS.managerS1, SYNTHETIC_STORE_1)).status, 200);
 });
 
-test('ACC-03: cobranças só para quem administra a loja, e nada para o cliente dela', async () => {
+test('ACC-03: cobranças só para o dono, e nada para o cliente da loja', async () => {
   const seen = async (token: string) => {
     const { status, json } = await billing(token, SYNTHETIC_STORE_1);
     return [status, (json?.invoices as unknown[] | undefined)?.length];
   };
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.adminS1), [200, 1]);
-  assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [200, 1]);
+  assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [200, 0]);
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.cashierS1), [200, 0]);
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.customerS1), [403, undefined]);
 });
@@ -77,7 +77,7 @@ test('ACC-04: quem não trabalha na loja não mexe no pedido dela, nem com o có
   assert.equal(moved.status, 200, moved.text);
 });
 
-test('ACC-05: só o administrador recebe os dados das filiais; o gerente vê o nome, para transferir estoque', async () => {
+test('ACC-05: só o dono recebe as filiais, que são para onde ele transfere estoque', async () => {
   const main = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}`) as Record<string, unknown>;
   await h.db.doc('stores/filial_acc').set({ ...main, name: 'Filial', contactPhone: '16999990000' });
   await h.db.doc('stores/filial_parada').set({ ...main, name: 'Fechada', status: 'suspended' });
@@ -87,21 +87,18 @@ test('ACC-05: só o administrador recebe os dados das filiais; o gerente vê o n
   };
   const targets = [{ id: 'filial_acc', name: 'Filial' }];
   assert.deepEqual(await seen(SYNTHETIC_TOKENS.adminS1), [['filial_acc', SYNTHETIC_STORE_1], targets]);
-  assert.deepEqual(await seen(SYNTHETIC_TOKENS.managerS1), [[SYNTHETIC_STORE_1], targets]);
-  for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) assert.deepEqual(await seen(token), [[SYNTHETIC_STORE_1], []]);
+  for (const token of [SYNTHETIC_TOKENS.managerS1, SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) assert.deepEqual(await seen(token), [[SYNTHETIC_STORE_1], []]);
 });
 
-test('ACC-06: caixa e estoquista sabem se o plano está em dia, e não quanto a empresa paga', async () => {
+test('ACC-06: a equipe sabe se o plano está em dia, e não quanto a empresa paga', async () => {
   const prices = { monthlyRecurringBrl: 239.9, addonsBrl: { addon_extra_register: 49.9 } };
   await h.db.doc(`organizations/${SYNTHETIC_ORG_1}/subscriptions/current`).update({ ...prices, replaced: { planId: 'essential', ...prices } });
   const seen = async (token: string) => (await billing(token, SYNTHETIC_STORE_1)).json?.subscription as Record<string, unknown>;
-  for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) {
+  for (const token of [SYNTHETIC_TOKENS.managerS1, SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) {
     const plan = await seen(token);
     assert.deepEqual([plan.status, plan.monthlyRecurringBrl, plan.addonsBrl, plan.replaced], ['active', undefined, undefined, undefined]);
   }
-  for (const token of [SYNTHETIC_TOKENS.adminS1, SYNTHETIC_TOKENS.managerS1]) {
-    assert.equal((await seen(token)).monthlyRecurringBrl, 239.9);
-  }
+  assert.equal((await seen(SYNTHETIC_TOKENS.adminS1)).monthlyRecurringBrl, 239.9);
 });
 
 test('ACC-07: quem tem a loja suspensa lê o motivo escrito por quem suspendeu', async () => {

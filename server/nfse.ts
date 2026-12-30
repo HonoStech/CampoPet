@@ -7,8 +7,7 @@ import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { isTaxCollected } from '../src/lib/ibsCbsRates.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { findPetService, PET_SERVICES, type PetService } from '../src/lib/petServices.ts';
-import { roundBrl } from '../src/lib/orderDomain.ts';
-import { formatBRL } from '../src/lib/utils.ts';
+import { formatBRL, roundBrl, todayIsoDate } from '../src/lib/utils.ts';
 import type { CityServiceRules, ServiceInvoice } from '../src/types/domain.ts';
 import { loadFiscalContext, type FiscalContext } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
@@ -24,8 +23,6 @@ const CITY_RULES_TTL_MS = 24 * 60 * 60_000;
 const cityRulesCache = new Map<string, { at: number; rules: CityServiceRules }>();
 
 type StoredServiceInvoice = Omit<ServiceInvoice, 'id'> & { xmlContent?: string; cancellationXml?: string };
-
-const todaySaoPaulo = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
 
 function invoices(db: Firestore, storeId: string) {
   return db.collection(`stores/${storeId}/serviceInvoices`);
@@ -104,7 +101,7 @@ async function loadCityRules(ctx: FiscalContext, core: NFSeCore): Promise<CitySe
   try {
     const [agreement, ...rates] = await Promise.all([
       params.convenio(cityCode),
-      ...codes.map((code) => params.aliquota(cityCode, `${code}000`, todaySaoPaulo())),
+      ...codes.map((code) => params.aliquota(cityCode, `${code}000`, todayIsoDate())),
     ]);
     const rateByCode = new Map(codes.map((code, i) => [code, rates[i].encontrado ? readIssRate(rates[i].dados) : null]));
     // Simples (Resolução CGSN 191/2026) e MEI emitem pelo nacional; no regime regular, quem decide é o município.
@@ -275,7 +272,7 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
 
   const ctx = await loadFiscalContext(db, input.storeId);
   if (ctx.settings.emissionPaused) throw new FiscalError(409, 'FISCAL_EMISSION_PAUSED', 'A emissão de notas está pausada no Hub Fiscal.');
-  if (ctx.taxRegime === 'simples_nacional' && isTaxCollected(todaySaoPaulo())) {
+  if (ctx.taxRegime === 'simples_nacional' && isTaxCollected(todayIsoDate())) {
     throw new FiscalError(
       409,
       'FISCAL_NFSE_LAYOUT_PENDING',
@@ -290,7 +287,7 @@ export async function issueServiceInvoice(db: Firestore, input: IssueServiceInpu
     issRate = cityRules.services.find((s) => s.key === service.key)?.issRate ?? null;
   }
 
-  const date = todaySaoPaulo();
+  const date = todayIsoDate();
   const settingsRef = db.doc(`stores/${input.storeId}/settings/fiscal`);
   const counter = ctx.environment === 'producao' ? 'nfseNextNumber' : 'nfseNextNumberTest';
   // O número e a identificação ficam gravados antes do envio: é com eles que um envio sem resposta é conferido.

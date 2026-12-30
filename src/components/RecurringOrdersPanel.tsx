@@ -6,6 +6,7 @@ import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import { addDaysIsoDate, formatDateBR, todayIsoDate } from '../lib/utils.ts';
 import type { RecurringSubscription } from '../types/domain.ts';
 import { CARD, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
+import { usePrivacy } from './Privacy.tsx';
 
 interface RecurringOrdersPanelProps {
   storeId: string;
@@ -13,6 +14,7 @@ interface RecurringOrdersPanelProps {
 
 /** Clientes que pediram recompra na loja virtual. O pedido não nasce sozinho: a loja combina a entrega e marca como atendida. */
 export const RecurringOrdersPanel: React.FC<RecurringOrdersPanelProps> = ({ storeId }) => {
+  const privacy = usePrivacy();
   const [items, setItems] = useState<RecurringSubscription[]>([]);
   const [busyId, setBusyId] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -66,7 +68,7 @@ export const RecurringOrdersPanel: React.FC<RecurringOrdersPanelProps> = ({ stor
         {items.map((item) => (
           <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
             <span className="min-w-0">
-              <strong>{item.customerName}</strong>
+              <strong>{privacy.name(item.customerName)}</strong>
               {item.petName && ` (${item.petName})`}: {item.quantity} × {item.productName}, {item.variantLabel}
               <span className={`block ${item.nextDeliveryDate <= today ? 'font-semibold text-[#964427] dark:text-[#F0997B]' : ''}`}>
                 {item.nextDeliveryDate <= today ? 'Combinar desde' : 'Combinar em'} {formatDateBR(item.nextDeliveryDate)}, a cada {item.frequencyDays} dias

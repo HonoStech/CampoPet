@@ -60,7 +60,6 @@ export type MovementType =
 
 export const DEMO_STORE_ID = 'demo_campopet';
 export const DEMO_ORG_ID = 'org_demo_campopet';
-export const ALL_STORES_ID = 'ALL_STORES';
 
 export type FeatureKey =
   | 'pdv_offline'
@@ -452,25 +451,6 @@ export interface UserProfile {
   inviteId: string;
   active: boolean;
   createdAt?: unknown;
-  updatedAt?: unknown;
-}
-
-export interface StoreMember {
-  id: string;
-  uid: string;
-  organizationId: string;
-  storeId: string;
-  displayName: string;
-  email: string;
-  role: 'admin' | 'manager' | 'cashier' | 'stockist';
-  permissions: {
-    pos: boolean;
-    stock: boolean;
-    fiscal: boolean;
-    financial: boolean;
-    settings: boolean;
-  };
-  active: boolean;
   updatedAt?: unknown;
 }
 
@@ -1280,11 +1260,16 @@ export interface FinancialEntry {
   amountBrl: number;
   dueDate: string;
   paidAt?: string;
+  /** Dia em que a venda foi desfeita depois de paga. O valor não conta mais nas somas. */
+  refundedAt?: string;
   status: 'pendente' | 'pago' | 'atrasado';
   createdByUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
+
+/** Fiado em aberto como o caixa vê: o nome já vem mascarado do servidor. */
+export type OpenCredit = Pick<FinancialEntry, 'id' | 'description' | 'amountBrl' | 'dueDate'> & { customerName: string };
 
 /** Como uma conta foi paga e, se foi em dinheiro, em qual caixa ele entrou. */
 export type SettlePayment = {

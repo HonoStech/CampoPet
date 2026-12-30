@@ -9,6 +9,7 @@ import {
   inferUfFromAccessKey,
   resolveIcmsSituationCode,
   resolveOutboundSaleCfop,
+  validateAndNormalizeFiscalTotals,
 } from '../fiscalAutomation.ts';
 import { parseNfeSupplierXml } from '../nfeXmlParser.ts';
 import { buildZipBuffer, computeCrc32 } from '../../../server/zipBuilder.ts';
@@ -155,5 +156,15 @@ describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML, CF
     });
     assert.deepEqual([rate?.pIBS, rate?.pCBS], [0.1234, 8.8765]);
   });
-});
 
+  it('FISCAL-RATEIO: o desconto da venda é dividido inteiro, mesmo com um último item de centavos', () => {
+    for (const [last, discountBrl] of [[0.01, 11.97], [0.03, 10], [0.05, 5.55], [0.01, 119.89]]) {
+      const items = [...Array.from({ length: 12 }, () => 9.99), last].map((unitPrice) => ({ name: 'Item', qty: 1, unitPrice }));
+      const declaredTotalBrl = Math.round((12 * 9.99 + last - discountBrl) * 100) / 100;
+      const result = validateAndNormalizeFiscalTotals({ items, discountBrl, declaredTotalBrl });
+      assert.equal(result.discountBrl, discountBrl);
+      assert.equal(result.items.reduce((sum, item) => sum + item.itemDiscountCents, 0), Math.round(discountBrl * 100));
+      assert.ok(result.items.every((item) => item.itemDiscountCents >= 0 && item.itemNetCents >= 0));
+    }
+  });
+});

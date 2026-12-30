@@ -2,6 +2,7 @@
  * Notificações no aparelho (Web Push). O conteúdo viaja cifrado até o navegador e as chaves do servidor nascem
  * sozinhas no primeiro uso: não há serviço para contratar nem variável para configurar.
  */
+import { ROLES_WITH } from '../src/lib/permissions.ts';
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { generateRequestDetails, generateVAPIDKeys } from 'web-push';
@@ -12,7 +13,7 @@ import { logStructured } from './logger.ts';
 import { decryptSecret, encryptSecret } from './secretVault.ts';
 
 /** Quem compra e recebe mercadoria; o caixa não vê as notas de compra. */
-export const INBOUND_ROLES = ['admin', 'manager', 'stockist'] as const;
+export const INBOUND_ROLES = ROLES_WITH.receiveNotes;
 const MAX_DEVICES_PER_USER = 10;
 const TTL_SECONDS = 24 * 60 * 60;
 const DEVICES_PER_PAGE = 100;

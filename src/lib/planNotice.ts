@@ -2,7 +2,7 @@
 import type { PlanSituation } from '../types/domain.ts';
 import { recurringChargeBrl } from './contracting.ts';
 import { getDaysUntilPeriodEnd, getSubscriptionPeriodState, isTrialExpired, SUBSCRIPTION_GRACE_DAYS } from './entitlements.ts';
-import { formatBRL, formatDateBR } from './utils.ts';
+import { addDaysIsoDate, formatBRL, formatDateBR } from './utils.ts';
 
 export interface PlanNotice {
   text: string;
@@ -24,12 +24,6 @@ const RENEWAL_NOTICE_DAYS = 7;
 
 export const hasCardRecurrence = (sub: PlanSituation) => Boolean(sub.mpPreapprovalId) && !sub.recurrenceStatus;
 
-function addDays(isoDate: string, days: number): string {
-  const date = new Date(`${isoDate.slice(0, 10)}T12:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + days);
-  return date.toISOString().slice(0, 10);
-}
-
 export function describePlanNotice(sub: PlanSituation, nowMs = Date.now()): PlanNotice | null {
   if (sub.status === 'canceled' || sub.status === 'expired') {
     const reason = sub.endedReason ? ENDED_REASON[sub.endedReason] : 'a assinatura foi encerrada';
@@ -44,7 +38,7 @@ export function describePlanNotice(sub: PlanSituation, nowMs = Date.now()): Plan
     return { text: `O plano venceu em ${endsOn} e as funções estão bloqueadas. ${RENEW}`, isBlocked: true };
   }
   if (period === 'grace') {
-    const lastDay = formatDateBR(addDays(sub.currentPeriodEnd, SUBSCRIPTION_GRACE_DAYS));
+    const lastDay = formatDateBR(addDaysIsoDate(sub.currentPeriodEnd, SUBSCRIPTION_GRACE_DAYS));
     return { text: `O plano venceu em ${endsOn}. A loja funciona até ${lastDay}. Renove antes disso para não parar.`, isBlocked: false };
   }
   if (sub.status !== 'active' || !sub.expirationEnforced) return null;

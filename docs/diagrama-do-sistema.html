@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Diagrama do CampoPet</title>
-<meta name="claude:search" content="Diagrama de apresentação do sistema CampoPet, para lojas de ração, agropecuárias e pet shops. Mostra quem usa, o aplicativo, o servidor, o banco de dados e os serviços ligados a ele, com setas legendadas. Traz também o caminho da venda, do pedido, da nota de compra e da contratação, quem pode fazer o quê e como os dados são protegidos. Fundo verde-oliva e detalhes em terracota.">
+<meta name="claude:search" content="Diagrama de apresentação do sistema CampoPet, para lojas de ração, agropecuárias e pet shops. Mostra quem usa, o aplicativo, o servidor, o banco de dados e os serviços ligados a ele, com setas legendadas. Traz também o caminho da venda, do pedido, do fiado, da nota de compra e da contratação, quem pode fazer o quê e como os dados são protegidos. Fundo verde-oliva e detalhes em terracota.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400..700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap">
 <style>
@@ -67,6 +67,7 @@ th{font-weight:700;text-align:center;padding:10px 6px;border-bottom:2px solid va
 td{border-bottom:1px solid light-dark(#cdd1ba,#3c4427);padding:10px 6px;text-align:center}
 th:first-child,td:first-child{text-align:left;padding-left:0}
 td i{display:inline-block;width:16px;height:16px;border-radius:50%;background:var(--olive);vertical-align:-2px}
+td em{font-style:normal;font-weight:700;color:var(--olive);line-height:1.2;display:inline-block}
 td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5a6340);vertical-align:4px}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .outros{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px;margin-top:24px}
@@ -78,7 +79,7 @@ td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5
 .portas li:nth-child(2){background:#485926}.portas li:nth-child(3){background:#53662c}.portas li:nth-child(4){background:#5c6e33}.portas li:nth-child(5){background:#4d5e28}.portas li:nth-child(6){background:#33401a}
 .portas li:first-child{border-radius:12px 0 0 12px}.portas li:last-child{border-radius:0 12px 12px 0}
 .portas b{display:block;font-size:17px;margin-bottom:4px}
-.guarda{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 32px;margin-top:30px}
+.guarda{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:22px 32px;margin-top:30px}
 .guarda p{color:var(--soft);margin-top:4px}
 
 /* situação */
@@ -140,7 +141,7 @@ td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5
 
 <section class="band alt"><div class="in">
   <h2>Quem pode fazer o quê</h2>
-  <p class="lead">A permissão é conferida no servidor e no banco de dados, não só na tela.</p>
+  <p class="lead">Cada cargo abre só as telas dele. O servidor e o banco de dados conferem a mesma divisão, não só a tela.</p>
   <table><thead><tr><th scope="col">Tarefa</th><th scope="col">Dono</th><th scope="col">Gerente</th><th scope="col">Caixa</th><th scope="col">Estoque</th></tr></thead><tbody id="perm"></tbody></table>
   <div class="outros">
     <div><h3>Cliente da loja</h3><p>Vê a vitrine, faz pedidos e acompanha só os próprios pedidos.</p></div>
@@ -163,19 +164,21 @@ td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5
     <div><h3>Senhas e certificados em cofre</h3><p>O certificado da loja e as chaves do banco ficam criptografados (AES-256) e não voltam para a tela.</p></div>
     <div><h3>Segunda barreira no banco</h3><p>O que vai direto do aplicativo ao banco passa pelas regras do Firestore. Uma loja não lê a outra.</p></div>
     <div><h3>Pagamento conferido na origem</h3><p>O pagamento pela internet só vale com aviso assinado ou consulta ao banco, e com o valor certo.</p></div>
+    <div><h3>Dados pessoais cobertos</h3><p>Nome, CPF, CNPJ, telefone e endereço aparecem cobertos na tela. O botão de mostrar é do dono e do gerente, e cobre de novo em 5 minutos.</p></div>
     <div><h3>Aparelho limpo ao sair</h3><p>Sair da conta apaga a cópia local da loja. Só ficam as vendas ainda não enviadas.</p></div>
     <div><h3>Venda repetida não duplica</h3><p>Cada venda leva um código único. Se a internet cair no meio, o reenvio não cobra nem baixa o estoque de novo.</p></div>
+    <div><h3>Histórico que ninguém apaga</h3><p>Nota cancelada, conta recebida, convite e mudança de acesso ficam gravados com a pessoa e a hora. O sistema não edita nem apaga.</p></div>
     <div><h3>Aceites guardados</h3><p>Contrato e nota automática só valem com o aceite do proprietário, gravado com data e versão do texto.</p></div>
   </div>
 </div></section>
 
 <footer class="band top"><div class="in">
-  <h2>Situação em 29/12/2026</h2>
+  <h2>Situação em 30/12/2026</h2>
   <div class="num">
-    <div><b>113</b><span>rotas do servidor avaliadas, uma a uma</span></div>
-    <div><b>675</b><span>testes automáticos passando</span></div>
-    <div><b>22</b><span>testes das regras do banco passando</span></div>
-    <div><b>1,7 s</b><span>para o link da loja ficar pronto no celular, contra 5,2 s antes. A entrada leva 1,6 s, contra 4,6 s (celular simulado, internet de 1,6 Mb/s)</span></div>
+    <div><b>117</b><span>rotas no servidor</span></div>
+    <div><b>754</b><span>testes automáticos passando</span></div>
+    <div><b>27</b><span>testes das regras do banco passando</span></div>
+    <div><b>1,7 s</b><span>para o link da loja ficar pronto no celular, contra 5,2 s antes. A entrada leva 1,6 s, contra 4,6 s (medido em 29/12, celular simulado, internet de 1,6 Mb/s)</span></div>
   </div>
   <div class="falta"><h3>Ainda não testado com o serviço real</h3>
     <ul><li>Emissão na SEFAZ com o certificado de uma loja</li><li>Pagamento no Mercado Pago e nos bancos das lojas</li><li>Notificação em um celular de verdade</li></ul></div>
@@ -197,6 +200,12 @@ const flows=[
   ['Banco da loja','Recebe o pagamento e avisa o sistema.','ext'],
   ['Servidor','Confere o valor e marca o pedido como pago.','sis'],
   ['Loja','Prepara, entrega e emite a nota.']]],
+ ['Fiado, da venda ao recebimento','O caixa recebe a conta sem abrir o financeiro.',[
+  ['Caixa','Escolhe o cliente e vende no fiado.'],
+  ['Servidor','Confere o limite do cliente e abre a conta a receber.','sis'],
+  ['Cliente','Volta para pagar.'],
+  ['Caixa','Procura a conta, com o nome coberto, e dá baixa.'],
+  ['Servidor','Lança no caixa e registra quem recebeu.','sis']]],
  ['Nota de compra do fornecedor','O sistema procura as notas emitidas contra o CNPJ da loja.',[
   ['SEFAZ','Guarda a nota que o fornecedor emitiu.','ext'],
   ['Servidor','Busca de hora em hora e avisa a loja, na tela e no celular.','sis'],
@@ -212,16 +221,21 @@ const flows=[
   ['Proprietário','Convida a equipe e começa a usar.']]]];
 document.getElementById('flows').innerHTML=flows.map(([t,p,s,n])=>`<div class="flow"><h3>${t}</h3><p>${p}</p><ol>${s.map(([w,d,c])=>`<li class="${c||''}"><b>${w}</b><span>${d}</span></li>`).join('')}</ol>${n?`<p class="nota">${n}</p>`:''}</div>`).join('');
 const perm=[
- ['Vender e abrir ou fechar o caixa','1110'],
- ['Emitir a nota da venda','1110'],
- ['Consultar estoque, lotes e receituário','1111'],
- ['Receber nota de compra e dar entrada','1101'],
- ['Cadastrar produto e mudar preço','1100'],
- ['Cancelar nota fiscal','1100'],
- ['Ver financeiro e fiado','1100'],
- ['Confirmar impostos e ligar a nota automática','1000'],
- ['Equipe, plano e contrato','1000']];
-document.getElementById('perm').innerHTML=perm.map(([t,v])=>`<tr><td>${t}</td>${[...v].map(x=>x==='1'?'<td><i></i><span class="vh">sim</span></td>':'<td><s></s><span class="vh">não</span></td>').join('')}</tr>`).join('');
+ ['Vender, abrir e fechar o caixa',1,1,1,0],
+ ['Emitir a nota da venda',1,1,1,0],
+ ['Consultar estoque e validades',1,1,1,1],
+ ['Receber nota de compra',1,1,0,1],
+ ['Fiado',1,1,'só baixa',0],
+ ['Financeiro e clientes',1,1,0,0],
+ ['Cadastrar produto e mudar preço',1,1,0,0],
+ ['Cancelar, corrigir e devolver nota',1,1,0,0],
+ ['Registrar venda com receita',1,1,0,0],
+ ['Cuidar da equipe',1,'caixa e estoque',0,0],
+ ['Mostrar dados pessoais cobertos',1,1,0,0],
+ ['Ajustar saldo e lote à mão',1,0,0,0],
+ ['Impostos, pagamentos, plano e outras lojas',1,0,0,0]];
+const cell=x=>x===1?'<td><i></i><span class="vh">sim</span></td>':x?`<td><em>${x}</em></td>`:'<td><s></s><span class="vh">não</span></td>';
+document.getElementById('perm').innerHTML=perm.map(([t,...v])=>`<tr><td>${t}</td>${v.map(cell).join('')}</tr>`).join('');
 }
 </script>
 </body>

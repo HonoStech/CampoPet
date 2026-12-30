@@ -104,7 +104,7 @@ test('SEG-04: item com barra no código não leva a emissão da nota para outro 
   const products = `stores/${SYNTHETIC_STORE_1}/products`;
   const issue = (ids: Json, n: number) =>
     h.request('POST', `/api/stores/${SYNTHETIC_STORE_1}/fiscal/nfce/emit`, {
-      token: SYNTHETIC_TOKENS.cashierS1,
+      token: SYNTHETIC_TOKENS.managerS1,
       body: {
         clientTransactionId: `tx_seg_000${n}`,
         orderOrSaleId: `sale_seg_000${n}`,

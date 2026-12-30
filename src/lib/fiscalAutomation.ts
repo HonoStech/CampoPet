@@ -1,5 +1,5 @@
 import { officialIbsCbsRates } from './ibsCbsRates.ts';
-import { formatBRL } from './utils.ts';
+import { formatBRL, roundBrl, todayIsoDate } from './utils.ts';
 import type { FiscalDocument, InboundAcceptanceMode, StoreNotification, TaxRegime } from '../types/domain.ts';
 
 const IBGE_UF_BY_CODE: Record<string, string> = {
@@ -52,30 +52,10 @@ export interface MonthlyXmlAvailability {
   reason: string;
 }
 
-export function getCalendarDateSaoPaulo(now: Date = new Date()): string {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(now);
-    const y = parts.find((p) => p.type === 'year')?.value;
-    const m = parts.find((p) => p.type === 'month')?.value;
-    const d = parts.find((p) => p.type === 'day')?.value;
-    if (y && m && d) return `${y}-${m}-${d}`;
-  } catch {
-    // Fallback para ambiente sem ICU completa
-  }
-  return now.toISOString().slice(0, 10);
-}
-
-export function getCurrentYearMonth(now: Date = new Date()): string {
-  return getCalendarDateSaoPaulo(now).slice(0, 7);
-}
+export { todayIsoDate as getCalendarDateSaoPaulo };
 
 export function getPreviousClosedMonth(now: Date = new Date()): string {
-  const today = getCalendarDateSaoPaulo(now);
+  const today = todayIsoDate(now);
   const year = Number(today.slice(0, 4));
   const month = Number(today.slice(5, 7));
   if (month === 1) {
@@ -105,7 +85,7 @@ export function getMonthlyXmlAvailability(
 
   const availableFromIso = `${nextYear}-${nextMonthStr}-01`;
   const availableFromBr = `01/${nextMonthStr}/${nextYear}`;
-  const todayIso = getCalendarDateSaoPaulo(now);
+  const todayIso = todayIsoDate(now);
   const isAvailable = todayIso >= availableFromIso;
 
   return {
@@ -148,19 +128,9 @@ export function filterFiscalEligibleItems<
   }
 
   const clampedDiscount = Math.min(50, Math.max(0, Number(discountPercent) || 0));
-  const fiscalSubtotalBrl =
-    Math.round(
-      (fiscalItems.reduce((acc, item) => acc + item.qty * item.unitPrice, 0) +
-        Number.EPSILON) *
-        100,
-    ) / 100;
-  const fiscalDiscountBrl =
-    Math.round(((fiscalSubtotalBrl * clampedDiscount) / 100 + Number.EPSILON) * 100) /
-    100;
-  const fiscalTotalBrl = Math.max(
-    0,
-    Math.round((fiscalSubtotalBrl - fiscalDiscountBrl + Number.EPSILON) * 100) / 100,
-  );
+  const fiscalSubtotalBrl = roundBrl(fiscalItems.reduce((acc, item) => acc + item.qty * item.unitPrice, 0));
+  const fiscalDiscountBrl = roundBrl((fiscalSubtotalBrl * clampedDiscount) / 100);
+  const fiscalTotalBrl = Math.max(0, roundBrl(fiscalSubtotalBrl - fiscalDiscountBrl));
 
   return {
     fiscalItems,
@@ -201,6 +171,19 @@ export function computeFiscalItemTotalCents(qty: number, unitPrice: number): num
   // (q * 10^4) * (p * 10^10) = total * 10^14 -> divide por 10^12 para centavos (arredondamento metade para cima)
   const cents = Number((qScaled * pScaled + 500_000_000_000n) / 1_000_000_000_000n);
   return sign < 0 ? -cents : cents;
+}
+
+/** Divide um valor entre os itens na proporção do total de cada um, sem perder centavos. Itens sem preço dividem por igual. */
+export function allocateByWeight(amountBrl: number, weights: number[]): number[] {
+  const parts = weights.some((w) => toCents(w) > 0) ? weights.map(toCents) : weights.map(() => 1);
+  let remaining = toCents(amountBrl);
+  let weightLeft = parts.reduce((acc, w) => acc + w, 0);
+  return parts.map((w) => {
+    const cents = weightLeft > 0 ? Math.round((remaining * w) / weightLeft) : 0;
+    remaining -= cents;
+    weightLeft -= w;
+    return fromCents(cents);
+  });
 }
 
 export interface FiscalAccountingItemInput {
@@ -306,15 +289,7 @@ export function validateAndNormalizeFiscalTotals(params: {
   // Distribui desconto de cabeçalho proporcionalmente nos itens (se informado no cabeçalho e não por item)
   let distributedDiscountsCents = [...rawItemDiscountsCents];
   if (headerDiscountCents > 0 && sumItemDiscountsCents === 0 && subtotalCents > 0) {
-    let remaining = headerDiscountCents;
-    distributedDiscountsCents = rawItemTotalsCents.map((lineCents, idx) => {
-      if (idx === rawItemTotalsCents.length - 1) {
-        return Math.min(lineCents, Math.max(0, remaining));
-      }
-      const share = Math.min(lineCents, Math.floor((lineCents * headerDiscountCents) / subtotalCents));
-      remaining -= share;
-      return share;
-    });
+    distributedDiscountsCents = allocateByWeight(fromCents(headerDiscountCents), rawItemTotalsCents.map(fromCents)).map(toCents);
   } else if (
     params.discountBrl !== undefined &&
     sumItemDiscountsCents > 0 &&
@@ -573,7 +548,7 @@ export function getYearMonthSaoPaulo(issuedAt: string | Date | null | undefined)
   if (!issuedAt) return '';
   if (issuedAt instanceof Date) {
     if (Number.isNaN(issuedAt.getTime())) return '';
-    return getCalendarDateSaoPaulo(issuedAt).slice(0, 7);
+    return todayIsoDate(issuedAt).slice(0, 7);
   }
   const raw = String(issuedAt).trim();
   if (!raw) return '';
@@ -583,7 +558,7 @@ export function getYearMonthSaoPaulo(issuedAt: string | Date | null | undefined)
   }
   const parsed = new Date(raw);
   if (!Number.isNaN(parsed.getTime())) {
-    return getCalendarDateSaoPaulo(parsed).slice(0, 7);
+    return todayIsoDate(parsed).slice(0, 7);
   }
   if (/^\d{4}-\d{2}/.test(raw)) {
     return raw.slice(0, 7);
@@ -700,7 +675,7 @@ export function getDateSaoPaulo(iso: string | null | undefined): string {
   if (!iso) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? '' : getCalendarDateSaoPaulo(date);
+  return Number.isNaN(date.getTime()) ? '' : todayIsoDate(date);
 }
 
 /** Frase para o operador: "emitida" só quando a SEFAZ autorizou. */

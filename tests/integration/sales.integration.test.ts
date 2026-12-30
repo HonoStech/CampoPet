@@ -14,6 +14,8 @@ import {
 } from './harness.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { readXmlBlock, readXmlTag } from '../support/fakeGov.ts';
+import { summarizeEntries } from '../../src/lib/financialSummary.ts';
+import type { FinancialEntry } from '../../src/types/domain.ts';
 
 let h: FiscalIntegrationHarness;
 const STORE = `stores/${SYNTHETIC_STORE_1}`;
@@ -200,6 +202,18 @@ test('VEN-22: uma conta não segura o estoque da loja abrindo pedidos sem parar'
   assert.equal((await createOrder()).status, 201, 'as outras contas continuam comprando');
 });
 
+test('VEN-23: repetir o envio do pedido não mostra ao cliente os dados internos da loja', async () => {
+  const idempotencyKey = nextKey();
+  const { id } = orderOf(await createOrder({ idempotencyKey }));
+  await h.db.doc(`${STORE}/orders/${id}`).update({
+    reviewNote: 'cliente difícil', mpPaymentStatusDetail: 'refund_required', fiscalDocId: 'nota_1',
+    itemsPayload: JSON.stringify([{ variantId: 'item_a', productId: 'prod_item_a', productName: 'Produto', label: 'un', qty: 1, unitPrice: 100, isBulk: false, lots: [{ batchId: 'lote_interno', qty: 1 }] }]),
+  });
+  const again = await createOrder({ idempotencyKey });
+  assert.deepEqual([again.status, again.json?.idempotentReplay, orderOf(again).id], [200, true, id], again.text);
+  for (const secret of ['cliente difícil', 'refund_required', 'nota_1', 'lote_interno']) assert.ok(!again.text.includes(secret), secret);
+});
+
 test('PDV-01: forma de pagamento, desconto e quantidade inválidos são recusados sem baixar estoque', async () => {
   assert.equal((await sell({ paymentMethod: 'fiado' })).status, 400);
   assert.equal((await sell({ discountPercent: 'abc' })).status, 400);
@@ -232,6 +246,24 @@ test('PDV-03: baixa do crediário quita a venda e repetir a baixa não muda a da
   await h.db.doc(`${STORE}/financialEntries/${entry.id}`).update({ paidAt: '2026-01-10' });
   assert.equal((await settle()).status, 200);
   assert.equal((await h.db.doc(`${STORE}/financialEntries/${entry.id}`).get()).data()?.paidAt, '2026-01-10');
+});
+
+test('PDV-33: a baixa do fiado feita pelo caixa fica registrada com a pessoa, uma vez só', async () => {
+  await sell({ paymentMethod: 'crediario', customerId: 'cli_01', customerName: 'Cliente Fiado' });
+  const entry = (await h.db.collection(`${STORE}/financialEntries`).get()).docs[0];
+  for (let i = 0; i < 2; i += 1) {
+    const res = await h.request('POST', `/api/financial/entries/${entry.id}/settle`, {
+      token: SYNTHETIC_TOKENS.cashierS1,
+      body: { storeId: SYNTHETIC_STORE_1, paymentMethod: 'pix' },
+    });
+    assert.equal(res.status, 200, res.text);
+  }
+  const logs = (await h.db.collection(`${STORE}/auditLogs`).get()).docs.map((d) => d.data() as Record<string, unknown>).filter((log) => log.action === 'financial.settle');
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].actorRole, 'cashier');
+  assert.equal(logs[0].entityId, entry.id);
+  assert.match(String(logs[0].summary), /R\$ 100,00 \(Pix\)/);
+  assert.doesNotMatch(String(logs[0].summary), /Cliente Fiado/);
 });
 
 test('PDV-04: caixa inexistente ou fechado devolve 409 com código próprio, não erro 500', async () => {
@@ -505,6 +537,34 @@ test('PDV-28: com o caixa da venda fechado, o dinheiro sai de outro que esteja a
   assert.equal(await stockOf('item_a'), 19, 'recusa não devolve o estoque');
   assert.equal((await undo(sale, 'managerS1', { registerSessionId: 'reg_c' })).status, 200);
   assert.deepEqual([(await register('reg_c')).expectedCashBrl, (await register()).expectedCashBrl], [30, 150]);
+});
+
+test('PDV-32: com o caixa da venda ainda aberto, o dinheiro sai de outro e a venda sai do total do primeiro', async () => {
+  const sale = orderOf(await sell()).id;
+  await openRegister('reg_b', 'Caixa B');
+  await h.db.doc(`${STORE}/registerSessions/reg_b`).update({ expectedCashBrl: 130, totalSalesBrl: 300, salesCount: 3 });
+  assert.equal((await undo(sale, 'managerS1', { registerSessionId: 'reg_b' })).status, 200);
+  const totals = async (id?: string) => {
+    const { expectedCashBrl, totalSalesBrl, salesCount } = await register(id);
+    return [expectedCashBrl, totalSalesBrl, salesCount];
+  };
+  assert.deepEqual(await totals(), [150, 0, 0], 'o dinheiro do caixa da venda não muda');
+  assert.deepEqual(await totals('reg_b'), [30, 300, 3], 'o outro caixa só entrega o dinheiro');
+});
+
+test('FIN-04: fiado já pago e depois desfeito fica no histórico e não conta como receita', async () => {
+  for (const paymentMethod of ['dinheiro', 'pix']) {
+    const sale = orderOf(await sellOnCredit()).id;
+    const entryId = String((await rows('financialEntries')).find((e) => e.saleId === sale)?.id);
+    assert.equal((await settle(entryId, { paymentMethod })).status, 200);
+    assert.equal((await undo(sale)).status, 200);
+    const entry = await read(`financialEntries/${entryId}`);
+    assert.deepEqual([entry.status, entry.amountBrl, entry.paymentMethod], ['pago', 100, paymentMethod]);
+    assert.match(String(entry.refundedAt), /^\d{4}-\d{2}-\d{2}$/);
+  }
+  assert.deepEqual([(await register()).expectedCashBrl, (await register()).totalSalesBrl, (await customer()).creditBalance], [50, 0, 0]);
+  const summary = summarizeEntries((await rows('financialEntries')) as unknown as FinancialEntry[]);
+  assert.deepEqual([summary.settledNet, summary.settledCrediario, summary.openCrediario], [0, 0, 0]);
 });
 
 test('FIN-02: fiado recebido em dinheiro entra no caixa; fora do caixa ou no Pix, não', async () => {

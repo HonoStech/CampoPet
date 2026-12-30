@@ -1,9 +1,10 @@
 import { collection, query, where } from 'firebase/firestore';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { db } from '../lib/firebase.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import type { RegisterSession } from '../types/domain.ts';
 import { FIELD, LABEL, WARNING } from './fiscal/panel.ts';
+import { usePrivacy } from './Privacy.tsx';
 
 interface RegisterSelectProps {
   storeId: string;
@@ -14,6 +15,7 @@ interface RegisterSelectProps {
 
 /** Caixa aberto de onde o dinheiro sai ou em que entra. Com um só aberto, já vem escolhido. */
 export function RegisterSelect({ storeId, label, value, onChange }: RegisterSelectProps) {
+  const { name } = usePrivacy();
   const [open, setOpen] = useState<RegisterSession[] | null>(null);
   useEffect(() => {
     let isStale = false;
@@ -45,7 +47,7 @@ export function RegisterSelect({ storeId, label, value, onChange }: RegisterSele
         {open.length > 1 && <option value="">Escolha o caixa</option>}
         {open.map((register) => (
           <option key={register.id} value={register.id}>
-            {register.registerName} · {register.operatorName}
+            {register.registerName} · {name(register.operatorName)}
           </option>
         ))}
       </select>

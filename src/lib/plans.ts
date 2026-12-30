@@ -3,6 +3,8 @@ import { formatBRL } from './utils.ts';
 
 export const TRIAL_DURATION_DAYS = 20;
 export const TRIAL_UNLOCKED_PLAN: PlanId = 'essential';
+/** Para quem não cuida do plano, no lugar do botão de contratar. */
+export const ASK_OWNER_FOR_PLAN = 'Peça ao proprietário para mudar o plano.';
 
 const FISCAL_ADDON_BRL = 89.9;
 
@@ -45,7 +47,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     id: 'essential',
     name: 'Essential',
     tagline: 'Para agropecuárias e pet shops que emitem NFC-e e NF-e.',
-    badge: 'Mais Popular',
+    badge: 'Para quem emite nota',
     monthlyPriceBrl: 144.4,
     annualMonthlyPriceBrl: 118.9,
     annualTotalBrl: 1426.8,

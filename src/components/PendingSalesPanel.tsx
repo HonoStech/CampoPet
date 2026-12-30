@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import type { OutboxTransactionRecord } from '../lib/offlineDb.ts';
 import { formatBRL } from '../lib/utils.ts';
 import { countLabel, formatDateTimeBR, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';

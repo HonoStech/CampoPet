@@ -4,6 +4,7 @@ import { describeFiscalOutcome } from '../../lib/fiscalAutomation.ts';
 import { formatBRL } from '../../lib/utils.ts';
 import type { FiscalDocument } from '../../types/domain.ts';
 import { CARD, DANGER, FIELD, formatDateTimeBR, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
+import { usePrivacy } from '../Privacy.tsx';
 
 interface LegacyNoteModalProps extends FiscalPanelProps {
   note: FiscalDocument;
@@ -13,6 +14,7 @@ interface LegacyNoteModalProps extends FiscalPanelProps {
 
 /** Nota que o serviço antigo recebeu e não respondeu: só o painel dele diz se ela existe. */
 export const LegacyNoteModal: React.FC<LegacyNoteModalProps> = ({ storeId, note, busy, errorMsg, run, onSettled, onClose }) => {
+  const privacy = usePrivacy();
   const [accessKey, setAccessKey] = useState('');
   const title = `${note.model === '65' ? 'NFC-e' : 'NF-e'} sem resposta do serviço antigo`;
 
@@ -41,7 +43,7 @@ export const LegacyNoteModal: React.FC<LegacyNoteModalProps> = ({ storeId, note,
         </p>
         <p className={`${TEXT} font-semibold`}>
           Venda enviada em {formatDateTimeBR(note.issuedAt)}, {formatBRL(note.totalBrl)}
-          {note.customerName ? `, ${note.customerName}` : ''}. Confira se a data e o valor são os mesmos no painel.
+          {note.customerName ? `, ${privacy.name(note.customerName)}` : ''}. Confira se a data e o valor são os mesmos no painel.
         </p>
         <label className={LABEL}>
           Chave de acesso

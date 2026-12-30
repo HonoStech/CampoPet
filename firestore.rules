@@ -122,11 +122,25 @@ service cloud.firestore {
       );
     }
 
-    function isStoreStockEditor(storeId) {
+    // Quem vende: vê pedidos, clientes, caixa e notas. O estoquista fica de fora.
+    function isStoreSeller(storeId) {
       return (isSuperAdmin() && isDemoStore(storeId)) || (
         hasStoreAccess(storeId)
-        && userDoc().role in ['admin', 'manager', 'stockist', 'cashier']
+        && userDoc().role in ['admin', 'manager', 'cashier']
       );
+    }
+
+    // Quem recebe a nota do fornecedor. O caixa fica de fora.
+    function isStoreReceiver(storeId) {
+      return (isSuperAdmin() && isDemoStore(storeId)) || (
+        hasStoreAccess(storeId)
+        && userDoc().role in ['admin', 'manager', 'stockist']
+      );
+    }
+
+    function canSeeInvite(invite) {
+      return isStoreAdmin(invite.storeId)
+        || (isStoreManagerOrAdmin(invite.storeId) && invite.role in ['cashier', 'stockist']);
     }
 
     function isStoreStaff(storeId) {
@@ -660,10 +674,6 @@ service cloud.firestore {
     }
 
     // 4. Regras de Nivel de Plataforma e Organizacoes SaaS
-    match /test/connection {
-      allow get: if isSignedIn();
-    }
-
     match /billingWebhooks/{eventId} {
       allow read, write: if false;
     }
@@ -671,17 +681,17 @@ service cloud.firestore {
     match /organizations/{orgId} {
       allow get: if isValidId(orgId) && (
         isSuperAdmin() ||
-        isSameOrganization(orgId) ||
+        (isSameOrganization(orgId) && userDoc().role == 'admin') ||
         (orgId == 'org_demo_campopet' && isVerifiedUser())
       );
       allow list: if isSuperAdmin();
       allow write: if false;
 
-      // O plano traz quanto a empresa paga: caixa e estoquista recebem do servidor só o que precisam.
+      // O cadastro da empresa e o plano trazem os dados do dono e quanto ele paga: a equipe recebe do servidor só o que precisa.
       match /subscriptions/{subId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          (isSameOrganization(orgId) && userDoc().role in ['admin', 'manager']) ||
+          (isSameOrganization(orgId) && userDoc().role == 'admin') ||
           (orgId == 'org_demo_campopet' && isVerifiedUser())
         );
         allow write: if false;
@@ -690,7 +700,7 @@ service cloud.firestore {
       match /usageMeters/{meterId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          isSameOrganization(orgId) ||
+          (isSameOrganization(orgId) && userDoc().role == 'admin') ||
           (orgId == 'org_demo_campopet' && isVerifiedUser())
         );
         allow write: if false;
@@ -699,7 +709,7 @@ service cloud.firestore {
       match /invoices/{invoiceId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          (isSameOrganization(orgId) && userDoc().role in ['admin', 'manager'])
+          (isSameOrganization(orgId) && userDoc().role == 'admin')
         );
         allow write: if false;
       }
@@ -715,7 +725,7 @@ service cloud.firestore {
       match /stockTransfers/{transferId} {
         allow get, list: if isValidId(orgId) && (
           isSuperAdmin() ||
-          isSameOrganization(orgId) ||
+          (isSameOrganization(orgId) && userDoc().role == 'admin') ||
           (orgId == 'org_demo_campopet' && isVerifiedUser())
         );
         allow write: if false;
@@ -727,11 +737,11 @@ service cloud.firestore {
       allow get: if isValidId(inviteId) && (
         isSuperAdmin() ||
         (isVerifiedUser() && resource.data.email == authEmailLower()) ||
-        (isVerifiedUser() && resource.data.storeId is string && isStoreAdmin(resource.data.storeId))
+        (isVerifiedUser() && resource.data.storeId is string && canSeeInvite(resource.data))
       );
       allow list: if isSuperAdmin() ||
         (isVerifiedUser() && resource.data.email == authEmailLower()) ||
-        (isVerifiedUser() && resource.data.storeId is string && isStoreAdmin(resource.data.storeId));
+        (isVerifiedUser() && resource.data.storeId is string && canSeeInvite(resource.data));
       allow create: if isValidId(inviteId)
         && isValidStoreInvite(incoming())
         // A loja nova pode vir no mesmo lote que o convite do dono.
@@ -825,17 +835,17 @@ service cloud.firestore {
       }
 
       match /registerSessions/{sessionId} {
-        allow get, list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow get, list: if isValidId(storeId) && (isStoreSeller(storeId) || isDemoPreviewReader(storeId));
         allow write: if false;
       }
 
       match /fiscalDocuments/{docId} {
-        allow get, list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow get, list: if isValidId(storeId) && (isStoreSeller(storeId) || isDemoPreviewReader(storeId));
         allow write: if false;
       }
 
       match /fiscalInbound/{docId} {
-        allow get, list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow get, list: if isValidId(storeId) && (isStoreReceiver(storeId) || isDemoPreviewReader(storeId));
         allow write: if false;
       }
 
@@ -844,8 +854,8 @@ service cloud.firestore {
       }
 
       match /notifications/{notificationId} {
-        allow get: if isValidId(storeId) && isValidId(notificationId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
-        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow get: if isValidId(storeId) && isValidId(notificationId) && (isStoreReceiver(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreReceiver(storeId) || isDemoPreviewReader(storeId));
         allow write: if false;
       }
 
@@ -870,13 +880,13 @@ service cloud.firestore {
       match /settings/main {
         allow get: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId)
-          && isStoreManagerOrAdmin(storeId)
+          && isStoreAdmin(storeId)
           && isValidStoreMainSettings(incoming())
           && incoming().updatedByUid == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(storeId)
-          && isStoreManagerOrAdmin(storeId)
+          && isStoreAdmin(storeId)
           && isValidStoreMainSettings(incoming())
           && incoming().updatedByUid == request.auth.uid
           && incoming().createdAt == existing().createdAt
@@ -962,6 +972,8 @@ service cloud.firestore {
         allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId) && isValidId(variantId)
           && isStoreManagerOrAdmin(storeId)
+          // Saldo inicial é ajuste de estoque: só o dono. O gerente cadastra com zero e a nota do fornecedor dá a entrada.
+          && (isStoreAdmin(storeId) || (incoming().stockQty == 0 && incoming().reservedQty == 0))
           && isValidProductVariant(incoming())
           && (
             exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId)) ||
@@ -975,8 +987,9 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            isStoreManagerOrAdmin(storeId) ||
-            (isStoreStockEditor(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'costPrice', 'marginPercent', 'manualEntry', 'excludeFromFiscal', 'updatedAt']))
+            isStoreAdmin(storeId) ||
+            // O gerente muda cadastro e preço, e não o saldo.
+            (isStoreManagerOrAdmin(storeId) && !incoming().diff(existing()).affectedKeys().hasAny(['stockQty', 'reservedQty', 'manualEntry', 'excludeFromFiscal']))
           );
         allow delete: if isValidId(storeId) && isValidId(variantId) && isStoreAdmin(storeId);
       }
@@ -985,7 +998,7 @@ service cloud.firestore {
         allow get: if isValidId(storeId) && isValidId(batchId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId) && isValidId(batchId)
-          && isStoreStockEditor(storeId)
+          && isStoreAdmin(storeId)
           && isValidBatch(incoming())
           && (
             exists(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId)) ||
@@ -999,15 +1012,7 @@ service cloud.firestore {
           && incoming().productId == existing().productId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && (
-            isStoreManagerOrAdmin(storeId) ||
-            (
-              isStoreStockEditor(storeId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'status', 'manualEntry', 'excludeFromFiscal', 'updatedAt'])
-              && !(existing().status == 'vencido' && incoming().status == 'ativo')
-              && incoming().quantity <= existing().initialQty
-            )
-          );
+          && isStoreAdmin(storeId);
         allow delete: if isValidId(storeId) && isValidId(batchId) && isStoreAdmin(storeId);
       }
 
@@ -1015,17 +1020,17 @@ service cloud.firestore {
         allow get: if isValidId(storeId) && isValidId(movementId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId) && isValidId(movementId)
-          && isStoreStockEditor(storeId)
+          && isStoreAdmin(storeId)
           && isValidStockMovement(incoming())
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
 
       match /customers/{customerId} {
-        allow get: if isValidId(storeId) && isValidId(customerId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
-        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow get: if isValidId(storeId) && isValidId(customerId) && (isStoreSeller(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreSeller(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId) && isValidId(customerId)
-          && isStoreStaff(storeId)
+          && isStoreManagerOrAdmin(storeId)
           && isValidCustomer(incoming())
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -1033,21 +1038,14 @@ service cloud.firestore {
           && isValidCustomer(incoming())
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && (
-            isStoreManagerOrAdmin(storeId) ||
-            (isStoreStaff(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'whatsapp', 'email', 'cep', 'street', 'number', 'complement',
-              'neighborhood', 'city', 'state', 'ruralReference', 'marketingConsent',
-              'consentDate', 'consentOrigin', 'notes', 'updatedAt'
-            ]))
-          );
+          && isStoreManagerOrAdmin(storeId);
         allow delete: if isValidId(storeId) && isValidId(customerId) && isStoreAdmin(storeId);
 
         match /animals/{animalId} {
-          allow get: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
-          allow list: if isValidId(storeId) && isValidId(customerId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+          allow get: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId) && (isStoreManagerOrAdmin(storeId) || isDemoPreviewReader(storeId));
+          allow list: if isValidId(storeId) && isValidId(customerId) && (isStoreManagerOrAdmin(storeId) || isDemoPreviewReader(storeId));
           allow create: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId)
-            && isStoreStaff(storeId)
+            && isStoreManagerOrAdmin(storeId)
             && (
               exists(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId)) ||
               existsAfter(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId))
@@ -1057,7 +1055,7 @@ service cloud.firestore {
             && incoming().createdAt == request.time
             && incoming().updatedAt == request.time;
           allow update: if isValidId(storeId) && isValidId(customerId) && isValidId(animalId)
-            && isStoreStaff(storeId)
+            && isStoreManagerOrAdmin(storeId)
             && isValidAnimal(incoming())
             && incoming().customerId == existing().customerId
             && incoming().createdAt == existing().createdAt
@@ -1066,10 +1064,10 @@ service cloud.firestore {
         }
 
         match /ruralProperties/{propertyId} {
-          allow get: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
-          allow list: if isValidId(storeId) && isValidId(customerId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+          allow get: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId) && (isStoreManagerOrAdmin(storeId) || isDemoPreviewReader(storeId));
+          allow list: if isValidId(storeId) && isValidId(customerId) && (isStoreManagerOrAdmin(storeId) || isDemoPreviewReader(storeId));
           allow create: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId)
-            && isStoreStaff(storeId)
+            && isStoreManagerOrAdmin(storeId)
             && (
               exists(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId)) ||
               existsAfter(/databases/$(database)/documents/stores/$(storeId)/customers/$(customerId))
@@ -1079,7 +1077,7 @@ service cloud.firestore {
             && incoming().createdAt == request.time
             && incoming().updatedAt == request.time;
           allow update: if isValidId(storeId) && isValidId(customerId) && isValidId(propertyId)
-            && isStoreStaff(storeId)
+            && isStoreManagerOrAdmin(storeId)
             && isValidRuralProperty(incoming())
             && incoming().customerId == existing().customerId
             && incoming().createdAt == existing().createdAt
@@ -1089,10 +1087,10 @@ service cloud.firestore {
       }
 
       match /controlledDispensing/{recordId} {
-        allow get: if isValidId(storeId) && isValidId(recordId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
-        allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
+        allow get: if isValidId(storeId) && isValidId(recordId) && (isStoreManagerOrAdmin(storeId) || isDemoPreviewReader(storeId));
+        allow list: if isValidId(storeId) && (isStoreManagerOrAdmin(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId) && isValidId(recordId)
-          && isStoreStaff(storeId)
+          && isStoreManagerOrAdmin(storeId)
           && isValidControlledDispensing(incoming())
           && exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId))
           && exists(/databases/$(database)/documents/stores/$(storeId)/customers/$(incoming().customerId))
@@ -1116,17 +1114,17 @@ service cloud.firestore {
 
       match /orders/{orderId} {
         allow get: if isValidId(storeId) && isValidId(orderId) && (
-          isStoreStaff(storeId) ||
+          isStoreSeller(storeId) ||
           (isVerifiedUser() && isDemoStore(storeId) && (existing().customerUid == request.auth.uid || existing().isDemoShowcase == true)) ||
           (hasStoreAccess(storeId) && existing().customerUid == request.auth.uid)
         );
-        allow list: if isStoreStaff(storeId) ||
+        allow list: if isStoreSeller(storeId) ||
           (isVerifiedUser() && isDemoStore(storeId) && (resource.data.customerUid == request.auth.uid || resource.data.isDemoShowcase == true)) ||
           (hasStoreAccess(storeId) && resource.data.customerUid == request.auth.uid);
         // Pedido nasce e muda só pelo servidor, que cuida do estoque, do pagamento e da nota.
         // A demonstração recebe daqui os pedidos de exemplo.
         allow create: if isValidId(storeId) && isValidId(orderId)
-          && isDemoStore(storeId) && isStoreStaff(storeId)
+          && isDemoStore(storeId) && isStoreSeller(storeId)
           && isValidStoreOrder(incoming())
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -1139,11 +1137,11 @@ service cloud.firestore {
 
       match /subscriptions/{subId} {
         allow get: if isValidId(storeId) && isValidId(subId) && (
-          isStoreStaff(storeId) ||
+          isStoreSeller(storeId) ||
           (isVerifiedUser() && isDemoStore(storeId) && (existing().customerUid == request.auth.uid || existing().isDemoShowcase == true)) ||
           (hasStoreAccess(storeId) && existing().customerUid == request.auth.uid)
         );
-        allow list: if isStoreStaff(storeId) ||
+        allow list: if isStoreSeller(storeId) ||
           (isVerifiedUser() && isDemoStore(storeId) && (resource.data.customerUid == request.auth.uid || resource.data.isDemoShowcase == true)) ||
           (hasStoreAccess(storeId) && resource.data.customerUid == request.auth.uid);
         allow create: if isValidId(storeId) && isValidId(subId)
@@ -1151,7 +1149,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            isStoreStaff(storeId) ||
+            isStoreSeller(storeId) ||
             (isVerifiedUser() && isDemoStore(storeId) && incoming().customerUid == request.auth.uid && incoming().isDemoShowcase == false) ||
             (hasStoreAccess(storeId) && incoming().customerUid == request.auth.uid && incoming().isDemoShowcase == false)
           );
@@ -1162,7 +1160,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            isStoreStaff(storeId) ||
+            isStoreSeller(storeId) ||
             (
               isVerifiedUser()
               && (isDemoStore(storeId) || hasStoreAccess(storeId))

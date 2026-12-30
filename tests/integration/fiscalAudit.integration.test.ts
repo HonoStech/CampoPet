@@ -34,7 +34,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { allocateByWeight, splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
+import { allocateByWeight } from '../../src/lib/fiscalAutomation.ts';
+import { splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
 import { preparePrintableXml } from '../../server/sefaz/danfe.ts';
 import { readA1Certificate } from '../../server/sefaz/certificate.ts';
 import { isOrdinaryPurchase, readDistributedDocuments } from '../../server/sefaz/inboundXml.ts';
@@ -1807,7 +1808,7 @@ test('FIS-82: gerente não rebaixa produção para teste, downloadXml serve dene
   // 1. Apenas proprietário (admin) pode sair de produção; número acima de 999.999.999 é recusado.
   await setFiscal({ environment: 'producao' });
   const mgrDowngrade = await h.request('PUT', `${API}/config`, { token: SYNTHETIC_TOKENS.managerS1, body: { environment: 'homologacao' } });
-  assert.deepEqual([mgrDowngrade.status, mgrDowngrade.json?.error], [403, 'FISCAL_PRODUCTION_OWNER_ONLY']);
+  assert.deepEqual([mgrDowngrade.status, mgrDowngrade.json?.error], [403, 'FORBIDDEN']);
   const tooHigh = await h.request('PUT', `${API}/config`, { token: admin, body: { nfceNextNumber: 1_000_000_000 } });
   assert.deepEqual([tooHigh.status, tooHigh.json?.error], [400, 'FISCAL_NUMBER_INVALID']);
   const ownerDowngrade = await h.request('PUT', `${API}/config`, { token: admin, body: { environment: 'homologacao' } });

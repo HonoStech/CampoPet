@@ -8,6 +8,8 @@ import {
 import {
   CheckCircle2,
   CreditCard,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   KeyRound,
   Lock,
@@ -16,12 +18,12 @@ import {
   Store,
   Users,
 } from 'lucide-react';
-import { Eye, EyeOff } from 'lucide-react';
 import { fetchStoreFiscalConfig, updateStoreFiscalConfig } from '../lib/apiClient.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db } from '../lib/firebase.ts';
 import { maskCnpj } from '../lib/masking.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { can } from '../lib/permissions.ts';
 import { trackedGetDoc } from '../lib/queryMetrics.ts';
 import { AuditList } from './AuditList.tsx';
 import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
@@ -61,6 +63,14 @@ interface SettingsAccessViewProps {
 
 type SettingsTab = 'store' | 'team' | 'payments' | 'security' | 'audit';
 
+const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Store; isOwnerOnly?: boolean }> = [
+  { id: 'store', label: 'Dados da Loja & Tributação', icon: Store, isOwnerOnly: true },
+  { id: 'team', label: 'Equipe', icon: Users },
+  { id: 'payments', label: 'Pagamentos', icon: CreditCard, isOwnerOnly: true },
+  { id: 'security', label: 'Segurança', icon: KeyRound },
+  { id: 'audit', label: 'Auditoria (Admin)', icon: ShieldCheck, isOwnerOnly: true },
+];
+
 /** Campos que a regra do banco exige no cadastro e que nenhuma tela mostra. */
 const HIDDEN_SETTINGS = {
   inactivityActiveDays: 30,
@@ -89,17 +99,18 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   onNavigate,
   onRefresh,
 }) => {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('store');
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const isAdmin = effectiveRole === 'admin';
-  const canEditStore = effectiveRole === 'admin' || effectiveRole === 'manager';
+  /** Dados da loja, pagamentos e auditoria são do dono. O gerente abre a equipe e a própria segurança. */
+  const isAdmin = can(effectiveRole, 'ownStore');
+  const [chosenTab, setActiveTab] = useState<SettingsTab>('store');
+  const tabs = TABS.filter((tab) => isAdmin || !tab.isOwnerOnly);
+  const activeTab = tabs.some((tab) => tab.id === chosenTab) ? chosenTab : tabs[0].id;
   const [revealCnpj, setRevealCnpj] = useState(false);
 
   const handleRevealCnpjTemporarily = async () => {
-    if (!isAdmin) return;
     if (revealCnpj) {
       setRevealCnpj(false);
       return;
@@ -158,6 +169,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   };
 
   useEffect(() => {
+    if (!isAdmin) return;
     let isStale = false;
     fetchStoreFiscalConfig(storeId)
       .then(({ config }) => {
@@ -171,11 +183,10 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
     return () => {
       isStale = true;
     };
-  }, [storeId, loadAttempt]);
+  }, [storeId, loadAttempt, isAdmin]);
 
   const handleSaveStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditStore) return;
     setFeedback(null);
     setErrorBanner(null);
     if (!city.code) {
@@ -254,7 +265,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             Configurações e equipe
           </h1>
           <p className="mt-1 text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
-            Dados da unidade, equipe e formas de pagamento.
+            {isAdmin ? 'Dados da unidade, equipe e formas de pagamento.' : 'Equipe da loja e a segurança da sua conta.'}
           </p>
         </div>
 
@@ -268,14 +279,16 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               <FileSpreadsheet className="h-3.5 w-3.5 text-[#3D4C20] dark:text-[#A9C27B]" />
               Hub Fiscal
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('billing')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
-            >
-              <CreditCard className="h-3.5 w-3.5" />
-              Meu Plano &amp; Uso
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => onNavigate('billing')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                Meu Plano &amp; Uso
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -295,20 +308,14 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       )}
 
       <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-1.5">
-        {[
-          { id: 'store', label: 'Dados da Loja & Tributação', icon: Store },
-          { id: 'team', label: 'Equipe', icon: Users },
-          { id: 'payments', label: 'Pagamentos', icon: CreditCard },
-          { id: 'security', label: 'Segurança', icon: KeyRound },
-          { id: 'audit', label: 'Auditoria (Admin)', icon: ShieldCheck },
-        ].map((tab) => {
+        {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
           return (
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id as SettingsTab)}
+              onClick={() => setActiveTab(tab.id)}
               className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 active
                   ? 'bg-[#3D4C20] text-[#FFFDF7]'
@@ -340,7 +347,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               </label>
               <input
                 type="text"
-                disabled={!canEditStore}
                 value={storeForm.storeName}
                 onChange={(e) =>
                   setStoreForm({ ...storeForm, storeName: e.target.value })
@@ -353,7 +359,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                 <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
                   CNPJ
                 </label>
-                {isAdmin && storeForm.cnpj && (
+                {storeForm.cnpj && (
                   <button
                     type="button"
                     onClick={handleRevealCnpjTemporarily}
@@ -372,7 +378,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               ) : (
                 <input
                   type="text"
-                  disabled={!canEditStore}
                   value={storeForm.cnpj}
                   onChange={(e) =>
                     setStoreForm({ ...storeForm, cnpj: e.target.value })
@@ -385,7 +390,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
           </div>
 
           <div className="border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
-            <CityPicker value={city} onChange={setCity} disabled={!canEditStore || !isCityLoaded} />
+            <CityPicker value={city} onChange={setCity} disabled={!isCityLoaded} />
             <p className="mt-1 text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
               O estado define a SEFAZ e o ICMS das notas de produto. O município define o ISS e as regras da nota de serviço.
             </p>
@@ -411,7 +416,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               </label>
               <input
                 type="text"
-                disabled={!canEditStore}
                 value={storeForm.stateRegistration}
                 onChange={(e) =>
                   setStoreForm({
@@ -427,7 +431,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
                 Regime tributário
               </label>
               <select
-                disabled={!canEditStore}
                 value={storeForm.taxRegime}
                 onChange={(e) =>
                   setStoreForm({
@@ -447,21 +450,15 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
             </div>
           </div>
 
-          {canEditStore ? (
-            <div className="flex justify-end border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
-              <button
-                type="submit"
-                disabled={saving}
-                className="rounded-lg bg-[#3D4C20] px-5 py-2.5 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-              >
-                {saving ? 'Salvando...' : 'Salvar configurações'}
-              </button>
-            </div>
-          ) : (
-            <p className="text-xs text-[#964427]">
-              Somente Gerente ou Administrador podem alterar configurações da loja.
-            </p>
-          )}
+          <div className="flex justify-end border-t border-[#DFD6BE] dark:border-[#323A27] pt-4">
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-[#3D4C20] px-5 py-2.5 text-sm font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+            >
+              {saving ? 'Salvando...' : 'Salvar configurações'}
+            </button>
+          </div>
           </form>
         </div>
       )}
@@ -481,23 +478,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       {/* ABA 3: Pagamentos */}
       {activeTab === 'payments' && (
         <div className="space-y-6">
-          {!isAdmin ? (
-            <div className="flex items-start gap-3 rounded-lg border border-[#B55835]/30 bg-[#F8E9DF] dark:bg-[#341E17] p-5 text-sm text-[#964427] dark:text-[#F2A990]">
-              <Lock className="mt-0.5 h-5 w-5 shrink-0" />
-              <div>
-                <p className="font-semibold">Acesso restrito ao Proprietário / Admin</p>
-                <p className="mt-1 text-xs">
-                  O perfil atual ({ROLE_LABELS[effectiveRole]}) não tem permissão para alterar parâmetros de integração.
-                </p>
-              </div>
-            </div>
-          ) : (
-            <PaymentGatewaySelectorPanel
-              storeId={storeId}
-              isAdmin={isAdmin}
-              onChanged={onRefresh}
-            />
-          )}
+          <PaymentGatewaySelectorPanel storeId={storeId} onChanged={onRefresh} />
         </div>
       )}
 
@@ -506,14 +487,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       {/* ABA 5: Auditoria */}
       {activeTab === 'audit' && (
         <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-6">
-          {isAdmin ? (
-            <AuditList rows={auditLogs} describeActor={(log) => ROLE_LABELS[(log.actorRole as UserRole) || 'admin']} />
-          ) : (
-            <div className="flex items-center gap-2 text-sm text-[#964427]">
-              <Lock className="h-4 w-4" />
-              Registro de auditoria disponível apenas para o Administrador.
-            </div>
-          )}
+          <AuditList rows={auditLogs} describeActor={(log) => ROLE_LABELS[(log.actorRole as UserRole) || 'admin']} />
         </div>
       )}
     </div>

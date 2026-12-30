@@ -14,20 +14,18 @@ import {
   normalizeAndValidateOrderItems,
   OrderValidationError,
   resolveStoreDiscounts,
-  roundBrl,
-  roundQty,
   type RequestedOrderItemInput,
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
-import { sortNewestOrders } from '../src/lib/utils.ts';
+import { maskApiKey } from '../src/lib/masking.ts';
+import { can } from '../src/lib/permissions.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
-import { formatBRL, formatDateBR, formatQty } from '../src/lib/utils.ts';
+import { addDaysIsoDate, formatBRL, formatDateBR, formatQty, isRealIsoDate, roundBrl, sortNewestOrders, todayIsoDate } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
   BillingInvoice,
   CatalogCategory,
-  Customer,
   FinancialEntry,
   FiscalDocument,
   OrderLineItem,
@@ -42,9 +40,7 @@ import type {
   StoreMainSettings,
   StoreOrder,
   StoreTenant,
-  TaxRegime,
   UserProfile,
-  UserRole,
 } from '../src/types/domain.ts';
 import {
   assertEntitlementForStore,
@@ -85,6 +81,7 @@ import { registerFiscalRoutes } from './routes/fiscalRoutes.ts';
 import { registerPaymentRoutes } from './routes/paymentRoutes.ts';
 import { registerPurchaseRoutes } from './routes/purchaseRoutes.ts';
 import { registerTaxRoutes } from './routes/taxRoutes.ts';
+import { registerCreditRoutes } from './routes/creditRoutes.ts';
 import { registerTeamRoutes } from './routes/teamRoutes.ts';
 import { registerPushRoutes } from './routes/pushRoutes.ts';
 import type { CallerAccessResult, RouteContext } from './routes/routeContext.ts';
@@ -170,21 +167,6 @@ function orderForCustomer(id: string, order: Omit<StoreOrder, 'id'>): StoreOrder
 const MY_ORDERS_READ = 300;
 const MY_ORDERS_SHOWN = 30;
 
-function todayIsoSaoPaulo(date = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date);
-}
-
-function addDaysIso(iso: string, days: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days));
-  return dt.toISOString().slice(0, 10);
-}
-
 /** Número de venda com data: quatro dígitos aleatórios sozinhos se repetiam em poucas centenas de vendas. */
 function makeOrderNumber(prefix: 'PDV' | 'PED', isoDate: string): string {
   const suffix = crypto.randomInt(0, 36 ** 4).toString(36).toUpperCase().padStart(4, '0');
@@ -211,7 +193,8 @@ function offlineSaleTime(raw: unknown): Date | null {
 
 const PDV_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const;
 const FINANCIAL_PAYMENT_METHODS = [...PDV_PAYMENT_METHODS, 'boleto'] as const;
-const SETTLE_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'boleto'] as const;
+const SETTLE_PAYMENT_LABELS = { dinheiro: 'dinheiro', pix: 'Pix', debito: 'débito', credito: 'crédito', boleto: 'boleto' };
+const SETTLE_PAYMENT_METHODS = Object.keys(SETTLE_PAYMENT_LABELS) as Array<keyof typeof SETTLE_PAYMENT_LABELS>;
 const ONLINE_PAYMENT_METHODS = ['pix', 'cartao', 'dinheiro', 'debito', 'boleto'] as const;
 
 function sendErrorResponse(
@@ -401,7 +384,7 @@ async function restoreOrderStockInTx(
     const current = snap.data() as ProductVariant;
     const previousQty = Number(current.stockQty || 0);
     const returnedQty = Number(line.stockTaken ?? line.qty ?? 0);
-    const newQty = roundQty(previousQty + returnedQty);
+    const newQty = roundQty3(previousQty + returnedQty);
     tx.update(snap.ref, {
       stockQty: newQty,
       updatedAt: FieldValue.serverTimestamp(),
@@ -742,6 +725,7 @@ export function createApiApp(): express.Express {
   registerPurchaseRoutes(app, routeContext);
   registerTaxRoutes(app, routeContext);
   registerTeamRoutes(app, routeContext);
+  registerCreditRoutes(app, routeContext);
   registerPaymentRoutes(app, routeContext);
   registerContractRoutes(app, routeContext);
 
@@ -762,12 +746,12 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'FORBIDDEN', message: 'Loja temporariamente suspensa.', correlationId });
         return;
       }
-      // Cliente da loja virtual não vê nada da empresa. Da equipe, só quem administra vê as cobranças.
+      // Cliente da loja virtual não vê nada da empresa. Da equipe, só o dono vê cobranças, preço e filiais.
       if (effectiveRole === 'customer' && !store.isDemo) {
         res.status(403).json({ error: 'FORBIDDEN', message: 'Só a equipe da loja vê o plano.', correlationId });
         return;
       }
-      const isManaging = store.isDemo || effectiveRole === 'admin' || effectiveRole === 'manager';
+      const isManaging = store.isDemo || can(effectiveRole, 'ownStore');
       if (req.query.check === '1' && isManaging && store.organizationId) await refreshOpenInvoices(store.organizationId, correlationId);
 
       const state = await ensureOrganizationStateForStore(storeId);
@@ -783,7 +767,7 @@ export function createApiApp(): express.Express {
               .then((s) => s.docs)
           : [],
         effectiveRole === 'admin' && !store.isDemo ? listContracts(state.organization.id) : [],
-        isManaging ? readTeam(state.organization.id, storeId) : null,
+        isManaging || can(effectiveRole, 'team') ? readTeam(state.organization.id, storeId) : null,
         isManaging
           ? adminDb
               .collection('stores')
@@ -796,12 +780,17 @@ export function createApiApp(): express.Express {
       const activeStores = storeDocs
         .map((d) => ({ ...(d.data() as Omit<StoreTenant, 'id'>), id: d.id }))
         .filter((s) => s.status !== 'suspended');
-      // Caixa e estoquista precisam saber se o plano está em dia, e não quanto a empresa paga.
-      const { monthlyRecurringBrl, addonsBrl, endRequest, replaced, ...planOnly } = state.subscription;
+      // O resto da equipe precisa saber se o plano está em dia, e não quanto a empresa paga nem os dados do dono.
+      const { id, name, slug, isDemo, pricingMode } = state.organization;
+      const {
+        monthlyRecurringBrl, addonsBrl, endRequest, replaced, mpPreapprovalId, mpLastPaymentId, preapprovalsToCancel, contractId, chainId,
+        ...planOnly
+      } = state.subscription;
 
       res.status(200).json({
-        organization: state.organization,
-        subscription: isManaging ? { ...planOnly, monthlyRecurringBrl, addonsBrl, endRequest, replaced } : planOnly,
+        organization: isManaging ? state.organization : { id, name, slug, isDemo, pricingMode },
+        // O aviso de vencimento só precisa saber se há cobrança automática no cartão, não qual é.
+        subscription: isManaging ? state.subscription : { ...planOnly, mpPreapprovalId: maskApiKey(mpPreapprovalId) },
         usage: team ? { ...state.usage, activeUsersCount: countSeats(team) } : state.usage,
         quotas: {
           ...quotas,
@@ -814,8 +803,7 @@ export function createApiApp(): express.Express {
         contracts,
         isStoreSuspended: store.status === 'suspended',
         suspensionReason: store.status === 'suspended' ? store.suspensionReason || '' : '',
-        // Só o administrador entra nas filiais. O gerente transfere estoque para elas: basta saber o nome.
-        stores: store.isDemo || effectiveRole === 'admin' ? activeStores : [store],
+        stores: isManaging ? activeStores : [{ id: storeId, name: store.name }],
         transferTargets: activeStores.filter((s) => s.id !== storeId).map(({ id, name }) => ({ id, name })),
         correlationId,
       });
@@ -910,16 +898,8 @@ export function createApiApp(): express.Express {
           addons: sanitizedAddons,
         });
 
-        const todayIso = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'America/Sao_Paulo',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-        }).format(new Date());
-        const [ty, tm, td] = todayIso.split('-').map(Number);
-        const trialEndIso = new Date(Date.UTC(ty, (tm || 1) - 1, (td || 1) + 20))
-          .toISOString()
-          .slice(0, 10);
+        const todayIso = todayIsoDate();
+        const trialEndIso = addDaysIsoDate(todayIso, 20);
 
         if (status === 'trialing') {
           await adminDb.doc(`organizations/${organization.id}/subscriptions/current`).update({
@@ -1081,15 +1061,8 @@ export function createApiApp(): express.Express {
     actorName: string,
     forceReset: boolean,
   ): Promise<void> {
-    const todayIso = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date());
-    const [ty, tm, td] = todayIso.split('-').map(Number);
-    const addDays = (delta: number) =>
-      new Date(Date.UTC(ty, (tm || 1) - 1, (td || 1) + delta)).toISOString().slice(0, 10);
+    const todayIso = todayIsoDate();
+    const addDays = (delta: number) => addDaysIsoDate(todayIso, delta);
 
     const [finSnap, fiscSnap, regSnap, trfSnap] = await Promise.all([
       adminDb.collection(`stores/${storeId}/financialEntries`).limit(1).get(),
@@ -1346,11 +1319,7 @@ export function createApiApp(): express.Express {
       }
 
       const access = await resolveCallerAccess(decoded, storeId);
-      if (
-        access.effectiveRole !== 'admin' &&
-        access.effectiveRole !== 'manager' &&
-        access.effectiveRole !== 'cashier'
-      ) {
+      if (!can(access.effectiveRole, 'sell')) {
         res.status(403).json({
           error: 'FORBIDDEN',
           message: 'Seu perfil não tem permissão para abrir caixa PDV.',
@@ -1441,7 +1410,7 @@ export function createApiApp(): express.Express {
           return;
         }
         const access = await resolveCallerAccess(decoded, storeId);
-        if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+        if (!can(access.effectiveRole, 'sell')) {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
@@ -1520,7 +1489,7 @@ export function createApiApp(): express.Express {
           return;
         }
         const access = await resolveCallerAccess(decoded, storeId);
-        if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+        if (!can(access.effectiveRole, 'sell')) {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
@@ -1617,7 +1586,7 @@ export function createApiApp(): express.Express {
       }
 
       const access = await resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+      if (!can(access.effectiveRole, 'sell')) {
         res.status(403).json({
           error: 'FORBIDDEN',
           message: 'Apenas operadores de PDV, gerentes ou administradores finalizam vendas no balcão.',
@@ -1690,7 +1659,7 @@ export function createApiApp(): express.Express {
       // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
       const soldAt = offlineSaleTime(body.createdOfflineAt);
       const isOfflineReplay = soldAt !== null;
-      const today = soldAt ? todayIsoSaoPaulo(soldAt) : todayIsoSaoPaulo();
+      const today = soldAt ? todayIsoDate(soldAt) : todayIsoDate();
 
       const txRes = await adminDb.runTransaction(async (tx) => {
         const idempSnap = await tx.get(idempRef);
@@ -1874,7 +1843,7 @@ export function createApiApp(): express.Express {
           if (!isOfflineReplay) {
             throw new OrderValidationError(
               'CREDIT_LIMIT_EXCEEDED',
-              `Venda acima do limite de crédito do cliente (${detail}). Receba parte da dívida, use outra forma de pagamento ou peça ao gerente para rever o limite.`,
+              `Venda acima do limite de crédito do cliente (${detail}). Dê baixa em uma conta em aberto dele, use outra forma de pagamento ou peça ao gerente para rever o limite.`,
               422,
             );
           }
@@ -1966,7 +1935,7 @@ export function createApiApp(): express.Express {
             saleId: orderId,
             paymentMethod: 'crediario',
             amountBrl: totalBrl,
-            dueDate: addDaysIso(today, 30),
+            dueDate: addDaysIsoDate(today, 30),
             status: 'pendente',
             createdByUid: decoded.uid,
           };
@@ -2144,7 +2113,7 @@ export function createApiApp(): express.Express {
           ? `Retirada na loja · ${store.cityUf}`.slice(0, 240)
           : rawAddress;
 
-      const today = todayIsoSaoPaulo();
+      const today = todayIsoDate();
       const orderNumber = makeOrderNumber('PED', today);
       const paymentSettings = await adminDb.doc(`stores/${storeId}/settings/payments`).get();
       const { pixDiscountPercent, recurringDiscountPercent } = resolveStoreDiscounts(paymentSettings.data());
@@ -2232,7 +2201,7 @@ export function createApiApp(): express.Express {
 
         for (const line of pricing.lineItems) {
           const variant = variantsById.get(line.variantId)!;
-          const newQty = roundQty(variant.stockQty - line.qty);
+          const newQty = roundQty3(variant.stockQty - line.qty);
           tx.update(adminDb.doc(`stores/${storeId}/productVariants/${line.variantId}`), {
             stockQty: newQty,
             updatedAt: FieldValue.serverTimestamp(),
@@ -2304,7 +2273,7 @@ export function createApiApp(): express.Express {
             frequencyDays,
             status: 'ativa',
             paymentMethod: paymentMethod === 'pix' ? 'pix_automatico' : 'cartao',
-            nextDeliveryDate: addDaysIso(today, frequencyDays),
+            nextDeliveryDate: addDaysIsoDate(today, frequencyDays),
             isDemoShowcase: false,
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
@@ -2332,7 +2301,7 @@ export function createApiApp(): express.Express {
 
       res.status(txResult.idempotentReplay ? 200 : 201).json({
         idempotentReplay: txResult.idempotentReplay,
-        order: txResult.order,
+        order: orderForCustomer(txResult.order.id, txResult.order),
         subscriptionId: txResult.subscriptionId,
         correlationId,
       });
@@ -2523,7 +2492,7 @@ export function createApiApp(): express.Express {
         return;
       }
       const access = await resolveCallerAccess(decoded, storeId);
-      if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+      if (!can(access.effectiveRole, 'finance')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
@@ -2542,8 +2511,8 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Informe um valor maior que zero.', correlationId });
         return;
       }
-      const dueDate = String(body.dueDate || todayIsoSaoPaulo()).slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || Number.isNaN(Date.parse(dueDate))) {
+      const dueDate = String(body.dueDate || todayIsoDate()).slice(0, 10);
+      if (!isRealIsoDate(dueDate)) {
         res.status(400).json({ error: 'INVALID_DUE_DATE', message: 'Data de vencimento inválida.', correlationId });
         return;
       }
@@ -2573,7 +2542,7 @@ export function createApiApp(): express.Express {
         amountBrl,
         dueDate,
         status: body.status === 'pago' ? 'pago' : 'pendente',
-        ...(body.status === 'pago' ? { paidAt: todayIsoSaoPaulo() } : {}),
+        ...(body.status === 'pago' ? { paidAt: todayIsoDate() } : {}),
         createdByUid: decoded.uid,
       };
       await adminDb.runTransaction(async (tx) => {
@@ -2615,7 +2584,7 @@ export function createApiApp(): express.Express {
         }
         const isOutsideRegister = req.body?.isOutsideRegister === true;
         const access = await resolveCallerAccess(decoded, storeId);
-        if (access.effectiveRole === 'customer' || access.effectiveRole === 'stockist') {
+        if (!can(access.effectiveRole, 'settleCredit')) {
           res.status(403).json({ error: 'FORBIDDEN', correlationId });
           return;
         }
@@ -2626,6 +2595,11 @@ export function createApiApp(): express.Express {
           return;
         }
         const entryData = entrySnap.data() as FinancialEntry;
+        // O caixa recebe o fiado do cliente. Conta da loja, a pagar ou a receber, é com a gerência.
+        if (entryData.type !== 'crediario' && !can(access.effectiveRole, 'finance')) {
+          res.status(403).json({ error: 'FORBIDDEN', message: 'O caixa dá baixa só no fiado.', correlationId });
+          return;
+        }
         await assertEntitlementForStore(
           storeId,
           {
@@ -2661,8 +2635,19 @@ export function createApiApp(): express.Express {
           tx.update(entryRef, {
             status: 'pago',
             paymentMethod: paidWith,
-            paidAt: todayIsoSaoPaulo(),
+            paidAt: todayIsoDate(),
             updatedAt: FieldValue.serverTimestamp(),
+          });
+          // O caixa também dá baixa, e Pix ou cartão não passam pela gaveta: sem isto não se sabia quem recebeu.
+          tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
+            action: 'financial.settle',
+            entityType: 'financialEntries',
+            entityId: entryId,
+            summary: `Baixa de R$ ${Number(fresh.amountBrl || 0).toFixed(2).replace('.', ',')} (${SETTLE_PAYMENT_LABELS[paidWith]}${isOutsideRegister ? ', fora do caixa' : ''}): ${fresh.description}`.slice(0, 240),
+            actorUid: decoded.uid,
+            actorEmail: (decoded.email || '').slice(0, 160),
+            actorRole: access.effectiveRole,
+            createdAt: FieldValue.serverTimestamp(),
           });
           if (credit?.customer) {
             tx.update(credit.customerRef, {
@@ -2777,7 +2762,7 @@ export function createApiApp(): express.Express {
       }
 
       const access = await resolveCallerAccess(decoded, sourceStoreId);
-      if (access.effectiveRole !== 'admin' && access.effectiveRole !== 'manager') {
+      if (!can(access.effectiveRole, 'ownStore')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }

@@ -256,7 +256,7 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
             Escolha o plano ideal para a sua agropecuária ou pet shop
           </h1>
           <p className="text-base text-[#4E5C2E] leading-relaxed">
-            Venda no balcão e pela internet, venda a granel com balança, lotes e validade, fiado e notas fiscais em um sistema só.
+            Venda no balcão e pela internet, venda por quilo, lotes e validade e fiado em um sistema só. Balança e notas fiscais conforme o plano.
           </p>
 
           {/* Toggle Mensal / Anual */}
@@ -619,7 +619,7 @@ export const PlansShowcasePage: React.FC<PlansShowcasePageProps> = ({
                       Starter — {formatBRL(PLAN_CATALOG.starter.monthlyPriceBrl)}/mês
                     </option>
                     <option value="essential">
-                      Essential — {formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)}/mês (Mais Popular)
+                      Essential — {formatBRL(PLAN_CATALOG.essential.monthlyPriceBrl)}/mês (Para quem emite nota)
                     </option>
                     <option value="pro">
                       Pro — {formatBRL(PLAN_CATALOG.pro.monthlyPriceBrl)}/mês (Multi-Loja)

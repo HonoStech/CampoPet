@@ -19,20 +19,20 @@ import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
 import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { calculateAbcCurve, daysUntil, formatBRL, formatQty, parseDecimalInput, todayIsoDate } from '../lib/utils.ts';
-import type { Product, ProductBatch, ProductVariant, StockTransfer, TaxAudit } from '../types/domain.ts';
+import { maskCnpj } from '../lib/masking.ts';
+import type { ProductBatch, ProductVariant, StockTransfer, TaxAudit } from '../types/domain.ts';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 
 interface ProAnalyticsViewProps {
   storeId: string;
   overview: OrgBillingOverviewResponse | null;
-  products: Product[];
   variants: ProductVariant[];
   batches: ProductBatch[];
   stockTransfers: StockTransfer[];
   hasProMultiStore: boolean;
   hasTaxAudit: boolean;
   hasAdvancedReports: boolean;
-  onUpgradeClick: () => void;
+  onUpgradeClick?: () => void;
   onEntitlementError: (err: ApiEntitlementError) => void;
   onSelectStore: (targetStoreId: string) => void;
   onRefresh: () => Promise<void>;
@@ -209,7 +209,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
                   <div>
                     <p className="font-bold text-[#2C3618] dark:text-[#F4F1E6]">{st.name}</p>
                     <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {st.cityUf} {st.cnpj ? `· CNPJ ${st.cnpj}` : ''}
+                      {st.cityUf} {st.cnpj ? `· CNPJ ${maskCnpj(st.cnpj)}` : ''}
                     </p>
                   </div>
                   {st.id === storeId ? (

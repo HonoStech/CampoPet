@@ -12,7 +12,7 @@ import { needsRecipe, recipeLots } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { trackedGetDocs, trackedRunTransaction } from '../lib/queryMetrics.ts';
-import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import {
   calculateRecipeExpiry,
@@ -31,16 +31,18 @@ import {
   type ProductBatch,
   type ProductVariant,
 } from '../types/domain.ts';
+import { usePrivacy } from './Privacy.tsx';
 
 interface ControlledViewProps {
   storeId: string;
   products: Product[];
-  variants: ProductVariant[];
   batches: ProductBatch[];
   customers: Customer[];
   records: ControlledDispensing[];
   actorUid: string;
   actorName: string;
+  /** Baixar do lote por aqui é ajuste de estoque, só do dono. Sem isso, o registro é de uma venda do caixa. */
+  canAdjustStock?: boolean;
   readOnly?: boolean;
   onRefresh: () => Promise<void>;
 }
@@ -48,15 +50,17 @@ interface ControlledViewProps {
 export const ControlledView: React.FC<ControlledViewProps> = ({
   storeId,
   products,
-  variants,
   batches,
   customers,
   records,
   actorUid,
   actorName,
+  canAdjustStock = false,
   readOnly = false,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
+  const customerSearch = useCustomerSearch();
   const restrictedProducts = products.filter((p) => needsRecipe(p.restrictionType));
 
   const [productId, setProductId] = useState('');
@@ -71,7 +75,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   const [professionalRegistry, setProfessionalRegistry] = useState('');
 
   /** A venda no caixa já baixa o estoque: sem esta resposta, a receita baixaria de novo. */
-  const [soldAtCounter, setSoldAtCounter] = useState<boolean | null>(null);
+  const [soldAtCounter, setSoldAtCounter] = useState<boolean | null>(canAdjustStock ? null : true);
   const isSold = soldAtCounter === true;
   /** Lotes do produto vendido, inclusive os zerados: as listas da loja só trazem lote com saldo. */
   const [soldLots, setSoldLots] = useState<ProductBatch[]>([]);
@@ -388,36 +392,40 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             )}
           </div>
 
-          <fieldset>
-            <legend className="text-xs font-medium text-[#4E5C2E]">Esta venda já passou pelo caixa? *</legend>
-            <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {[
-                { value: true, label: 'Sim', detail: 'O estoque já foi baixado na venda.' },
-                { value: false, label: 'Não', detail: 'Baixar do lote agora.' },
-              ].map(({ value, label, detail }) => (
-                <label
-                  key={label}
-                  className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs text-[#2C3618]"
-                >
-                  <input
-                    type="radio"
-                    name="sold-at-counter"
-                    required
-                    checked={soldAtCounter === value}
-                    onChange={() => {
-                      setSoldAtCounter(value);
-                      setBatchId('');
-                    }}
-                    className="mt-0.5 h-4 w-4 accent-[#3D4C20]"
-                  />
-                  <span>
-                    <span className="block font-semibold">{label}</span>
-                    <span className="text-[#4E5C2E]">{detail}</span>
-                  </span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
+          {canAdjustStock ? (
+            <fieldset>
+              <legend className="text-xs font-medium text-[#4E5C2E]">Esta venda já passou pelo caixa? *</legend>
+              <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {[
+                  { value: true, label: 'Sim', detail: 'O estoque já foi baixado na venda.' },
+                  { value: false, label: 'Não', detail: 'Baixar do lote agora.' },
+                ].map(({ value, label, detail }) => (
+                  <label
+                    key={label}
+                    className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs text-[#2C3618]"
+                  >
+                    <input
+                      type="radio"
+                      name="sold-at-counter"
+                      required
+                      checked={soldAtCounter === value}
+                      onChange={() => {
+                        setSoldAtCounter(value);
+                        setBatchId('');
+                      }}
+                      className="mt-0.5 h-4 w-4 accent-[#3D4C20]"
+                    />
+                    <span>
+                      <span className="block font-semibold">{label}</span>
+                      <span className="text-[#4E5C2E]">{detail}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          ) : (
+            <p className="text-xs text-[#4E5C2E]">Registre a receita de uma venda que já passou pelo caixa: o estoque foi baixado lá.</p>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -458,7 +466,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             </div>
           </div>
 
-          <SearchPicker {...CUSTOMER_SEARCH} label="Comprador *" items={customers} value={customerId} onChange={setCustomerId} />
+          <SearchPicker {...customerSearch} label="Comprador *" items={customers} value={customerId} onChange={setCustomerId} />
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -596,15 +604,15 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                         </p>
                       </td>
                       <td className="py-3 pr-3">
-                        <p className="text-[#2C3618]">{r.professionalName}</p>
+                        <p className="text-[#2C3618]">{privacy.name(r.professionalName)}</p>
                         <p className="font-mono text-[#4E5C2E]">
-                          {r.professionalRegistry}
+                          {privacy.document(r.professionalRegistry)}
                         </p>
                       </td>
                       <td className="py-3">
-                        <p className="text-[#2C3618]">{r.customerName}</p>
+                        <p className="text-[#2C3618]">{privacy.name(r.customerName)}</p>
                         <p className="font-mono text-[#4E5C2E]">
-                          {r.customerDocument}
+                          {privacy.document(r.customerDocument)}
                         </p>
                       </td>
                     </tr>

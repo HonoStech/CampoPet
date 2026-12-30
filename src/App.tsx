@@ -6,7 +6,9 @@ import React, {
   useEffectEvent,
   useImperativeHandle,
   useState,
+  type ComponentProps,
   type Dispatch,
+  type ReactNode,
   type Ref,
   type SetStateAction,
 } from 'react';
@@ -39,11 +41,11 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo.tsx';
-import type { AdminSection } from './components/DashboardHome.tsx';
 import type { StockTab } from './components/StockView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { SupportContact } from './components/contracting/SupportContact.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { PrivacyProvider, PrivacyToggle, usePrivacyControl } from './components/Privacy.tsx';
 import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
 import { useOrdersListener } from './hooks/useOrdersListener.ts';
 import { useStoreCatalogLoader } from './hooks/useStoreCatalogLoader.ts';
@@ -51,6 +53,7 @@ import type { Account } from './lib/account.ts';
 import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
 import { getTrialDaysRemaining } from './lib/entitlements.ts';
 import { formatOfflineSnapshotTimestamp } from './lib/offlineWorkspaceFallback.ts';
+import { can, canOpenSection, homeSection, type StoreSection } from './lib/permissions.ts';
 import { describePlanNotice } from './lib/planNotice.ts';
 import { PLAN_CATALOG } from './lib/plans.ts';
 import {
@@ -107,6 +110,9 @@ const FiscalHubView = lazy(() =>
     default: m.FiscalHubView,
   })),
 );
+const OpenCreditPanel = lazy(() =>
+  import('./components/OpenCreditPanel.tsx').then((m) => ({ default: m.OpenCreditPanel })),
+);
 const OrdersView = lazy(() =>
   import('./components/OrdersView.tsx').then((m) => ({ default: m.OrdersView })),
 );
@@ -151,6 +157,7 @@ import {
 import {
   DEMO_STORE_ID,
   ROLE_LABELS,
+  STAFF_ROLES,
   type AddonId,
   type BillingCycle,
   type FeatureKey,
@@ -164,14 +171,14 @@ import {
 
 export interface PanelHandle {
   /** Abre a tela pedida pelo botão Voltar e devolve a que mostrou. */
-  show: (section: AdminSection) => AdminSection;
+  show: (section: StoreSection) => StoreSection;
 }
 
 interface PanelProps {
   account: Account;
   handle: Ref<PanelHandle>;
-  requestedSection: AdminSection;
-  setSection: (section: AdminSection) => void;
+  requestedSection: StoreSection;
+  setSection: (section: StoreSection) => void;
   isReturningToPlan: boolean;
   inboundRequest: string;
   setInboundRequest: Dispatch<SetStateAction<string>>;
@@ -181,6 +188,14 @@ interface PanelProps {
   /** Só para quem ainda não trabalha em uma loja. */
   onOpenPlans?: () => void;
   logOut: () => Promise<void>;
+}
+
+function PanelFrame({ privacy, children }: { privacy: ComponentProps<typeof PrivacyProvider>['value']; children: ReactNode }) {
+  return (
+    <ErrorBoundary>
+      <PrivacyProvider value={privacy}>{children}</PrivacyProvider>
+    </ErrorBoundary>
+  );
 }
 
 /** Painel de quem já entrou. As telas abertas a todos e a conferência da conta ficam em `Entrance.tsx`. */
@@ -256,16 +271,14 @@ export default function App({
       ? simulatedRole
       : workspaceBaseRole;
 
-  const isStoreStaff =
-    effectiveRole === 'admin' ||
-    effectiveRole === 'manager' ||
-    effectiveRole === 'cashier' ||
-    effectiveRole === 'stockist';
-
-  // Financeiro e Multi-Loja leem dados que as regras só abrem para a gerência e para a visita à demonstração.
-  const isManagement = effectiveRole === 'admin' || effectiveRole === 'manager' || isDemoReadonly;
-  const openableSection = (id: AdminSection): AdminSection => (isManagement || (id !== 'financial' && id !== 'pro') ? id : 'dashboard');
+  const isOwner = can(effectiveRole, 'ownStore');
+  const isStoreStaff = STAFF_ROLES.includes(effectiveRole);
+  // A visita à demonstração passeia por todas as telas, sem gravar.
+  const homeId = isDemoReadonly ? 'dashboard' : homeSection(effectiveRole);
+  const openableSection = (id: StoreSection): StoreSection => (isDemoReadonly || canOpenSection(effectiveRole, id) ? id : homeId);
   const section = openableSection(requestedSection);
+  const canSell = isDemoReadonly || can(effectiveRole, 'sell');
+  const openBilling = isDemoReadonly || isOwner ? () => handleNavigate('billing') : undefined;
 
   const handleEntitlementError = useCallback((err: ApiEntitlementError) => {
     setEntitlementModal({
@@ -333,6 +346,12 @@ export default function App({
     setCustomerOrders,
   });
 
+  const isPlatformPanel = isSuperAdmin && demoMode === 'none';
+  const privacy = usePrivacyControl(
+    isPlatformPanel || (can(effectiveRole, 'customers') && !isDemoReadonly),
+    isPlatformPanel ? 'plataforma' : activeStoreId,
+  );
+
   const loadingData = isOpening || loadingSuperAdmin || loadingWorkspaceData;
 
   const {
@@ -347,7 +366,7 @@ export default function App({
     authReady: true,
     firebaseUid: firebaseUser.uid,
     activeStoreId,
-    isStoreStaff,
+    canSell,
     isDemoReadonly,
     demoMode,
     currentStoreId: currentStore?.id ?? null,
@@ -646,7 +665,7 @@ export default function App({
     }
   };
 
-  const handleNavigate = (target: AdminSection, subTab?: string) => {
+  const handleNavigate = (target: StoreSection, subTab?: string, role = effectiveRole) => {
     setSection(target);
     setHubInboundSignal(target === 'fiscal' && subTab === 'inbound' ? Date.now() : 0);
     if (target === 'stock' && subTab) {
@@ -657,7 +676,7 @@ export default function App({
       void loadSectionOnDemand(
         target,
         activeStoreId,
-        effectiveRole,
+        role,
         isDemoReadonly,
         false,
         currentStore?.organizationId,
@@ -682,11 +701,12 @@ export default function App({
     if (!targetStoreId || targetStoreId === activeStoreId) return;
     setInboundRequest((requested) => (requested === targetStoreId ? requested : ''));
     setSelectedBranchStoreId(targetStoreId);
-    setSection('dashboard');
+    setSection(homeId);
     await loadStoreWorkspaceData(targetStoreId, effectiveRole, {
       allowSuperAdminDemo: isDemoPresenter,
       readOnlyPreview: isDemoReadonly,
       forceRefresh: true,
+      initialSection: homeId,
     });
   };
 
@@ -761,7 +781,7 @@ export default function App({
   // Painel exclusivo do Administrador Geral (gestão apenas de lojas, sem acesso fiscal, exceto quando abrir a Loja Demonstracao)
   if (isSuperAdmin && userProfile.active && demoMode !== 'presenter') {
     return (
-      <ErrorBoundary>
+      <PanelFrame privacy={privacy}>
         <div className="min-h-screen bg-[#FAF6EC] flex flex-col lg:flex-row">
           <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7]">
             <div className="border-b border-[#DFD6BE] px-5 py-5">
@@ -818,6 +838,10 @@ export default function App({
                   >
                     {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
                   </button>
+                  <PrivacyToggle
+                    privacy={privacy}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] px-3 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer"
+                  />
                   <PWAInstallButton />
                   <button
                     type="button"
@@ -859,7 +883,7 @@ export default function App({
             </main>
           </div>
         </div>
-      </ErrorBoundary>
+      </PanelFrame>
     );
   }
 
@@ -931,7 +955,7 @@ export default function App({
   if (!loadingData && (!currentStore || currentStore.status === 'suspended')) {
     const isSuspended = currentStore?.status === 'suspended' || orgBilling?.isStoreSuspended;
     // Suspensa por falta de pagamento, a loja paga por aqui e volta a funcionar.
-    const canPayHere = effectiveRole === 'admin' && orgBilling !== null;
+    const canPayHere = isOwner && orgBilling !== null;
     return (
       <ErrorBoundary>
         <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#FAF6EC] p-6 dark:bg-[#141710]">
@@ -981,7 +1005,7 @@ export default function App({
 
   // Quem opera o caixa só vê o aviso que já parou a loja; os de vencimento vão para quem administra.
   const currentPlanNotice = orgBilling && !currentStore?.isDemo && section !== 'billing' ? describePlanNotice(orgBilling.subscription) : null;
-  const planNotice = currentPlanNotice?.isBlocked || effectiveRole === 'admin' || effectiveRole === 'manager' ? currentPlanNotice : null;
+  const planNotice = currentPlanNotice?.isBlocked || can(effectiveRole, 'finance') ? currentPlanNotice : null;
 
   const pendingOrdersCount = combinedStoreOrders.filter(
     (o) => o.status === 'aguardando_pagamento',
@@ -1018,8 +1042,11 @@ export default function App({
   const hasTaxAudit = effectiveFeatures.includes('tax_audit_intelligence');
   const hasAdvancedReports = effectiveFeatures.includes('advanced_reports');
 
+  /** O caixa dá baixa no fiado, sem ver o financeiro. */
+  const isCreditOnly = !isDemoReadonly && !can(effectiveRole, 'finance');
+
   const allSections: {
-    id: AdminSection;
+    id: StoreSection;
     label: string;
     icon: React.FC<{ className?: string }>;
     locked?: boolean;
@@ -1043,9 +1070,10 @@ export default function App({
     },
     {
       id: 'financial',
-      label: 'Caderneta & Financeiro',
+      label: isCreditOnly ? 'Fiado' : 'Caderneta & Financeiro',
       icon: DollarSign,
-      locked: !hasCrediarioFeature && !hasFinancialFeature,
+      // O fiado já vendido continua recebendo baixa em qualquer plano.
+      locked: !isCreditOnly && !hasCrediarioFeature && !hasFinancialFeature,
     },
     {
       id: 'pro',
@@ -1104,7 +1132,7 @@ export default function App({
     : 0;
 
   return (
-    <ErrorBoundary>
+    <PanelFrame privacy={privacy}>
       <div className="min-h-screen bg-[#FAF6EC] text-[#2C3618] flex flex-col lg:flex-row dark:bg-[#141710] dark:text-[#F4F1E6]">
         {/* Barra lateral desktop */}
         <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-[#DFD6BE] lg:bg-[#FFFDF7] dark:lg:border-[#323A27] dark:lg:bg-[#1D2218]">
@@ -1144,32 +1172,34 @@ export default function App({
           </nav>
 
           <div className="border-t border-[#DFD6BE] p-4 space-y-3 dark:border-[#323A27]">
-            <button
-              type="button"
-              onClick={() => handleNavigate('billing')}
-              className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-left text-xs hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:hover:bg-[#242C1B] cursor-pointer"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-[#3D4C20] dark:text-[#A9BD78]">
-                  Plano {activePlanLabel}
-                </span>
-                {orgBilling?.subscription.status === 'trialing' && (
-                  <span className="tabular-nums text-[10px] font-semibold text-[#964427] dark:text-[#F0997B]">
-                    Trial {trialDaysLeft}d
+            {openBilling && (
+              <button
+                type="button"
+                onClick={openBilling}
+                className="w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-left text-xs hover:bg-[#F1EBDB] dark:border-[#323A27] dark:bg-[#141710] dark:hover:bg-[#242C1B] cursor-pointer"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-[#3D4C20] dark:text-[#A9BD78]">
+                    Plano {activePlanLabel}
                   </span>
+                  {orgBilling?.subscription.status === 'trialing' && (
+                    <span className="tabular-nums text-[10px] font-semibold text-[#964427] dark:text-[#F0997B]">
+                      Trial {trialDaysLeft}d
+                    </span>
+                  )}
+                </div>
+                {orgBilling && (
+                  <p className="mt-0.5 tabular-nums text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    PDVs: {orgBilling.usage.activeRegistersCount}/
+                    {orgBilling.quotas.maxRegisters === -1
+                      ? '∞'
+                      : orgBilling.quotas.maxRegisters}{' '}
+                    · Notas: {orgBilling.usage.fiscalDocumentsCount}/
+                    {orgBilling.quotas.fiscalMonthlyQuota}
+                  </p>
                 )}
-              </div>
-              {orgBilling && (
-                <p className="mt-0.5 tabular-nums text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  PDVs: {orgBilling.usage.activeRegistersCount}/
-                  {orgBilling.quotas.maxRegisters === -1
-                    ? '∞'
-                    : orgBilling.quotas.maxRegisters}{' '}
-                  · Notas: {orgBilling.usage.fiscalDocumentsCount}/
-                  {orgBilling.quotas.fiscalMonthlyQuota}
-                </p>
-              )}
-            </button>
+              </button>
+            )}
 
             {workspaceBaseRole === 'admin' && (
               <div>
@@ -1181,7 +1211,7 @@ export default function App({
                   onChange={(e) => {
                     const val = e.target.value as UserRole;
                     setSimulatedRole(val === 'admin' ? null : val);
-                    setSection('dashboard');
+                    handleNavigate(homeSection(val), undefined, val);
                   }}
                   className="mt-1 w-full rounded-md border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 >
@@ -1249,6 +1279,10 @@ export default function App({
               </div>
 
               <div className="flex items-center gap-2.5 shrink-0">
+                <PrivacyToggle
+                  privacy={privacy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] p-2 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] dark:border-[#323A27] dark:text-[#F4F1E6] dark:hover:bg-[#242C1B] cursor-pointer whitespace-nowrap"
+                />
                 <button
                   type="button"
                   onClick={onToggleTheme}
@@ -1348,10 +1382,10 @@ export default function App({
                 className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
               >
                 <span className="min-w-0 flex-1">{planNotice.text}</span>
-                {effectiveRole === 'admin' && (
+                {openBilling && (
                   <button
                     type="button"
-                    onClick={() => handleNavigate('billing')}
+                    onClick={openBilling}
                     className="rounded-lg bg-[#964427] px-3 py-1.5 font-semibold text-[#FFFDF7] hover:bg-[#7D381F] cursor-pointer"
                   >
                     Abrir Meu Plano
@@ -1359,12 +1393,12 @@ export default function App({
                 )}
               </div>
             )}
-            {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'cashier'].includes(effectiveRole) && activeStoreId && (
+            {hasFiscalFeature && !isDemoReadonly && can(effectiveRole, 'sell') && activeStoreId && (
               <Suspense fallback={null}>
                 <FiscalAlertsBar storeId={activeStoreId} section={section} onOpenHub={() => handleNavigate('fiscal')} />
               </Suspense>
             )}
-            {hasFiscalFeature && !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole) && activeStoreId && (
+            {hasFiscalFeature && !isDemoReadonly && can(effectiveRole, 'receiveNotes') && activeStoreId && (
               <Suspense fallback={null}>
                 {/* Outra loja, outra janela: resposta de uma ação da loja anterior não aparece aqui. */}
                 <InboundNoticePopup
@@ -1444,7 +1478,7 @@ export default function App({
               </div>
             )}
 
-            {needsSeed && effectiveRole === 'admin' && (
+            {needsSeed && isOwner && (
               <div className="flex flex-col gap-3 rounded-xl border border-[#556B2F]/30 bg-[#EBF0DB] p-5 sm:flex-row sm:items-center sm:justify-between dark:border-[#6A8339]/40 dark:bg-[#242C1B]">
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold text-[#3D4C20] dark:text-[#A9BD78]">
@@ -1496,8 +1530,8 @@ export default function App({
                     pendingOrdersCount={pendingOrdersCount}
                     hasFiscalFeature={hasFiscalFeature}
                     arrivals={
-                      !isDemoReadonly && ['admin', 'manager', 'stockist'].includes(effectiveRole)
-                        ? { isOwner: effectiveRole === 'admin', refreshSignal: inboundRefresh, onStockChanged: refreshActiveWorkspace }
+                      !isDemoReadonly && can(effectiveRole, 'receiveNotes')
+                        ? { isOwner, refreshSignal: inboundRefresh, onStockChanged: refreshActiveWorkspace }
                         : undefined
                     }
                     onNavigate={handleNavigate}
@@ -1516,13 +1550,12 @@ export default function App({
                     customers={customers}
                     registerSessions={registerSessions}
                     effectiveFeatures={effectiveFeatures}
-                    billingStatus={orgBilling?.subscription.status}
                     actorUid={firebaseUser.uid}
                     actorName={userProfile.displayName}
                     readOnly={isDemoReadonly}
                     isDemoPresenter={isDemoPresenter}
                     onEntitlementError={handleEntitlementError}
-                    onNavigateToBilling={() => handleNavigate('billing')}
+                    onNavigateToBilling={openBilling}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
@@ -1533,7 +1566,7 @@ export default function App({
                     orders={combinedStoreOrders}
                     canIssueFiscal={hasFiscalFeature}
                     readOnly={isDemoReadonly}
-                    canUndoSale={effectiveRole === 'admin' || effectiveRole === 'manager'}
+                    canUndoSale={can(effectiveRole, 'manageNotes')}
                     hasMoreOrders={hasMoreOrders}
                     loadingMoreOrders={loadingMoreOrders}
                     onLoadMoreOrders={handleLoadMoreOrders}
@@ -1547,7 +1580,6 @@ export default function App({
                     storeId={activeStoreId}
                     customers={customers}
                     effectiveRole={effectiveRole}
-                    actorUid={firebaseUser.uid}
                     readOnly={isDemoReadonly}
                     onRefresh={refreshActiveWorkspace}
                   />
@@ -1574,7 +1606,10 @@ export default function App({
                     actorUid={firebaseUser.uid}
                     actorName={userProfile.displayName}
                     initialTab={stockTab}
-                    readOnly={isDemoReadonly}
+                    readOnly={isDemoReadonly || !can(effectiveRole, 'adjustStock')}
+                    canReceive={can(effectiveRole, 'receiveNotes')}
+                    isDemoReadonly={isDemoReadonly}
+                    hasAbcCurve={hasAdvancedReports}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
@@ -1583,12 +1618,12 @@ export default function App({
                   <ControlledView
                     storeId={activeStoreId}
                     products={products}
-                    variants={variants}
                     batches={batches}
                     customers={customers}
                     records={controlledRecords}
                     actorUid={firebaseUser.uid}
                     actorName={userProfile.displayName}
+                    canAdjustStock={can(effectiveRole, 'adjustStock')}
                     readOnly={isDemoReadonly}
                     onRefresh={refreshActiveWorkspace}
                   />
@@ -1605,20 +1640,21 @@ export default function App({
                     usageMeters={orgBilling?.usage}
                     fiscalQuota={orgBilling?.quotas.fiscalMonthlyQuota ?? 0}
                     hasFiscalFeature={hasFiscalFeature}
-                    onUpgradeClick={() => handleNavigate('billing')}
+                    onUpgradeClick={openBilling}
                     onEntitlementError={handleEntitlementError}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}
 
-                {section === 'financial' && (
+                {section === 'financial' && isCreditOnly && <OpenCreditPanel storeId={activeStoreId} />}
+                {section === 'financial' && !isCreditOnly && (
                   <FinancialView
                     storeId={activeStoreId}
                     entries={financialEntries}
                     customers={customers}
                     hasCrediarioFeature={hasCrediarioFeature}
                     hasFinancialFeature={hasFinancialFeature}
-                    onUpgradeClick={() => handleNavigate('billing')}
+                    onUpgradeClick={openBilling}
                     onEntitlementError={handleEntitlementError}
                     onRefresh={async () => {
                       await loadSectionOnDemand(
@@ -1637,14 +1673,13 @@ export default function App({
                   <ProAnalyticsView
                     storeId={activeStoreId}
                     overview={orgBilling}
-                    products={products}
                     variants={variants}
                     batches={batches}
                     stockTransfers={stockTransfers}
                     hasProMultiStore={hasProMultiStore}
                     hasTaxAudit={hasTaxAudit}
                     hasAdvancedReports={hasAdvancedReports}
-                    onUpgradeClick={() => handleNavigate('billing')}
+                    onUpgradeClick={openBilling}
                     onEntitlementError={handleEntitlementError}
                     onSelectStore={(id) => void handleSelectBranchStore(id)}
                     onRefresh={async () => {
@@ -1667,7 +1702,7 @@ export default function App({
                     overview={orgBilling}
                     loading={loadingBilling}
                     isDemo={Boolean(currentStore?.isDemo)}
-                    isOwner={effectiveRole === 'admin'}
+                    isOwner={isOwner}
                     isReturning={isReturningToPlan}
                     onRefresh={(checkPayment) => refreshOrgBilling(activeStoreId, checkPayment)}
                     onUpdated={refreshActiveWorkspace}
@@ -1708,7 +1743,7 @@ export default function App({
           upgradePlanId={entitlementModal.upgradePlanId}
           addonId={entitlementModal.addonId}
           isDemo={Boolean(currentStore?.isDemo)}
-          onGoToBilling={() => handleNavigate('billing')}
+          onGoToBilling={openBilling}
           // Na loja real, o adicional gera um Pix: a cobrança fica em Meu Plano, onde dá para ver e pagar.
           onActivateAddon={
             currentStore?.isDemo
@@ -1757,7 +1792,7 @@ export default function App({
 
           <div className="mt-2 space-y-1 text-xs text-[#2C3618]">
             <p className="font-semibold">
-              {orderPopupQueue[0].customerName} ·{' '}
+              {privacy.name(orderPopupQueue[0].customerName)} ·{' '}
               <span className="tabular-nums">
                 {formatBRL(orderPopupQueue[0].totalBrl)}
               </span>
@@ -1795,7 +1830,6 @@ export default function App({
           </div>
         </div>
       )}
-
-    </ErrorBoundary>
+    </PanelFrame>
   );
 }

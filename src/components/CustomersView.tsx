@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
-import { maskDocument } from '../lib/masking.ts';
+import { can } from '../lib/permissions.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import {
   formatBRL,
@@ -43,14 +43,14 @@ import type {
   RuralProperty,
   UserRole,
 } from '../types/domain.ts';
-import { CUSTOMER_SEARCH } from './SearchPicker.tsx';
+import { customerWords } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
+import { usePrivacy } from './Privacy.tsx';
 
 interface CustomersViewProps {
   storeId: string;
   customers: Customer[];
   effectiveRole: UserRole;
-  actorUid: string;
   readOnly?: boolean;
   onRefresh: () => Promise<void>;
 }
@@ -108,6 +108,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   readOnly = false,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | PersonType>('ALL');
   const [shownCount, setShownCount] = useState(LIST_STEP);
@@ -131,12 +132,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [showPropertyForm, setShowPropertyForm] = useState(false);
   const [propertyForm, setPropertyForm] = useState(EMPTY_PROPERTY_FORM);
 
-  const canManageCreditAndLgpd =
-    effectiveRole === 'admin' || effectiveRole === 'manager';
+  const canManageCreditAndLgpd = can(effectiveRole, 'customers');
 
   const matches = textFilter(searchTerm);
   const filteredCustomers = customers.filter(
-    (c) => (filterType === 'ALL' || c.personType === filterType) && matches(c.name, ...CUSTOMER_SEARCH.wordsOf(c)),
+    (c) => (filterType === 'ALL' || c.personType === filterType) && matches(...customerWords(c)),
   );
 
   const loadCustomerDetails = async (customer: Customer) => {
@@ -598,7 +598,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         }`}
                       >
                         <td className="px-4 py-3">
-                          <p className="font-medium text-[#2C3618]">{c.name}</p>
+                          <p className="font-medium text-[#2C3618]">{privacy.name(c.name)}</p>
                           <p className="text-xs text-[#4E5C2E]">
                             {c.personType === 'PRODUTOR_RURAL'
                               ? `Produtor Rural · IE ${c.stateRegistration || 'Não inf.'}`
@@ -611,7 +611,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         </td>
                         <td className="px-4 py-3 text-xs text-[#4E5C2E]">
                           <p className="font-mono tabular-nums text-[#2C3618]">
-                            {c.whatsapp}
+                            {privacy.phone(c.whatsapp)}
                           </p>
                           <p>
                             {c.city ? `${c.city}/${c.state}` : 'Sem endereço'}
@@ -666,10 +666,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               <div className="flex items-start justify-between gap-3 border-b border-[#DFD6BE] pb-4">
                 <div>
                   <h2 className="text-lg font-bold text-[#2C3618]">
-                    {selectedCustomer.name}
+                    {privacy.name(selectedCustomer.name)}
                   </h2>
                   <p className="mt-0.5 text-xs text-[#4E5C2E] tabular-nums">
-                    Doc: {selectedCustomer.document ? maskDocument(selectedCustomer.document) : 'Não informado'}
+                    Doc: {selectedCustomer.document ? privacy.document(selectedCustomer.document) : 'Não informado'}
                     {selectedCustomer.lastPurchaseAt
                       ? ` · Última compra: ${formatDateBR(selectedCustomer.lastPurchaseAt)}`
                       : ' · Sem compras ainda'}
@@ -695,11 +695,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 <p className="flex items-center gap-1.5 text-[#2C3618]">
                   <MapPin className="h-3.5 w-3.5 text-[#3D4C20]" />
                   {selectedCustomer.street
-                    ? `${selectedCustomer.street}, ${selectedCustomer.number} — ${selectedCustomer.neighborhood}, ${selectedCustomer.city}/${selectedCustomer.state}`
+                    ? `${privacy.address(`${selectedCustomer.street}, ${selectedCustomer.number} — ${selectedCustomer.neighborhood}`)}, ${selectedCustomer.city}/${selectedCustomer.state}`
                     : 'Endereço não cadastrado'}
                 </p>
                 {selectedCustomer.ruralReference && (
-                  <p>Referência rural: {selectedCustomer.ruralReference}</p>
+                  <p>Referência rural: {privacy.address(selectedCustomer.ruralReference)}</p>
                 )}
                 <p>
                   Marketing LGPD:{' '}

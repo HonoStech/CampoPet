@@ -13,11 +13,14 @@ import {
   settleFinancialEntryViaServer,
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { summarizeEntries } from '../lib/financialSummary.ts';
+import { ASK_OWNER_FOR_PLAN } from '../lib/plans.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
-import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
 import { SettleEntryDialog } from './SettleEntryDialog.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
+import { usePrivacy } from './Privacy.tsx';
 
 interface FinancialViewProps {
   storeId: string;
@@ -25,7 +28,8 @@ interface FinancialViewProps {
   customers: Customer[];
   hasCrediarioFeature?: boolean;
   hasFinancialFeature: boolean;
-  onUpgradeClick: () => void;
+  /** Falta para quem não cuida do plano. */
+  onUpgradeClick?: () => void;
   onEntitlementError: (err: ApiEntitlementError) => void;
   onRefresh: () => Promise<void>;
 }
@@ -40,6 +44,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   onEntitlementError,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
+  const customerSearch = useCustomerSearch();
   const [tab, setTab] = useState<'all' | 'receber' | 'pagar' | 'crediario' | 'repurchase'>(
     hasFinancialFeature ? 'all' : 'crediario',
   );
@@ -68,25 +74,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     }
   }, [hasFinancialFeature]);
 
-  const summary = useMemo(() => {
-    let openReceivable = 0;
-    let openPayable = 0;
-    let openCrediario = 0;
-    let settledCrediario = 0;
-    let settledNet = 0;
-
-    for (const e of entries) {
-      if (e.status === 'pago') {
-        settledNet += e.type === 'pagar' ? -e.amountBrl : e.amountBrl;
-        if (e.type === 'crediario') settledCrediario += e.amountBrl;
-      } else {
-        if (e.type === 'receber') openReceivable += e.amountBrl;
-        if (e.type === 'pagar') openPayable += e.amountBrl;
-        if (e.type === 'crediario') openCrediario += e.amountBrl;
-      }
-    }
-    return { openReceivable, openPayable, openCrediario, settledCrediario, settledNet };
-  }, [entries]);
+  const summary = useMemo(() => summarizeEntries(entries), [entries]);
 
   const repurchaseCandidates = useMemo(() => {
     const today = todayIsoDate();
@@ -113,18 +101,22 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
           <Lock className="h-5 w-5" />
         </div>
         <h1 className="mt-4 text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Módulo Financeiro, Crediário &amp; Recompra Preditiva
+          Financeiro, fiado e clientes sem compra
         </h1>
         <p className="mx-auto mt-2 max-w-lg text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
           Controle sua caderneta / crediário, contas a pagar/receber e fluxo de caixa diário.
         </p>
-        <button
-          type="button"
-          onClick={onUpgradeClick}
-          className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-        >
-          Liberar Módulo Financeiro
-        </button>
+        {onUpgradeClick ? (
+          <button
+            type="button"
+            onClick={onUpgradeClick}
+            className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+          >
+            Liberar Módulo Financeiro
+          </button>
+        ) : (
+          <p className="mt-5 text-xs font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">{ASK_OWNER_FOR_PLAN}</p>
+        )}
       </div>
     );
   }
@@ -212,8 +204,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
           </h1>
           <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
             {hasFinancialFeature
-              ? 'Contas a pagar e receber, títulos de fiado/crediário e alertas de recompra de ração.'
-              : 'Incluso no plano Starter: acompanhe saldos de caderneta do balcão e dê baixa em 1 clique. Contas a pagar/receber completas disponíveis no Essential.'}
+              ? 'Contas a pagar e receber, títulos de fiado e clientes que pararam de comprar.'
+              : 'Incluso no plano Starter: acompanhe saldos de caderneta do balcão e dê baixa quando o cliente pagar. Contas a pagar/receber completas disponíveis no Essential.'}
           </p>
         </div>
         <button
@@ -285,7 +277,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             { id: 'pagar', label: 'A Pagar', gated: !hasFinancialFeature },
             {
               id: 'repurchase',
-              label: `Recompra Preditiva (${repurchaseCandidates.length})`,
+              label: `Clientes sem compra (${repurchaseCandidates.length})`,
               gated: !hasFinancialFeature,
             },
           ] as const
@@ -295,7 +287,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             type="button"
             onClick={() => {
               if (item.gated) {
-                onUpgradeClick();
+                onUpgradeClick?.();
                 return;
               }
               setTab(item.id);
@@ -318,10 +310,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Radar de Recompra Preditiva &amp; Cobrança Amigável
+                Clientes sem compra há 20 dias ou mais, ou com fiado em aberto
               </h2>
               <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Tutores/produtores com ciclo de ração próximo do fim ou pendências em aberto.
+                Uma lista para você saber com quem falar. O sistema não envia mensagem sozinho.
               </p>
             </div>
           </div>
@@ -339,7 +331,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 >
                   <div>
                     <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {customer.name} ·{' '}
+                      {privacy.name(customer.name)} ·{' '}
                       <span className="font-normal text-[#4E5C2E] dark:text-[#B4BEA3]">
                         {daysSince} dias desde a última compra
                       </span>
@@ -352,7 +344,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   </div>
                   <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#2C3618] tabular-nums dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]">
                     <Phone className="h-3.5 w-3.5 text-[#556B2F] dark:text-[#A9C27B]" />
-                    {customer.whatsapp || 'Sem telefone cadastrado'}
+                    {customer.whatsapp ? privacy.phone(customer.whatsapp) : 'Sem telefone cadastrado'}
                   </div>
                 </div>
               ))}
@@ -400,7 +392,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                           {entry.description}
                         </p>
                         <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {entry.counterpartyName} · {entry.category}
+                          {privacy.name(entry.counterpartyName)} · {entry.category}
                         </p>
                       </td>
                       <td className="py-2.5 pr-3 tabular-nums font-bold text-[#2C3618] dark:text-[#F4F1E6]">
@@ -414,7 +406,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                               : 'text-[#964427] dark:text-[#F0997B]'
                           }`}
                         >
-                          {entry.status === 'pago' ? 'Quitado' : 'Em aberto'}
+                          {entry.refundedAt ? 'Devolvido' : entry.status === 'pago' ? 'Quitado' : 'Em aberto'}
                         </span>
                       </td>
                       <td className="py-2.5 text-right">
@@ -516,7 +508,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
               />
             </div>
             {entryType === 'crediario' && (
-              <SearchPicker {...CUSTOMER_SEARCH} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
+              <SearchPicker {...customerSearch} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
             )}
             <div className="grid grid-cols-2 gap-2">
               {entryType !== 'crediario' && (

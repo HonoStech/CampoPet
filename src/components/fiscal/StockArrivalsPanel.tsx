@@ -10,7 +10,7 @@ import {
 } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
 import type { FiscalAutomationTerm, SanitizedFiscalConfigDTO } from '../../types/domain.ts';
-import type { AdminSection } from '../DashboardHome.tsx';
+import type { StoreSection } from '../../lib/permissions.ts';
 import { AutomationTermModal } from './AutomationTermModal.tsx';
 import { CARD, countLabel, describeEntry, formatDateTimeBR, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
 
@@ -24,7 +24,7 @@ interface StockArrivalsPanelProps {
   /** Muda quando chega uma notificação com a tela aberta. */
   refreshSignal: number;
   onStockChanged: () => Promise<void>;
-  onNavigate: (section: AdminSection, subTab?: string) => void;
+  onNavigate: (section: StoreSection, subTab?: string) => void;
 }
 
 type Arrivals = Awaited<ReturnType<typeof fetchStoreNotificationsViaServer>>;
