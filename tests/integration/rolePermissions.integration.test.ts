@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { ROLES_WITH, type Permission } from '../../src/lib/permissions.ts';
 import type { UserRole } from '../../src/types/domain.ts';
-import { startFiscalIntegrationHarness, SYNTHETIC_ORG_1, SYNTHETIC_STORE_1, SYNTHETIC_STORE_2, SYNTHETIC_TOKENS } from './harness.ts';
+import { startFiscalIntegrationHarness, SYNTHETIC_ADDRESS, SYNTHETIC_ORG_1, SYNTHETIC_STORE_1, SYNTHETIC_STORE_2, SYNTHETIC_TOKENS } from './harness.ts';
 
 type Harness = Awaited<ReturnType<typeof startFiscalIntegrationHarness>>;
 let h: Harness;
@@ -173,6 +173,56 @@ test('CARGO-15: só o dono recebe cobranças, preço e dados da empresa no plano
     assert.equal(plan.subscription.mpPreapprovalId, '••••••••1234', 'o aviso ainda sabe que há cobrança no cartão');
     assert.deepEqual(plan.transferTargets, []);
     assert.deepEqual(plan.stores.map((s) => Object.keys(s).sort()), [['id', 'name']]);
+  }
+});
+
+test('CARGO-17: caixa e estoquista sabem se a nota sai, sem telefone, endereço, certificado nem quem assinou', async () => {
+  const settings = h.db.doc(`stores/${SYNTHETIC_STORE_1}/settings/fiscal`);
+  const signed = { enabled: true, acceptedByName: 'Dona Assinante', acceptedAt: '2026-12-01T00:00:00.000Z' };
+  await settings.set({ phone: '17998887766', automation: { issue: signed, inbound: signed } }, { merge: true });
+  const read = (path: string, token: string) => h.request('GET', `${S}/${path}`, { token });
+  for (const token of [SYNTHETIC_TOKENS.adminS1, SYNTHETIC_TOKENS.managerS1]) {
+    const config = (await read('fiscal/config', token)).json?.config as { phone: string; certificate: { subject: string } };
+    assert.equal(config.phone, '17998887766');
+    assert.notEqual(config.certificate.subject, '');
+  }
+  for (const token of [SYNTHETIC_TOKENS.cashierS1, SYNTHETIC_TOKENS.stockistS1]) {
+    const res = await read('fiscal/config', token);
+    const config = res.json?.config as Record<string, unknown> & { certificate: Record<string, unknown>; address: object };
+    assert.equal(res.text.includes('Dona Assinante'), false);
+    assert.equal(config.phone, '');
+    assert.equal(config.stateRegistration, '');
+    assert.deepEqual([...new Set(Object.values(config.address))], ['']);
+    assert.equal(config.certificate.installed, true);
+    assert.deepEqual([config.certificate.subject, config.certificate.thumbprint], ['', '']);
+    assert.equal(config.taxSetup, null);
+  }
+  assert.equal((await read('notifications', SYNTHETIC_TOKENS.managerS1)).text.includes('Dona Assinante'), true);
+  assert.equal((await read('notifications', SYNTHETIC_TOKENS.stockistS1)).text.includes('Dona Assinante'), false);
+});
+
+test('CARGO-18: a nota emitida pelo caixa leva só os itens e o valor da venda', async () => {
+  const line = { productId: 'prod_racao_01', variantId: 'var_racao_01', productName: 'Ração', label: '15 kg', qty: 1, unitPrice: 150 };
+  const forged = {
+    paymentMethod: 'pix', items: [{ ...line, name: 'Ração', qty: 9 }], freightBrl: 500, additionsBrl: 300, discountBrl: 100, operationNature: 'OUTRA OPERACAO',
+    customerName: 'Empresa Teste', customerDocument: '52998224725', customerAddress: SYNTHETIC_ADDRESS,
+  };
+  const order = (id: string, data: Record<string, unknown>) =>
+    h.db.doc(`stores/${SYNTHETIC_STORE_1}/orders/${id}`).set({ status: 'entregue', customerName: 'Consumidor Final', paymentMethod: 'pix', ...data });
+  const routes = [`${S}/fiscal/nfce/emit`, `${S}/fiscal/nfe/emit`, '/api/fiscal/issue'];
+  for (const [i, path] of routes.entries()) {
+    const send = (orderOrSaleId: string) =>
+      h.request('POST', path, { token: SYNTHETIC_TOKENS.cashierS1, body: { ...store, ...forged, orderOrSaleId } });
+    await order(`venda_${i}`, { totalBrl: 150, items: [line] });
+    const res = await send(`venda_${i}`);
+    assert.equal(res.status, 201, res.text);
+    assert.equal((res.json?.document as { totalBrl: number }).totalBrl, 150, path);
+    assert.equal(h.gov.lastNote.includes('OUTRA OPERACAO'), false, path);
+    // Venda antiga, sem itens gravados: o caixa não escolhe o que vai na nota.
+    await order(`venda_vazia_${i}`, { totalBrl: 150 });
+    const before = h.gov.count('autorizacao');
+    assert.equal((await send(`venda_vazia_${i}`)).json?.error, 'FISCAL_EMPTY_ITEMS', path);
+    assert.equal(h.gov.count('autorizacao'), before, path);
   }
 });
 

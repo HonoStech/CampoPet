@@ -1,7 +1,7 @@
 /** Compras no estoque: a prévia com as perguntas, o lançamento da nota que chegou da SEFAZ ou do arquivo do fornecedor e os avisos do painel. */
 import type { Express, Response } from 'express';
 import { adminDb } from '../firebaseAdmin.ts';
-import { loadFiscalContext } from '../fiscalContext.ts';
+import { fiscalConfigForRole, loadFiscalContext } from '../fiscalContext.ts';
 import { FiscalError } from '../fiscalErrors.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
 import { confirmPurchase, openPurchase, previewPurchase, readAnswers } from '../inboundEntry.ts';
@@ -60,9 +60,9 @@ export function registerPurchaseRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await openNotifications(req, storeId);
+      const { access } = await openNotifications(req, storeId);
       const [listed, config] = await Promise.all([listStoreNotifications(storeId, Number(req.query.limit)), fiscalService.getSanitizedConfig(storeId)]);
-      res.status(200).json({ ok: true, ...listed, automation: config.automation.inbound, correlationId });
+      res.status(200).json({ ok: true, ...listed, automation: fiscalConfigForRole(config, access.effectiveRole).automation.inbound, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'NOTIFICATIONS_ERROR', 'Não foi possível ler os avisos da loja.', correlationId);
     }

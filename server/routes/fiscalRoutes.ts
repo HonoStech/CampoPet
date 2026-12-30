@@ -7,7 +7,7 @@ import { STAFF_ROLES } from '../../src/types/domain.ts';
 import { can, ROLES_WITH } from '../../src/lib/permissions.ts';
 import { adminDb } from '../firebaseAdmin.ts';
 import { buildAutomationTerm, readTriggers, setAutomation, type AutomationKind } from '../fiscalConsent.ts';
-import { loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
+import { fiscalConfigForRole, loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
 import { FiscalError } from '../fiscalErrors.ts';
 import { listFiscalJobs } from '../fiscalJobs.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
@@ -89,9 +89,10 @@ function isTickAuthorized(header: string | undefined): boolean {
 
 /**
  * Itens marcados para ficar fora da nota levam junto sua parte de desconto, frete e acréscimos;
- * sem exclusões, vale exatamente o que foi enviado.
+ * sem exclusões, vale exatamente o que foi enviado. O caixa não envia itens nem valores: vale o que a venda gravou.
  */
-function resolveEmissionAmounts(body: Record<string, unknown>) {
+function resolveEmissionAmounts(role: UserRole, sent: Record<string, unknown>) {
+  const body = can(role, 'manageNotes') ? sent : {};
   const rawItems = Array.isArray(body.items) ? (body.items as FiscalEmissionItem[]) : [];
   const split = filterFiscalEligibleItems(rawItems, 0);
   if (split.allExcluded) {
@@ -136,8 +137,8 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      await requireStoreRole(req, storeId, STAFF_ROLES);
-      const config = await fiscalService.getSanitizedConfig(storeId);
+      const { access } = await requireStoreRole(req, storeId, STAFF_ROLES);
+      const config = fiscalConfigForRole(await fiscalService.getSanitizedConfig(storeId), access.effectiveRole);
       res.status(200).json({ ok: true, config, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'FISCAL_CONFIG_READ_ERROR', 'Erro ao consultar configuração fiscal.', correlationId);
@@ -403,7 +404,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         items?: FiscalEmissionItem[];
       };
       await assertCanIssue(access.effectiveRole, storeId, body.orderOrSaleId || body.clientTransactionId);
-      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      const amounts = resolveEmissionAmounts(access.effectiveRole, body as Record<string, unknown>);
 
       const document = await fiscalService.emitDocument({
         storeId,
@@ -464,7 +465,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         items?: FiscalEmissionItem[];
       };
       await assertCanIssue(access.effectiveRole, storeId, body.orderOrSaleId || body.clientTransactionId, Boolean(body.isReturn || body.referenceAccessKey));
-      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      const amounts = resolveEmissionAmounts(access.effectiveRole, body as Record<string, unknown>);
 
       const document = await fiscalService.emitDocument({
         storeId,
@@ -482,7 +483,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         additionsBrl: amounts.additionsBrl,
         totalBrl: amounts.totalBrl,
         confirmResend: body.confirmResend === true,
-        operationNature: body.operationNature ? String(body.operationNature) : undefined,
+        operationNature: body.operationNature && can(access.effectiveRole, 'manageNotes') ? String(body.operationNature) : undefined,
         isReturn: Boolean(body.isReturn),
         referenceAccessKey: body.referenceAccessKey ? String(body.referenceAccessKey) : undefined,
         customerAddress: pickRecipientAddress(body.customerAddress),
@@ -906,7 +907,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const storeId = String(body.storeId || '').trim();
       const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
       await assertCanIssue(access.effectiveRole, storeId, body.orderOrSaleId || body.clientTransactionId, Boolean(body.isReturn || body.referenceAccessKey));
-      const amounts = resolveEmissionAmounts(body as Record<string, unknown>);
+      const amounts = resolveEmissionAmounts(access.effectiveRole, body as Record<string, unknown>);
       const orderOrSaleId = String(body.orderOrSaleId || body.clientTransactionId || `manual_${Date.now()}`);
       const doc = await fiscalService.emitDocument({
         storeId,

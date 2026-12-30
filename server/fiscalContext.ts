@@ -9,12 +9,14 @@ import {
 import { normalizeCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { activeTaxSetup } from '../src/lib/itemTaxes.ts';
 import { maskCnpj } from '../src/lib/masking.ts';
+import { can } from '../src/lib/permissions.ts';
 import type {
   FiscalAutomationSettings,
   FiscalEnvironment,
   SanitizedFiscalConfigDTO,
   TaxRegime,
   TaxSetup,
+  UserRole,
 } from '../src/types/domain.ts';
 import { FiscalError } from './fiscalErrors.ts';
 import type { FiscalGateway } from './fiscalTypes.ts';
@@ -370,5 +372,22 @@ export function toFiscalConfigDTO(ctx: FiscalContext): SanitizedFiscalConfigDTO 
     taxSetupProblem: taxTable.problem,
     isDemo: ctx.isDemo,
     updatedAt: settings.updatedAtIso,
+  };
+}
+
+/** Caixa e estoquista precisam saber se a nota sai, e não os dados da empresa, do certificado nem quem assinou os termos. */
+export function fiscalConfigForRole(config: SanitizedFiscalConfigDTO, role: UserRole): SanitizedFiscalConfigDTO {
+  if (can(role, 'manageNotes')) return config;
+  const { issue, inbound } = config.automation;
+  return {
+    ...config,
+    stateRegistration: '',
+    municipalRegistration: '',
+    phone: '',
+    address: { logradouro: '', numero: '', complemento: '', bairro: '', cep: '' },
+    simplesRates: undefined,
+    certificate: { ...config.certificate, subject: '', cnpjMasked: '', thumbprint: '' },
+    automation: { issue: { ...issue, acceptedByName: '' }, inbound: { ...inbound, acceptedByName: '' } },
+    taxSetup: null,
   };
 }
