@@ -674,10 +674,6 @@ service cloud.firestore {
     }
 
     // 4. Regras de Nivel de Plataforma e Organizacoes SaaS
-    match /test/connection {
-      allow get: if isSignedIn();
-    }
-
     match /billingWebhooks/{eventId} {
       allow read, write: if false;
     }

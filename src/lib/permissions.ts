@@ -9,7 +9,7 @@ export type Permission =
   | 'sell'
   /** Consultar estoque e validades. */
   | 'viewStock'
-  /** Ajustar saldo, lote, validade e custo à mão, fora da venda e da nota de compra. */
+  /** Ajustar saldo, lote e validade à mão, fora da venda e da nota de compra. O preço e o custo do produto ficam em editCatalog. */
   | 'adjustStock'
   /** Receber notas de compra. */
   | 'receiveNotes'
