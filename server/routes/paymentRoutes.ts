@@ -38,7 +38,8 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const decoded = await verifyBearerToken(req.headers.authorization);
       const access = await ctx.resolveCallerAccess(decoded, storeId);
-      if (!can(access.effectiveRole, 'sell')) {
+      // Traz a chave Pix, o titular e a conta da loja: só a tela de Pagamentos, do dono, usa.
+      if (!can(access.effectiveRole, 'ownStore')) {
         res.status(403).json({ error: 'FORBIDDEN', correlationId });
         return;
       }
