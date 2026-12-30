@@ -1,5 +1,5 @@
 import { Eye, EyeOff } from 'lucide-react';
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { maskAddress, maskDocument, maskEmail, maskName, maskPhone } from '../lib/masking.ts';
 
 type Shown = (value: string | null | undefined) => string;

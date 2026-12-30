@@ -65,24 +65,24 @@ export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, err
           </select>
         </label>
         <KeptField label="Nome" kept={keeps('name', order.customerName)} onReplace={replace('name', () => setCustomerName(''))}>
-        <label className={LABEL}>
-          Nome
-          <input type="text" required value={customerName} onChange={(e) => setCustomerName(e.target.value)} className={FIELD} />
-        </label>
+          <label className={LABEL}>
+            Nome
+            <input type="text" required value={customerName} onChange={(e) => setCustomerName(e.target.value)} className={FIELD} />
+          </label>
         </KeptField>
         <KeptField label="CPF ou CNPJ" kept={keeps('document', order.customerDocument || '')} onReplace={replace('document', () => setCustomerDocument(''))}>
-        <label className={LABEL}>
-          CPF ou CNPJ
-          <input
-            type="text"
-            inputMode="numeric"
-            required
-            value={customerDocument}
-            onChange={(e) => setCustomerDocument(e.target.value)}
-            className={FIELD}
-          />
-          {customerDocument && !isDocumentValid && <span className="mt-1 block font-normal text-[#964427] dark:text-[#F2A990]">Confira o número.</span>}
-        </label>
+          <label className={LABEL}>
+            CPF ou CNPJ
+            <input
+              type="text"
+              inputMode="numeric"
+              required
+              value={customerDocument}
+              onChange={(e) => setCustomerDocument(e.target.value)}
+              className={FIELD}
+            />
+            {customerDocument && !isDocumentValid && <span className="mt-1 block font-normal text-[#964427] dark:text-[#F2A990]">Confira o número.</span>}
+          </label>
         </KeptField>
         <KeptField
           label="Endereço"
