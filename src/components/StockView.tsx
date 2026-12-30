@@ -53,7 +53,6 @@ import type {
 import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { XmlEntryTab } from './XmlEntryTab.tsx';
-import { usePrivacy } from './Privacy.tsx';
 
 export type StockTab = 'balances' | 'batches' | 'xml' | 'abc' | 'movements';
 
@@ -114,7 +113,6 @@ export const StockView: React.FC<StockViewProps> = ({
   isDemoReadonly = false,
   onRefresh,
 }) => {
-  const privacy = usePrivacy();
   const [activeTab, setActiveTab] = useState<StockTab>(initialTab);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -1612,7 +1610,7 @@ export const StockView: React.FC<StockViewProps> = ({
                       </p>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-[#4E5C2E]">{privacy.name(m.actorName)}</td>
+                  <td className="px-4 py-3 text-[#4E5C2E]">{m.actorName}</td>
                   <td
                     className={`px-4 py-3 text-right font-mono font-semibold tabular-nums ${
                       m.quantityDelta >= 0 ? 'text-[#556B2F]' : 'text-[#964427]'

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { updateStoreFiscalConfig, type FiscalConfigPayload } from '../../lib/apiClient.ts';
 import { TAX_REGIME_LABELS, type FiscalEnvironment, type SanitizedFiscalConfigDTO, type TaxRegime } from '../../types/domain.ts';
+import { formatCnpj } from '../../lib/fiscalIdentifiers.ts';
 import { lookupCep } from '../../lib/utils.ts';
 import { CityPicker } from '../CityPicker.tsx';
 import { CARD, FIELD, LABEL, PRIMARY, TEXT, TITLE, WARNING, type FiscalConfigPanelProps } from './panel.ts';
@@ -165,7 +166,7 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
             <div className={LABEL}>
               CNPJ
               <p className="mt-1 flex items-center justify-between gap-2 py-2 font-mono text-[#2C3618] dark:text-[#F4F1E6]">
-                {config.cnpjMasked}
+                {formatCnpj(config.cnpj)}
                 <button type="button" onClick={() => setIsEditingCnpj(true)} className="font-sans font-semibold underline cursor-pointer">
                   Trocar
                 </button>

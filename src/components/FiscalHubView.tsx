@@ -39,7 +39,7 @@ import {
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { describeFiscalOutcome, getMonthlyXmlAvailability, getPreviousClosedMonth, isUnansweredLegacyNote } from '../lib/fiscalAutomation.ts';
-import { maskCnpj } from '../lib/masking.ts';
+import { formatCnpj, formatDocument, noteCustomerDocument } from '../lib/fiscalIdentifiers.ts';
 import { can, type Permission } from '../lib/permissions.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
@@ -67,7 +67,6 @@ import type {
   UsageMeters,
   UserRole,
 } from '../types/domain.ts';
-import { usePrivacy } from './Privacy.tsx';
 
 type FiscalTab = 'docs' | 'jobs' | 'services' | 'inbound' | 'taxes' | 'automation' | 'company' | 'inutilizar';
 
@@ -140,7 +139,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const isOwner = can(role, 'ownStore');
   const canSell = can(role, 'sell');
   const canManage = can(role, 'manageNotes');
-  const privacy = usePrivacy();
   const [openTab, setTab] = useState<FiscalTab>(canSell ? 'docs' : 'inbound');
   /** Sem o módulo no plano, a nota já emitida continua sendo da loja: dá para consultar, baixar e cancelar. */
   const isTabOpen = (id: FiscalTab) => (hasFiscalFeature || id === 'docs') && can(role, TAB_PERMISSIONS[id]);
@@ -494,7 +492,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               </span>
             </div>
             <p className="mt-1 text-xs text-[#5B673D] dark:text-[#A7B293]">
-              CNPJ emitente: <span className="font-mono font-semibold">{serverConfig?.cnpjMasked || maskCnpj(currentStore?.cnpj)}</span>
+              CNPJ emitente: <span className="font-mono font-semibold">{formatCnpj(serverConfig?.cnpj || currentStore?.cnpj) || '—'}</span>
               {hasFiscalFeature && <>
               {' · '}Certificado A1:{' '}
               <span className="font-semibold">
@@ -780,7 +778,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                           )}
                         </div>
                         <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {privacy.name(doc.customerName)} {doc.customerDocument ? `· ${privacy.document(doc.customerDocument)}` : ''} ·{' '}
+                          {[doc.customerName, formatDocument(noteCustomerDocument(doc))].filter(Boolean).join(' · ')} ·{' '}
                           <span className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">{formatBRL(doc.totalBrl)}</span> ·{' '}
                           {formatDateBR(doc.issuedAt)}
                         </p>

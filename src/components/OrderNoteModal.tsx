@@ -1,4 +1,4 @@
-import React, { useState, type ReactNode } from 'react';
+import React, { useState } from 'react';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import type { OrderNoteRecipient } from '../lib/fiscalEmission.ts';
 import type { StoreOrder } from '../types/domain.ts';
@@ -15,22 +15,6 @@ interface OrderNoteModalProps {
   onSubmit: (recipient: OrderNoteRecipient) => void;
 }
 
-/** O que já veio no pedido fica escondido até alguém trocar. */
-function KeptField({ label, kept, onReplace, children }: { label: string; kept: string; onReplace: () => void; children: ReactNode }) {
-  if (!kept) return children;
-  return (
-    <div className={LABEL}>
-      {label}
-      <p className="mt-1 flex items-baseline justify-between gap-3 font-normal">
-        <span>{kept}</span>
-        <button type="button" onClick={onReplace} className={LINK}>
-          Trocar
-        </button>
-      </p>
-    </div>
-  );
-}
-
 /** Completa o que a nota de uma entrega exige: modelo, CPF ou CNPJ e endereço em campos. */
 export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, errorMsg, onClose, onSubmit }) => {
   const [model, setModel] = useState<'65' | '55'>(order.fiscalDocModel || '65');
@@ -38,12 +22,8 @@ export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, err
   const [customerDocument, setCustomerDocument] = useState(order.customerDocument || '');
   const [customerAddress, setCustomerAddress] = useState(order.deliveryFiscalAddress || EMPTY_ADDRESS);
   const privacy = usePrivacy();
-  const [replaced, setReplaced] = useState({ name: false, document: false, address: false });
-  const keeps = (field: keyof typeof replaced, value: string) => (value && !privacy.isRevealed && !replaced[field] ? privacy[field](value) : '');
-  const replace = (field: keyof typeof replaced, clear: () => void) => () => {
-    setReplaced({ ...replaced, [field]: true });
-    clear();
-  };
+  const [isAddressReplaced, setIsAddressReplaced] = useState(false);
+  const isAddressKept = Boolean(order.deliveryFiscalAddress) && !privacy.isRevealed && !isAddressReplaced;
   const isDocumentValid = isValidCpfOrCnpj(customerDocument);
 
   return (
@@ -64,33 +44,42 @@ export const OrderNoteModal: React.FC<OrderNoteModalProps> = ({ order, busy, err
             <option value="55">NF-e (outro estado ou empresa)</option>
           </select>
         </label>
-        <KeptField label="Nome" kept={keeps('name', order.customerName)} onReplace={replace('name', () => setCustomerName(''))}>
-          <label className={LABEL}>
-            Nome
-            <input type="text" required value={customerName} onChange={(e) => setCustomerName(e.target.value)} className={FIELD} />
-          </label>
-        </KeptField>
-        <KeptField label="CPF ou CNPJ" kept={keeps('document', order.customerDocument || '')} onReplace={replace('document', () => setCustomerDocument(''))}>
-          <label className={LABEL}>
-            CPF ou CNPJ
-            <input
-              type="text"
-              inputMode="numeric"
-              required
-              value={customerDocument}
-              onChange={(e) => setCustomerDocument(e.target.value)}
-              className={FIELD}
-            />
-            {customerDocument && !isDocumentValid && <span className="mt-1 block font-normal text-[#964427] dark:text-[#F2A990]">Confira o número.</span>}
-          </label>
-        </KeptField>
-        <KeptField
-          label="Endereço"
-          kept={keeps('address', order.deliveryFiscalAddress ? order.deliveryAddress : '')}
-          onReplace={replace('address', () => setCustomerAddress(EMPTY_ADDRESS))}
-        >
+        <label className={LABEL}>
+          Nome
+          <input type="text" required value={customerName} onChange={(e) => setCustomerName(e.target.value)} className={FIELD} />
+        </label>
+        <label className={LABEL}>
+          CPF ou CNPJ
+          <input
+            type="text"
+            inputMode="numeric"
+            required
+            value={customerDocument}
+            onChange={(e) => setCustomerDocument(e.target.value)}
+            className={FIELD}
+          />
+          {customerDocument && !isDocumentValid && <span className="mt-1 block font-normal text-[#964427] dark:text-[#F2A990]">Confira o número.</span>}
+        </label>
+        {isAddressKept ? (
+          <div className={LABEL}>
+            Endereço
+            <p className="mt-1 flex items-baseline justify-between gap-3 font-normal">
+              <span>{privacy.address(order.deliveryAddress)}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAddressReplaced(true);
+                  setCustomerAddress(EMPTY_ADDRESS);
+                }}
+                className={LINK}
+              >
+                Trocar
+              </button>
+            </p>
+          </div>
+        ) : (
           <AddressFields value={customerAddress} onChange={setCustomerAddress} required />
-        </KeptField>
+        )}
         {!order.deliveryFiscalAddress && !privacy.isRevealed && (
           <p className={TEXT}>
             {privacy.canReveal ? 'Para ver o endereço do pedido, use "Mostrar dados" no topo.' : 'Sem o endereço em mãos, peça ao gerente ou ao proprietário para completar.'}

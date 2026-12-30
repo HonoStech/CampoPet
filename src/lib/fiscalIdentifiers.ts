@@ -5,6 +5,8 @@
  * - Chave de acesso NF-e / NFC-e (44 caracteres, suportando CNPJ numérico e alfanumérico)
  */
 
+import { isMaskedValue } from './masking.ts';
+
 const CNPJ_DV1_WEIGHTS = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
 const CNPJ_DV2_WEIGHTS = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
 
@@ -126,11 +128,35 @@ export function normalizeCpfOrCnpj(raw: string | null | undefined): string {
   return normalizeCpf(raw);
 }
 
+/** CPF ou CNPJ com a pontuação, para a tela e para o papel. O que não é nenhum dos dois sai como foi gravado. */
+export function formatDocument(raw: string | null | undefined): string {
+  const document = normalizeCnpj(raw);
+  if (document.length === 14) return formatCnpj(document);
+  if (/^\d{11}$/.test(document)) return document.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
+  return String(raw || '').trim();
+}
+
 /** Documento com o nome dele e a pontuação, a partir do valor já normalizado: "CNPJ 11.222.333/0001-81". */
 export function formatCpfOrCnpj(document: string): string {
-  return document.length === 11
-    ? `CPF ${document.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4')}`
-    : `CNPJ ${formatCnpj(document)}`;
+  return `${document.length === 11 ? 'CPF' : 'CNPJ'} ${formatDocument(document)}`;
+}
+
+function documentInXml(xml: string | undefined, party: 'emit' | 'dest'): string {
+  const block = xml?.match(new RegExp(`<${party}>.*?</${party}>`, 's'))?.[0];
+  return block?.match(/<(?:CNPJ|CPF)>([^<]+)</)?.[1] ?? '';
+}
+
+/** Notas emitidas até dezembro de 2026 gravaram o documento do cliente coberto: o número inteiro está no XML. */
+export function noteCustomerDocument(note: { customerDocument?: string; xmlContent?: string }): string {
+  const saved = note.customerDocument || '';
+  return isMaskedValue(saved) ? documentInXml(note.xmlContent, 'dest') || saved : saved;
+}
+
+/** Quem emitiu a nota de compra. As recebidas até dezembro de 2026 só têm o número no XML ou na chave de acesso. */
+export function noteIssuerDocument(note: { issuerDocument?: string; xmlContent?: string; accessKey: string }): string {
+  // Da série 890 em diante, a chave pode levar o CNPJ da SEFAZ ou um CPF no lugar do CNPJ de quem vendeu.
+  const inKey = Number(note.accessKey.slice(22, 25)) < 890 ? note.accessKey.slice(6, 20) : '';
+  return note.issuerDocument || documentInXml(note.xmlContent, 'emit') || inKey;
 }
 
 /**

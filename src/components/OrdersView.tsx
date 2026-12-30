@@ -353,7 +353,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       )}
                     </div>
                     <p className="text-sm font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {privacy.name(ord.customerName)}
+                      {ord.customerName}
                     </p>
                     <div className="flex flex-wrap items-center gap-3 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                       {ord.customerPhone && (

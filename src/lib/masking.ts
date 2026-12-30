@@ -20,41 +20,6 @@ export function isMaskedValue(value: unknown): boolean {
   return false;
 }
 
-export function maskCnpj(cnpj: string | null | undefined): string {
-  if (!cnpj) return '—';
-  const trimmed = String(cnpj).trim();
-  if (!trimmed) return '—';
-  if (isMaskedValue(trimmed)) return trimmed;
-  const alnum = trimmed.toUpperCase().replace(/[^0-9A-Z]/g, '');
-  if (alnum.length < 4) return '**.***.***/****-**';
-  const lastTwo = alnum.slice(-2);
-  return `**.***.***/****-${lastTwo}`;
-}
-
-export function maskCpf(cpf: string | null | undefined): string {
-  if (!cpf) return '—';
-  const trimmed = String(cpf).trim();
-  if (!trimmed) return '—';
-  if (isMaskedValue(trimmed)) return trimmed;
-  const digits = trimmed.replace(/\D/g, '');
-  if (digits.length < 4) return '***.***.***-**';
-  const lastTwo = digits.slice(-2);
-  return `***.***.***-${lastTwo}`;
-}
-
-export function maskDocument(doc: string | null | undefined): string {
-  if (!doc) return '—';
-  const trimmed = String(doc).trim();
-  if (!trimmed) return '—';
-  if (isMaskedValue(trimmed)) return trimmed;
-  const alnum = trimmed.toUpperCase().replace(/[^0-9A-Z]/g, '');
-  if (alnum.length >= 13) return maskCnpj(alnum);
-  const digits = trimmed.replace(/\D/g, '');
-  if (digits.length >= 10) return maskCpf(digits);
-  if (alnum.length >= 2) return `••••${alnum.slice(-2)}`;
-  return '••••';
-}
-
 export function maskApiKey(key: string | null | undefined, visibleTail = 4): string {
   if (!key) return '';
   const trimmed = String(key).trim();
@@ -90,19 +55,6 @@ export function maskPhone(phone: string | null | undefined): string {
     return `(${ddd}) *****-${tail}`;
   }
   return `***-${tail}`;
-}
-
-/** Rótulos que o sistema grava quando ninguém se identificou: não são nome de pessoa. */
-const GENERIC_NAME = /^(consumidor( final| balcão)?|diversos|cliente não identificado)$/i;
-
-/** Primeira letra de cada palavra do nome: "Maria da Silva" vira "M•••• S••••". */
-export function maskName(name: string | null | undefined): string {
-  const trimmed = String(name ?? '').trim();
-  if (!trimmed) return '—';
-  if (isMaskedValue(trimmed) || GENERIC_NAME.test(trimmed)) return trimmed;
-  const words = trimmed.split(/\s+/);
-  const ends = words.length > 1 ? [words[0], words[words.length - 1]] : words;
-  return ends.map((word) => `${word[0].toUpperCase()}••••`).join(' ');
 }
 
 /** Endereço some por inteiro: rua, número e bairro juntos já dizem onde a pessoa mora. */

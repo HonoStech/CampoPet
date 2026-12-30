@@ -907,7 +907,7 @@ export interface FiscalJobView {
 export interface SanitizedFiscalConfigDTO {
   storeId: string;
   environment: FiscalEnvironment;
-  cnpjMasked: string;
+  cnpj: string;
   hasCnpj: boolean;
   razaoSocial: string;
   nomeFantasia: string;
@@ -931,7 +931,7 @@ export interface SanitizedFiscalConfigDTO {
   certificate: {
     installed: boolean;
     subject: string;
-    cnpjMasked: string;
+    cnpj: string;
     validUntil: string;
     thumbprint: string;
     status: 'missing' | 'unreadable' | 'valid' | 'expiring_soon' | 'expired';
@@ -1020,7 +1020,8 @@ export interface InboundDfeDocument {
   accessKey: string;
   nsu: string;
   issuerName: string;
-  issuerCnpjMasked: string;
+  /** Falta nas notas recebidas até dezembro de 2026: leia por `noteIssuerDocument`. */
+  issuerDocument?: string;
   destinationCnpj?: string;
   number: string;
   serie: string;
@@ -1070,7 +1071,7 @@ export interface InboundDfeDocument {
 
 export type InboundNotice = Pick<
   InboundDfeDocument,
-  'id' | 'accessKey' | 'issuerName' | 'issuerCnpjMasked' | 'number' | 'issuedAt' | 'totalBrl' | 'acknowledgeBy' | 'answerBy' | 'importedToStock' | 'stockQuestions'
+  'id' | 'accessKey' | 'issuerName' | 'number' | 'issuedAt' | 'totalBrl' | 'acknowledgeBy' | 'answerBy' | 'importedToStock' | 'stockQuestions'
 >;
 
 /** Resultado de uma passagem da entrada automática. */

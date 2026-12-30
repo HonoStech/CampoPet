@@ -3,9 +3,6 @@ import assert from 'node:assert/strict';
 import {
   isMaskedValue,
   maskApiKey,
-  maskCnpj,
-  maskCpf,
-  maskDocument,
   maskEmail,
   maskPhone,
 } from '../masking.ts';
@@ -19,7 +16,7 @@ import {
   encryptSecret,
   preserveSecretIfMasked,
 } from '../../../server/secretVault.ts';
-import { sanitizeForLog } from '../../../server/logger.ts';
+import { maskDocument, sanitizeForLog } from '../../../server/logger.ts';
 import { DemoGateway } from '../../../server/sefaz/demoGateway.ts';
 import { mapSefazRejection } from '../../../server/sefaz/rejections.ts';
 import {
@@ -27,9 +24,7 @@ import {
   generatePixEmvBrCode,
 } from '../../../server/storePayments.ts';
 
-test('masking utilities mask CNPJ, CPF, API keys, email and phone consistently', () => {
-  assert.equal(maskCnpj('12.345.678/0001-99'), '**.***.***/****-99');
-  assert.equal(maskCpf('123.456.789-01'), '***.***.***-01');
+test('masking utilities mask API keys, email and phone, and logs mask CPF and CNPJ', () => {
   assert.equal(maskDocument('12345678000199'), '**.***.***/****-99');
   assert.equal(maskDocument('12345678901'), '***.***.***-01');
   assert.equal(maskApiKey('sk_live_abc123456789'), '••••••••6789');
@@ -112,7 +107,7 @@ test('loja de demonstração emite, consulta entradas, manifesta e cancela sem f
 
   const inbound = await gateway.searchInbound();
   assert.ok(inbound.documents.length >= 1);
-  assert.match(inbound.documents[0].issuerCnpjMasked, /^\*\*/);
+  assert.equal(inbound.documents[0].issuerDocument?.length, 14, 'o número de quem vendeu vem inteiro');
   for (const event of [await gateway.manifest(inbound.documents[0].accessKey, 'ciencia'), await gateway.cancel(), await gateway.correct()]) {
     assert.ok(event.protocol);
   }

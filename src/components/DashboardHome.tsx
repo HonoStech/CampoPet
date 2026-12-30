@@ -29,7 +29,6 @@ import type {
 } from '../types/domain.ts';
 import { StockArrivalsPanel } from './fiscal/StockArrivalsPanel.tsx';
 import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
-import { usePrivacy } from './Privacy.tsx';
 
 interface DashboardHomeProps {
   storeId?: string;
@@ -59,7 +58,6 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   arrivals,
   onNavigate,
 }) => {
-  const privacy = usePrivacy();
   const activeCustomers = customers.filter((c) => !c.anonymized);
   const activeProducts = products.filter((p) => p.active);
 
@@ -351,7 +349,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                       {m.productName} ({m.variantLabel})
                     </p>
                     <p className="truncate text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                      {m.reason} · por {privacy.name(m.actorName)}
+                      {m.reason} · por {m.actorName}
                     </p>
                   </div>
                   <span

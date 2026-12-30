@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
+import { formatDocument } from '../lib/fiscalIdentifiers.ts';
 import { can } from '../lib/permissions.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import {
@@ -598,7 +599,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         }`}
                       >
                         <td className="px-4 py-3">
-                          <p className="font-medium text-[#2C3618]">{privacy.name(c.name)}</p>
+                          <p className="font-medium text-[#2C3618]">{c.name}</p>
                           <p className="text-xs text-[#4E5C2E]">
                             {c.personType === 'PRODUTOR_RURAL'
                               ? `Produtor Rural · IE ${c.stateRegistration || 'Não inf.'}`
@@ -666,10 +667,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               <div className="flex items-start justify-between gap-3 border-b border-[#DFD6BE] pb-4">
                 <div>
                   <h2 className="text-lg font-bold text-[#2C3618]">
-                    {privacy.name(selectedCustomer.name)}
+                    {selectedCustomer.name}
                   </h2>
                   <p className="mt-0.5 text-xs text-[#4E5C2E] tabular-nums">
-                    Doc: {selectedCustomer.document ? privacy.document(selectedCustomer.document) : 'Não informado'}
+                    Doc: {formatDocument(selectedCustomer.document) || 'Não informado'}
                     {selectedCustomer.lastPurchaseAt
                       ? ` · Última compra: ${formatDateBR(selectedCustomer.lastPurchaseAt)}`
                       : ' · Sem compras ainda'}

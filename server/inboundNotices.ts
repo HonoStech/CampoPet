@@ -79,7 +79,6 @@ const toNotice = (n: InboundDfeDocument): InboundNotice => ({
   id: n.id,
   accessKey: n.accessKey,
   issuerName: n.issuerName,
-  issuerCnpjMasked: n.issuerCnpjMasked,
   number: n.number,
   issuedAt: n.issuedAt,
   totalBrl: n.totalBrl,

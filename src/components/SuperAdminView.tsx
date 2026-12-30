@@ -35,7 +35,8 @@ import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
 import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
-import { maskCnpj, maskEmail, maskName, maskPhone } from '../lib/masking.ts';
+import { formatCnpj } from '../lib/fiscalIdentifiers.ts';
+import { maskEmail, maskPhone } from '../lib/masking.ts';
 import { usePrivacy } from './Privacy.tsx';
 import { addPlatformAudit } from '../lib/platformAudit.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
@@ -411,7 +412,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         summary: `Acesso de ${targetUser.email}: ${ROLE_LABELS[next.role]}, loja ${next.storeId || 'nenhuma'}, ${next.active ? 'ativo' : 'bloqueado'}`,
       });
       await batch.commit();
-      setFeedback(`Acesso de ${privacy.name(targetUser.displayName)} atualizado.`);
+      setFeedback(`Acesso de ${targetUser.displayName} atualizado.`);
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -772,14 +773,14 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                         <div>
                           <p className="text-[#687745]">Responsável</p>
                           <p className="font-medium text-[#2C3618]">
-                            {revealedStoreId === store.id ? store.ownerName : maskName(store.ownerName)}
+                            {store.ownerName}
                           </p>
                           <p className="truncate text-[#4E5C2E]">
                             {revealedStoreId === store.id ? store.ownerEmail : maskEmail(store.ownerEmail)}
                           </p>
                           {store.cnpj && (
                             <p className="mt-0.5 font-mono text-[11px] text-[#4E5C2E]">
-                              CNPJ: {revealedStoreId === store.id ? store.cnpj : maskCnpj(store.cnpj)}
+                              CNPJ: {formatCnpj(store.cnpj) || '—'}
                             </p>
                           )}
                         </div>
@@ -1025,7 +1026,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                       <tr key={u.id}>
                         <td className="py-2.5 pr-3">
                           <p className="font-medium text-[#2C3618]">
-                            {privacy.name(u.displayName)}
+                            {u.displayName}
                           </p>
                           <p className="text-[#4E5C2E]">{privacy.email(u.email)}</p>
                         </td>
@@ -1171,7 +1172,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                       return (
                         <tr key={lead.id}>
                           <td className="py-2.5 pr-3 font-medium text-[#2C3618]">
-                            {privacy.name(lead.fullName)}
+                            {lead.fullName}
                           </td>
                           <td className="py-2.5 pr-3 text-[#2C3618] tabular-nums whitespace-nowrap">
                             <span className="inline-flex items-center gap-1">

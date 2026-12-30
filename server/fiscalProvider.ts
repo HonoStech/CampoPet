@@ -45,9 +45,9 @@ import {
   normalizeCnpj,
   normalizeCpfOrCnpj,
   normalizeNfeAccessKey,
+  noteCustomerDocument,
 } from '../src/lib/fiscalIdentifiers.ts';
 import { isTaxCollected, officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
-import { maskDocument } from '../src/lib/masking.ts';
 import { digitsOf } from '../src/lib/itemTaxes.ts';
 import { decodeXmlText, parseNfeSupplierXml, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
 import { resolveEmissionTaxes, type EmissionOperation } from './emissionTaxes.ts';
@@ -1513,7 +1513,7 @@ export class FiscalService {
       externalRef: sale.externalRef,
       orderOrSaleId: input.orderOrSaleId,
       customerName: emission.customerName,
-      customerDocument: recipientDocument ? maskDocument(recipientDocument) : '',
+      customerDocument: normalizeCpfOrCnpj(recipientDocument),
       discountBrl: accounting.discountBrl,
       freightBrl: accounting.freightBrl,
       additionsBrl: accounting.additionsBrl,
@@ -2219,8 +2219,7 @@ export class FiscalService {
       if (cursor) q = q.startAfter(cursor);
       const snap = await q.get();
       for (const d of snap.docs) {
-        const data = d.data() as Omit<FiscalDocument, 'id'>;
-        items.push({ ...data, id: d.id, customerDocument: data.customerDocument ? maskDocument(data.customerDocument) : '' });
+        items.push({ ...(d.data() as Omit<FiscalDocument, 'id'>), id: d.id });
       }
       if (snap.docs.length < PAGE) break;
       cursor = snap.docs[snap.docs.length - 1];
@@ -2237,9 +2236,8 @@ export class FiscalService {
       items = items.filter((d) => normalizeNfeAccessKey(d.accessKey || '').includes(cleanKey));
     }
     if (filters.recipientDoc) {
-      // As notas guardam o documento mascarado: a comparação é entre máscaras.
-      const wanted = maskDocument(normalizeCpfOrCnpj(filters.recipientDoc));
-      items = items.filter((d) => d.customerDocument === wanted);
+      const wanted = normalizeCpfOrCnpj(filters.recipientDoc);
+      items = items.filter((d) => normalizeCpfOrCnpj(noteCustomerDocument(d)) === wanted);
     }
     if (filters.query) {
       const q = filters.query.trim().toLowerCase();
@@ -2308,8 +2306,7 @@ export class FiscalService {
   async getDocumentDetail(storeId: string, idOrKey: string, refresh: boolean, correlationId: string): Promise<FiscalDocument> {
     const found = await this.findDocumentRef(storeId, idOrKey);
     if (!found) throw new FiscalError(404, 'FISCAL_DOCUMENT_NOT_FOUND', 'Documento fiscal não encontrado.');
-    const document = refresh ? await this.refreshFromSefaz(storeId, found, correlationId) : found.doc;
-    return { ...document, customerDocument: document.customerDocument ? maskDocument(document.customerDocument) : '' };
+    return refresh ? this.refreshFromSefaz(storeId, found, correlationId) : found.doc;
   }
 
   /**
@@ -2381,7 +2378,7 @@ export class FiscalService {
         ? 'Nota do serviço antigo sem resposta: a loja informou que ela não foi emitida.'
         : `Nota do serviço antigo encerrada pela chave ${document.accessKey}: ${document.status}.`,
     });
-    return { ...document, customerDocument: document.customerDocument ? maskDocument(document.customerDocument) : '' };
+    return document;
   }
 
   /** A chave digitada precisa ser desta loja, do mesmo modelo e de uma nota que ainda não está no sistema. */

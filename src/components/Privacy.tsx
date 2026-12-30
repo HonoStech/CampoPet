@@ -1,6 +1,6 @@
 import { Eye, EyeOff } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { maskAddress, maskDocument, maskEmail, maskName, maskPhone } from '../lib/masking.ts';
+import { maskAddress, maskEmail, maskPhone } from '../lib/masking.ts';
 
 type Shown = (value: string | null | undefined) => string;
 
@@ -9,26 +9,24 @@ interface Privacy {
   canReveal: boolean;
   isRevealed: boolean;
   toggle: () => void;
-  name: Shown;
-  document: Shown;
   phone: Shown;
   email: Shown;
   address: Shown;
 }
 
-const MASKED = { name: maskName, document: maskDocument, phone: maskPhone, email: maskEmail, address: maskAddress };
+const MASKED = { phone: maskPhone, email: maskEmail, address: maskAddress };
 const plain: Shown = (value) => value?.trim() || '—';
-const REVEALED: typeof MASKED = { name: plain, document: plain, phone: plain, email: plain, address: plain };
+const REVEALED: typeof MASKED = { phone: plain, email: plain, address: plain };
 
 /** Volta a esconder sozinho: a tela do balcão fica à vista de quem passa. */
 const REVEAL_MS = 5 * 60_000;
 
-/** Fora do painel da loja, tudo fica escondido. */
+/** Fora do painel da loja, contato e endereço ficam escondidos. */
 const PrivacyContext = createContext<Privacy>({ canReveal: false, isRevealed: false, toggle: () => undefined, ...MASKED });
 export const PrivacyProvider = PrivacyContext.Provider;
 export const usePrivacy = () => useContext(PrivacyContext);
 
-/** Nome, documento, telefone, e-mail e endereço saem escondidos. Trocar de loja ou de cargo esconde de novo. */
+/** Telefone, e-mail e endereço saem escondidos. Nome, CPF e CNPJ aparecem sempre. Trocar de loja ou de cargo esconde de novo. */
 export function usePrivacyControl(canReveal: boolean, storeId: string): Privacy {
   const [revealedFor, setRevealedFor] = useState('');
   const isRevealed = canReveal && storeId !== '' && revealedFor === storeId;

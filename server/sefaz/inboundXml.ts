@@ -1,6 +1,5 @@
 /** Documentos da distribuição da SEFAZ (NF-e emitidas contra o CNPJ da loja) → notas recebidas do sistema. */
 import { isTaxCollected } from '../../src/lib/ibsCbsRates.ts';
-import { maskCnpj, maskDocument } from '../../src/lib/masking.ts';
 import { decodeXmlText } from '../../src/lib/nfeXmlParser.ts';
 import type { InboundDfeDocument } from '../../src/types/domain.ts';
 
@@ -30,14 +29,12 @@ export function isOrdinaryPurchase(xml: string): boolean {
   return cfops.length > 0 && tag(xml, 'tpNF') !== '0' && ['', '1'].includes(tag(xml, 'finNFe')) && cfops.every((cfop) => PURCHASE_CFOP.test(cfop));
 }
 
-function buildNote(accessKey: string, nsu: string, fields: Partial<InboundDfeDocument> & { issuer: string }): InboundDfeDocument {
-  const { issuer, ...rest } = fields;
+function buildNote(accessKey: string, nsu: string, fields: Partial<InboundDfeDocument>): InboundDfeDocument {
   return {
     id: `dfe_${accessKey}`,
     accessKey,
     nsu,
     issuerName: 'Fornecedor',
-    issuerCnpjMasked: issuer.length === 14 ? maskCnpj(issuer) : maskDocument(issuer),
     number: String(Number(accessKey.slice(25, 34))),
     serie: String(Number(accessKey.slice(22, 25))),
     issuedAt: '',
@@ -46,7 +43,7 @@ function buildNote(accessKey: string, nsu: string, fields: Partial<InboundDfeDoc
     xmlAvailable: false,
     importedToStock: false,
     provider: 'sefaz',
-    ...rest,
+    ...fields,
   };
 }
 
@@ -65,7 +62,7 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
       if (accessKey.length !== 44) continue;
       documents.push(
         buildNote(accessKey, nsu, {
-          issuer: tag(xml, 'CNPJ') || tag(xml, 'CPF'),
+          issuerDocument: tag(xml, 'CNPJ') || tag(xml, 'CPF'),
           issuerName: decodeXmlText(tag(xml, 'xNome')) || 'Fornecedor',
           issuedAt: tag(xml, 'dhEmi').slice(0, 10),
           totalBrl: Number(tag(xml, 'vNF')) || 0,
@@ -85,7 +82,7 @@ export function readDistributedDocuments(entries: DistributedDocument[], storeCn
       const vNfTot = Number(tag(xml.match(/<total>.*?<\/total>/s)?.[0] || '', 'vNFTot')) || 0;
       documents.push(
         buildNote(accessKey, nsu, {
-          issuer: tag(issuer, 'CNPJ') || tag(issuer, 'CPF'),
+          issuerDocument: tag(issuer, 'CNPJ') || tag(issuer, 'CPF'),
           issuerName: decodeXmlText(tag(issuer, 'xNome')) || 'Fornecedor',
           destinationCnpj: storeCnpj,
           issuedAt,

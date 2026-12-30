@@ -82,7 +82,7 @@ const entry = (id: string, data: Record<string, unknown>) =>
     paymentMethod: 'crediario', amountBrl: 50, dueDate: '2027-01-10', status: 'pendente', createdByUid: 'uid_admin_s1', ...data,
   });
 
-test('CARGO-11: o caixa acha o fiado pelo nome, pelo CPF ou pelo telefone e recebe o nome mascarado', async () => {
+test('CARGO-11: o caixa acha o fiado pelo nome, pelo CPF ou pelo telefone e vê o nome do cliente', async () => {
   await h.db.doc(`stores/${SYNTHETIC_STORE_1}/customers/cli_maria`).set({ name: 'Maria da Silva', document: '529.982.247-25', whatsapp: '(17) 99888-7766' });
   await entry('fin_maria', { type: 'crediario', customerId: 'cli_maria' });
   await entry('fin_joao', { type: 'crediario', counterpartyName: 'João Souza', description: 'Crediário PDV-2', dueDate: '2027-01-05' });
@@ -95,7 +95,7 @@ test('CARGO-11: o caixa acha o fiado pelo nome, pelo CPF ou pelo telefone e rece
   };
   const all = await list();
   assert.deepEqual(all.entries.map((e) => e.id), ['fin_joao', 'fin_maria'], 'só fiado em aberto, do vencimento mais antigo ao mais novo');
-  assert.deepEqual(all.entries[1], { id: 'fin_maria', customerName: 'M•••• S••••', description: 'Crediário PDV-1', amountBrl: 50, dueDate: '2027-01-10' });
+  assert.deepEqual(all.entries[1], { id: 'fin_maria', customerName: 'Maria da Silva', description: 'Crediário PDV-1', amountBrl: 50, dueDate: '2027-01-10' });
   for (const q of ['silva maria', '52998224725', '99888-7766']) {
     assert.deepEqual((await list(q)).entries.map((e) => e.id), ['fin_maria'], q);
   }

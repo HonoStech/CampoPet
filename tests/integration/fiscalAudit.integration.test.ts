@@ -431,6 +431,16 @@ test('FIS-20: filtro por data usa o dia de São Paulo e o CPF não casa só pelo
   const list = async (qs: string) => ((await h.request('GET', `${API}/documents?${qs}`, { token: admin })).json?.items as Json[]).map((d) => d.id);
   assert.deepEqual(await list('startDate=2026-10-31&endDate=2026-10-31'), ['virada']);
   assert.deepEqual(await list('startDate=2026-11-01&endDate=2026-11-01'), []);
+  assert.deepEqual(await list('recipientDoc=111.444.777-35'), []);
+});
+
+test('FIS-96: a nota guarda e mostra o CPF inteiro, e a busca acha também a nota antiga, gravada com o número coberto', async () => {
+  const sent = docOf(await nfce({ clientTransactionId: 'fis96', customerDocument: '529.982.247-25' }));
+  assert.equal(sent.customerDocument, VALID_CPF);
+  await seedDoc('antiga', { customerDocument: '***.***.***-25', xmlContent: `<NFe><infNFe><emit><CNPJ>${VALID_CNPJ}</CNPJ></emit><dest><CPF>${VALID_CPF}</CPF></dest></infNFe></NFe>` });
+  await seedDoc('outra', { customerDocument: '***.***.***-25', xmlContent: '' });
+  const found = (await h.request('GET', `${API}/documents?recipientDoc=${VALID_CPF}`, { token: admin })).json?.items as Json[];
+  assert.deepEqual(found.map((d) => d.id).sort(), ['antiga', String(sent.id)].sort());
 });
 
 // ----------------------------------------------------------------------------
