@@ -156,9 +156,15 @@ const SIGN_IN_ERRORS: Record<string, string> = {
   'auth/popup-closed-by-user': 'Janela de login fechada antes da conclusão. Tente novamente.',
   'auth/popup-blocked': 'O navegador bloqueou a janela do Google. Permita pop-ups para entrar.',
   'auth/network-request-failed': 'Sem conexão no momento. Verifique sua internet e tente novamente.',
+  'auth/invalid-verification-code':
+    'Código errado ou vencido. Digite o que aparece agora no aplicativo e confira se a hora do celular está no automático.',
+  'auth/totp-challenge-timeout': 'O tempo para digitar o código acabou. Entre com o Google de novo.',
+  'auth/too-many-requests': 'Foram muitas tentativas seguidas. Espere alguns minutos e tente de novo.',
+  'auth/user-mismatch': 'Escolha a mesma conta Google com que você entrou no CampoPet.',
+  'app/code-cancelled': 'Você fechou o pedido do código antes de entrar. Tente novamente.',
 };
 
-/** Erro da janela de login do Google em palavras para quem está entrando. */
+/** Erro do login com o Google ou do código de verificação em palavras para quem está entrando. */
 export function describeSignInError(error: unknown): string {
   const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code || '') : '';
   return SIGN_IN_ERRORS[code] || (error instanceof Error ? error.message : 'Não foi possível entrar com o Google agora.');

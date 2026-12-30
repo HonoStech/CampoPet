@@ -14,6 +14,7 @@ import {
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { errorCode } from './secondFactor.ts';
 import { readSession } from './session.ts';
 
 export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -33,6 +34,13 @@ function createAuth(): Auth {
 
 export const auth = createAuth();
 
-export const openGoogleWindow = () => signInWithPopup(auth, new GoogleAuthProvider(), browserPopupRedirectResolver);
+export async function openGoogleWindow(): Promise<void> {
+  try {
+    await signInWithPopup(auth, new GoogleAuthProvider(), browserPopupRedirectResolver);
+  } catch (error) {
+    if (errorCode(error) !== 'auth/multi-factor-auth-required') throw error;
+    await (await import('./secondFactorAuth.ts')).finishSignInWithCode(error);
+  }
+}
 
 export const watchAccount = (onChange: (user: User | null) => void) => onAuthStateChanged(auth, onChange);

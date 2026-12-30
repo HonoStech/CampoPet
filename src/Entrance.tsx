@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { User } from 'firebase/auth';
 import type { PanelHandle } from './App.tsx';
 import { BrandLogo } from './components/BrandLogo.tsx';
@@ -12,6 +12,7 @@ import { startPublicStoreCatalog } from './lib/apiClient.ts';
 import { isPlanPaymentReturn, readContractingLink, worksInAStore } from './lib/contracting.ts';
 import { isCopyToClear, readSession, rememberSession } from './lib/session.ts';
 import { separateScreen } from './lib/screen.ts';
+import { readCodeRequest, watchCodeRequest } from './lib/secondFactor.ts';
 import { signInWithGoogle } from './lib/signIn.ts';
 import { parseStoreIdFromUrl } from './lib/storeLink.ts';
 
@@ -28,6 +29,8 @@ const PublicDemo = lazy(() => import('./components/PublicDemo.tsx').then((m) => 
 const PlansShowcasePage = lazy(() =>
   import('./components/PlansShowcasePage.tsx').then((m) => ({ default: m.PlansShowcasePage })),
 );
+
+const SecondFactorDialog = lazy(() => import('./components/SecondFactorDialog.tsx'));
 
 /** Baixa antes da hora. Se falhar, quem precisar do arquivo tenta de novo e mostra o erro. */
 const downloadEarly = (...downloads: Array<() => Promise<unknown>>) =>
@@ -195,6 +198,9 @@ export default function Entrance() {
     }
   };
 
+  // Quem ligou a verificação em duas etapas digita o código depois de escolher a conta Google.
+  const codeRequest = useSyncExternalStore(watchCodeRequest, readCodeRequest);
+
   const profile = account?.profile ?? null;
   const hasStore = worksInAStore(profile);
 
@@ -281,6 +287,11 @@ export default function Entrance() {
   return (
     <ErrorBoundary>
       <Suspense fallback={<Loading text={storefrontId ? 'Carregando catálogo da loja...' : 'Carregando...'} />}>{page()}</Suspense>
+      {codeRequest && (
+        <Suspense fallback={null}>
+          <SecondFactorDialog request={codeRequest} />
+        </Suspense>
+      )}
       <OfflineIndicator />
     </ErrorBoundary>
   );
