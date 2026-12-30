@@ -1280,6 +1280,8 @@ export interface FinancialEntry {
   amountBrl: number;
   dueDate: string;
   paidAt?: string;
+  /** Dia em que a venda foi desfeita depois de paga. O valor não conta mais nas somas. */
+  refundedAt?: string;
   status: 'pendente' | 'pago' | 'atrasado';
   createdByUid: string;
   createdAt?: unknown;

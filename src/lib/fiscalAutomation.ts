@@ -203,6 +203,19 @@ export function computeFiscalItemTotalCents(qty: number, unitPrice: number): num
   return sign < 0 ? -cents : cents;
 }
 
+/** Divide um valor entre os itens na proporção do total de cada um, sem perder centavos. Itens sem preço dividem por igual. */
+export function allocateByWeight(amountBrl: number, weights: number[]): number[] {
+  const parts = weights.some((w) => toCents(w) > 0) ? weights.map(toCents) : weights.map(() => 1);
+  let remaining = toCents(amountBrl);
+  let weightLeft = parts.reduce((acc, w) => acc + w, 0);
+  return parts.map((w) => {
+    const cents = weightLeft > 0 ? Math.round((remaining * w) / weightLeft) : 0;
+    remaining -= cents;
+    weightLeft -= w;
+    return fromCents(cents);
+  });
+}
+
 export interface FiscalAccountingItemInput {
   name: string;
   qty: number;
@@ -306,15 +319,7 @@ export function validateAndNormalizeFiscalTotals(params: {
   // Distribui desconto de cabeçalho proporcionalmente nos itens (se informado no cabeçalho e não por item)
   let distributedDiscountsCents = [...rawItemDiscountsCents];
   if (headerDiscountCents > 0 && sumItemDiscountsCents === 0 && subtotalCents > 0) {
-    let remaining = headerDiscountCents;
-    distributedDiscountsCents = rawItemTotalsCents.map((lineCents, idx) => {
-      if (idx === rawItemTotalsCents.length - 1) {
-        return Math.min(lineCents, Math.max(0, remaining));
-      }
-      const share = Math.min(lineCents, Math.floor((lineCents * headerDiscountCents) / subtotalCents));
-      remaining -= share;
-      return share;
-    });
+    distributedDiscountsCents = allocateByWeight(fromCents(headerDiscountCents), rawItemTotalsCents.map(fromCents)).map(toCents);
   } else if (
     params.discountBrl !== undefined &&
     sumItemDiscountsCents > 0 &&

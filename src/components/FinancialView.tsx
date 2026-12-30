@@ -13,6 +13,7 @@ import {
   settleFinancialEntryViaServer,
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { summarizeEntries } from '../lib/financialSummary.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
 import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
@@ -68,25 +69,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     }
   }, [hasFinancialFeature]);
 
-  const summary = useMemo(() => {
-    let openReceivable = 0;
-    let openPayable = 0;
-    let openCrediario = 0;
-    let settledCrediario = 0;
-    let settledNet = 0;
-
-    for (const e of entries) {
-      if (e.status === 'pago') {
-        settledNet += e.type === 'pagar' ? -e.amountBrl : e.amountBrl;
-        if (e.type === 'crediario') settledCrediario += e.amountBrl;
-      } else {
-        if (e.type === 'receber') openReceivable += e.amountBrl;
-        if (e.type === 'pagar') openPayable += e.amountBrl;
-        if (e.type === 'crediario') openCrediario += e.amountBrl;
-      }
-    }
-    return { openReceivable, openPayable, openCrediario, settledCrediario, settledNet };
-  }, [entries]);
+  const summary = useMemo(() => summarizeEntries(entries), [entries]);
 
   const repurchaseCandidates = useMemo(() => {
     const today = todayIsoDate();
