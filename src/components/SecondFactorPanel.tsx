@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Smartphone } from 'lucide-react';
 import { describeSignInError } from '../lib/errorHandling.ts';
-import { errorCode } from '../lib/secondFactor.ts';
+import { doOrConfirmAccount, errorCode } from '../lib/secondFactor.ts';
 import type { CodeSetup } from '../lib/secondFactorAuth.ts';
 import { CodeField } from './SecondFactorDialog.tsx';
 
@@ -28,7 +28,7 @@ export const SecondFactorPanel: React.FC = () => {
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  // O Google pediu para confirmar a conta antes; depois disso, o que a pessoa queria continua daqui.
+  // O Google pediu para confirmar a conta antes; depois disso, a tela continua daqui.
   const [waiting, setWaiting] = useState<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
@@ -37,16 +37,15 @@ export const SecondFactorPanel: React.FC = () => {
       .catch((err) => setError(describe(err)));
   }, []);
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: () => Promise<void>, afterConfirm = action) => {
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      await action();
-      setWaiting(null);
+      const next = await doOrConfirmAccount(action, afterConfirm);
+      setWaiting(() => next);
     } catch (err) {
-      if (errorCode(err) === 'auth/requires-recent-login') setWaiting(() => action);
-      else setError(describe(err));
+      setError(describe(err));
     } finally {
       setBusy(false);
     }
@@ -67,6 +66,8 @@ export const SecondFactorPanel: React.FC = () => {
     setOn(true);
     setMessage('Código ligado. No próximo login, o CampoPet pede os 6 números do aplicativo.');
   };
+  // Enquanto a pessoa confirmava a conta, o código que ela digitou venceu.
+  const askNewCode = async () => setMessage('Conta confirmada. Digite o código que está no aplicativo agora.');
   const turnOff = async () => {
     await (await loadModule()).turnCodeOff();
     setOn(false);
@@ -100,26 +101,31 @@ export const SecondFactorPanel: React.FC = () => {
       {waiting ? (
         <div className="space-y-3">
           <p className="text-sm">Por segurança, confirme a sua conta Google antes de mudar isto.</p>
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() =>
-              run(async () => {
-                await (await loadModule()).confirmGoogleAccount();
-                await waiting();
-              })
-            }
-            className={primaryButton}
-          >
-            Confirmar minha conta
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() =>
+                run(async () => {
+                  await (await loadModule()).confirmGoogleAccount();
+                  await waiting();
+                }, waiting)
+              }
+              className={primaryButton}
+            >
+              Confirmar minha conta
+            </button>
+            <button type="button" disabled={isBusy} onClick={() => setWaiting(null)} className={plainButton}>
+              Cancelar
+            </button>
+          </div>
         </div>
       ) : setup ? (
         <form
           onSubmit={(e) => {
             e.preventDefault();
             const form = e.currentTarget;
-            void run(confirm).then(() => form.querySelector('input')?.focus());
+            void run(confirm, askNewCode).then(() => form.querySelector('input')?.focus());
           }}
           className="space-y-4"
         >

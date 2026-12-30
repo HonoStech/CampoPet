@@ -15,7 +15,7 @@ export const CodeField: React.FC<CodeFieldProps> = ({ value, onChange, isLocked 
   const id = useId();
   return (
     <div>
-      <label htmlFor={id} className="text-xs font-semibold">
+      <label htmlFor={id} className="block text-xs font-semibold">
         Código de 6 números
       </label>
       <input
