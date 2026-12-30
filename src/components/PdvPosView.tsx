@@ -71,7 +71,7 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { describeBatchExpiry, formatBRL, formatKg, formatQty, makeSafeId, parseBrlInput, textFilter, todayIsoDate } from '../lib/utils.ts';
+import { describeBatchExpiry, formatBRL, formatKg, formatQty, makeSafeId, parseBrlInput, roundBrl, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
   FeatureKey,
@@ -125,7 +125,6 @@ interface PdvPosViewProps {
   customers: Customer[];
   registerSessions: RegisterSession[];
   effectiveFeatures: FeatureKey[];
-  billingStatus?: string;
   actorUid: string;
   actorName: string;
   readOnly?: boolean;
@@ -839,13 +838,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const totals = useMemo(() => {
     const subtotal = cart.reduce((sum, l) => sum + l.qty * l.unitPrice, 0);
     const pct = Math.max(0, Math.min(30, Number(discountPercent || 0)));
-    const discountBrl = Math.round(((subtotal * pct) / 100 + Number.EPSILON) * 100) / 100;
-    const totalBrl = Math.max(
-      0,
-      Math.round((subtotal - discountBrl + Number.EPSILON) * 100) / 100,
-    );
+    const discountBrl = roundBrl((subtotal * pct) / 100);
+    const totalBrl = Math.max(0, roundBrl(subtotal - discountBrl));
     return {
-      subtotalBrl: Math.round((subtotal + Number.EPSILON) * 100) / 100,
+      subtotalBrl: roundBrl(subtotal),
       discountBrl,
       totalBrl,
     };
@@ -881,7 +877,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     paymentMethod === 'dinheiro' && cashReceived.trim() !== '' && parseBrlInput(cashReceived) === null;
   const changeBrl =
     paymentMethod === 'dinheiro' && cashReceivedNum > totals.totalBrl
-      ? Math.round((cashReceivedNum - totals.totalBrl + Number.EPSILON) * 100) / 100
+      ? roundBrl(cashReceivedNum - totals.totalBrl)
       : 0;
 
   const selectedCustomer = useMemo(

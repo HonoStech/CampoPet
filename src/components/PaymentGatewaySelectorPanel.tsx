@@ -35,7 +35,6 @@ import type {
 
 interface PaymentGatewaySelectorPanelProps {
   storeId: string;
-  isAdmin: boolean;
   onChanged?: () => Promise<void> | void;
 }
 
@@ -43,7 +42,6 @@ const CATEGORY_ORDER: PaymentProviderCategory[] = ['acquirer', 'gateway', 'bank'
 
 export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelProps> = ({
   storeId,
-  isAdmin,
   onChanged,
 }) => {
   const [loading, setLoading] = useState(true);
@@ -144,7 +142,6 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) return;
     setSaving(true);
     setErrorMsg(null);
     setFeedback(null);
@@ -324,7 +321,6 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
                     <button
                       key={p.id}
                       type="button"
-                      disabled={!isAdmin}
                       onClick={() => handleSelectProvider(p.id)}
                       className={`text-left rounded-xl border p-3 transition cursor-pointer ${
                         isSelected
@@ -383,7 +379,6 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
           </div>
           <select
             value={environment}
-            disabled={!isAdmin}
             onChange={(e) => setEnvironment(e.target.value as 'sandbox' | 'production')}
             className="rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] px-3 py-1.5 text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]"
           >
@@ -426,7 +421,6 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
                 ) : field.multiline ? (
                   <textarea
                     rows={3}
-                    disabled={!isAdmin}
                     value={fieldValues[field.key] || ''}
                     onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                     placeholder={field.placeholder}
@@ -436,7 +430,6 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
                   <input
                     type={field.secret ? 'password' : 'text'}
                     autoComplete="new-password"
-                    disabled={!isAdmin}
                     value={fieldValues[field.key] || ''}
                     onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                     placeholder={field.placeholder}
@@ -594,7 +587,7 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
             >
               <Copy className="h-3 w-3" /> {copiedWebhook ? 'Copiado!' : 'Copiar URL'}
             </button>
-            {config.activeProvider === 'efi' && config.environment === 'production' && isAdmin && (
+            {config.activeProvider === 'efi' && config.environment === 'production' && (
               <div className="w-full border-t border-[#DFD6BE] dark:border-[#323A27] pt-2 space-y-2">
                 <p className="text-[11px] text-[#5B673D] dark:text-[#A7B293]">
                   {webhookConflict === null
@@ -621,7 +614,7 @@ export const PaymentGatewaySelectorPanel: React.FC<PaymentGatewaySelectorPanelPr
           </p>
           <button
             type="submit"
-            disabled={!isAdmin || saving}
+            disabled={saving}
             className="rounded-xl bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#2F3B18] disabled:opacity-50 cursor-pointer"
           >
             {saving ? 'Salvando...' : `Salvar e Ativar ${selectedSpec.shortName}`}

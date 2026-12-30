@@ -24,7 +24,7 @@ export interface PurchaseCostOptions {
   hasPisCofinsCredit: boolean;
 }
 
-const round = (value: number, places: number) => {
+export const roundTo = (value: number, places: number) => {
   const scale = 10 ** places;
   return Math.round((value + Number.EPSILON) * scale) / scale;
 };
@@ -37,14 +37,14 @@ export function purchaseCostBrl(item: ParsedNfeItem, options: PurchaseCostOption
   const collectsIbsCbs = isTaxCollected(options.issuedAt.slice(0, 10));
   const goods = item.totalBrl - item.discountBrl - taxes.icmsReliefBrl + item.freightBrl + item.insuranceBrl + item.otherBrl;
   const gross = goods + taxes.ipiBrl + taxes.icmsStBrl + taxes.importBrl + (collectsIbsCbs ? taxes.ibsCbsBrl : 0);
-  if (options.regime !== 'regime_regular') return round(gross, 2);
+  if (options.regime !== 'regime_regular') return roundTo(gross, 2);
 
   const hasSt = taxes.icmsStBrl > 0 || ST_PAID_BEFORE.has(taxes.situation);
   const icms = hasSt ? 0 : taxes.icmsBrl + taxes.simplesCreditBrl;
   const takesPisCofins = options.profit === 'real' && options.hasPisCofinsCredit && !collectsIbsCbs;
   const base = goods - icms;
-  const pisCofins = takesPisCofins ? round((base * REAL_PROFIT_PIS) / 100, 2) + round((base * REAL_PROFIT_COFINS) / 100, 2) : 0;
-  return round(Math.max(0, gross - icms - pisCofins - (collectsIbsCbs ? taxes.ibsCbsBrl : 0)), 2);
+  const pisCofins = takesPisCofins ? roundTo((base * REAL_PROFIT_PIS) / 100, 2) + roundTo((base * REAL_PROFIT_COFINS) / 100, 2) : 0;
+  return roundTo(Math.max(0, gross - icms - pisCofins - (collectsIbsCbs ? taxes.ibsCbsBrl : 0)), 2);
 }
 
 export interface StockUnits {
@@ -74,7 +74,7 @@ export const sameBarcode = (a: unknown, b: unknown) => {
 /** Unidades de varejo que a nota declara em cada unidade comprada. */
 function notedUnits(item: ParsedNfeItem): number {
   if (!(item.unitQuantity > 0) || MEASURE_UNIT.test(item.unitName.trim().toUpperCase())) return 1;
-  return round(item.unitQuantity / item.quantity, FACTOR_PLACES);
+  return roundTo(item.unitQuantity / item.quantity, FACTOR_PLACES);
 }
 
 /** A resposta guardada vale enquanto a nota não mostrar outro número. */
@@ -83,7 +83,7 @@ const isStillTrue = (confirmed: number, noted: number) => noted === 1 || Math.ab
 /** Produto vendido por peso: o estoque conta quilos. */
 export function resolveStockWeight(item: ParsedNfeItem, confirmedFactor?: number): StockUnits {
   if (isWeight(item.unit)) return { factor: 1 };
-  const noted = isWeight(item.unitName) && item.unitQuantity > 0 ? round(item.unitQuantity / item.quantity, FACTOR_PLACES) : undefined;
+  const noted = isWeight(item.unitName) && item.unitQuantity > 0 ? roundTo(item.unitQuantity / item.quantity, FACTOR_PLACES) : undefined;
   const question = `1 ${item.unit} de "${item.name}" tem quantos quilos? Na sua loja, este produto é vendido por peso.`;
   if (confirmedFactor) return isStillTrue(confirmedFactor, noted ?? 1) ? { factor: confirmedFactor } : { factor: noted!, question };
   return noted ? { factor: noted } : { factor: namedWeight(item.name) || 1, question };
@@ -97,7 +97,7 @@ function unitsOfWeight(item: ParsedNfeItem, known: KnownUnits): StockUnits {
   const packWeightKg = known.packWeightKg || namedWeight(item.name);
   if (noted === 1 && !known.isInStore && !packWeightKg) return { factor: 1 };
   return {
-    factor: noted === 1 && packWeightKg > 0 ? round(1 / packWeightKg, FACTOR_PLACES) : noted,
+    factor: noted === 1 && packWeightKg > 0 ? roundTo(1 / packWeightKg, FACTOR_PLACES) : noted,
     question: `"${item.name}" veio cobrado por quilo. Quantas embalagens chegaram nesta nota?`,
   };
 }

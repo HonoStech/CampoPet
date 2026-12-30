@@ -1,4 +1,3 @@
-import React from 'react';
 import { usePrivacy } from './Privacy.tsx';
 
 export interface AuditRow {
@@ -17,10 +16,10 @@ function when(value: unknown): string {
   return date ? timeFormat.format(date) : '';
 }
 
-/** Registros de auditoria: o que mudou, quem mudou e quando. */
 /** O resumo gravado traz o e-mail de convites e acessos. */
 const EMAIL_IN_TEXT = /[^\s"@]+@[^\s",;:]+/g;
 
+/** Registros de auditoria: o que mudou, quem mudou e quando. */
 export function AuditList<T extends AuditRow>({ rows, describeActor }: { rows: T[]; describeActor?: (row: T) => string }) {
   const { email } = usePrivacy();
   if (rows.length === 0) {

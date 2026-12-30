@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowUpRight, Lock, Plus, Sparkles, X } from 'lucide-react';
-import { ADDON_CATALOG, PLAN_CATALOG } from '../lib/plans.ts';
+import { ADDON_CATALOG, ASK_OWNER_FOR_PLAN, PLAN_CATALOG } from '../lib/plans.ts';
 import { formatBRL } from '../lib/utils.ts';
 import type { AddonId, PlanId } from '../types/domain.ts';
 
@@ -172,17 +172,21 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
             </button>
           )}
 
-          {onGoToBilling ? <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onGoToBilling();
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-          >
-            Ver em Meu Plano &amp; Uso
-            <ArrowUpRight className="h-3.5 w-3.5" />
-          </button> : <p className="text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">Peça ao proprietário para mudar o plano.</p>}
+          {onGoToBilling ? (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onGoToBilling();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+            >
+              Ver em Meu Plano &amp; Uso
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <p className="text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">{ASK_OWNER_FOR_PLAN}</p>
+          )}
         </div>
       </div>
     </div>

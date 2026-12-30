@@ -36,7 +36,6 @@ import { usePrivacy } from './Privacy.tsx';
 interface ControlledViewProps {
   storeId: string;
   products: Product[];
-  variants: ProductVariant[];
   batches: ProductBatch[];
   customers: Customer[];
   records: ControlledDispensing[];
@@ -51,7 +50,6 @@ interface ControlledViewProps {
 export const ControlledView: React.FC<ControlledViewProps> = ({
   storeId,
   products,
-  variants,
   batches,
   customers,
   records,
@@ -394,37 +392,40 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             )}
           </div>
 
-          {!canAdjustStock && <p className="text-xs text-[#4E5C2E]">Registre a receita de uma venda que já passou pelo caixa: o estoque foi baixado lá.</p>}
-          {canAdjustStock && <fieldset>
-            <legend className="text-xs font-medium text-[#4E5C2E]">Esta venda já passou pelo caixa? *</legend>
-            <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {[
-                { value: true, label: 'Sim', detail: 'O estoque já foi baixado na venda.' },
-                { value: false, label: 'Não', detail: 'Baixar do lote agora.' },
-              ].map(({ value, label, detail }) => (
-                <label
-                  key={label}
-                  className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs text-[#2C3618]"
-                >
-                  <input
-                    type="radio"
-                    name="sold-at-counter"
-                    required
-                    checked={soldAtCounter === value}
-                    onChange={() => {
-                      setSoldAtCounter(value);
-                      setBatchId('');
-                    }}
-                    className="mt-0.5 h-4 w-4 accent-[#3D4C20]"
-                  />
-                  <span>
-                    <span className="block font-semibold">{label}</span>
-                    <span className="text-[#4E5C2E]">{detail}</span>
-                  </span>
-                </label>
-              ))}
-            </div>
-          </fieldset>}
+          {canAdjustStock ? (
+            <fieldset>
+              <legend className="text-xs font-medium text-[#4E5C2E]">Esta venda já passou pelo caixa? *</legend>
+              <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {[
+                  { value: true, label: 'Sim', detail: 'O estoque já foi baixado na venda.' },
+                  { value: false, label: 'Não', detail: 'Baixar do lote agora.' },
+                ].map(({ value, label, detail }) => (
+                  <label
+                    key={label}
+                    className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#DFD6BE] px-3 py-2 text-xs text-[#2C3618]"
+                  >
+                    <input
+                      type="radio"
+                      name="sold-at-counter"
+                      required
+                      checked={soldAtCounter === value}
+                      onChange={() => {
+                        setSoldAtCounter(value);
+                        setBatchId('');
+                      }}
+                      className="mt-0.5 h-4 w-4 accent-[#3D4C20]"
+                    />
+                    <span>
+                      <span className="block font-semibold">{label}</span>
+                      <span className="text-[#4E5C2E]">{detail}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          ) : (
+            <p className="text-xs text-[#4E5C2E]">Registre a receita de uma venda que já passou pelo caixa: o estoque foi baixado lá.</p>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>

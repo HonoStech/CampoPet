@@ -5,7 +5,7 @@
 import { can } from '../../src/lib/permissions.ts';
 import { loadIssueSettings } from '../fiscalSales.ts';
 import type { Express, Response } from 'express';
-import type { PaymentMethodKey, PaymentProviderId, UserRole } from '../../src/types/domain.ts';
+import type { PaymentMethodKey, PaymentProviderId } from '../../src/types/domain.ts';
 import {
   isValidPaymentProviderId,
   PAYMENT_PROVIDERS_LIST,

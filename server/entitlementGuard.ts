@@ -15,6 +15,7 @@ import type {
   StoreTenant,
   UsageMeters,
 } from '../src/types/domain.ts';
+import { addDaysIso, isoToday } from './brDates.ts';
 import { adminDb } from './firebaseAdmin.ts';
 
 export class EntitlementError extends Error {
@@ -28,20 +29,6 @@ export class EntitlementError extends Error {
     this.code = result.code || 'PLAN_LIMIT_EXCEEDED';
     this.details = result;
   }
-}
-
-function isoToday(): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date());
-}
-
-function addDays(iso: string, days: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days)).toISOString().slice(0, 10);
 }
 
 function currentMonthKey(): string {
@@ -228,9 +215,9 @@ export async function ensureOrganizationStateForStore(
               billingCycle: 'monthly',
               status: isTrial ? 'trialing' : 'active',
               trialStartsAt: today,
-              trialEndsAt: addDays(today, TRIAL_DURATION_DAYS),
+              trialEndsAt: addDaysIso(today, TRIAL_DURATION_DAYS),
               currentPeriodStart: today,
-              currentPeriodEnd: addDays(today, 30),
+              currentPeriodEnd: addDaysIso(today, 30),
               paymentProvider: 'mercadopago',
               addons,
               monthlyRecurringBrl: calculateRecurringMonthlyBrl(

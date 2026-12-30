@@ -2,7 +2,7 @@
  * O que cada cargo da loja pode fazer. O servidor, as telas e os testes leem daqui;
  * `firestore.rules` repete a mesma separação, porque as regras não importam código.
  */
-import type { UserRole } from '../types/domain.ts';
+import { STAFF_ROLES, type UserRole } from '../types/domain.ts';
 
 export type Permission =
   /** Frente de caixa, abrir e fechar caixa, pedidos do site e nota da venda. */
@@ -34,11 +34,10 @@ const OWNER: readonly UserRole[] = ['admin'];
 const MANAGERS: readonly UserRole[] = ['admin', 'manager'];
 const SELLERS: readonly UserRole[] = ['admin', 'manager', 'cashier'];
 const RECEIVERS: readonly UserRole[] = ['admin', 'manager', 'stockist'];
-const STAFF: readonly UserRole[] = ['admin', 'manager', 'cashier', 'stockist'];
 
 export const ROLES_WITH: Record<Permission, readonly UserRole[]> = {
   sell: SELLERS,
-  viewStock: STAFF,
+  viewStock: STAFF_ROLES,
   adjustStock: OWNER,
   receiveNotes: RECEIVERS,
   editCatalog: MANAGERS,
@@ -57,7 +56,7 @@ export function can(role: UserRole | null | undefined, permission: Permission): 
 
 /** Cargos que cada um coloca, muda ou tira da equipe. O gerente não mexe em quem é igual ou acima dele. */
 export function rolesManagedBy(role: UserRole | null | undefined): readonly UserRole[] {
-  if (role === 'admin' || role === 'super_admin') return STAFF;
+  if (role === 'admin' || role === 'super_admin') return STAFF_ROLES;
   if (role === 'manager') return ['cashier', 'stockist'];
   return [];
 }
@@ -75,7 +74,7 @@ const SECTION_ROLES: Record<StoreSection, readonly UserRole[]> = {
   catalog: ROLES_WITH.editCatalog,
   stock: ROLES_WITH.viewStock,
   controlled: ROLES_WITH.controlled,
-  fiscal: STAFF,
+  fiscal: STAFF_ROLES,
   financial: ROLES_WITH.settleCredit,
   pro: ROLES_WITH.ownStore,
   billing: ROLES_WITH.ownStore,

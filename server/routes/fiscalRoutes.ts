@@ -2,8 +2,14 @@
 import crypto from 'node:crypto';
 import type { Express, Response } from 'express';
 import { apportionFiscalAdjustments, filterFiscalEligibleItems } from '../../src/lib/fiscalAutomation.ts';
-import type { FiscalAlerts, FiscalDocumentStatus, ServiceInvoice, TaxRegime, UserRole } from '../../src/types/domain.ts';
-import { STAFF_ROLES } from '../../src/types/domain.ts';
+import {
+  STAFF_ROLES,
+  type FiscalAlerts,
+  type FiscalDocumentStatus,
+  type ServiceInvoice,
+  type TaxRegime,
+  type UserRole,
+} from '../../src/types/domain.ts';
 import { can, ROLES_WITH } from '../../src/lib/permissions.ts';
 import { adminDb } from '../firebaseAdmin.ts';
 import { buildAutomationTerm, readTriggers, setAutomation, type AutomationKind } from '../fiscalConsent.ts';

@@ -1,5 +1,5 @@
 import { Search } from 'lucide-react';
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { formatKg, formatQty, textFilter } from '../lib/utils.ts';
 import type { Customer, ProductVariant } from '../types/domain.ts';
 import { FIELD, LABEL, TEXT } from './fiscal/panel.ts';

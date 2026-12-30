@@ -14,6 +14,7 @@ import {
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { summarizeEntries } from '../lib/financialSummary.ts';
+import { ASK_OWNER_FOR_PLAN } from '../lib/plans.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
 import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
@@ -114,7 +115,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             Liberar Módulo Financeiro
           </button>
         ) : (
-          <p className="mt-5 text-xs font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">Peça ao proprietário para mudar o plano.</p>
+          <p className="mt-5 text-xs font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">{ASK_OWNER_FOR_PLAN}</p>
         )}
       </div>
     );

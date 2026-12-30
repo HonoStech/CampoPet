@@ -1,5 +1,5 @@
 import { collection, query, where } from 'firebase/firestore';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { db } from '../lib/firebase.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import type { RegisterSession } from '../types/domain.ts';

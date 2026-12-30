@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { formatBRL } from '../lib/utils.ts';
 import type { FinancialEntry, SettlePayment } from '../types/domain.ts';
 import { CARD, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';

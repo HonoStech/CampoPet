@@ -1,4 +1,5 @@
 import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_UNLOCKED_PLAN } from './plans.ts';
+import { roundBrl } from './utils.ts';
 import type {
   AddonId,
   FeatureKey,
@@ -140,7 +141,7 @@ export function calculateRecurringMonthlyBrl(
       addonsTotal += ADDON_CATALOG[addonId].monthlyPriceBrl * qty;
     }
   });
-  return Math.round((base + addonsTotal + Number.EPSILON) * 100) / 100;
+  return roundBrl(base + addonsTotal);
 }
 
 function findRecommendedUpgrade(feature: FeatureKey): PlanId {

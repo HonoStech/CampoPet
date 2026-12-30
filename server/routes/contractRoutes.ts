@@ -105,7 +105,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   const returnOrigin = (req: Request) => getMpSaasConfig().appUrl || ctx.extractRequestOrigin(req);
 
   /** Contrato que a conta pode ver: o que ela mesma aceitou, ou o da loja que ela administra. */
-  async function requireContract(req: RequestWithCorrelation, correlationId: string): Promise<ServiceContract> {
+  async function requireContract(req: RequestWithCorrelation): Promise<ServiceContract> {
     const id = String(req.params.contractId || '');
     if (!ctx.validIdRe.test(id)) throw new PaymentError(400, 'INVALID_CONTRACT', 'Contrato inválido.');
     const decoded = await requireAccount(req);
@@ -153,18 +153,18 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   });
 
   route('get', '/api/contracts/:contractId', async (req, correlationId) => ({
-    view: await viewContract(await requireContract(req, correlationId), correlationId),
+    view: await viewContract(await requireContract(req), correlationId),
   }));
 
   route('post', '/api/contracts/:contractId/cancel', async (req, correlationId) => {
-    const contract = await requireContract(req, correlationId);
+    const contract = await requireContract(req);
     await giveUpContract(contract, correlationId);
     return { view: await viewContract(await readContract(contract.id), correlationId) };
   });
 
   // Só existe com a cobrança simulada, para testar o caminho inteiro sem dinheiro.
   route('post', '/api/contracts/:contractId/confirm-sandbox', async (req, correlationId) => {
-    const contract = await requireContract(req, correlationId);
+    const contract = await requireContract(req);
     await confirmSimulatedInvoice({ organizationId: contract.organizationId, invoiceId: contract.invoiceId });
     return { view: await viewContract(await readContract(contract.id), correlationId) };
   });
@@ -184,8 +184,8 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
       }
     });
 
-  documentRoute('/api/contracts/:contractId/document', async (req, correlationId) =>
-    readContractAcceptance((await requireContract(req, correlationId)).id),
+  documentRoute('/api/contracts/:contractId/document', async (req) =>
+    readContractAcceptance((await requireContract(req)).id),
   );
 
   // ---------------------------------------------------------------- Loja que já usa o sistema

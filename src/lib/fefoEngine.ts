@@ -1,4 +1,5 @@
 import type { ProductBatch, ProductVariant } from '../types/domain.ts';
+import { roundBrl } from './utils.ts';
 
 export interface BatchAllocation {
   batchId: string;
@@ -17,6 +18,7 @@ export interface FefoAllocationResult {
   allocations: BatchAllocation[];
 }
 
+/** Balança pesa em gramas: com 2 casas, o saldo a granel se afastaria do real. */
 export function roundQty3(n: number): number {
   return Math.round((n + Number.EPSILON) * 1000) / 1000;
 }
@@ -100,9 +102,7 @@ export function computeBulkConversion(params: {
   const kgAdded = roundQty3(bags * weightPerBag);
   const newSourceStock = roundQty3(Math.max(0, params.sourceVariant.stockQty - bags));
   const newBulkStock = roundQty3(params.bulkVariant.stockQty + kgAdded);
-  const unitBulkCost =
-    Math.round(((params.sourceVariant.costPrice / weightPerBag) + Number.EPSILON) * 100) /
-    100;
+  const unitBulkCost = roundBrl(params.sourceVariant.costPrice / weightPerBag);
 
   return {
     bagsDeducted: bags,

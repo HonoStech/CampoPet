@@ -3,6 +3,8 @@ import { formatBRL } from './utils.ts';
 
 export const TRIAL_DURATION_DAYS = 20;
 export const TRIAL_UNLOCKED_PLAN: PlanId = 'essential';
+/** Para quem não cuida do plano, no lugar do botão de contratar. */
+export const ASK_OWNER_FOR_PLAN = 'Peça ao proprietário para mudar o plano.';
 
 const FISCAL_ADDON_BRL = 89.9;
 

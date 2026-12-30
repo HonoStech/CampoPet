@@ -8,7 +8,6 @@ import {
   issueServiceInvoiceViaServer,
 } from '../../lib/apiClient.ts';
 import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
-import { maskDocument } from '../../lib/masking.ts';
 import { PET_SERVICES } from '../../lib/petServices.ts';
 import { formatBRL, parseBrlInput } from '../../lib/utils.ts';
 import type { CityServiceRules, SanitizedFiscalConfigDTO, ServiceInvoice, ServiceInvoiceStatus } from '../../types/domain.ts';
