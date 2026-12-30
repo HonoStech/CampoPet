@@ -31,6 +31,7 @@ import {
   sanitizeSlug,
   textFilter,
 } from '../lib/utils.ts';
+import { can } from '../lib/permissions.ts';
 import {
   RESTRICTION_LABELS,
   type CatalogCategory,
@@ -117,7 +118,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const canEdit = effectiveRole === 'admin' || effectiveRole === 'manager';
+  const canEdit = can(effectiveRole, 'editCatalog');
+  const canAdjustStock = can(effectiveRole, 'adjustStock');
   const readsTaxes = hasFiscalFeature && canEdit;
 
   useEffect(() => {
@@ -329,7 +331,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           ...basePayload,
           costPrice: typedCost,
           marginPercent: computeMarginPercent(typedCost, sale),
-          stockQty: Math.max(0, Number(variantForm.stockQty) || 0),
+          stockQty: canAdjustStock ? Math.max(0, Number(variantForm.stockQty) || 0) : 0,
           reservedQty: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -742,7 +744,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           storeId={storeId}
           product={taxProduct}
           setup={taxes.setup}
-          isOwner={effectiveRole === 'admin'}
+          isOwner={can(effectiveRole, 'ownStore')}
           onSaved={(message, config) => {
             setTaxes(readStoreTaxes(config));
             finishSave(message);
@@ -878,6 +880,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   <p className="self-end pb-2 text-xs text-[#4E5C2E]">
                     O saldo muda em <strong>Estoque &amp; Lotes</strong>, com o motivo registrado.
                   </p>
+                ) : !canAdjustStock ? (
+                  <p className="self-end text-xs text-[#4E5C2E]">Começa sem saldo. O estoque entra pela nota de compra.</p>
                 ) : (
                   <div>
                     <label className="block text-xs font-medium text-[#4E5C2E]">

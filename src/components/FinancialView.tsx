@@ -16,9 +16,10 @@ import { classifyError } from '../lib/errorHandling.ts';
 import { summarizeEntries } from '../lib/financialSummary.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
-import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
 import { SettleEntryDialog } from './SettleEntryDialog.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
+import { usePrivacy } from './Privacy.tsx';
 
 interface FinancialViewProps {
   storeId: string;
@@ -26,7 +27,8 @@ interface FinancialViewProps {
   customers: Customer[];
   hasCrediarioFeature?: boolean;
   hasFinancialFeature: boolean;
-  onUpgradeClick: () => void;
+  /** Falta para quem não cuida do plano. */
+  onUpgradeClick?: () => void;
   onEntitlementError: (err: ApiEntitlementError) => void;
   onRefresh: () => Promise<void>;
 }
@@ -41,6 +43,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   onEntitlementError,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
+  const customerSearch = useCustomerSearch();
   const [tab, setTab] = useState<'all' | 'receber' | 'pagar' | 'crediario' | 'repurchase'>(
     hasFinancialFeature ? 'all' : 'crediario',
   );
@@ -101,13 +105,17 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         <p className="mx-auto mt-2 max-w-lg text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
           Controle sua caderneta / crediário, contas a pagar/receber e fluxo de caixa diário.
         </p>
-        <button
-          type="button"
-          onClick={onUpgradeClick}
-          className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
-        >
-          Liberar Módulo Financeiro
-        </button>
+        {onUpgradeClick ? (
+          <button
+            type="button"
+            onClick={onUpgradeClick}
+            className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-5 py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
+          >
+            Liberar Módulo Financeiro
+          </button>
+        ) : (
+          <p className="mt-5 text-xs font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">Peça ao proprietário para mudar o plano.</p>
+        )}
       </div>
     );
   }
@@ -278,7 +286,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             type="button"
             onClick={() => {
               if (item.gated) {
-                onUpgradeClick();
+                onUpgradeClick?.();
                 return;
               }
               setTab(item.id);
@@ -322,7 +330,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 >
                   <div>
                     <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {customer.name} ·{' '}
+                      {privacy.name(customer.name)} ·{' '}
                       <span className="font-normal text-[#4E5C2E] dark:text-[#B4BEA3]">
                         {daysSince} dias desde a última compra
                       </span>
@@ -335,7 +343,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                   </div>
                   <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-1.5 text-xs font-medium text-[#2C3618] tabular-nums dark:border-[#323A27] dark:bg-[#1D2218] dark:text-[#F4F1E6]">
                     <Phone className="h-3.5 w-3.5 text-[#556B2F] dark:text-[#A9C27B]" />
-                    {customer.whatsapp || 'Sem telefone cadastrado'}
+                    {customer.whatsapp ? privacy.phone(customer.whatsapp) : 'Sem telefone cadastrado'}
                   </div>
                 </div>
               ))}
@@ -383,7 +391,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                           {entry.description}
                         </p>
                         <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {entry.counterpartyName} · {entry.category}
+                          {privacy.name(entry.counterpartyName)} · {entry.category}
                         </p>
                       </td>
                       <td className="py-2.5 pr-3 tabular-nums font-bold text-[#2C3618] dark:text-[#F4F1E6]">
@@ -397,7 +405,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                               : 'text-[#964427] dark:text-[#F0997B]'
                           }`}
                         >
-                          {entry.status === 'pago' ? 'Quitado' : 'Em aberto'}
+                          {entry.refundedAt ? 'Devolvido' : entry.status === 'pago' ? 'Quitado' : 'Em aberto'}
                         </span>
                       </td>
                       <td className="py-2.5 text-right">
@@ -499,7 +507,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
               />
             </div>
             {entryType === 'crediario' && (
-              <SearchPicker {...CUSTOMER_SEARCH} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
+              <SearchPicker {...customerSearch} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
             )}
             <div className="grid grid-cols-2 gap-2">
               {entryType !== 'crediario' && (

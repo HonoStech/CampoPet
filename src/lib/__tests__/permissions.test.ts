@@ -50,3 +50,8 @@ test('MASCARA-01: nome e endereço não aparecem', () => {
     assert.equal(maskName(value), value, 'mascarar duas vezes não muda');
   }
 });
+
+test('MASCARA-03: venda sem cliente continua legível', () => {
+  for (const label of ['Consumidor Final', 'CONSUMIDOR FINAL', 'Consumidor Balcão', 'Diversos', 'Cliente não identificado']) assert.equal(maskName(label), label);
+  assert.equal(maskName('Diversos Santos'), 'D•••• S••••');
+});

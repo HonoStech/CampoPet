@@ -52,6 +52,7 @@ import type {
 import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { XmlEntryTab } from './XmlEntryTab.tsx';
+import { usePrivacy } from './Privacy.tsx';
 
 export type StockTab = 'balances' | 'batches' | 'xml' | 'abc' | 'movements';
 
@@ -67,7 +68,12 @@ interface StockViewProps {
   actorUid: string;
   actorName: string;
   initialTab?: StockTab;
+  /** Só o dono ajusta saldo, lote e custo à mão. */
   readOnly?: boolean;
+  /** Quem recebe nota de compra. */
+  canReceive?: boolean;
+  /** Na demonstração a aba do XML mostra uma nota de exemplo. */
+  isDemoReadonly?: boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -100,8 +106,11 @@ export const StockView: React.FC<StockViewProps> = ({
   actorName,
   initialTab = 'balances',
   readOnly = false,
+  canReceive = false,
+  isDemoReadonly = false,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
   const [activeTab, setActiveTab] = useState<StockTab>(initialTab);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -1077,7 +1086,7 @@ export const StockView: React.FC<StockViewProps> = ({
         {[
           { id: 'balances', label: 'Saldos & Granel', icon: Scale },
           { id: 'batches', label: 'Lotes e Validade', icon: CalendarClock },
-          { id: 'xml', label: 'Importar XML Fornecedor', icon: FileSpreadsheet },
+          ...(canReceive || isDemoReadonly ? [{ id: 'xml', label: 'Importar XML Fornecedor', icon: FileSpreadsheet }] : []),
           { id: 'abc', label: 'Curva ABC & Compras', icon: TrendingUp },
           { id: 'movements', label: 'Movimentações', icon: ClipboardList },
         ].map((tab) => {
@@ -1465,8 +1474,14 @@ export const StockView: React.FC<StockViewProps> = ({
         </div>
       )}
 
-      {activeTab === 'xml' && (
-        <XmlEntryTab storeId={storeId} variants={variants} readOnly={readOnly} onEntered={finishPurchase} onManualEntry={() => openManualBatchModal(1)} />
+      {activeTab === 'xml' && (canReceive || isDemoReadonly) && (
+        <XmlEntryTab
+          storeId={storeId}
+          variants={variants}
+          readOnly={isDemoReadonly}
+          onEntered={finishPurchase}
+          onManualEntry={readOnly ? undefined : () => openManualBatchModal(1)}
+        />
       )}
 
       {/* ABA 4: Curva ABC e Sugestao de Compra */}
@@ -1591,7 +1606,7 @@ export const StockView: React.FC<StockViewProps> = ({
                       </p>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-[#4E5C2E]">{m.actorName}</td>
+                  <td className="px-4 py-3 text-[#4E5C2E]">{privacy.name(m.actorName)}</td>
                   <td
                     className={`px-4 py-3 text-right font-mono font-semibold tabular-nums ${
                       m.quantityDelta >= 0 ? 'text-[#556B2F]' : 'text-[#964427]'

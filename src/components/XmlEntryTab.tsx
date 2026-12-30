@@ -57,7 +57,8 @@ interface XmlEntryTabProps {
   readOnly: boolean;
   /** Recebe a frase que a tela mostra depois do lançamento. */
   onEntered: (message: string) => void;
-  onManualEntry: () => void;
+  /** Falta para quem só recebe com nota. */
+  onManualEntry?: () => void;
 }
 
 /** Entrada de estoque pelo arquivo da nota do fornecedor, com a mesma conferência das notas que chegam da SEFAZ. */
@@ -107,10 +108,12 @@ export const XmlEntryTab: React.FC<XmlEntryTabProps> = ({ storeId, variants, rea
                 Escolher o arquivo XML
                 <input type="file" accept=".xml,text/xml,application/xml" onChange={(e) => void openFile(e)} className="sr-only" />
               </label>
-              <button type="button" onClick={onManualEntry} className={SECONDARY}>
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                Lançar sem nota
-              </button>
+              {onManualEntry && (
+                <button type="button" onClick={onManualEntry} className={SECONDARY}>
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  Lançar sem nota
+                </button>
+              )}
             </>
           )}
         </div>

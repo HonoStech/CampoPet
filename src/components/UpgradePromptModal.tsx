@@ -14,7 +14,8 @@ interface UpgradePromptModalProps {
   upgradePlanId?: PlanId;
   addonId?: AddonId;
   isDemo?: boolean;
-  onGoToBilling: () => void;
+  /** Falta para quem não cuida do plano. */
+  onGoToBilling?: () => void;
   onActivateAddon?: (addonId: AddonId) => Promise<void>;
   onSimulatePlan?: (planId: PlanId) => Promise<void>;
 }
@@ -171,7 +172,7 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
             </button>
           )}
 
-          <button
+          {onGoToBilling ? <button
             type="button"
             onClick={() => {
               onClose();
@@ -181,7 +182,7 @@ export const UpgradePromptModal: React.FC<UpgradePromptModalProps> = ({
           >
             Ver em Meu Plano &amp; Uso
             <ArrowUpRight className="h-3.5 w-3.5" />
-          </button>
+          </button> : <p className="text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">Peça ao proprietário para mudar o plano.</p>}
         </div>
       </div>
     </div>

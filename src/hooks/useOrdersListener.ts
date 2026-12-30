@@ -18,7 +18,8 @@ interface UseOrdersListenerOptions {
   authReady: boolean;
   firebaseUid: string | null;
   activeStoreId: string;
-  isStoreStaff: boolean;
+  /** Quem não vende não recebe os pedidos: as regras do banco recusam a leitura. */
+  canSell: boolean;
   isDemoReadonly: boolean;
   demoMode: 'none' | 'presenter' | 'readonly_preview' | 'customer_demo';
   currentStoreId: string | null;
@@ -31,7 +32,7 @@ export function useOrdersListener({
   authReady,
   firebaseUid,
   activeStoreId,
-  isStoreStaff,
+  canSell,
   isDemoReadonly,
   demoMode,
   currentStoreId,
@@ -69,7 +70,7 @@ export function useOrdersListener({
       !authReady ||
       !firebaseUid ||
       !activeStoreId ||
-      !isStoreStaff ||
+      !canSell ||
       demoMode === 'customer_demo' ||
       !currentStoreId ||
       currentStoreStatus === 'suspended'
@@ -159,7 +160,7 @@ export function useOrdersListener({
     authReady,
     firebaseUid,
     activeStoreId,
-    isStoreStaff,
+    canSell,
     isDemoReadonly,
     demoMode,
     currentStoreId,

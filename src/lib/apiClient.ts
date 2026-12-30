@@ -19,6 +19,7 @@ import type {
   DeliveryFiscalAddress,
   FeatureKey,
   FinancialEntry,
+  OpenCredit,
   FiscalAlerts,
   FiscalAutomationTerm,
   FiscalDocument,
@@ -627,6 +628,11 @@ export function createFinancialEntryViaServer(
     method: 'POST',
     body: payload as unknown as Record<string, unknown>,
   });
+}
+
+/** Fiado em aberto para dar baixa. O servidor procura e devolve o nome mascarado. */
+export function fetchOpenCredit(storeId: string, query = ''): Promise<{ entries: OpenCredit[]; total: number }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/open-credit?q=${encodeURIComponent(query)}`, { method: 'GET' });
 }
 
 export function settleFinancialEntryViaServer(

@@ -4,6 +4,8 @@ import { Lock, MailPlus } from 'lucide-react';
 import { inviteMemberViaServer, setInviteViaServer, updateMemberViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { ROLE_LABELS, STAFF_ROLES, type StoreInvite, type UserProfile, type UserRole } from '../types/domain.ts';
+import { usePrivacy } from './Privacy.tsx';
+import { rolesManagedBy } from '../lib/permissions.ts';
 import { CARD, DANGER, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
 
 interface TeamPanelProps {
@@ -18,14 +20,16 @@ interface TeamPanelProps {
 }
 
 const ROLE_SCOPES: Array<{ role: UserRole; scope: string }> = [
-  { role: 'admin', scope: 'Tudo, inclusive o plano, a equipe e os pagamentos.' },
-  { role: 'manager', scope: 'Vendas, estoque, notas, financeiro e transferências.' },
-  { role: 'cashier', scope: 'Balcão, abertura e fechamento do caixa e pedidos.' },
-  { role: 'stockist', scope: 'Consulta ao catálogo, notas de compra, lotes e granel. O preço fica com o proprietário e o gerente.' },
+  { role: 'admin', scope: 'Todas as funções, inclusive o plano, os pagamentos e os dados da loja.' },
+  { role: 'manager', scope: 'Vendas, notas de venda e de compra, cancelamento, produtos e preços, fiado, financeiro e a equipe do caixa e do estoque. Consulta o estoque e as validades.' },
+  { role: 'cashier', scope: 'Vendas e a nota da venda, pedidos do site e baixa do fiado. Consulta o estoque e as validades.' },
+  { role: 'stockist', scope: 'Consulta o estoque e as validades e recebe as notas de compra.' },
 ];
 
 export function TeamPanel({ storeId, members, invites, role, actorUid, seats, onRefresh }: TeamPanelProps) {
-  const isAdmin = role === 'admin';
+  /** O gerente cuida só de quem está no caixa e no estoque. */
+  const managed = rolesManagedBy(role);
+  const privacy = usePrivacy();
   const [email, setEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<UserRole>('cashier');
   const [isSaving, setIsSaving] = useState(false);
@@ -55,17 +59,17 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
 
   const handleRole = (member: UserProfile, next: UserRole) => {
     const isLeaving = next === 'customer';
-    if (isLeaving && !window.confirm(`Tirar ${member.displayName} da equipe? O acesso acaba na hora, e para voltar a pessoa precisa de outro convite.`)) return;
+    if (isLeaving && !window.confirm(`Tirar ${privacy.name(member.displayName)} da equipe? O acesso acaba na hora, e para voltar a pessoa precisa de outro convite.`)) return;
     void save(async () => {
       await updateMemberViaServer(storeId, member.id, { role: next });
-      return isLeaving ? `${member.displayName} saiu da equipe.` : `Perfil de ${member.displayName}: ${ROLE_LABELS[next]}.`;
+      return isLeaving ? `${privacy.name(member.displayName)} saiu da equipe.` : `Perfil de ${privacy.name(member.displayName)}: ${ROLE_LABELS[next]}.`;
     });
   };
 
   const handleAccess = (member: UserProfile) =>
     save(async () => {
       await updateMemberViaServer(storeId, member.id, { active: !member.active });
-      return `${member.displayName} ${member.active ? 'ficou sem acesso' : 'voltou a ter acesso'} à loja.`;
+      return `${privacy.name(member.displayName)} ${member.active ? 'ficou sem acesso' : 'voltou a ter acesso'} à loja.`;
     });
 
   const inviteStatus = (invite: StoreInvite) =>
@@ -108,7 +112,7 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
         ))}
       </dl>
 
-      {isAdmin && (
+      {managed.length > 0 && (
         <form
           onSubmit={handleInvite}
           className="grid grid-cols-1 gap-3 rounded-xl border border-[#DFD6BE] bg-[#FAF6EC] p-4 sm:grid-cols-4 dark:border-[#323A27] dark:bg-[#161A12]"
@@ -127,7 +131,7 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
           <label className={LABEL}>
             Perfil na loja
             <select value={inviteRole} onChange={(e) => setInviteRole(e.target.value as UserRole)} className={FIELD}>
-              {[...STAFF_ROLES].reverse().map((option) => (
+              {[...managed].reverse().map((option) => (
                 <option key={option} value={option}>{ROLE_LABELS[option]}</option>
               ))}
             </select>
@@ -141,7 +145,7 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
         </form>
       )}
 
-      {!isAdmin && role !== 'manager' ? (
+      {managed.length === 0 ? (
         <p className="flex items-center gap-2 rounded-lg bg-[#F8E9DF] p-4 text-xs text-[#964427] dark:bg-[#341E17] dark:text-[#F2A990]">
           <Lock className="h-4 w-4 shrink-0" />
           O perfil {ROLE_LABELS[role]} não vê a equipe da loja.
@@ -159,24 +163,25 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
             <tbody className="divide-y divide-[#DFD6BE] dark:divide-[#323A27]">
               {members.map((member) => {
                 const isSelf = member.uid === actorUid;
+                const canChange = !isSelf && managed.includes(member.role);
                 return (
                   <tr key={member.id}>
                     <td className="py-3 pr-3">
                       <p className="font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-                        {member.displayName}
+                        {privacy.name(member.displayName)}
                         {isSelf && ' (você)'}
                       </p>
-                      <p className="text-[#4E5C2E] dark:text-[#B4BEA3]">{member.email}</p>
+                      <p className="text-[#4E5C2E] dark:text-[#B4BEA3]">{privacy.email(member.email)}</p>
                     </td>
                     <td className="py-3 pr-3">
                       <select
-                        aria-label={`Perfil de ${member.displayName}`}
-                        disabled={!isAdmin || isSelf || isSaving}
+                        aria-label={`Perfil de ${privacy.name(member.displayName)}`}
+                        disabled={!canChange || isSaving}
                         value={member.role}
                         onChange={(e) => handleRole(member, e.target.value as UserRole)}
                         className="rounded-md border border-[#DFD6BE] bg-[#FFFDF7] px-2.5 py-1.5 text-xs text-[#2C3618] disabled:opacity-60 dark:border-[#323A27] dark:bg-[#161A12] dark:text-[#F4F1E6]"
                       >
-                        {STAFF_ROLES.map((option) => (
+                        {(canChange ? managed : STAFF_ROLES).map((option) => (
                           <option key={option} value={option}>{ROLE_LABELS[option]}</option>
                         ))}
                         <option value="customer">Tirar da equipe</option>
@@ -184,7 +189,7 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
                     </td>
                     <td className="py-3 text-right">
                       <span className="mr-2 text-[#4E5C2E] dark:text-[#B4BEA3]">{member.active ? 'Ligado' : 'Desligado'}</span>
-                      {isAdmin && !isSelf && (
+                      {canChange && (
                         <button type="button" disabled={isSaving} onClick={() => void handleAccess(member)} className={member.active ? DANGER : SECONDARY}>
                           {member.active ? 'Desligar' : 'Ligar'}
                         </button>
@@ -198,14 +203,14 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
         </div>
       )}
 
-      {isAdmin && listed.length > 0 && (
+      {managed.length > 0 && listed.length > 0 && (
         <div className="border-t border-[#DFD6BE] pt-4 dark:border-[#323A27]">
           <h3 className="text-xs font-semibold text-[#2C3618] dark:text-[#F4F1E6]">Convites desta loja</h3>
           <ul className="mt-2 divide-y divide-[#DFD6BE] text-xs dark:divide-[#323A27]">
             {listed.map(({ invite, status }) => (
               <li key={invite.id} className="flex flex-wrap items-center justify-between gap-3 py-2">
                 <p className="text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  <span className="font-medium text-[#2C3618] dark:text-[#F4F1E6]">{invite.email}</span> · {ROLE_LABELS[invite.role]} · {status}
+                  <span className="font-medium text-[#2C3618] dark:text-[#F4F1E6]">{privacy.email(invite.email)}</span> · {ROLE_LABELS[invite.role]} · {status}
                 </p>
                 {status !== 'usado' && (
                   <button
@@ -214,7 +219,7 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
                     onClick={() =>
                       void save(async () => {
                         await setInviteViaServer(storeId, invite.id, !invite.active);
-                        return invite.active ? `Convite de ${invite.email} cancelado.` : `Convite de ${invite.email} voltou a valer.`;
+                        return invite.active ? `Convite de ${privacy.email(invite.email)} cancelado.` : `Convite de ${privacy.email(invite.email)} voltou a valer.`;
                       })
                     }
                     className={invite.active ? DANGER : SECONDARY}

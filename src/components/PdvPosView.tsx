@@ -42,7 +42,7 @@ import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { countLabel, saveBlob } from './fiscal/panel.ts';
 import { PendingSalesPanel } from './PendingSalesPanel.tsx';
-import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
+import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
 import { allocateBatchesFEFO, roundQty3, sellableQty } from '../lib/fefoEngine.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
@@ -83,6 +83,7 @@ import type {
   RegisterSession,
   StoreOrder,
 } from '../types/domain.ts';
+import { usePrivacy } from './Privacy.tsx';
 
 interface PdvCartLine {
   variant: ProductVariant;
@@ -131,7 +132,8 @@ interface PdvPosViewProps {
   isDemoPresenter?: boolean;
   publicDemo?: boolean;
   onEntitlementError: (err: ApiEntitlementError) => void;
-  onNavigateToBilling: () => void;
+  /** Falta para quem não cuida do plano. */
+  onNavigateToBilling?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -162,6 +164,8 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   onNavigateToBilling,
   onRefresh,
 }) => {
+  const privacy = usePrivacy();
+  const customerSearch = useCustomerSearch();
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
@@ -990,7 +994,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       return;
     }
     if (isNoteForOther && fiscalMode === '55') {
-      setErrorMsg(`A NF-e leva o nome e o endereço do dono do CPF ou CNPJ, e o número digitado não é de ${selectedCustomer?.name}. Selecione o cliente certo ou use a NFC-e.`);
+      setErrorMsg(`A NF-e leva o nome e o endereço do dono do CPF ou CNPJ, e o número digitado não é de ${privacy.name(selectedCustomer?.name)}. Selecione o cliente certo ou use a NFC-e.`);
       return;
     }
 
@@ -1489,7 +1493,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   <User className="h-3 w-3 text-[#A9BD78]" />
                   <span className="opacity-75">CLIENTE:</span>
                   <strong className="font-semibold text-[#FFFDF7]">
-                    {selectedCustomer?.name || 'Consumidor Final'}
+                    {selectedCustomer ? privacy.name(selectedCustomer.name) : 'Consumidor Final'}
                   </strong>
                 </button>
 
@@ -2225,7 +2229,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 className="border-b border-[#B55835]/30 bg-[#F8E9DF] px-3 py-2 text-xs text-[#964427] dark:border-[#964427]/60 dark:bg-[#2F1D17] dark:text-[#F0997B]"
               >
                 <strong>Exige receita:</strong> {[...new Set(recipeItems)].join(', ')}. Confira a receita antes de vender. Depois,
-                registre em Controle Especial e responda que a venda já passou pelo caixa.
+                o gerente ou o proprietário registra a venda em Controle Especial.
               </p>
             )}
 
@@ -2488,7 +2492,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <SearchPicker
-                  {...CUSTOMER_SEARCH}
+                  {...customerSearch}
                   label="Cliente / CPF na nota"
                   items={customers}
                   value={selectedCustomerId}
@@ -2682,7 +2686,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <span className="text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
                   {isNoteAutomatic ? 'Nota fiscal (sai sozinha ao finalizar)' : 'Nota fiscal'}
                 </span>
-                {!hasFiscalFeature && (
+                {!hasFiscalFeature && onNavigateToBilling && (
                   <button
                     type="button"
                     onClick={() => {
@@ -2744,7 +2748,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               )}
               {isNoteForOther && isValidCpfOrCnpj(typedDocument) && (
                 <p role="status" className="mt-1 text-[11px] text-[#5B673D] dark:text-[#A7B293]">
-                  Este número não é o de {selectedCustomer?.name}: a nota sai com ele e sem o nome do cliente.
+                  Este número não é o de {privacy.name(selectedCustomer?.name)}: a nota sai com ele e sem o nome do cliente.
                 </p>
               )}
             </div>
@@ -3205,7 +3209,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               </div>
 
               <div className="text-[11px]">
-                <p>Cliente: {receipt.customerName}</p>
+                <p>Cliente: {privacy.name(receipt.customerName)}</p>
                 {receipt.fiscalDoc && (
                   <p className="mt-1 break-all">
                     {receipt.fiscalDoc.model === '65' ? 'NFC-e' : 'NF-e'} nº {receipt.fiscalDoc.number}

@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } fro
 import type { User } from 'firebase/auth';
 import type { PanelHandle } from './App.tsx';
 import { BrandLogo } from './components/BrandLogo.tsx';
-import type { AdminSection } from './components/DashboardHome.tsx';
+import type { StoreSection } from './lib/permissions.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
@@ -79,7 +79,7 @@ export default function Entrance() {
   const [account, setAccount] = useState<Account | null>(null);
 
   const [isReturningToPlan] = useState(() => isPlanPaymentReturn(window.location.search));
-  const [section, setSection] = useState<AdminSection>(isReturningToPlan ? 'billing' : 'dashboard');
+  const [section, setSection] = useState<StoreSection>(isReturningToPlan ? 'billing' : 'dashboard');
   const panel = useRef<PanelHandle>(null);
 
   const [plansOpen, setPlansOpen] = useState(false);

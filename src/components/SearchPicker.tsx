@@ -1,9 +1,9 @@
 import { Search } from 'lucide-react';
 import React, { useState } from 'react';
-import { maskDocument } from '../lib/masking.ts';
 import { formatKg, formatQty, textFilter } from '../lib/utils.ts';
 import type { Customer, ProductVariant } from '../types/domain.ts';
 import { FIELD, LABEL, TEXT } from './fiscal/panel.ts';
+import { usePrivacy } from './Privacy.tsx';
 
 const MAX_RESULTS = 8;
 export const LINK = 'font-semibold text-[#3D4C20] underline underline-offset-2 disabled:opacity-50 dark:text-[#CBE09A] cursor-pointer';
@@ -30,14 +30,19 @@ export const VARIANT_SEARCH = {
   wordsOf: (v: ProductVariant) => [v.sku, v.barcode],
 };
 
-/** Como procurar e mostrar um cliente. */
-export const CUSTOMER_SEARCH = {
-  placeholder: 'Nome, CPF, CNPJ ou telefone',
-  textOf: (c: Customer) => c.name,
-  detailOf: (c: Customer) => [c.document ? maskDocument(c.document) : 'sem documento', c.city].filter(Boolean).join(' · '),
-  // O documento pode ter sido gravado com ou sem pontuação.
-  wordsOf: (c: Customer) => [c.document, c.document.replace(/\D/g, ''), c.whatsapp, c.whatsapp.replace(/\D/g, ''), c.city],
-};
+/** O que encontra um cliente. O documento pode ter sido gravado com ou sem pontuação. */
+export const customerWords = (c: Customer) => [c.name, c.document, c.document.replace(/\D/g, ''), c.whatsapp, c.whatsapp.replace(/\D/g, ''), c.city];
+
+/** Como procurar e mostrar um cliente: a busca usa o dado inteiro, e a lista mostra o dado escondido. */
+export function useCustomerSearch() {
+  const privacy = usePrivacy();
+  return {
+    placeholder: 'Nome, CPF, CNPJ ou telefone',
+    textOf: (c: Customer) => privacy.name(c.name),
+    detailOf: (c: Customer) => [c.document ? privacy.document(c.document) : 'sem documento', c.city].filter(Boolean).join(' · '),
+    wordsOf: customerWords,
+  };
+}
 
 /** Busca com os resultados logo abaixo. Serve às listas grandes demais para um campo de opções. */
 export function SearchList<T extends { id: string }>({ label, items, textOf, detailOf, wordsOf, placeholder, isFocused = false, onPick }: SearchListProps<T>) {

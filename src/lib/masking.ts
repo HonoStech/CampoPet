@@ -92,11 +92,14 @@ export function maskPhone(phone: string | null | undefined): string {
   return `***-${tail}`;
 }
 
+/** Rótulos que o sistema grava quando ninguém se identificou: não são nome de pessoa. */
+const GENERIC_NAME = /^(consumidor( final| balcão)?|diversos|cliente não identificado)$/i;
+
 /** Primeira letra de cada palavra do nome: "Maria da Silva" vira "M•••• S••••". */
 export function maskName(name: string | null | undefined): string {
   const trimmed = String(name ?? '').trim();
   if (!trimmed) return '—';
-  if (isMaskedValue(trimmed)) return trimmed;
+  if (isMaskedValue(trimmed) || GENERIC_NAME.test(trimmed)) return trimmed;
   const words = trimmed.split(/\s+/);
   const ends = words.length > 1 ? [words[0], words[words.length - 1]] : words;
   return ends.map((word) => `${word[0].toUpperCase()}••••`).join(' ');
