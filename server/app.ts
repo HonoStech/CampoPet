@@ -1873,7 +1873,7 @@ export function createApiApp(): express.Express {
           if (!isOfflineReplay) {
             throw new OrderValidationError(
               'CREDIT_LIMIT_EXCEEDED',
-              `Venda acima do limite de crédito do cliente (${detail}). Receba parte da dívida, use outra forma de pagamento ou peça ao gerente para rever o limite.`,
+              `Venda acima do limite de crédito do cliente (${detail}). Dê baixa em uma conta em aberto dele, use outra forma de pagamento ou peça ao gerente para rever o limite.`,
               422,
             );
           }
