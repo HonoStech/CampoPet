@@ -12,12 +12,20 @@ const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
 const AUTH_TAG_LENGTH = 16;
 
+const toKey = (raw: string) => crypto.createHash('sha256').update(raw, 'utf8').digest();
+
+/** A chave que valia antes da última troca. Só abre o que ainda não foi cifrado de novo; nunca cifra. */
+function previousKey(): Buffer | null {
+  const raw = (process.env.APP_ENCRYPTION_KEY_PREVIOUS || '').trim();
+  return raw ? toKey(raw) : null;
+}
+
 let ephemeralDevKey: Buffer | null = null;
 
 function resolveEncryptionKey(): Buffer {
   const raw = (process.env.APP_ENCRYPTION_KEY || process.env.FISCAL_CERT_ENCRYPTION_KEY || '').trim();
   if (raw) {
-    return crypto.createHash('sha256').update(raw, 'utf8').digest();
+    return toKey(raw);
   }
   if (process.env.NODE_ENV === 'production') {
     throw new Error(
@@ -46,18 +54,39 @@ export function encryptSecret(plaintext: string): string {
   return Buffer.concat([iv, tag, encrypted]).toString('base64');
 }
 
+function openWith(key: Buffer, raw: Buffer): string {
+  const iv = raw.subarray(0, IV_LENGTH);
+  const tag = raw.subarray(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH);
+  const encrypted = raw.subarray(IV_LENGTH + AUTH_TAG_LENGTH);
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: AUTH_TAG_LENGTH });
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+}
+
 export function decryptSecret(ciphertext: string): string {
   const clean = String(ciphertext ?? '').trim();
   if (!clean) return '';
   const raw = Buffer.from(clean, 'base64');
   if (raw.length <= IV_LENGTH + AUTH_TAG_LENGTH) return '';
-  const key = resolveEncryptionKey();
-  const iv = raw.subarray(0, IV_LENGTH);
-  const tag = raw.subarray(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH);
-  const encrypted = raw.subarray(IV_LENGTH + AUTH_TAG_LENGTH);
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  try {
+    return openWith(resolveEncryptionKey(), raw);
+  } catch (err) {
+    const older = previousKey();
+    if (!older) throw err;
+    return openWith(older, raw);
+  }
+}
+
+/** O mesmo segredo cifrado com a chave atual, ou nulo quando ele não foi cifrado com a chave anterior. */
+export function reencryptFromPreviousKey(ciphertext: string): string | null {
+  const older = previousKey();
+  const raw = Buffer.from(ciphertext.trim(), 'base64');
+  if (!older || raw.length <= IV_LENGTH + AUTH_TAG_LENGTH) return null;
+  try {
+    return encryptSecret(openWith(older, raw));
+  } catch {
+    return null;
+  }
 }
 
 /**
