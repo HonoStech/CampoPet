@@ -83,10 +83,14 @@ mesma divisão.
 | Ajustar saldo e lote à mão | Sim | Não | Não | Não |
 | Plano, dados da loja, pagamentos, impostos da loja, outras lojas e registro de ações | Sim | Não | Não | Não |
 
-**Dados pessoais na tela.** CPF, CNPJ, nome, telefone, e-mail e endereço aparecem cobertos (`src/lib/masking.ts`). Dono, gerente e
-administrador geral têm o botão "Mostrar dados", que cobre de novo sozinho em 5 minutos. O caixa e o estoquista não têm o botão, e a lista
-de fiado do caixa já sai coberta do servidor. As chaves de pagamento nunca voltam ao navegador. Ficam sem máscara: o cupom e a nota,
-a ficha do cliente aberta para editar, a planilha do livro de receitas e o nome de quem está usando o sistema.
+**Dados pessoais na tela.** Nome, CPF e CNPJ aparecem inteiros nas telas e nas impressões, para quem tem acesso à tela. Telefone, e-mail e
+endereço aparecem cobertos (`src/lib/masking.ts`). Dono, gerente e administrador geral têm o botão "Mostrar dados", que cobre de novo
+sozinho em 5 minutos. O caixa e o estoquista não têm o botão. As chaves de pagamento nunca voltam ao navegador. Ficam sem máscara: a nota,
+a ficha do cliente aberta para editar e a planilha do livro de receitas.
+
+**Dados pessoais no código.** Nenhum documento de pessoa ou empresa de verdade fica escrito no código. O teste DOC-04 procura CPF e CNPJ
+válidos no projeto inteiro e só aceita os números inventados da lista dele. Nos registros do servidor, CPF e CNPJ saem cobertos
+(`server/logger.ts`).
 
 A máscara cobre a tela, não o dado. Para vender e emitir a nota, o navegador do caixa ainda recebe do banco os clientes e os pedidos da
 loja dele. Quem sabe usar as ferramentas do navegador consegue ver. O que o cargo não alcança, o banco não entrega.
