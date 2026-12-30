@@ -140,9 +140,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const [inviteStoreId, setInviteStoreId] = useState(
     realStores[0]?.id || stores[0]?.id || '',
   );
-  const [inviteRole, setInviteRole] = useState<
-    'admin' | 'manager' | 'cashier' | 'stockist' | 'customer'
-  >('admin');
+  const [inviteRole, setInviteRole] = useState<StoreInvite['role']>('admin');
 
   const storeUsers = usersList.filter((u) => u.role !== 'super_admin');
   const activeStoresCount = realStores.filter((s) => s.status === 'active').length;
@@ -923,9 +921,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                 <select
                   value={inviteRole}
                   onChange={(e) =>
-                    setInviteRole(
-                      e.target.value as 'admin' | 'manager' | 'cashier' | 'stockist' | 'customer',
-                    )
+                    setInviteRole(e.target.value as StoreInvite['role'])
                   }
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-sm text-[#2C3618]"
                 >
