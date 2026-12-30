@@ -1,5 +1,6 @@
 /** Dinheiro e fiado do balcão: o que entra e sai da gaveta do caixa e da caderneta do cliente. */
 import { FieldValue, type DocumentReference, type Firestore, type Transaction } from 'firebase-admin/firestore';
+import { getCalendarDateSaoPaulo } from '../src/lib/fiscalAutomation.ts';
 import { OrderValidationError, roundBrl } from '../src/lib/orderDomain.ts';
 import { formatBRL } from '../src/lib/utils.ts';
 import type { Customer, FinancialEntry, RegisterCashMovement, RegisterSession, StoreOrder } from '../src/types/domain.ts';
@@ -129,12 +130,17 @@ export async function prepareCounterUndo(
     };
   }
 
+  // O fiado já pago fica no histórico, marcado: sem a marca, o dinheiro devolvido seguia contando como receita.
+  const markRefunded = () => {
+    if (entrySnap) tx.update(entrySnap.ref, { refundedAt: getCalendarDateSaoPaulo(), updatedAt: FieldValue.serverTimestamp() });
+  };
   const paidWith = entry?.paymentMethod ?? order.paymentMethod;
   if (paidWith !== 'dinheiro') {
     return {
       message: `Devolva ${total} ao cliente: Pix e cartão não voltam sozinhos.`,
       isRefunded: false,
       apply: () => {
+        markRefunded();
         if (saleRegister) moveRegisterCash(tx, saleRegister, { type: 'estorno', amountBrl, paymentMethod: paidWith === 'pix' || paidWith === 'debito' ? paidWith : 'credito', note, actor, undoneSaleBrl: amountBrl });
       },
     };
@@ -144,6 +150,7 @@ export async function prepareCounterUndo(
     message: `${total} saíram do ${register.registerName}: entregue o dinheiro ao cliente.`,
     isRefunded: true,
     apply: () => {
+      markRefunded();
       const isSameRegister = register.id === saleRegister?.id;
       moveRegisterCash(tx, register, { type: 'estorno', amountBrl, paymentMethod: 'dinheiro', note, actor, ...(isSameRegister ? { undoneSaleBrl: amountBrl } : {}) });
       if (saleRegister && !isSameRegister) tx.update(saleRegister.ref, { ...withoutSale(saleRegister, amountBrl), updatedAt: FieldValue.serverTimestamp() });

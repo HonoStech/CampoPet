@@ -14,6 +14,8 @@ import {
 } from './harness.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { readXmlBlock, readXmlTag } from '../support/fakeGov.ts';
+import { summarizeEntries } from '../../src/lib/financialSummary.ts';
+import type { FinancialEntry } from '../../src/types/domain.ts';
 
 let h: FiscalIntegrationHarness;
 const STORE = `stores/${SYNTHETIC_STORE_1}`;
@@ -518,6 +520,21 @@ test('PDV-32: com o caixa da venda ainda aberto, o dinheiro sai de outro e a ven
   };
   assert.deepEqual(await totals(), [150, 0, 0], 'o dinheiro do caixa da venda não muda');
   assert.deepEqual(await totals('reg_b'), [30, 300, 3], 'o outro caixa só entrega o dinheiro');
+});
+
+test('FIN-04: fiado já pago e depois desfeito fica no histórico e não conta como receita', async () => {
+  for (const paymentMethod of ['dinheiro', 'pix']) {
+    const sale = orderOf(await sellOnCredit()).id;
+    const entryId = String((await rows('financialEntries')).find((e) => e.saleId === sale)?.id);
+    assert.equal((await settle(entryId, { paymentMethod })).status, 200);
+    assert.equal((await undo(sale)).status, 200);
+    const entry = await read(`financialEntries/${entryId}`);
+    assert.deepEqual([entry.status, entry.amountBrl, entry.paymentMethod], ['pago', 100, paymentMethod]);
+    assert.match(String(entry.refundedAt), /^\d{4}-\d{2}-\d{2}$/);
+  }
+  assert.deepEqual([(await register()).expectedCashBrl, (await register()).totalSalesBrl, (await customer()).creditBalance], [50, 0, 0]);
+  const summary = summarizeEntries((await rows('financialEntries')) as unknown as FinancialEntry[]);
+  assert.deepEqual([summary.settledNet, summary.settledCrediario, summary.openCrediario], [0, 0, 0]);
 });
 
 test('FIN-02: fiado recebido em dinheiro entra no caixa; fora do caixa ou no Pix, não', async () => {
