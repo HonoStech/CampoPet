@@ -29,6 +29,10 @@ npm run build        # Build de produção em dist/
 npm start            # Servidor de produção (rode o build antes)
 npm run deploy:rules # Publica firestore.rules
 npm run audit:producao # Confere os dados antigos, sem alterar nada
+npm run seguranca:conferir    # Diz quais proteções do Google estão ligadas, sem alterar nada
+npm run seguranca:ligar       # Liga as cópias de segurança e o código no login
+npm run seguranca:bibliotecas # Procura falhas conhecidas nas bibliotecas
+npm run seguranca:segredos    # Procura chave ou senha nos arquivos
 npm run fiscal:conexao # Mostra quais órgãos fiscais este servidor alcança
 ```
 
@@ -49,6 +53,10 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 - `FISCAL_TECH_CNPJ`, `FISCAL_TECH_NAME`, `FISCAL_TECH_EMAIL`, `FISCAL_TECH_PHONE`: opcionais; empresa responsável pelo sistema, impressa na nota (alguns estados exigem). Só entram com os quatro preenchidos.
 - `FISCAL_TECH_CSRT_<UF>`: código de segurança do responsável técnico (CSRT) naquele estado, no formato `01:CODIGO`. A empresa do sistema pede na página da SEFAZ do estado. O Paraná já exige; nos demais, preencha quando passarem a exigir.
 - `APP_ENCRYPTION_KEY`: Chave do cofre de credenciais fiscais e de pagamento (obrigatória em produção).
+- `APP_ENCRYPTION_KEY_PREVIOUS`: só durante a troca da chave do cofre; a chave antiga. Passo a passo em [`docs/seguranca.md`](docs/seguranca.md).
+- `TRUSTED_PROXY_HOPS`: quantos intermediários ficam na frente do servidor (padrão 1). Com Cloudflare ou outro WAF, use 2.
+- `CSP_ENFORCE`: com `true`, o navegador passa a bloquear o que estiver fora da lista de origens. Sem ela, só avisa nos registros.
+- `API_RATE_LIMIT_MULTIPLIER`: multiplica os limites de pedidos por minuto (padrão 1). Serve ao teste de carga, que sai todo de um endereço só.
 
 ## Política de Retenção e LGPD
 
@@ -77,3 +85,5 @@ Copie `.env.example` e configure apenas no servidor (nunca use prefixo `VITE_` p
 7. **Pix dinâmico da Efí**:
    - Na Efí, crie a aplicação com os escopos `cob.write`, `cob.read`, `webhook.write` e `webhook.read`, gere o certificado de produção e converta: `openssl pkcs12 -in certificado.p12 -out certificado.pem -nodes -password pass:`.
    - Em Configurações > Pagamentos, cole o mesmo `.pem` nos campos de certificado e de chave privada, salve em produção, teste a conexão e ative o aviso automático.
+8. **Segurança**:
+   - Siga os passos de [`docs/seguranca.md`](docs/seguranca.md): regras, cópias de segurança, código no login do administrador geral, bloqueio pelos cabeçalhos e WAF na borda.
