@@ -37,6 +37,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 
 - Contingência SVC-AN: o endereço certo é `sefazvirtual.fazenda.gov.br`, o que a biblioteca já usa. O governo desligou `svc.fazenda.gov.br` em 11/02/2025: não troque de volta.
 - Nota do Simples a partir de 01/03/2027: leva IBS e CBS (`gIBSSN` e `gCBSSN`). O DAS já reparte IBS em 2027 e 2028 (LC 214/2025, Anexo XVIII).
+- Curva ABC: só no plano Pro (`advanced_reports`), no estoque e na tela de várias lojas. A sugestão de compra é de todos os planos.
 - Módulo fiscal avulso: R$ 89,90 por mês (`src/lib/plans.ts`).
 - Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).

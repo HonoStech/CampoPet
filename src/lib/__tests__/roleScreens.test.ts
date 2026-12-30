@@ -113,6 +113,14 @@ test('TELA-04: só o dono ajusta o estoque; caixa consulta e estoquista recebe n
   lacks(stock('cashier'), ['Importar XML Fornecedor'], 'cashier');
 });
 
+test('TELA-05: a Curva ABC do estoque aparece só no plano Pro; a sugestão de compra, em todos', () => {
+  const stock = (hasAbcCurve: boolean) =>
+    show(createElement(StockView, { ...base, variants: [], batches: [], movements: [], actorUid: 'u', actorName: 'U', initialTab: 'abc', hasAbcCurve }));
+  has(stock(true), ['Curva ABC', 'Sugestão de compra'], 'Pro');
+  has(stock(false), ['Sugestão de compra'], 'Starter e Essential');
+  lacks(stock(false), ['Curva ABC'], 'Starter e Essential');
+});
+
 test('MASCARA-02: clientes, pedidos, financeiro, receitas e auditoria abrem com os dados pessoais escondidos', () => {
   const customers = [customer];
   hidesPerson(show(createElement(CustomersView, { ...base, customers, effectiveRole: 'admin', actorUid: 'u' } as unknown as ComponentProps<typeof CustomersView>)), 'clientes');

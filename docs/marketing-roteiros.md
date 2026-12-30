@@ -388,7 +388,7 @@ Não há metas de conversão aqui porque não existe histórico. As primeiras 4 
 
 Corrigidos nas telas: o selo "Mais Popular", a balança e a nota como se fossem de todos os planos, a "entrega na região" em toda loja, a "Recompra Preditiva", a "Previsão inteligente" e a baixa "em 1 clique".
 
-Falta o dono decidir: a Curva ABC é só do Pro? O plano e o contrato dizem que sim (`src/lib/plans.ts`, `server/contractTermText.ts`), mas a aba aparece em todos os planos (`src/components/StockView.tsx`).
+A Curva ABC é só do Pro, por decisão do dono, e a tela agora segue o plano. A sugestão de compra continua em todos.
 
 ### Prioridade alta
 
@@ -433,9 +433,8 @@ Falta o dono decidir: a Curva ABC é só do Pro? O plano e o contrato dizem que 
 3. Quem responde os contatos e qual o prazo real de suporte? O contrato fala em até 5 dias.
 4. Haverá ajuda para cadastrar os produtos ou trocar de sistema? Tem custo?
 5. Contador que indica ganha algo? O quê?
-6. A Curva ABC é do Pro ou de todos os planos?
-7. Cópias de segurança e verificação em duas etapas já estão ligadas?
-8. O foco agora pode ser agropecuária e pet shop de produto, deixando banho e tosa para depois?
+6. Cópias de segurança e verificação em duas etapas já estão ligadas?
+7. O foco agora pode ser agropecuária e pet shop de produto, deixando banho e tosa para depois?
 
 ---
 
