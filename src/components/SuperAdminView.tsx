@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, serverTimestamp, writeBatch, type WriteBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   Building2,
@@ -250,9 +250,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           entityId: storeId,
           summary: `Loja "${name}" criada no plano ${STORE_PLAN_LABELS[storeForm.plan]}`,
         });
+        if (storeForm.autoInviteOwner) addInvite(batch, ownerEmail, { id: storeId, name }, 'admin');
         await batch.commit();
-
-        if (storeForm.autoInviteOwner) await createInvite(ownerEmail, { id: storeId, name }, 'admin');
 
         setInviteStoreId(storeId);
         setFeedback(
@@ -271,9 +270,9 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     }
   };
 
-  const createInvite = async (email: string, store: Pick<StoreTenant, 'id' | 'name'>, role: StoreInvite['role']) => {
+  /** Na loja nova, entra no lote que a cria: uma falha no meio não deixa a loja sem o convite do dono. */
+  const addInvite = (batch: WriteBatch, email: string, store: Pick<StoreTenant, 'id' | 'name'>, role: StoreInvite['role']) => {
     const inviteId = makeSafeId('inv');
-    const batch = writeBatch(db);
     batch.set(doc(db, 'storeInvites', inviteId), {
       email,
       storeId: store.id,
@@ -290,7 +289,6 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       entityId: inviteId,
       summary: `Convite de ${ROLE_LABELS[role]} em "${store.name}" para ${email}`,
     });
-    await batch.commit();
   };
 
   const handleToggleStoreStatus = async (store: StoreTenant) => {
@@ -353,7 +351,9 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
 
     setSaving(true);
     try {
-      await createInvite(email, targetStore, inviteRole);
+      const batch = writeBatch(db);
+      addInvite(batch, email, targetStore, inviteRole);
+      await batch.commit();
       setInviteEmail('');
       setFeedback(
         `Convite criado para ${email} acessar "${targetStore.name}" como ${ROLE_LABELS[inviteRole]}.`,
