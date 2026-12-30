@@ -4,6 +4,7 @@
 1. **Super Admin Non-Fiscal Segregation & Provisioning Risk**:
    - `super_admin` (authorized via Firebase Auth custom claim `super_admin: true`, maintained by `scripts/set-super-admin.ts`, or via an active `/users/{uid}` record with role `super_admin`; no e-mail address has hard-coded access) can manage `/stores/{storeId}`, `/storeInvites/{inviteId}`, and `/users/{userId}` (platform provisioning only).
    - **Explicit Risk Notice**: Because `super_admin` provisions invites and roles, a compromised `super_admin` account can provision itself into a store via invite. **Mitigations**: require `email_verified == true`, MFA on the Google Workspace/Auth account, custom claim managed exclusively offline via Admin SDK (`scripts/set-super-admin.ts`), immutable `auditLogs`, and strict rule separation denying `super_admin` read/write access to all real subscriber store subcollections (`settings/*`, `products`, `productVariants`, `batches`, `stockMovements`, `customers`, `controlledDispensing`, `orders`, `subscriptions`, `auditLogs`).
+   - **Second factor**: when `/platformSettings/security.isSecondFactorRequired` is `true`, `isSuperAdmin()` and the server also require `sign_in_second_factor` in the ID token. The document is server-written, and only a caller already signed in with the code can turn the requirement on. The caller's own profile stays reachable without it, so the code can still be enrolled.
    - Only the explicitly flagged fictional presentation sandbox `/stores/demo_campopet` (`isDemo == true`) allows preview reads.
 2. **Strict Cross-Store Fiscal & Inventory Isolation**:
    - Store personnel (`admin`, `manager`, `cashier`, `stockist`) are bound to `userDoc().storeId` (or `organizationId` for multi-store Pro managers/admins) and cannot access any other tenant's subcollections.
@@ -21,6 +22,7 @@
 7. **Immutable Audit & Regulatory Trails**:
    - `stockMovements`, `controlledDispensing`, and `auditLogs` are append-only (`update` and `delete` permanently `false`).
    - `auditLogs` creation verifies `actorUid == request.auth.uid`, `actorEmail.lower() == authEmailLower()`, and `actorRole` matching `userDoc().role` on all real stores.
+   - `/platformAuditLogs/{logId}` records super admin actions: create only by a super admin in their own name with `createdAt == request.time`, read only by super admins, `update` and `delete` permanently `false`.
 8. **Temporal, Format & Bound Integrity**:
    - `createdAt`/`updatedAt` timestamps must match `request.time`; IDs match `^[a-zA-Z0-9_\-]+$` (`<= 128` chars).
    - ISO dates match `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`.
@@ -53,3 +55,5 @@
 18. **Cashier Reviving Expired Batch or Inflating Quantity**: Store A `cashier` flips batch `status` from `'vencido'` to `'ativo'` or sets `quantity > initialQty`.
 19. **Audit Log Actor Spoofing**: Staff creates `/stores/store_a/auditLogs/{id}` with forged `actorEmail` or `actorRole`.
 20. **Expired Invite Reuse**: User creates `/users/{uid}` referencing a `storeInvite` whose `expiresAt <= request.time`.
+21. **Super Admin Without Second Factor**: when the requirement is on, a `super_admin` whose token lacks `sign_in_second_factor` lists `/storeInvites` or `/platformAuditLogs`, or anyone writes `/platformSettings/security` from the client.
+22. **Platform Audit Forgery**: a `super_admin` creates `/platformAuditLogs/{id}` with another `actorUid` or a client timestamp, or updates or deletes an entry; a store `admin` reads or creates one.

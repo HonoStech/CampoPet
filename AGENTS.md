@@ -45,6 +45,10 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - A entrada, o link da loja e a contratação ficam prontos em menos de 2 s no celular. Por isso `src/Entrance.tsx` não traz o banco, o login do Google nem o painel (`src/App.tsx`): quem importar um deles ali derruba o teste LOJ-05.
 - Preço, estoque, limite do plano e permissão são conferidos no servidor e em `firestore.rules`, não só na tela.
 
+- O administrador geral pode exigir o código do aplicativo autenticador. O servidor e `firestore.rules` conferem, e só quem entrou com o código liga a exigência. O próprio perfil (`users/{uid}`) não pede o código: sem isso, ninguém conseguiria entrar para ligá-lo.
+- Mudança feita pelo administrador geral grava `platformAuditLogs`: na tela, no mesmo lote (`src/lib/platformAudit.ts`); no servidor, logo depois (`server/platformAudit.ts`).
+- A cópia de segurança semanal fica por 4 semanas, não por 14: o contrato promete apagar os dados em até 60 dias.
+
 ## Código
 
 - O servidor roda TypeScript direto no Node (`node server.ts`): só use tipos que podem ser apagados (sem `enum`, `namespace` ou propriedade no construtor) e escreva `.ts` nos imports.
@@ -66,5 +70,6 @@ Não pule nem apague teste para passar.
 ## Onde ler mais
 
 - Contratação e pagamento: `docs/contratacao.md`
+- Segurança e cópias: `docs/seguranca.md`
 - Leis e fontes fiscais: `docs/fiscal-fontes.md`
 - Teste na SEFAZ antes de produção: `docs/fiscal-homologacao.md`
