@@ -3,7 +3,6 @@ import { formatBRL } from '../lib/utils.ts';
 import type { FinancialEntry, SettlePayment } from '../types/domain.ts';
 import { CARD, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
 import { RegisterSelect } from './RegisterSelect.tsx';
-import { usePrivacy } from './Privacy.tsx';
 
 const METHODS: Array<{ id: SettlePayment['paymentMethod']; label: string }> = [
   { id: 'dinheiro', label: 'Dinheiro' },
@@ -24,7 +23,6 @@ interface SettleEntryDialogProps {
 
 /** Dá baixa numa conta dizendo como ela foi paga. Dinheiro recebido entra na gaveta de um caixa aberto. */
 export function SettleEntryDialog({ storeId, entry, busy, errorMsg, onConfirm, onClose }: SettleEntryDialogProps) {
-  const { name } = usePrivacy();
   const [paymentMethod, setPaymentMethod] = useState<SettlePayment['paymentMethod'] | ''>('');
   const [registerSessionId, setRegisterSessionId] = useState('');
   const [isOutsideRegister, setIsOutsideRegister] = useState(false);
@@ -45,7 +43,7 @@ export function SettleEntryDialog({ storeId, entry, busy, errorMsg, onConfirm, o
           {isPayable ? 'Pagar' : 'Receber'} {formatBRL(entry.amountBrl)}
         </h3>
         <p className={TEXT}>
-          {name(entry.counterpartyName)} · {entry.description}
+          {entry.counterpartyName} · {entry.description}
         </p>
         <label className={LABEL}>
           {isPayable ? 'Como a loja pagou' : 'Como o cliente pagou'}

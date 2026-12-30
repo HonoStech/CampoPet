@@ -8,7 +8,6 @@ import {
 } from '../src/lib/fiscalAutomation.ts';
 import { normalizeCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { activeTaxSetup } from '../src/lib/itemTaxes.ts';
-import { maskCnpj } from '../src/lib/masking.ts';
 import { can } from '../src/lib/permissions.ts';
 import type {
   FiscalAutomationSettings,
@@ -316,7 +315,7 @@ export function toFiscalConfigDTO(ctx: FiscalContext): SanitizedFiscalConfigDTO 
   return {
     storeId: ctx.storeId,
     environment: ctx.environment,
-    cnpjMasked: issuer.cnpj ? maskCnpj(issuer.cnpj) : '',
+    cnpj: issuer.cnpj,
     hasCnpj: issuer.cnpj.length === 14,
     razaoSocial: issuer.razaoSocial,
     nomeFantasia: issuer.nomeFantasia,
@@ -344,7 +343,7 @@ export function toFiscalConfigDTO(ctx: FiscalContext): SanitizedFiscalConfigDTO 
     certificate: {
       installed: Boolean(certificate),
       subject: certificate?.holderName || '',
-      cnpjMasked: certificate?.cnpj ? maskCnpj(certificate.cnpj) : '',
+      cnpj: certificate?.cnpj || '',
       validUntil: certificate?.validUntil.toISOString() || '',
       thumbprint: certificate?.thumbprint || '',
       status: certificateStatus(ctx),
@@ -386,7 +385,7 @@ export function fiscalConfigForRole(config: SanitizedFiscalConfigDTO, role: User
     phone: '',
     address: { logradouro: '', numero: '', complemento: '', bairro: '', cep: '' },
     simplesRates: undefined,
-    certificate: { ...config.certificate, subject: '', cnpjMasked: '', thumbprint: '' },
+    certificate: { ...config.certificate, subject: '', cnpj: '', thumbprint: '' },
     automation: { issue: { ...issue, acceptedByName: '' }, inbound: { ...inbound, acceptedByName: '' } },
     taxSetup: null,
   };

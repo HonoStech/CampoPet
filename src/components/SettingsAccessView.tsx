@@ -8,11 +8,8 @@ import {
 import {
   CheckCircle2,
   CreditCard,
-  Eye,
-  EyeOff,
   FileSpreadsheet,
   KeyRound,
-  Lock,
   ShieldAlert,
   ShieldCheck,
   Store,
@@ -21,7 +18,6 @@ import {
 import { fetchStoreFiscalConfig, updateStoreFiscalConfig } from '../lib/apiClient.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { db } from '../lib/firebase.ts';
-import { maskCnpj } from '../lib/masking.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { can } from '../lib/permissions.ts';
 import { trackedGetDoc } from '../lib/queryMetrics.ts';
@@ -108,30 +104,6 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
   const [chosenTab, setActiveTab] = useState<SettingsTab>('store');
   const tabs = TABS.filter((tab) => isAdmin || !tab.isOwnerOnly);
   const activeTab = tabs.some((tab) => tab.id === chosenTab) ? chosenTab : tabs[0].id;
-  const [revealCnpj, setRevealCnpj] = useState(false);
-
-  const handleRevealCnpjTemporarily = async () => {
-    if (revealCnpj) {
-      setRevealCnpj(false);
-      return;
-    }
-    setRevealCnpj(true);
-    try {
-      await setDoc(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('aud')), {
-        action: 'pii.reveal.cnpj',
-        entityType: 'store',
-        entityId: storeId,
-        summary: 'Revelação temporária (10s) do CNPJ da loja em Configurações.',
-        actorUid,
-        actorEmail,
-        actorRole: effectiveRole,
-        createdAt: serverTimestamp(),
-      });
-    } catch {
-      // Não bloqueia visualização caso offline
-    }
-    window.setTimeout(() => setRevealCnpj(false), 10_000);
-  };
 
   const [storeForm, setStoreForm] = useState<Pick<StoreMainSettings, 'storeName' | 'cityUf' | 'cnpj' | 'stateRegistration' | 'taxRegime'>>({
     storeName:
@@ -355,37 +327,17 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
               />
             </div>
             <div>
-              <div className="flex items-center justify-between gap-2">
-                <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  CNPJ
-                </label>
-                {storeForm.cnpj && (
-                  <button
-                    type="button"
-                    onClick={handleRevealCnpjTemporarily}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#3D4C20] dark:text-[#A9C27B] hover:underline cursor-pointer"
-                  >
-                    {revealCnpj ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                    {revealCnpj ? 'Ocultar' : 'Revelar por 10s'}
-                  </button>
-                )}
-              </div>
-              {storeForm.cnpj && !revealCnpj ? (
-                <div className="mt-1 flex items-center justify-between rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#F5F0E3] dark:bg-[#161A12] px-3 py-2 text-sm font-mono text-[#2C3618] dark:text-[#F4F1E6]">
-                  <span>{maskCnpj(storeForm.cnpj)}</span>
-                  <Lock className="h-3.5 w-3.5 text-[#5B673D]" />
-                </div>
-              ) : (
-                <input
-                  type="text"
-                  value={storeForm.cnpj}
-                  onChange={(e) =>
-                    setStoreForm({ ...storeForm, cnpj: e.target.value })
-                  }
-                  placeholder="00.000.000/0001-00"
-                  className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-sm font-mono text-[#2C3618] dark:text-[#F4F1E6] disabled:opacity-60"
-                />
-              )}
+              <label htmlFor="store-cnpj" className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
+                CNPJ
+              </label>
+              <input
+                id="store-cnpj"
+                type="text"
+                value={storeForm.cnpj}
+                onChange={(e) => setStoreForm({ ...storeForm, cnpj: e.target.value })}
+                placeholder="00.000.000/0001-00"
+                className="mt-1 w-full rounded-lg border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#161A12] px-3 py-2 text-sm font-mono text-[#2C3618] dark:text-[#F4F1E6] disabled:opacity-60"
+              />
             </div>
           </div>
 

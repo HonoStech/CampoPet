@@ -1,6 +1,5 @@
 /** Loja de demonstração: mesma nota, sem assinatura e sem falar com nenhum órgão. */
 import crypto from 'node:crypto';
-import { maskCnpj } from '../../src/lib/masking.ts';
 import type { InboundDfeDocument } from '../../src/types/domain.ts';
 import type {
   FiscalEmissionInput,
@@ -54,7 +53,7 @@ function buildInboundExamples(storeCnpj: string): InboundDfeDocument[] {
       daysAgo: 1, manifestStatus: 'pendente' as const,
     },
     {
-      nsu: '000000000000143', number: 9104, serie: '2', supplier: 'Nutricao Rural & Sementes S/A', cnpj: '44555666000181', code: '10009104',
+      nsu: '000000000000143', number: 9104, serie: '2', supplier: 'Nutricao Rural & Sementes S/A', cnpj: '12345678000195', code: '10009104',
       items: [item('Sal Mineral Bovino 30kg', '23099090', 'SC', 30, 63)],
       daysAgo: 2, manifestStatus: 'ciencia' as const,
     },
@@ -82,7 +81,7 @@ function buildInboundExamples(storeCnpj: string): InboundDfeDocument[] {
       accessKey,
       nsu: ex.nsu,
       issuerName: ex.supplier,
-      issuerCnpjMasked: maskCnpj(ex.cnpj),
+      issuerDocument: ex.cnpj,
       destinationCnpj: storeCnpj,
       number: String(ex.number),
       serie: ex.serie,

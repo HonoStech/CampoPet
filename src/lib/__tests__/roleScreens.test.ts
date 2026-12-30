@@ -9,6 +9,7 @@ import { CustomersView } from '../../components/CustomersView.tsx';
 import { FinancialView } from '../../components/FinancialView.tsx';
 import { FiscalHubView } from '../../components/FiscalHubView.tsx';
 import { OrdersView } from '../../components/OrdersView.tsx';
+import { SaleReceipt } from '../../components/SaleReceipt.tsx';
 import { SettingsAccessView } from '../../components/SettingsAccessView.tsx';
 import { StockView } from '../../components/StockView.tsx';
 import { SuperAdminView } from '../../components/SuperAdminView.tsx';
@@ -21,16 +22,19 @@ const show = (element: ReactElement) => renderToStaticMarkup(element).replace(/<
 const done = async () => undefined;
 const base = { storeId: 'loja', onRefresh: done };
 const PERSON = { name: 'Maria Aparecida Souza', cpf: '529.982.247-25', phone: '(62) 99876-5432', street: 'Rua das Flores' };
-const PERSONAL = ['Aparecida', 'Souza', '529.982', '52998224725', '99876', 'Flores', 'maria.souza@'];
+const CONTACT = ['99876', 'Flores', 'maria.souza@'];
 
-const hidesPerson = (html: string, screen: string) => {
-  for (const value of PERSONAL) assert.ok(!html.includes(value), `${screen} mostra "${value}"`);
-};
 const has = (html: string, texts: string[], screen: string) => {
   for (const text of texts) assert.ok(html.includes(text), `${screen} deveria mostrar "${text}"`);
 };
 const lacks = (html: string, texts: string[], screen: string) => {
   for (const text of texts) assert.ok(!html.includes(text), `${screen} não deveria mostrar "${text}"`);
+};
+
+/** Nome, CPF e CNPJ aparecem para qualquer cargo. Telefone, e-mail e endereço esperam o botão "Mostrar dados". */
+const showsPerson = (html: string, screen: string, visible = [PERSON.name]) => {
+  has(html, visible, screen);
+  lacks(html, CONTACT, screen);
 };
 
 const customer = {
@@ -49,7 +53,7 @@ test('TELA-01: a central fiscal abre só o que cada cargo faz', () => {
       createElement(FiscalHubView, {
         ...base, role, hasFiscalFeature, currentStore: null, inboundSignal: 0, variants: [], fiscalQuota: 100, onEntitlementError: () => undefined,
         fiscalDocuments: [{
-          id: 'n1', number: 7, series: 1, model: '65', status: 'authorized', totalBrl: 10, customerName: PERSON.name, customerDocument: PERSON.cpf,
+          id: 'n1', number: 7, series: 1, model: '65', status: 'authorized', totalBrl: 10, customerName: PERSON.name, customerDocument: '52998224725',
           issuedAt: TODAY, createdAt: TODAY, items: [],
         }],
       } as unknown as ComponentProps<typeof FiscalHubView>),
@@ -57,15 +61,15 @@ test('TELA-01: a central fiscal abre só o que cada cargo faz', () => {
   for (const role of ['admin', 'manager'] as const) {
     const html = hub(role);
     has(html, ['Notas de serviço', 'Notas de compra', 'Impostos', 'Empresa e certificado', 'Emitir NFC-e / NF-e', 'Devolução', 'XMLs do mês:'], role);
-    hidesPerson(html, role);
+    showsPerson(html, role, [PERSON.name, PERSON.cpf]);
   }
   const cashier = hub('cashier');
-  has(cashier, ['Notas emitidas', 'Pendências', 'M•••• S••••'], 'cashier');
+  has(cashier, ['Notas emitidas', 'Pendências'], 'cashier');
   lacks(cashier, ['Notas de serviço', 'Notas de compra', 'Impostos', 'Empresa e certificado', 'Emitir NFC-e / NF-e', 'Devolução', 'XMLs do mês:', 'Testar conexão'], 'cashier');
-  hidesPerson(cashier, 'cashier');
+  showsPerson(cashier, 'cashier', [PERSON.name, PERSON.cpf]);
   for (const hasFeature of [true, false]) {
     const stockist = hub('stockist', hasFeature);
-    lacks(stockist, ['Notas emitidas', 'Pendências', 'Impostos', 'Empresa e certificado', 'M•••• S••••', 'Emitir NFC-e / NF-e', 'Devolução', 'XMLs do mês:'], 'stockist');
+    lacks(stockist, ['Notas emitidas', 'Pendências', 'Impostos', 'Empresa e certificado', PERSON.name, 'Emitir NFC-e / NF-e', 'Devolução', 'XMLs do mês:'], 'stockist');
   }
 });
 
@@ -81,7 +85,7 @@ test('TELA-02: o gerente cuida do caixa e do estoque, e não mexe em dono nem em
   const inviteOptions = manager.slice(manager.indexOf('Perfil na loja'), manager.indexOf('Criar convite'));
   has(inviteOptions, ['value="cashier"', 'value="stockist"'], 'convite do gerente');
   lacks(inviteOptions, ['value="admin"', 'value="manager"'], 'convite do gerente');
-  hidesPerson(manager, 'equipe');
+  showsPerson(manager, 'equipe');
   assert.equal(buttons(team('admin', 'admin')), 3, 'o dono mexe em todos, menos nele');
   for (const role of ['cashier', 'stockist'] as const) {
     const html = team(role, role);
@@ -122,10 +126,10 @@ test('TELA-05: a Curva ABC do estoque aparece só no plano Pro; a sugestão de c
   lacks(stock(false), ['Curva ABC'], 'Starter e Essential');
 });
 
-test('MASCARA-02: clientes, pedidos, financeiro, receitas e auditoria abrem com os dados pessoais escondidos', () => {
+test('MASCARA-02: clientes, pedidos, financeiro e receitas mostram o nome e o documento, e escondem o contato e o endereço', () => {
   const customers = [customer];
-  hidesPerson(show(createElement(CustomersView, { ...base, customers, effectiveRole: 'admin', actorUid: 'u' } as unknown as ComponentProps<typeof CustomersView>)), 'clientes');
-  hidesPerson(
+  showsPerson(show(createElement(CustomersView, { ...base, customers, effectiveRole: 'admin', actorUid: 'u' } as unknown as ComponentProps<typeof CustomersView>)), 'clientes');
+  showsPerson(
     show(
       createElement(OrdersView, {
         ...base,
@@ -137,7 +141,7 @@ test('MASCARA-02: clientes, pedidos, financeiro, receitas e auditoria abrem com 
     ),
     'pedidos',
   );
-  hidesPerson(
+  showsPerson(
     show(
       createElement(FinancialView, {
         ...base, customers, hasFinancialFeature: true, onEntitlementError: () => undefined,
@@ -146,7 +150,7 @@ test('MASCARA-02: clientes, pedidos, financeiro, receitas e auditoria abrem com 
     ),
     'financeiro',
   );
-  hidesPerson(
+  showsPerson(
     show(
       createElement(ControlledView, {
         ...base, products: [], variants: [], batches: [], customers, actorUid: 'u', actorName: 'U',
@@ -154,17 +158,18 @@ test('MASCARA-02: clientes, pedidos, financeiro, receitas e auditoria abrem com 
       } as unknown as ComponentProps<typeof ControlledView>),
     ),
     'receitas',
+    [PERSON.name, PERSON.cpf, 'CRMV-GO 52998'],
   );
   const audit = show(
     createElement(AuditList, {
       rows: [{ id: 'a1', action: 'convite', summary: 'Convite para maria.souza@exemplo.com', actorEmail: 'maria.souza@exemplo.com', createdAt: TODAY }],
     } as unknown as ComponentProps<typeof AuditList>),
   );
-  hidesPerson(audit, 'auditoria');
+  lacks(audit, CONTACT, 'auditoria');
   has(audit, ['ma***@exemplo.com'], 'auditoria');
 });
 
-test('MASCARA-03: a lista de lojas do administrador geral abre com o nome, o e-mail e o telefone do responsável escondidos', () => {
+test('MASCARA-03: a lista de lojas do administrador geral abre com o responsável e o CNPJ à vista, e com o e-mail e o telefone escondidos', () => {
   const html = show(
     createElement(SuperAdminView, {
       stores: [{
@@ -174,7 +179,15 @@ test('MASCARA-03: a lista de lojas do administrador geral abre com o nome, o e-m
       invites: [], usersList: [], actorUid: 'u', onRefresh: done, onOpenDemoStore: done, onOpenCustomerDemo: done, openingDemo: false,
     } as unknown as ComponentProps<typeof SuperAdminView>),
   );
-  has(html, ['Loja Teste', 'M•••• S••••'], 'lojas');
-  hidesPerson(html, 'lojas');
-  lacks(html, ['11.222.333'], 'lojas');
+  showsPerson(html, 'lojas', ['Loja Teste', PERSON.name, '11.222.333/0001-81']);
+});
+
+test('MASCARA-04: o comprovante impresso traz a loja, o CNPJ dela e o nome e o CPF do cliente', () => {
+  const receipt = {
+    orderNumber: 'PDV-1', createdAtIso: TODAY, customerName: PERSON.name, customerDocument: '52998224725', paymentMethod: 'Pix',
+    items: [{ name: 'Coleira', label: 'M', qty: 1, unitPrice: 10, isBulk: false }], subtotalBrl: 10, discountBrl: 0, totalBrl: 10,
+  };
+  const print = (sale: typeof receipt) => show(createElement(SaleReceipt, { receipt: sale, storeTitle: 'Loja Teste', storeCnpj: '11.222.333/0001-81', storeCityUf: 'Goiânia/GO' }));
+  has(print(receipt), ['Loja Teste', '11.222.333/0001-81', PERSON.name, PERSON.cpf], 'comprovante');
+  lacks(print({ ...receipt, customerName: 'Consumidor Final', customerDocument: '' }), ['CPF/CNPJ'], 'comprovante sem cliente');
 });

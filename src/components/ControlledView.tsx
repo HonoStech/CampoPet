@@ -11,8 +11,9 @@ import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { needsRecipe, recipeLots } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
+import { formatDocument } from '../lib/fiscalIdentifiers.ts';
 import { trackedGetDocs, trackedRunTransaction } from '../lib/queryMetrics.ts';
-import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import {
   calculateRecipeExpiry,
@@ -31,7 +32,6 @@ import {
   type ProductBatch,
   type ProductVariant,
 } from '../types/domain.ts';
-import { usePrivacy } from './Privacy.tsx';
 
 interface ControlledViewProps {
   storeId: string;
@@ -59,8 +59,6 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   readOnly = false,
   onRefresh,
 }) => {
-  const privacy = usePrivacy();
-  const customerSearch = useCustomerSearch();
   const restrictedProducts = products.filter((p) => needsRecipe(p.restrictionType));
 
   const [productId, setProductId] = useState('');
@@ -466,7 +464,7 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
             </div>
           </div>
 
-          <SearchPicker {...customerSearch} label="Comprador *" items={customers} value={customerId} onChange={setCustomerId} />
+          <SearchPicker {...CUSTOMER_SEARCH} label="Comprador *" items={customers} value={customerId} onChange={setCustomerId} />
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -604,15 +602,15 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
                         </p>
                       </td>
                       <td className="py-3 pr-3">
-                        <p className="text-[#2C3618]">{privacy.name(r.professionalName)}</p>
+                        <p className="text-[#2C3618]">{r.professionalName}</p>
                         <p className="font-mono text-[#4E5C2E]">
-                          {privacy.document(r.professionalRegistry)}
+                          {r.professionalRegistry}
                         </p>
                       </td>
                       <td className="py-3">
-                        <p className="text-[#2C3618]">{privacy.name(r.customerName)}</p>
+                        <p className="text-[#2C3618]">{r.customerName}</p>
                         <p className="font-mono text-[#4E5C2E]">
-                          {privacy.document(r.customerDocument)}
+                          {formatDocument(r.customerDocument)}
                         </p>
                       </td>
                     </tr>

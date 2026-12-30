@@ -8,11 +8,11 @@ import {
   issueServiceInvoiceViaServer,
 } from '../../lib/apiClient.ts';
 import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
+import { formatDocument } from '../../lib/fiscalIdentifiers.ts';
 import { PET_SERVICES } from '../../lib/petServices.ts';
 import { formatBRL, parseBrlInput } from '../../lib/utils.ts';
 import type { CityServiceRules, SanitizedFiscalConfigDTO, ServiceInvoice, ServiceInvoiceStatus } from '../../types/domain.ts';
 import { CARD, DANGER, FIELD, formatDateTimeBR, LABEL, PRIMARY, saveBlob, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
-import { usePrivacy } from '../Privacy.tsx';
 
 const STATUS_TEXT: Record<ServiceInvoiceStatus, string> = {
   processing: 'Aguardando resposta',
@@ -49,7 +49,6 @@ interface ServiceInvoicePanelProps extends FiscalPanelProps {
 
 /** Nota de serviço (banho e tosa, hospedagem, consulta) pelo sistema nacional da NFS-e. */
 export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeId, config, busy, errorMsg, run }) => {
-  const privacy = usePrivacy();
   const [rules, setRules] = useState<CityServiceRules | null>(null);
   const [rulesError, setRulesError] = useState('');
   const [invoices, setInvoices] = useState<ServiceInvoice[]>([]);
@@ -262,8 +261,8 @@ export const ServiceInvoicePanel: React.FC<ServiceInvoicePanelProps> = ({ storeI
               </p>
               <p className={TEXT}>
                 {STATUS_TEXT[invoice.status]}
-                {invoice.environment !== 'production' && ' · sem valor fiscal'} · {invoice.customerName ? privacy.name(invoice.customerName) : 'Cliente não identificado'}
-                {invoice.customerDocument && ` (${privacy.document(invoice.customerDocument)})`} · {formatDateTimeBR(invoice.issuedAt)}
+                {invoice.environment !== 'production' && ' · sem valor fiscal'} · {invoice.customerName || 'Cliente não identificado'}
+                {invoice.customerDocument && ` (${formatDocument(invoice.customerDocument)})`} · {formatDateTimeBR(invoice.issuedAt)}
               </p>
               {invoice.message && <p className={invoice.status === 'rejected' ? 'text-rose-700 dark:text-rose-300' : TEXT}>{invoice.message}</p>}
               <div className="flex flex-wrap gap-2">

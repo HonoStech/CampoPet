@@ -1792,7 +1792,7 @@ export default function App({
 
           <div className="mt-2 space-y-1 text-xs text-[#2C3618]">
             <p className="font-semibold">
-              {privacy.name(orderPopupQueue[0].customerName)} ·{' '}
+              {orderPopupQueue[0].customerName} ·{' '}
               <span className="tabular-nums">
                 {formatBRL(orderPopupQueue[0].totalBrl)}
               </span>

@@ -27,6 +27,7 @@ import {
   soapReply,
   type FakeNote,
 } from '../support/fakeGov.ts';
+import { normalizeCnpj } from '../../src/lib/fiscalIdentifiers.ts';
 import { createTestPfx } from '../support/testCertificate.ts';
 
 let h: FiscalIntegrationHarness;
@@ -1074,10 +1075,7 @@ test('F25 + F26: CNPJ alfanumérico válido preservado em config, certificado, n
   assert.equal(okCfg.status, 200, `config alpha falhou: ${okCfg.text}`);
   const cfgDto = okCfg.json?.config as Record<string, unknown>;
   assert.equal(cfgDto.hasCnpj, true);
-  assert.ok(
-    String(cfgDto.cnpjMasked || '').endsWith(`-${validAlphaStoreCnpj.slice(-2)}`),
-    `esperava DV preservado em cnpjMasked: ${cfgDto.cnpjMasked}`,
-  );
+  assert.equal(normalizeCnpj(String(cfgDto.cnpj)), validAlphaStoreCnpj);
   const storedMain = h.db.dumpDoc(`stores/${SYNTHETIC_STORE_1}/settings/main`);
   assert.ok(String(storedMain?.cnpj || '').includes('ABC'), `esperava letras preservadas em ${storedMain?.cnpj}`);
 

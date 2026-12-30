@@ -59,17 +59,17 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
 
   const handleRole = (member: UserProfile, next: UserRole) => {
     const isLeaving = next === 'customer';
-    if (isLeaving && !window.confirm(`Tirar ${privacy.name(member.displayName)} da equipe? O acesso acaba na hora, e para voltar a pessoa precisa de outro convite.`)) return;
+    if (isLeaving && !window.confirm(`Tirar ${member.displayName} da equipe? O acesso acaba na hora, e para voltar a pessoa precisa de outro convite.`)) return;
     void save(async () => {
       await updateMemberViaServer(storeId, member.id, { role: next });
-      return isLeaving ? `${privacy.name(member.displayName)} saiu da equipe.` : `Perfil de ${privacy.name(member.displayName)}: ${ROLE_LABELS[next]}.`;
+      return isLeaving ? `${member.displayName} saiu da equipe.` : `Perfil de ${member.displayName}: ${ROLE_LABELS[next]}.`;
     });
   };
 
   const handleAccess = (member: UserProfile) =>
     save(async () => {
       await updateMemberViaServer(storeId, member.id, { active: !member.active });
-      return `${privacy.name(member.displayName)} ${member.active ? 'ficou sem acesso' : 'voltou a ter acesso'} à loja.`;
+      return `${member.displayName} ${member.active ? 'ficou sem acesso' : 'voltou a ter acesso'} à loja.`;
     });
 
   const inviteStatus = (invite: StoreInvite) =>
@@ -168,14 +168,14 @@ export function TeamPanel({ storeId, members, invites, role, actorUid, seats, on
                   <tr key={member.id}>
                     <td className="py-3 pr-3">
                       <p className="font-medium text-[#2C3618] dark:text-[#F4F1E6]">
-                        {privacy.name(member.displayName)}
+                        {member.displayName}
                         {isSelf && ' (você)'}
                       </p>
                       <p className="text-[#4E5C2E] dark:text-[#B4BEA3]">{privacy.email(member.email)}</p>
                     </td>
                     <td className="py-3 pr-3">
                       <select
-                        aria-label={`Perfil de ${privacy.name(member.displayName)}`}
+                        aria-label={`Perfil de ${member.displayName}`}
                         disabled={!canChange || isSaving}
                         value={member.role}
                         onChange={(e) => handleRole(member, e.target.value as UserRole)}

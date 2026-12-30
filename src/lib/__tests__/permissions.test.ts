@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { UserRole } from '../../types/domain.ts';
 import { can, canOpenSection, homeSection, rolesManagedBy, ROLES_WITH } from '../permissions.ts';
 import type { Permission, StoreSection } from '../permissions.ts';
-import { isMaskedValue, maskAddress, maskName } from '../masking.ts';
+import { isMaskedValue, maskAddress } from '../masking.ts';
 
 const ROLES: UserRole[] = ['admin', 'manager', 'cashier', 'stockist', 'customer'];
 const allowed = (role: UserRole) => (Object.keys(ROLES_WITH) as Permission[]).filter((permission) => can(role, permission)).sort();
@@ -38,20 +38,10 @@ test('CARGO-03: o gerente só mexe em caixa e estoquista', () => {
   assert.deepEqual(rolesManagedBy('stockist'), []);
 });
 
-test('MASCARA-01: nome e endereço não aparecem', () => {
-  assert.equal(maskName('Maria da Silva'), 'M•••• S••••');
-  assert.equal(maskName('  joão '), 'J••••');
-  assert.equal(maskName(''), '—');
-  assert.equal(maskName(null), '—');
-  assert.equal(maskAddress('Rua das Flores, 123, Centro'), '••••••••');
+test('MASCARA-01: o endereço não aparece', () => {
+  const masked = maskAddress('Rua das Flores, 123, Centro');
+  assert.equal(masked, '••••••••');
   assert.equal(maskAddress(undefined), '—');
-  for (const value of [maskName('Maria Silva'), maskAddress('Rua A')]) {
-    assert.ok(isMaskedValue(value));
-    assert.equal(maskName(value), value, 'mascarar duas vezes não muda');
-  }
-});
-
-test('MASCARA-03: venda sem cliente continua legível', () => {
-  for (const label of ['Consumidor Final', 'CONSUMIDOR FINAL', 'Consumidor Balcão', 'Diversos', 'Cliente não identificado']) assert.equal(maskName(label), label);
-  assert.equal(maskName('Diversos Santos'), 'D•••• S••••');
+  assert.ok(isMaskedValue(masked));
+  assert.equal(maskAddress(masked), masked, 'mascarar duas vezes não muda');
 });

@@ -10,6 +10,7 @@ import {
   type PurchaseSource,
 } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
+import { formatDocument, noteIssuerDocument } from '../../lib/fiscalIdentifiers.ts';
 import { formatBRL, formatDateBR, formatQty } from '../../lib/utils.ts';
 import type { FiscalAutomationTerm, InboundDfeDocument, InboundNotices, ProductVariant } from '../../types/domain.ts';
 import { Dialog } from '../Dialog.tsx';
@@ -353,7 +354,7 @@ export const InboundPanel: React.FC<InboundPanelProps> = ({
               <div>
                 <p className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-bold">{note.issuerName}</span>
-                  <span className={TEXT}>{note.issuerCnpjMasked}</span>
+                  <span className={TEXT}>{formatDocument(noteIssuerDocument(note))}</span>
                   <span className="rounded bg-[#E6EED4] px-2 py-0.5 text-[11px] font-semibold dark:bg-[#232D19] dark:text-[#CBE09A]">{MANIFEST_LABELS[note.manifestStatus]}</span>
                   {note.importedToStock && (
                     <span className="inline-flex items-center gap-1 font-semibold text-[#3D4C20] dark:text-[#A9C27B]">

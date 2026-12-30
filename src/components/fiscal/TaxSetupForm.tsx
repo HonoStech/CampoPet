@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import React, { useState } from 'react';
 import { confirmTaxSetupViaServer, previewTaxSetupViaServer, type TaxDraftRequest } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
-import { maskCnpj } from '../../lib/masking.ts';
+import { formatCnpj } from '../../lib/fiscalIdentifiers.ts';
 import { cleanTaxSetupDraft, GENERAL_ICMS_BY_UF, percentLabel, suggestTaxSetup, TAX_GROUP_KEYS, TAX_GROUPS } from '../../lib/itemTaxes.ts';
 import type {
   SanitizedFiscalConfigDTO,
@@ -212,7 +212,7 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
         <section className={`${CARD} space-y-3`}>
           <h2 className={TITLE}>A loja</h2>
           <p className="text-xs">
-            {store.razaoSocial || 'Sem razão social'} · CNPJ {store.cnpj ? maskCnpj(store.cnpj) : 'não informado'} · {store.uf || 'estado não informado'} · {REGIME_LABELS[regime]}
+            {store.razaoSocial || 'Sem razão social'} · CNPJ {store.cnpj ? formatCnpj(store.cnpj) : 'não informado'} · {store.uf || 'estado não informado'} · {REGIME_LABELS[regime]}
           </p>
           <p className={TEXT}>Algo errado? Corrija antes na aba "Empresa e certificado". A tabela vale só para estes dados.</p>
           {isRegular && (

@@ -1,6 +1,5 @@
-/** Fiado em aberto, para quem dá a baixa no balcão. O nome sai mascarado daqui: a procura acontece no servidor. */
+/** Fiado em aberto, para quem dá a baixa no balcão. A procura acontece no servidor: o caixa não lê o financeiro. */
 import type { Express, Response } from 'express';
-import { maskName } from '../../src/lib/masking.ts';
 import { ROLES_WITH } from '../../src/lib/permissions.ts';
 import { digitsOf } from '../../src/lib/itemTaxes.ts';
 import { textFilter } from '../../src/lib/utils.ts';
@@ -30,7 +29,7 @@ export function registerCreditRoutes(app: Express, ctx: RouteContext): void {
       const matching = query ? entries.filter(await matcher(storeId, query, entries)) : entries;
       const open: OpenCredit[] = matching.slice(0, PAGE).map(({ id, counterpartyName, description, amountBrl, dueDate }) => ({
         id,
-        customerName: maskName(counterpartyName),
+        customerName: counterpartyName,
         description,
         amountBrl,
         dueDate,

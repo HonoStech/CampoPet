@@ -978,3 +978,9 @@ test('CAP-28: procNFe de 01/03/2027 em diante usa vNFTot no total; antes disso u
   assert.equal(byNumber.get('3101'), 1000);
 });
 
+test('CAP-30: a nota de compra traz o CNPJ inteiro de quem vendeu, no resumo e na nota completa', async () => {
+  h.gov.inbound = [summary(3001), fullNote(3002, 'Guia')];
+  await runClock();
+  const saved = records('fiscalInbound').map((note) => [note.number, note.issuerDocument]).sort();
+  assert.deepEqual(saved, [['3001', SUPPLIER], ['3002', SUPPLIER]]);
+});

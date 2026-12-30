@@ -42,7 +42,8 @@ import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { countLabel, saveBlob } from './fiscal/panel.ts';
 import { PendingSalesPanel } from './PendingSalesPanel.tsx';
-import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
+import { SaleReceipt, type SaleReceiptData } from './SaleReceipt.tsx';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
 import { allocateBatchesFEFO, roundQty3, sellableQty } from '../lib/fefoEngine.ts';
 import type { UnifiedCheckoutIntentResponse } from '../types/domain.ts';
 import {
@@ -83,29 +84,12 @@ import type {
   RegisterSession,
   StoreOrder,
 } from '../types/domain.ts';
-import { usePrivacy } from './Privacy.tsx';
 
 interface PdvCartLine {
   variant: ProductVariant;
   qty: number;
   unitPrice: number;
   batchHint?: string;
-}
-
-interface ReceiptPreviewData {
-  orderNumber: string;
-  createdAtIso: string;
-  customerName: string;
-  paymentMethod: string;
-  items: Array<{ name: string; label: string; qty: number; unitPrice: number; isBulk: boolean }>;
-  subtotalBrl: number;
-  discountBrl: number;
-  totalBrl: number;
-  cashReceivedBrl?: number;
-  changeBrl?: number;
-  offlinePending?: boolean;
-  fiscalDoc?: FiscalDocument | null;
-  fiscalWarning?: string;
 }
 
 const NOTE_OPTIONS = [
@@ -163,8 +147,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   onNavigateToBilling,
   onRefresh,
 }) => {
-  const privacy = usePrivacy();
-  const customerSearch = useCustomerSearch();
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
@@ -199,7 +181,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<ReceiptPreviewData | null>(null);
+  const [receipt, setReceipt] = useState<SaleReceiptData | null>(null);
 
   // Estados de interface do Balcão Frente de Caixa (não interferem na emissão fiscal)
   const [selectedCartVariantId, setSelectedCartVariantId] = useState<string | null>(null);
@@ -990,7 +972,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       return;
     }
     if (isNoteForOther && fiscalMode === '55') {
-      setErrorMsg(`A NF-e leva o nome e o endereço do dono do CPF ou CNPJ, e o número digitado não é de ${privacy.name(selectedCustomer?.name)}. Selecione o cliente certo ou use a NFC-e.`);
+      setErrorMsg(`A NF-e leva o nome e o endereço do dono do CPF ou CNPJ, e o número digitado não é de ${selectedCustomer?.name}. Selecione o cliente certo ou use a NFC-e.`);
       return;
     }
 
@@ -1026,10 +1008,12 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       fiscalDoc?: FiscalDocument | null,
       fiscalWarning?: string,
       offlinePending = false,
-    ): ReceiptPreviewData => ({
+    ): SaleReceiptData => ({
       orderNumber: orderObj?.orderNumber || `OFF-${clientTxId.slice(-6).toUpperCase()}`,
       createdAtIso: new Date().toISOString(),
       customerName: selectedCustomer?.name || 'Consumidor Final',
+      // Com cliente escolhido, o número é o dele, mesmo que a nota saia para outra pessoa.
+      customerDocument: selectedCustomer ? selectedCustomer.document : typedDocument,
       paymentMethod: PAYMENT_LABELS[paymentMethod],
       items: previewItems,
       subtotalBrl: orderObj?.subtotalBrl ?? totals.subtotalBrl,
@@ -1489,7 +1473,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                   <User className="h-3 w-3 text-[#A9BD78]" />
                   <span className="opacity-75">CLIENTE:</span>
                   <strong className="font-semibold text-[#FFFDF7]">
-                    {selectedCustomer ? privacy.name(selectedCustomer.name) : 'Consumidor Final'}
+                    {selectedCustomer ? selectedCustomer.name : 'Consumidor Final'}
                   </strong>
                 </button>
 
@@ -2488,7 +2472,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <SearchPicker
-                  {...customerSearch}
+                  {...CUSTOMER_SEARCH}
                   label="Cliente / CPF na nota"
                   items={customers}
                   value={selectedCustomerId}
@@ -2744,7 +2728,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
               )}
               {isNoteForOther && isValidCpfOrCnpj(typedDocument) && (
                 <p role="status" className="mt-1 text-[11px] text-[#5B673D] dark:text-[#A7B293]">
-                  Este número não é o de {privacy.name(selectedCustomer?.name)}: a nota sai com ele e sem o nome do cliente.
+                  Este número não é o de {selectedCustomer?.name}: a nota sai com ele e sem o nome do cliente.
                 </p>
               )}
             </div>
@@ -3151,74 +3135,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
           aria-modal="true"
         >
           <div className="w-full max-w-sm rounded-xl border border-[#DFD6BE] bg-white p-5 text-[#111] shadow-2xl">
-            <div className="print-thermal space-y-2 font-mono text-xs">
-              <div className="border-b border-dashed border-gray-400 pb-2 text-center">
-                <p className="text-sm font-bold">{storeTitle}</p>
-                {storeCnpj && <p className="text-[11px]">CNPJ: {storeCnpj}</p>}
-                {storeCityUf && <p className="text-[11px]">{storeCityUf}</p>}
-                <p className="mt-1 font-bold">COMPROVANTE DE VENDA · {receipt.orderNumber}</p>
-                {receipt.offlinePending && (
-                  <p className="text-[10px] font-bold">
-                    *** EMITIDO EM MODO OFFLINE (AGUARDANDO SYNC) ***
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1 border-b border-dashed border-gray-400 pb-2">
-                {receipt.items.map((item, idx) => (
-                  <div key={`${item.name}-${idx}`} className="flex justify-between gap-2">
-                    <span className="truncate">
-                      {item.isBulk ? formatKg(item.qty) : `${item.qty}x`} {item.name}
-                    </span>
-                    <span className="tabular-nums shrink-0">
-                      {formatBRL(item.qty * item.unitPrice)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="space-y-0.5 border-b border-dashed border-gray-400 pb-2">
-                <div className="flex justify-between">
-                  <span>SUBTOTAL</span>
-                  <span className="tabular-nums">{formatBRL(receipt.subtotalBrl)}</span>
-                </div>
-                {receipt.discountBrl > 0 && (
-                  <div className="flex justify-between">
-                    <span>DESCONTO</span>
-                    <span className="tabular-nums">-{formatBRL(receipt.discountBrl)}</span>
-                  </div>
-                )}
-                <div className="flex justify-between text-sm font-bold">
-                  <span>TOTAL</span>
-                  <span className="tabular-nums">{formatBRL(receipt.totalBrl)}</span>
-                </div>
-                <div className="flex justify-between text-[11px]">
-                  <span>PAGAMENTO ({receipt.paymentMethod})</span>
-                  <span>{formatBRL(receipt.cashReceivedBrl || receipt.totalBrl)}</span>
-                </div>
-                {receipt.changeBrl !== undefined && receipt.changeBrl > 0 && (
-                  <div className="flex justify-between text-[11px]">
-                    <span>TROCO</span>
-                    <span>{formatBRL(receipt.changeBrl)}</span>
-                  </div>
-                )}
-              </div>
-
-              <div className="text-[11px]">
-                <p>Cliente: {privacy.name(receipt.customerName)}</p>
-                {receipt.fiscalDoc && (
-                  <p className="mt-1 break-all">
-                    {receipt.fiscalDoc.model === '65' ? 'NFC-e' : 'NF-e'} nº {receipt.fiscalDoc.number}
-                    {receipt.fiscalDoc.status !== 'authorized' && ' (emitida em contingência)'} · Chave: {receipt.fiscalDoc.accessKey}
-                  </p>
-                )}
-                {receipt.fiscalWarning && (
-                  <p className="mt-1 text-[10px] text-amber-800">
-                    Aviso fiscal: {receipt.fiscalWarning}
-                  </p>
-                )}
-              </div>
-            </div>
+            <SaleReceipt receipt={receipt} storeTitle={storeTitle} storeCnpj={storeCnpj} storeCityUf={storeCityUf} />
 
             {receipt.fiscalDoc && (
               <p className="mt-3 text-[11px] text-gray-700">Entregue ao cliente o DANFE: é ele que traz o QR Code da nota. Este comprovante não o substitui.</p>

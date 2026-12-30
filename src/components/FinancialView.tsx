@@ -17,7 +17,7 @@ import { summarizeEntries } from '../lib/financialSummary.ts';
 import { ASK_OWNER_FOR_PLAN } from '../lib/plans.ts';
 import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
-import { SearchPicker, useCustomerSearch } from './SearchPicker.tsx';
+import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
 import { SettleEntryDialog } from './SettleEntryDialog.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { usePrivacy } from './Privacy.tsx';
@@ -45,7 +45,6 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   onRefresh,
 }) => {
   const privacy = usePrivacy();
-  const customerSearch = useCustomerSearch();
   const [tab, setTab] = useState<'all' | 'receber' | 'pagar' | 'crediario' | 'repurchase'>(
     hasFinancialFeature ? 'all' : 'crediario',
   );
@@ -331,7 +330,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                 >
                   <div>
                     <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {privacy.name(customer.name)} ·{' '}
+                      {customer.name} ·{' '}
                       <span className="font-normal text-[#4E5C2E] dark:text-[#B4BEA3]">
                         {daysSince} dias desde a última compra
                       </span>
@@ -392,7 +391,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                           {entry.description}
                         </p>
                         <p className="text-[11px] text-[#4E5C2E] dark:text-[#B4BEA3]">
-                          {privacy.name(entry.counterpartyName)} · {entry.category}
+                          {entry.counterpartyName} · {entry.category}
                         </p>
                       </td>
                       <td className="py-2.5 pr-3 tabular-nums font-bold text-[#2C3618] dark:text-[#F4F1E6]">
@@ -508,7 +507,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
               />
             </div>
             {entryType === 'crediario' && (
-              <SearchPicker {...customerSearch} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
+              <SearchPicker {...CUSTOMER_SEARCH} label="Cliente da caderneta" items={customers} value={customerId} onChange={setCustomerId} />
             )}
             <div className="grid grid-cols-2 gap-2">
               {entryType !== 'crediario' && (

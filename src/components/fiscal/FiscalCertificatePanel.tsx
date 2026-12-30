@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Upload } from 'lucide-react';
 import { fetchStoreFiscalConfig, removeFiscalCertificateViaServer, uploadFiscalCertificateViaServer } from '../../lib/apiClient.ts';
+import { formatCnpj } from '../../lib/fiscalIdentifiers.ts';
 import { formatDateBR } from '../../lib/utils.ts';
 import type { SanitizedFiscalConfigDTO } from '../../types/domain.ts';
 import { CARD, DANGER, FIELD, LABEL, PRIMARY, TEXT, TITLE, WARNING, type FiscalConfigPanelProps } from './panel.ts';
@@ -67,7 +68,7 @@ export const FiscalCertificatePanel: React.FC<FiscalCertificatePanelProps> = ({ 
           </div>
           <div>
             <dt className="inline font-semibold">CNPJ: </dt>
-            <dd className="inline font-mono">{certificate.cnpjMasked || 'não informado no certificado'}</dd>
+            <dd className="inline font-mono">{formatCnpj(certificate.cnpj) || 'não informado no certificado'}</dd>
           </div>
           <div>
             <dt className="inline font-semibold">Vale até: </dt>

@@ -1,5 +1,6 @@
 /** O que falta para a loja emitir notas. Cada passo fica pronto por um fato conferido aqui, e não por alguém marcar como feito. */
 import { isUnansweredLegacyNote } from '../src/lib/fiscalAutomation.ts';
+import { formatCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { formatDateBR } from '../src/lib/utils.ts';
 import type { FiscalDocument, FiscalSetupStep, SanitizedFiscalConfigDTO } from '../src/types/domain.ts';
 import { adminDb } from './firebaseAdmin.ts';
@@ -31,7 +32,7 @@ export async function readFiscalSetup(storeId: string): Promise<FiscalSetupStep[
       id: 'company',
       title: 'Preencher os dados da empresa',
       isDone: config.missingFields.length === 0,
-      detail: config.missingFields.length === 0 ? `CNPJ ${config.cnpjMasked}, ${config.cityUf}.` : `Falta: ${config.missingFields.join(', ')}.`,
+      detail: config.missingFields.length === 0 ? `CNPJ ${formatCnpj(config.cnpj)}, ${config.cityUf}.` : `Falta: ${config.missingFields.join(', ')}.`,
     },
     { id: 'certificate', title: 'Enviar o certificado digital A1', ...describeCertificate(config.certificate) },
     {
