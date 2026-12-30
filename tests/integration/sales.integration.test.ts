@@ -507,6 +507,19 @@ test('PDV-28: com o caixa da venda fechado, o dinheiro sai de outro que esteja a
   assert.deepEqual([(await register('reg_c')).expectedCashBrl, (await register()).expectedCashBrl], [30, 150]);
 });
 
+test('PDV-32: com o caixa da venda ainda aberto, o dinheiro sai de outro e a venda sai do total do primeiro', async () => {
+  const sale = orderOf(await sell()).id;
+  await openRegister('reg_b', 'Caixa B');
+  await h.db.doc(`${STORE}/registerSessions/reg_b`).update({ expectedCashBrl: 130, totalSalesBrl: 300, salesCount: 3 });
+  assert.equal((await undo(sale, 'managerS1', { registerSessionId: 'reg_b' })).status, 200);
+  const totals = async (id?: string) => {
+    const { expectedCashBrl, totalSalesBrl, salesCount } = await register(id);
+    return [expectedCashBrl, totalSalesBrl, salesCount];
+  };
+  assert.deepEqual(await totals(), [150, 0, 0], 'o dinheiro do caixa da venda não muda');
+  assert.deepEqual(await totals('reg_b'), [30, 300, 3], 'o outro caixa só entrega o dinheiro');
+});
+
 test('FIN-02: fiado recebido em dinheiro entra no caixa; fora do caixa ou no Pix, não', async () => {
   for (let i = 0; i < 3; i += 1) assert.equal((await sellOnCredit()).status, 201);
   const [a, b, c] = (await rows('financialEntries')).map((e) => String(e.id));

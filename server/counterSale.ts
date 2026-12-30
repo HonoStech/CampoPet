@@ -51,6 +51,12 @@ interface Actor {
   name: string;
 }
 
+/** A venda desfeita sai do total e da quantidade do caixa que a registrou. */
+const withoutSale = (register: OpenRegister, amountBrl: number) => ({
+  totalSalesBrl: roundBrl(Math.max(0, (register.totalSalesBrl || 0) - amountBrl)),
+  salesCount: Math.max(0, Number(register.salesCount || 0) - 1),
+});
+
 export function moveRegisterCash(
   tx: Transaction,
   register: OpenRegister,
@@ -68,9 +74,7 @@ export function moveRegisterCash(
   }
   tx.update(register.ref, {
     expectedCashBrl: roundBrl(expected + cashBrl),
-    ...(undoneSaleBrl === undefined
-      ? {}
-      : { totalSalesBrl: roundBrl(Math.max(0, (register.totalSalesBrl || 0) - undoneSaleBrl)), salesCount: Math.max(0, Number(register.salesCount || 0) - 1) }),
+    ...(undoneSaleBrl === undefined ? {} : withoutSale(register, undoneSaleBrl)),
     movements: withMovement(register.movements, {
       id: makeServerId('rmov'),
       type,
@@ -139,6 +143,10 @@ export async function prepareCounterUndo(
   return {
     message: `${total} saíram do ${register.registerName}: entregue o dinheiro ao cliente.`,
     isRefunded: true,
-    apply: () => moveRegisterCash(tx, register, { type: 'estorno', amountBrl, paymentMethod: 'dinheiro', note, actor, ...(register.id === saleRegister?.id ? { undoneSaleBrl: amountBrl } : {}) }),
+    apply: () => {
+      const isSameRegister = register.id === saleRegister?.id;
+      moveRegisterCash(tx, register, { type: 'estorno', amountBrl, paymentMethod: 'dinheiro', note, actor, ...(isSameRegister ? { undoneSaleBrl: amountBrl } : {}) });
+      if (saleRegister && !isSameRegister) tx.update(saleRegister.ref, { ...withoutSale(saleRegister, amountBrl), updatedAt: FieldValue.serverTimestamp() });
+    },
   };
 }
