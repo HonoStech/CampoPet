@@ -47,7 +47,7 @@
     "firebase-admin": "^14.7.0",
     "helmet": "^9.0.0",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
+    "motion": "^15.0.3",
     "node-forge": "1.5.0",
     "pdfkit": "0.21.0",
     "qrcode": "1.5.4",
