@@ -911,7 +911,14 @@ export interface FiscalIntegrationHarness {
     buffer: Buffer;
   }>;
   /** Cria uma conta do Google que ainda não tem loja e devolve o token dela. */
-  addAccount(account: { uid: string; email: string; name?: string; email_verified?: boolean; super_admin?: boolean }): string;
+  addAccount(account: {
+    uid: string;
+    email: string;
+    name?: string;
+    email_verified?: boolean;
+    super_admin?: boolean;
+    firebase?: { sign_in_second_factor?: string };
+  }): string;
   close(): Promise<void>;
 }
 
@@ -969,6 +976,8 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
     auth: fakeAuth as unknown as Parameters<typeof setFirebaseAdminForTests>[0]['auth'],
   });
 
+  // Os testes saem todos do mesmo endereço; o limite de pedidos tem teste próprio.
+  process.env.API_RATE_LIMIT_MULTIPLIER ??= '100';
   const app = createApiApp();
   const httpServer = http.createServer(app);
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
