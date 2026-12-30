@@ -2332,7 +2332,7 @@ export function createApiApp(): express.Express {
 
       res.status(txResult.idempotentReplay ? 200 : 201).json({
         idempotentReplay: txResult.idempotentReplay,
-        order: txResult.order,
+        order: orderForCustomer(txResult.order.id, txResult.order),
         subscriptionId: txResult.subscriptionId,
         correlationId,
       });

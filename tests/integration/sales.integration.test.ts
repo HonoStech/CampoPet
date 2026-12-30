@@ -200,6 +200,18 @@ test('VEN-22: uma conta não segura o estoque da loja abrindo pedidos sem parar'
   assert.equal((await createOrder()).status, 201, 'as outras contas continuam comprando');
 });
 
+test('VEN-23: repetir o envio do pedido não mostra ao cliente os dados internos da loja', async () => {
+  const idempotencyKey = nextKey();
+  const { id } = orderOf(await createOrder({ idempotencyKey }));
+  await h.db.doc(`${STORE}/orders/${id}`).update({
+    reviewNote: 'cliente difícil', mpPaymentStatusDetail: 'refund_required', fiscalDocId: 'nota_1',
+    itemsPayload: JSON.stringify([{ variantId: 'item_a', productId: 'prod_item_a', productName: 'Produto', label: 'un', qty: 1, unitPrice: 100, isBulk: false, lots: [{ batchId: 'lote_interno', qty: 1 }] }]),
+  });
+  const again = await createOrder({ idempotencyKey });
+  assert.deepEqual([again.status, again.json?.idempotentReplay, orderOf(again).id], [200, true, id], again.text);
+  for (const secret of ['cliente difícil', 'refund_required', 'nota_1', 'lote_interno']) assert.ok(!again.text.includes(secret), secret);
+});
+
 test('PDV-01: forma de pagamento, desconto e quantidade inválidos são recusados sem baixar estoque', async () => {
   assert.equal((await sell({ paymentMethod: 'fiado' })).status, 400);
   assert.equal((await sell({ discountPercent: 'abc' })).status, 400);
