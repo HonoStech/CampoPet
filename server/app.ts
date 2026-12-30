@@ -100,7 +100,7 @@ import { findSecretProblems } from './secretCheck.ts';
 import { receiveCspReports, useProductionHeaders } from './securityHeaders.ts';
 import { makeServerId } from './serverIds.ts';
 import { recordPlatformAction } from './platformAudit.ts';
-import { hasSecondFactor, isSecondFactorRequired, saveSecondFactorRequired } from './platformSecurity.ts';
+import { assertSecondFactor, hasSecondFactor, isSecondFactorRequired, saveSecondFactorRequired } from './platformSecurity.ts';
 import { sendPage, servePublicPages } from './publicPages.ts';
 import { blockSuspiciousRequests, limitRequestRate, rejectUnsafeBody } from './requestGuard.ts';
 import { isStaticFilePath, serveImages, setImageCache } from './staticImages.ts';
@@ -308,6 +308,7 @@ async function identifyCaller(caller: DecodedIdToken, storeId: string, allowSusp
   if (isPlatformAdmin && !isDemoStore) {
     throw accessError(403, 'Administrador Geral não tem acesso operacional a lojas assinantes.');
   }
+  if (isPlatformAdmin) await assertSecondFactor(caller);
 
   const role = isPlatformAdmin ? 'admin' : await staffRole(profile, store);
   const guestName = isPlatformAdmin ? 'Apresentação CampoPet' : role ? 'Usuário CampoPet' : '';
@@ -2996,11 +2997,7 @@ export function createApiApp(): express.Express {
 
   async function requireSuperAdminCaller(authHeader: string | undefined) {
     const decoded = await identifySuperAdmin(authHeader);
-    if (!hasSecondFactor(decoded) && (await isSecondFactorRequired())) {
-      throw Object.assign(accessError(403, 'Entre de novo com o código do aplicativo autenticador. Ligue o código na aba Segurança.'), {
-        code: 'SECOND_FACTOR_REQUIRED',
-      });
-    }
+    await assertSecondFactor(decoded);
     return decoded;
   }
 
