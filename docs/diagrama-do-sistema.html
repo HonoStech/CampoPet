@@ -164,7 +164,7 @@ td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5
     <div><h3>Senhas e certificados em cofre</h3><p>O certificado da loja e as chaves do banco ficam criptografados (AES-256) e não voltam para a tela.</p></div>
     <div><h3>Segunda barreira no banco</h3><p>O que vai direto do aplicativo ao banco passa pelas regras do Firestore. Uma loja não lê a outra.</p></div>
     <div><h3>Pagamento conferido na origem</h3><p>O pagamento pela internet só vale com aviso assinado ou consulta ao banco, e com o valor certo.</p></div>
-    <div><h3>Dados pessoais cobertos</h3><p>Nome, CPF, CNPJ, telefone e endereço aparecem cobertos na tela. O botão de mostrar é do dono e do gerente, e cobre de novo em 5 minutos.</p></div>
+    <div><h3>Contato e endereço cobertos</h3><p>Nome, CPF e CNPJ aparecem na tela e na impressão. Telefone, e-mail e endereço ficam cobertos. O botão de mostrar é do dono e do gerente, e cobre de novo em 5 minutos.</p></div>
     <div><h3>Aparelho limpo ao sair</h3><p>Sair da conta apaga a cópia local da loja. Só ficam as vendas ainda não enviadas.</p></div>
     <div><h3>Venda repetida não duplica</h3><p>Cada venda leva um código único. Se a internet cair no meio, o reenvio não cobra nem baixa o estoque de novo.</p></div>
     <div><h3>Histórico que ninguém apaga</h3><p>Nota cancelada, conta recebida, convite e mudança de acesso ficam gravados com a pessoa e a hora. O sistema não edita nem apaga.</p></div>
@@ -176,7 +176,7 @@ td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5
   <h2>Situação em 30/12/2026</h2>
   <div class="num">
     <div><b>117</b><span>rotas no servidor</span></div>
-    <div><b>754</b><span>testes automáticos passando</span></div>
+    <div><b>760</b><span>testes automáticos passando</span></div>
     <div><b>27</b><span>testes das regras do banco passando</span></div>
     <div><b>1,7 s</b><span>para o link da loja ficar pronto no celular, contra 5,2 s antes. A entrada leva 1,6 s, contra 4,6 s (medido em 29/12, celular simulado, internet de 1,6 Mb/s)</span></div>
   </div>
@@ -204,7 +204,7 @@ const flows=[
   ['Caixa','Escolhe o cliente e vende no fiado.'],
   ['Servidor','Confere o limite do cliente e abre a conta a receber.','sis'],
   ['Cliente','Volta para pagar.'],
-  ['Caixa','Procura a conta, com o nome coberto, e dá baixa.'],
+  ['Caixa','Procura a conta pelo nome, CPF ou telefone e dá baixa.'],
   ['Servidor','Lança no caixa e registra quem recebeu.','sis']]],
  ['Nota de compra do fornecedor','O sistema procura as notas emitidas contra o CNPJ da loja.',[
   ['SEFAZ','Guarda a nota que o fornecedor emitiu.','ext'],
@@ -231,7 +231,7 @@ const perm=[
  ['Cancelar, corrigir e devolver nota',1,1,0,0],
  ['Registrar venda com receita',1,1,0,0],
  ['Cuidar da equipe',1,'caixa e estoque',0,0],
- ['Mostrar dados pessoais cobertos',1,1,0,0],
+ ['Mostrar telefone, e-mail e endereço',1,1,0,0],
  ['Ajustar saldo e lote à mão',1,0,0,0],
  ['Impostos, pagamentos, plano e outras lojas',1,0,0,0]];
 const cell=x=>x===1?'<td><i></i><span class="vh">sim</span></td>':x?`<td><em>${x}</em></td>`:'<td><s></s><span class="vh">não</span></td>';
