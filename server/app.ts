@@ -214,7 +214,8 @@ function offlineSaleTime(raw: unknown): Date | null {
 
 const PDV_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'crediario'] as const;
 const FINANCIAL_PAYMENT_METHODS = [...PDV_PAYMENT_METHODS, 'boleto'] as const;
-const SETTLE_PAYMENT_METHODS = ['dinheiro', 'pix', 'debito', 'credito', 'boleto'] as const;
+const SETTLE_PAYMENT_LABELS = { dinheiro: 'dinheiro', pix: 'Pix', debito: 'débito', credito: 'crédito', boleto: 'boleto' };
+const SETTLE_PAYMENT_METHODS = Object.keys(SETTLE_PAYMENT_LABELS) as Array<keyof typeof SETTLE_PAYMENT_LABELS>;
 const ONLINE_PAYMENT_METHODS = ['pix', 'cartao', 'dinheiro', 'debito', 'boleto'] as const;
 
 function sendErrorResponse(
@@ -2672,6 +2673,17 @@ export function createApiApp(): express.Express {
             paymentMethod: paidWith,
             paidAt: todayIsoSaoPaulo(),
             updatedAt: FieldValue.serverTimestamp(),
+          });
+          // O caixa também dá baixa, e Pix ou cartão não passam pela gaveta: sem isto não se sabia quem recebeu.
+          tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
+            action: 'financial.settle',
+            entityType: 'financialEntries',
+            entityId: entryId,
+            summary: `Baixa de R$ ${Number(fresh.amountBrl || 0).toFixed(2).replace('.', ',')} (${SETTLE_PAYMENT_LABELS[paidWith]}${isOutsideRegister ? ', fora do caixa' : ''}): ${fresh.description}`.slice(0, 240),
+            actorUid: decoded.uid,
+            actorEmail: (decoded.email || '').slice(0, 160),
+            actorRole: access.effectiveRole,
+            createdAt: FieldValue.serverTimestamp(),
           });
           if (credit?.customer) {
             tx.update(credit.customerRef, {

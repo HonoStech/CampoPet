@@ -58,7 +58,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenPlansInfo }) => 
             Gestão do balcão ao campo, simples no computador e no celular.
           </h1>
           <p className="mt-3 text-sm leading-relaxed text-[#4E5C2E] sm:text-base">
-            Controle de clientes, pets e propriedades rurais, catálogo editável, venda a granel integrada à balança, lotes por validade e registro de receitas de produtos controlados em um único painel.
+            Controle de clientes, pets e propriedades rurais, catálogo editável, venda por quilo, lotes por validade e registro de receitas de produtos controlados em um único painel.
           </p>
 
           <div className="mt-6 rounded-2xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 sm:p-6">

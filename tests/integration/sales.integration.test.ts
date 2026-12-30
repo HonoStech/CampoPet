@@ -248,6 +248,24 @@ test('PDV-03: baixa do crediário quita a venda e repetir a baixa não muda a da
   assert.equal((await h.db.doc(`${STORE}/financialEntries/${entry.id}`).get()).data()?.paidAt, '2026-01-10');
 });
 
+test('PDV-33: a baixa do fiado feita pelo caixa fica registrada com a pessoa, uma vez só', async () => {
+  await sell({ paymentMethod: 'crediario', customerId: 'cli_01', customerName: 'Cliente Fiado' });
+  const entry = (await h.db.collection(`${STORE}/financialEntries`).get()).docs[0];
+  for (let i = 0; i < 2; i += 1) {
+    const res = await h.request('POST', `/api/financial/entries/${entry.id}/settle`, {
+      token: SYNTHETIC_TOKENS.cashierS1,
+      body: { storeId: SYNTHETIC_STORE_1, paymentMethod: 'pix' },
+    });
+    assert.equal(res.status, 200, res.text);
+  }
+  const logs = (await h.db.collection(`${STORE}/auditLogs`).get()).docs.map((d) => d.data() as Record<string, unknown>).filter((log) => log.action === 'financial.settle');
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].actorRole, 'cashier');
+  assert.equal(logs[0].entityId, entry.id);
+  assert.match(String(logs[0].summary), /R\$ 100,00 \(Pix\)/);
+  assert.doesNotMatch(String(logs[0].summary), /Cliente Fiado/);
+});
+
 test('PDV-04: caixa inexistente ou fechado devolve 409 com código próprio, não erro 500', async () => {
   const missing = await sell({ registerSessionId: 'offline_local_session' });
   assert.equal(missing.status, 409, missing.text);

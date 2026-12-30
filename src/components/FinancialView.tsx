@@ -100,7 +100,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
           <Lock className="h-5 w-5" />
         </div>
         <h1 className="mt-4 text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Módulo Financeiro, Crediário &amp; Recompra Preditiva
+          Financeiro, fiado e clientes sem compra
         </h1>
         <p className="mx-auto mt-2 max-w-lg text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
           Controle sua caderneta / crediário, contas a pagar/receber e fluxo de caixa diário.
@@ -203,8 +203,8 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
           </h1>
           <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
             {hasFinancialFeature
-              ? 'Contas a pagar e receber, títulos de fiado/crediário e alertas de recompra de ração.'
-              : 'Incluso no plano Starter: acompanhe saldos de caderneta do balcão e dê baixa em 1 clique. Contas a pagar/receber completas disponíveis no Essential.'}
+              ? 'Contas a pagar e receber, títulos de fiado e clientes que pararam de comprar.'
+              : 'Incluso no plano Starter: acompanhe saldos de caderneta do balcão e dê baixa quando o cliente pagar. Contas a pagar/receber completas disponíveis no Essential.'}
           </p>
         </div>
         <button
@@ -276,7 +276,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
             { id: 'pagar', label: 'A Pagar', gated: !hasFinancialFeature },
             {
               id: 'repurchase',
-              label: `Recompra Preditiva (${repurchaseCandidates.length})`,
+              label: `Clientes sem compra (${repurchaseCandidates.length})`,
               gated: !hasFinancialFeature,
             },
           ] as const
@@ -309,10 +309,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-                Radar de Recompra Preditiva &amp; Cobrança Amigável
+                Clientes sem compra há 20 dias ou mais, ou com fiado em aberto
               </h2>
               <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-                Tutores/produtores com ciclo de ração próximo do fim ou pendências em aberto.
+                Uma lista para você saber com quem falar. O sistema não envia mensagem sozinho.
               </p>
             </div>
           </div>

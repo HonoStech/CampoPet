@@ -1601,6 +1601,7 @@ export default function App({
                     readOnly={isDemoReadonly || !can(effectiveRole, 'adjustStock')}
                     canReceive={can(effectiveRole, 'receiveNotes')}
                     isDemoReadonly={isDemoReadonly}
+                    hasAbcCurve={hasAdvancedReports}
                     onRefresh={refreshActiveWorkspace}
                   />
                 )}

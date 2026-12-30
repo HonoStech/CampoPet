@@ -74,6 +74,8 @@ interface StockViewProps {
   canReceive?: boolean;
   /** Na demonstração a aba do XML mostra uma nota de exemplo. */
   isDemoReadonly?: boolean;
+  /** Curva ABC: só no plano Pro. A sugestão de compra continua em todos. */
+  hasAbcCurve?: boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -107,6 +109,7 @@ export const StockView: React.FC<StockViewProps> = ({
   initialTab = 'balances',
   readOnly = false,
   canReceive = false,
+  hasAbcCurve = false,
   isDemoReadonly = false,
   onRefresh,
 }) => {
@@ -184,7 +187,7 @@ export const StockView: React.FC<StockViewProps> = ({
   );
   const listedBatches = sortedBatches.filter((b) => matches(b.productName, b.variantLabel, b.batchCode, b.supplierName, b.nfeNumber));
 
-  const abcRows = calculateAbcCurve(variants, batches);
+  const abcRows = hasAbcCurve ? calculateAbcCurve(variants, batches) : [];
   const purchaseSuggestions = variants.filter(
     (v) => v.active && v.stockQty <= v.minStock,
   );
@@ -1052,7 +1055,7 @@ export const StockView: React.FC<StockViewProps> = ({
             Estoque, Granel, Lotes e XML
           </h1>
           <p className="mt-1 text-sm text-[#4E5C2E]">
-            Conversão de saco fechado para granel, saída pelo lote que vence primeiro, entrada por XML e Curva ABC.
+            Conversão de saco fechado para granel, saída pelo lote que vence primeiro, entrada por XML e {hasAbcCurve ? 'Curva ABC' : 'sugestão de compra'}.
           </p>
         </div>
         {!readOnly && (
@@ -1087,7 +1090,7 @@ export const StockView: React.FC<StockViewProps> = ({
           { id: 'balances', label: 'Saldos & Granel', icon: Scale },
           { id: 'batches', label: 'Lotes e Validade', icon: CalendarClock },
           ...(canReceive || isDemoReadonly ? [{ id: 'xml', label: 'Importar XML Fornecedor', icon: FileSpreadsheet }] : []),
-          { id: 'abc', label: 'Curva ABC & Compras', icon: TrendingUp },
+          { id: 'abc', label: hasAbcCurve ? 'Curva ABC & Compras' : 'Sugestão de compra', icon: TrendingUp },
           { id: 'movements', label: 'Movimentações', icon: ClipboardList },
         ].map((tab) => {
           const Icon = tab.icon;
@@ -1487,50 +1490,52 @@ export const StockView: React.FC<StockViewProps> = ({
       {/* ABA 4: Curva ABC e Sugestao de Compra */}
       {activeTab === 'abc' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="lg:col-span-7 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
-            <h2 className="text-base font-semibold text-[#2C3618]">
-              Curva ABC do estoque (por valor imobilizado)
-            </h2>
-            <p className="mt-1 text-xs text-[#4E5C2E]">
-              Classe A concentra até 80% do capital em estoque; Classe B até 95%; Classe C os demais itens.
-            </p>
-            <div className="mt-4 overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#DFD6BE] text-[#4E5C2E]">
-                  <tr>
-                    <th className="py-2 pr-2">Classe</th>
-                    <th className="py-2 pr-2">Item</th>
-                    <th className="py-2 pr-2 text-right">Valor em estoque</th>
-                    <th className="py-2 text-right">Participação</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#DFD6BE]">
-                  {abcRows.slice(0, shown).map((row) => (
-                    <tr key={row.variantId}>
-                      <td className="py-2.5 pr-2 font-mono font-bold text-[#3D4C20]">
-                        Classe {row.abcClass}
-                      </td>
-                      <td className="py-2.5 pr-2">
-                        <span className="font-medium text-[#2C3618]">
-                          {row.productName}
-                        </span>{' '}
-                        <span className="text-[#4E5C2E]">({row.label})</span>
-                      </td>
-                      <td className="py-2.5 pr-2 text-right font-mono tabular-nums text-[#2C3618]">
-                        {formatBRL(row.stockValue)}
-                      </td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-[#4E5C2E]">
-                        {row.sharePercent}% (acum. {row.cumulativePercent}%)
-                      </td>
+          {hasAbcCurve && (
+            <div className="lg:col-span-7 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
+              <h2 className="text-base font-semibold text-[#2C3618]">
+                Curva ABC do estoque (por valor imobilizado)
+              </h2>
+              <p className="mt-1 text-xs text-[#4E5C2E]">
+                Classe A concentra até 80% do capital em estoque; Classe B até 95%; Classe C os demais itens.
+              </p>
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#DFD6BE] text-[#4E5C2E]">
+                    <tr>
+                      <th className="py-2 pr-2">Classe</th>
+                      <th className="py-2 pr-2">Item</th>
+                      <th className="py-2 pr-2 text-right">Valor em estoque</th>
+                      <th className="py-2 text-right">Participação</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#DFD6BE]">
+                    {abcRows.slice(0, shown).map((row) => (
+                      <tr key={row.variantId}>
+                        <td className="py-2.5 pr-2 font-mono font-bold text-[#3D4C20]">
+                          Classe {row.abcClass}
+                        </td>
+                        <td className="py-2.5 pr-2">
+                          <span className="font-medium text-[#2C3618]">
+                            {row.productName}
+                          </span>{' '}
+                          <span className="text-[#4E5C2E]">({row.label})</span>
+                        </td>
+                        <td className="py-2.5 pr-2 text-right font-mono tabular-nums text-[#2C3618]">
+                          {formatBRL(row.stockValue)}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums text-[#4E5C2E]">
+                          {row.sharePercent}% (acum. {row.cumulativePercent}%)
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <ShowMore total={abcRows.length} shown={shown} onMore={setShown} />
             </div>
-            <ShowMore total={abcRows.length} shown={shown} onMore={setShown} />
-          </div>
+          )}
 
-          <div className="lg:col-span-5 rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
+          <div className={`${hasAbcCurve ? 'lg:col-span-5' : 'lg:col-span-12'} rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5`}>
             <h2 className="text-base font-semibold text-[#2C3618]">
               Sugestão de compra ({purchaseSuggestions.length})
             </h2>
