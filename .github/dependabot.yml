@@ -1,0 +1,17 @@
+# Pedidos de atualização das bibliotecas e das ações do GitHub, uma vez por semana.
+# O Dependabot ainda não abre alerta de falha para o bun: quem avisa é o "Dependency Scan" do ci.yml.
+version: 2
+updates:
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      menores:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
