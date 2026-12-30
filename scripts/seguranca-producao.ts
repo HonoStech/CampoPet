@@ -106,7 +106,9 @@ export async function findAdminsWithoutCode(auth: Pick<BaseAuth, 'listUsers'>, a
     const page = await auth.listUsers(1000, pageToken);
     for (const user of page.users) {
       const isAdmin = user.customClaims?.super_admin === true || adminUids.includes(user.uid);
-      if (isAdmin && !user.multiFactor?.enrolledFactors?.length) found.push(user.email || user.uid);
+      // O login do CampoPet só aceita o aplicativo: o código por SMS não conta.
+      const hasCode = user.multiFactor?.enrolledFactors?.some((factor) => factor.factorId === 'totp');
+      if (isAdmin && !hasCode) found.push(user.email || user.uid);
     }
     pageToken = page.pageToken;
   } while (pageToken);

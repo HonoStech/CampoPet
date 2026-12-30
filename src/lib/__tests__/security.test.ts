@@ -131,16 +131,20 @@ test('SEG-13: conferir não muda nada no Google; ligar liga só o que falta, e u
 });
 
 test('SEG-17: o aviso de quem está sem o código vale para os dois jeitos de ser administrador geral', async () => {
-  const user = (uid: string, isAdmin: boolean, hasCode: boolean) => ({
+  const user = (uid: string, isAdmin: boolean, factorId: 'totp' | 'phone' | '') => ({
     uid,
     email: `${uid}@plataforma.example`,
     customClaims: isAdmin ? { super_admin: true } : undefined,
-    multiFactor: { enrolledFactors: hasCode ? [{ factorId: 'totp' }] : [] },
+    multiFactor: { enrolledFactors: factorId ? [{ factorId }] : [] },
   });
   const pages: Record<string, object> = {
-    '': { users: [user('permissao', true, false), user('permissao_com_codigo', true, true), user('lojista', false, false)], pageToken: 'p2' },
-    p2: { users: [user('cadastro', false, false), user('cadastro_com_codigo', false, true)] },
+    '': { users: [user('permissao', true, ''), user('permissao_com_codigo', true, 'totp'), user('so_sms', true, 'phone'), user('lojista', false, '')], pageToken: 'p2' },
+    p2: { users: [user('cadastro', false, ''), user('cadastro_com_codigo', false, 'totp')] },
   };
   const auth = { listUsers: async (_max: number, pageToken = '') => pages[pageToken] } as unknown as Parameters<typeof findAdminsWithoutCode>[0];
-  assert.deepEqual(await findAdminsWithoutCode(auth, ['cadastro', 'cadastro_com_codigo']), ['permissao@plataforma.example', 'cadastro@plataforma.example']);
+  assert.deepEqual(await findAdminsWithoutCode(auth, ['cadastro', 'cadastro_com_codigo']), [
+    'permissao@plataforma.example',
+    'so_sms@plataforma.example',
+    'cadastro@plataforma.example',
+  ]);
 });
