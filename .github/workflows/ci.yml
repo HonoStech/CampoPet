@@ -5,8 +5,27 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Segunda-feira, 9h17 em Brasília: uma falha nova numa biblioteca aparece mesmo sem ninguém mexer no código.
+    - cron: '17 12 * * 1'
+
+permissions:
+  contents: read
 
 jobs:
+  dependencies:
+    name: Dependency Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Look for known vulnerabilities (high and critical block)
+        run: bun audit --audit-level=high
+
   verify:
     name: Typecheck, Tests, Rules Lint & Build
     runs-on: ubuntu-latest
