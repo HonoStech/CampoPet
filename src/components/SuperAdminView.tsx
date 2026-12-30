@@ -1,10 +1,5 @@
-import React, { useState } from 'react';
-import {
-  doc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
+import React, { useEffect, useState } from 'react';
+import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   Building2,
@@ -30,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  fetchPlatformSecurity,
   fetchSuperAdminLeads,
   resetAllApiKeysViaServer,
   updateSuperAdminLeadStatus,
@@ -40,8 +36,10 @@ import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { maskCnpj, maskEmail, maskPhone } from '../lib/masking.ts';
+import { addPlatformAudit } from '../lib/platformAudit.ts';
 import { PLAN_CATALOG } from '../lib/plans.ts';
 import { BrandLogo } from './BrandLogo.tsx';
+import { PlatformSecurityPanel } from './PlatformSecurityPanel.tsx';
 import { formatBRL, makeSafeId, normalizeEmail } from '../lib/utils.ts';
 import {
   DEMO_STORE_ID,
@@ -67,7 +65,7 @@ interface SuperAdminViewProps {
   openingDemo: boolean;
 }
 
-type SuperTab = 'stores' | 'access' | 'contracting' | 'campopet';
+type SuperTab = 'stores' | 'access' | 'contracting' | 'campopet' | 'security';
 
 const EMPTY_STORE_FORM = {
   name: '',
@@ -92,6 +90,14 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   openingDemo,
 }) => {
   const [activeTab, setActiveTab] = useState<SuperTab>('stores');
+  // Sem o código obrigatório, o banco não entrega as lojas: a pessoa cai na aba em que resolve isso.
+  useEffect(() => {
+    fetchPlatformSecurity()
+      .then(({ isRequired, hasSecondFactor }) => {
+        if (isRequired && !hasSecondFactor) setActiveTab('security');
+      })
+      .catch(() => undefined);
+  }, []);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | StoreStatus>('ALL');
   const [saving, setSaving] = useState(false);
@@ -203,7 +209,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setSaving(true);
     try {
       if (editingStore) {
-        await updateDoc(doc(db, 'stores', editingStore.id), {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'stores', editingStore.id), {
           name,
           status: storeForm.status,
           plan: storeForm.plan,
@@ -213,10 +220,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           maxUsers,
           updatedAt: serverTimestamp(),
         });
+        addPlatformAudit(batch, {
+          action: 'store.update',
+          entityType: 'store',
+          entityId: editingStore.id,
+          summary: `Cadastro de "${name}": plano ${STORE_PLAN_LABELS[storeForm.plan]}, situação ${STORE_STATUS_LABELS[storeForm.status]}, até ${maxUsers} pessoa(s)`,
+        });
+        await batch.commit();
         setFeedback(`Unidade "${name}" atualizada com sucesso.`);
       } else {
         const storeId = makeSafeId('loja');
-        await setDoc(doc(db, 'stores', storeId), {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'stores', storeId), {
           name,
           cityUf,
           status: storeForm.status,
@@ -229,20 +244,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        addPlatformAudit(batch, {
+          action: 'store.create',
+          entityType: 'store',
+          entityId: storeId,
+          summary: `Loja "${name}" criada no plano ${STORE_PLAN_LABELS[storeForm.plan]}`,
+        });
+        await batch.commit();
 
-        if (storeForm.autoInviteOwner) {
-          const inviteId = makeSafeId('inv');
-          await setDoc(doc(db, 'storeInvites', inviteId), {
-            email: ownerEmail,
-            storeId,
-            storeName: name,
-            role: 'admin',
-            active: true,
-            createdByUid: actorUid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
+        if (storeForm.autoInviteOwner) await createInvite(ownerEmail, { id: storeId, name }, 'admin');
 
         setInviteStoreId(storeId);
         setFeedback(
@@ -261,6 +271,28 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     }
   };
 
+  const createInvite = async (email: string, store: Pick<StoreTenant, 'id' | 'name'>, role: StoreInvite['role']) => {
+    const inviteId = makeSafeId('inv');
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'storeInvites', inviteId), {
+      email,
+      storeId: store.id,
+      storeName: store.name,
+      role,
+      active: true,
+      createdByUid: actorUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    addPlatformAudit(batch, {
+      action: 'invite.create',
+      entityType: 'storeInvite',
+      entityId: inviteId,
+      summary: `Convite de ${ROLE_LABELS[role]} em "${store.name}" para ${email}`,
+    });
+    await batch.commit();
+  };
+
   const handleToggleStoreStatus = async (store: StoreTenant) => {
     setErrorMsg(null);
     setFeedback(null);
@@ -277,11 +309,19 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     }
     setSaving(true);
     try {
-      await updateDoc(doc(db, 'stores', store.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'stores', store.id), {
         status: nextStatus,
         suspensionReason: reason.slice(0, 500),
         updatedAt: serverTimestamp(),
       });
+      addPlatformAudit(batch, {
+        action: 'store.status',
+        entityType: 'store',
+        entityId: store.id,
+        summary: nextStatus === 'suspended' ? `Loja "${store.name}" suspensa: ${reason}` : `Loja "${store.name}" reativada`,
+      });
+      await batch.commit();
       setFeedback(
         nextStatus === 'suspended'
           ? `Unidade "${store.name}" suspensa.`
@@ -313,17 +353,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
 
     setSaving(true);
     try {
-      const inviteId = makeSafeId('inv');
-      await setDoc(doc(db, 'storeInvites', inviteId), {
-        email,
-        storeId: targetStore.id,
-        storeName: targetStore.name,
-        role: inviteRole,
-        active: true,
-        createdByUid: actorUid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await createInvite(email, targetStore, inviteRole);
       setInviteEmail('');
       setFeedback(
         `Convite criado para ${email} acessar "${targetStore.name}" como ${ROLE_LABELS[inviteRole]}.`,
@@ -341,10 +371,15 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setFeedback(null);
     setSaving(true);
     try {
-      await updateDoc(doc(db, 'storeInvites', inv.id), {
-        active: !inv.active,
-        updatedAt: serverTimestamp(),
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'storeInvites', inv.id), { active: !inv.active, updatedAt: serverTimestamp() });
+      addPlatformAudit(batch, {
+        action: 'invite.status',
+        entityType: 'storeInvite',
+        entityId: inv.id,
+        summary: `Convite de ${inv.email} em "${inv.storeName}" ${inv.active ? 'cancelado' : 'reaberto'}`,
       });
+      await batch.commit();
       await onRefresh();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -362,12 +397,20 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     setErrorMsg(null);
     setFeedback(null);
     try {
-      await updateDoc(doc(db, 'users', targetUser.id), {
+      const next = {
         role: updates.role ?? targetUser.role,
         storeId: updates.storeId ?? targetUser.storeId,
         active: updates.active ?? targetUser.active,
-        updatedAt: serverTimestamp(),
+      };
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', targetUser.id), { ...next, updatedAt: serverTimestamp() });
+      addPlatformAudit(batch, {
+        action: 'user.access',
+        entityType: 'user',
+        entityId: targetUser.id,
+        summary: `Acesso de ${targetUser.email}: ${ROLE_LABELS[next.role]}, loja ${next.storeId || 'nenhuma'}, ${next.active ? 'ativo' : 'bloqueado'}`,
       });
+      await batch.commit();
       setFeedback(`Acesso de ${targetUser.displayName} atualizado.`);
       await onRefresh();
     } catch (err) {
@@ -636,6 +679,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         >
           <Inbox className="h-3.5 w-3.5" />
           CampoPet{leads.length > 0 ? ` (${leads.length})` : ''}
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('security')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'security'
+              ? 'bg-[#3D4C20] text-[#FFFDF7]'
+              : 'text-[#4E5C2E] hover:bg-[#F1EBDB] hover:text-[#2C3618]'
+          }`}
+        >
+          <KeyRound className="h-3.5 w-3.5" />
+          Segurança
         </button>
       </div>
 
@@ -1038,6 +1093,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       )}
 
       {activeTab === 'contracting' && <ContractingAdminPanel />}
+
+      {activeTab === 'security' && <PlatformSecurityPanel />}
 
       {/* ABA 3: CampoPet (exclusiva da plataforma: contatos comerciais e reset de chaves de API) */}
       {activeTab === 'campopet' && (

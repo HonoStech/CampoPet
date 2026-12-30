@@ -729,6 +729,21 @@ export function updateSuperAdminLeadStatus(
   });
 }
 
+export interface PlatformSecurity {
+  /** O código de verificação é obrigatório para os administradores gerais. */
+  isRequired: boolean;
+  /** Quem pergunta entrou com o código. */
+  hasSecondFactor: boolean;
+}
+
+export function fetchPlatformSecurity(): Promise<PlatformSecurity> {
+  return apiFetch('/api/super-admin/security', { method: 'GET' });
+}
+
+export function savePlatformSecurity(isRequired: boolean): Promise<PlatformSecurity> {
+  return apiFetch('/api/super-admin/security', { method: 'PUT', body: { isRequired } });
+}
+
 export function resetAllApiKeysViaServer(): Promise<{
   ok: boolean;
   clearedSecretsCount: number;

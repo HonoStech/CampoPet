@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   CreditCard,
   FileSpreadsheet,
+  KeyRound,
   Lock,
   ShieldAlert,
   ShieldCheck,
@@ -22,8 +23,10 @@ import { db } from '../lib/firebase.ts';
 import { maskCnpj } from '../lib/masking.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { trackedGetDoc } from '../lib/queryMetrics.ts';
+import { AuditList } from './AuditList.tsx';
 import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
 import { PaymentGatewaySelectorPanel } from './PaymentGatewaySelectorPanel.tsx';
+import { SecondFactorPanel } from './SecondFactorPanel.tsx';
 import { StorefrontLinkCard } from './StorefrontLinkCard.tsx';
 import { TeamPanel } from './TeamPanel.tsx';
 import { makeSafeId } from '../lib/utils.ts';
@@ -56,7 +59,7 @@ interface SettingsAccessViewProps {
   onRefresh: () => Promise<void>;
 }
 
-type SettingsTab = 'store' | 'team' | 'payments' | 'audit';
+type SettingsTab = 'store' | 'team' | 'payments' | 'security' | 'audit';
 
 /** Campos que a regra do banco exige no cadastro e que nenhuma tela mostra. */
 const HIDDEN_SETTINGS = {
@@ -296,6 +299,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
           { id: 'store', label: 'Dados da Loja & Tributação', icon: Store },
           { id: 'team', label: 'Equipe', icon: Users },
           { id: 'payments', label: 'Pagamentos', icon: CreditCard },
+          { id: 'security', label: 'Segurança', icon: KeyRound },
           { id: 'audit', label: 'Auditoria (Admin)', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
@@ -497,36 +501,17 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
         </div>
       )}
 
-      {/* ABA 4: Auditoria */}
+      {activeTab === 'security' && <SecondFactorPanel />}
+
+      {/* ABA 5: Auditoria */}
       {activeTab === 'audit' && (
         <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-6">
-          {!isAdmin ? (
+          {isAdmin ? (
+            <AuditList rows={auditLogs} describeActor={(log) => ROLE_LABELS[(log.actorRole as UserRole) || 'admin']} />
+          ) : (
             <div className="flex items-center gap-2 text-sm text-[#964427]">
               <Lock className="h-4 w-4" />
               Registro de auditoria disponível apenas para o Administrador.
-            </div>
-          ) : auditLogs.length === 0 ? (
-            <p className="text-sm text-[#4E5C2E] dark:text-[#B4BEA3]">
-              Nenhum evento de auditoria registrado ainda.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#DFD6BE] dark:divide-[#323A27] text-xs">
-              {auditLogs.map((log) => (
-                <div
-                  key={log.id}
-                  className="flex items-start justify-between gap-4 py-3"
-                >
-                  <div>
-                    <p className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                      {log.action} · {log.entityType}
-                    </p>
-                    <p className="mt-0.5 text-[#4E5C2E] dark:text-[#B4BEA3]">{log.summary}</p>
-                  </div>
-                  <span className="shrink-0 text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    {ROLE_LABELS[(log.actorRole as UserRole) || 'admin']}
-                  </span>
-                </div>
-              ))}
             </div>
           )}
         </div>
