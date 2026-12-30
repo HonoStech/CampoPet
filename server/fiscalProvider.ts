@@ -110,6 +110,8 @@ import { renderDanfe } from './sefaz/danfe.ts';
 import { officialText } from './sefaz/officialText.ts';
 import { FINAL_ACKNOWLEDGE_CODES, mapSefazRejection, SefazRejection, SPENT_NUMBER_CODES } from './sefaz/rejections.ts';
 import { GovConnectionError } from './sefaz/transport.ts';
+import { isDocumentId } from './serverIds.ts';
+import { recordStoreAction } from './storeAudit.ts';
 import { stripUndefined } from './stripUndefined.ts';
 import { buildZipBuffer, xmlFolder } from './zipBuilder.ts';
 
@@ -840,18 +842,12 @@ export class FiscalService {
       .reduce((max, d) => Math.max(max, Number(d.number) || 0), 0);
   }
 
-  /** Registra uma operação que já foi gravada: se o registro falhar, a operação continua valendo, e ele fica no log do servidor. */
   async writeAudit(
     storeId: string,
     actorUid: string,
     entry: { action: string; entityType: string; entityId: string; summary: string },
   ): Promise<void> {
-    const record = { ...entry, summary: entry.summary.slice(0, 240), actorUid, actorEmail: '', actorRole: 'staff' };
-    try {
-      await adminDb.doc(`stores/${storeId}/auditLogs/aud_${crypto.randomUUID().slice(0, 12)}`).set({ ...record, createdAt: FieldValue.serverTimestamp() });
-    } catch (err) {
-      logStructured('error', 'audit.write_failed', newCorrelationId(), { storeId, ...record, errorMessage: err instanceof Error ? err.message : String(err) });
-    }
+    await recordStoreAction(storeId, { uid: actorUid }, entry);
   }
 
   /** Titular e validade são lidos do próprio arquivo; a senha é usada só para abri-lo. */
@@ -1061,8 +1057,8 @@ export class FiscalService {
     const variantIds = new Set<string>();
     const productIds = new Set<string>();
     for (const item of sourceItems) {
-      if (item.variantId) variantIds.add(item.variantId);
-      if (item.productId) productIds.add(item.productId);
+      if (isDocumentId(item.variantId)) variantIds.add(item.variantId);
+      if (isDocumentId(item.productId)) productIds.add(item.productId);
     }
 
     const variantsMap = new Map<string, ProductVariant>();
@@ -1073,7 +1069,7 @@ export class FiscalService {
           if (snap.exists) {
             const v = { id: snap.id, ...(snap.data() as Omit<ProductVariant, 'id'>) };
             variantsMap.set(vid, v);
-            if (v.productId) productIds.add(v.productId);
+            if (isDocumentId(v.productId)) productIds.add(v.productId);
           }
         }),
       );

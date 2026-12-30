@@ -20,6 +20,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { STAFF_ROLES } from '../src/types/domain.ts';
 
@@ -751,5 +752,83 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await assertSucceeds(setDoc(target, recipe));
     await assertFails(updateDoc(target, { quantity: 2 }));
     await assertFails(deleteDoc(target));
+  });
+
+  it('TRILHA DA PLATAFORMA: só o administrador geral escreve em nome próprio e lê; ninguém muda nem apaga', async () => {
+    const email = 'superadmin@campopet.example';
+    const superDb = testEnv.authenticatedContext('super_1', { email, email_verified: true, super_admin: true }).firestore();
+    const adminA = testEnv.authenticatedContext('admin_a', { email: 'admin@alpha.com', email_verified: true }).firestore();
+    const entry = {
+      action: 'store.status', entityType: 'store', entityId: 'store_a', summary: 'Loja suspensa',
+      actorUid: 'super_1', actorEmail: email, createdAt: serverTimestamp(),
+    };
+    const target = (db: typeof superDb, id: string) => doc(db, 'platformAuditLogs', id);
+    await assertSucceeds(setDoc(target(superDb, 'aud_1'), entry));
+    await assertSucceeds(getDoc(target(superDb, 'aud_1')));
+    await assertSucceeds(getDocs(collection(superDb, 'platformAuditLogs')));
+    await assertFails(setDoc(target(superDb, 'aud_2'), { ...entry, actorUid: 'outro' }));
+    await assertFails(setDoc(target(superDb, 'aud_2'), { ...entry, createdAt: Timestamp.fromMillis(0) }));
+    await assertFails(setDoc(target(superDb, 'aud_2'), { ...entry, extra: 1 }));
+    await assertFails(updateDoc(target(superDb, 'aud_1'), { summary: 'Nada aconteceu' }));
+    await assertFails(deleteDoc(target(superDb, 'aud_1')));
+    await assertFails(getDoc(target(adminA, 'aud_1')));
+    await assertFails(setDoc(target(adminA, 'aud_3'), { ...entry, actorUid: 'admin_a', actorEmail: 'admin@alpha.com' }));
+  });
+
+  it('TRILHA DA PLATAFORMA: as mudanças do painel e o registro entram no mesmo lote, ou nenhum dos dois', async () => {
+    const email = 'superadmin@campopet.example';
+    const db = testEnv.authenticatedContext('super_1', { email, email_verified: true, super_admin: true }).firestore();
+    const stamps = { createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+    const store = {
+      name: 'Loja da Trilha', cityUf: 'Franca/SP', status: 'active', plan: 'essential',
+      ownerName: 'Ana', ownerEmail: 'ana@trilha.com', contactPhone: '16999990000', maxUsers: 5, createdByUid: 'super_1',
+    };
+    const invite = { email: 'ana@trilha.com', storeId: 'store_trilha', storeName: store.name, role: 'admin', active: true, createdByUid: 'super_1' };
+    let count = 0;
+    const save = (action: string, entityId: string, write: (batch: ReturnType<typeof writeBatch>) => void, actorUid = 'super_1') => {
+      const batch = writeBatch(db);
+      write(batch);
+      batch.set(doc(db, 'platformAuditLogs', `aud_lote_${(count += 1)}`), {
+        action, entityType: 'store', entityId, summary: 'Mudança pelo painel', actorUid, actorEmail: email, createdAt: serverTimestamp(),
+      });
+      return batch.commit();
+    };
+    const storeRef = doc(db, 'stores', 'store_trilha');
+    const inviteRef = doc(db, 'storeInvites', 'inv_trilha');
+
+    await assertSucceeds(save('store.create', 'store_trilha', (batch) => batch.set(storeRef, { ...store, ...stamps })));
+    await assertSucceeds(save('invite.create', 'inv_trilha', (batch) => batch.set(inviteRef, { ...invite, ...stamps })));
+    await assertSucceeds(save('store.status', 'store_trilha', (batch) =>
+      batch.update(storeRef, { status: 'suspended', suspensionReason: 'Sem pagamento', updatedAt: serverTimestamp() })));
+    await assertSucceeds(save('invite.status', 'inv_trilha', (batch) => batch.update(inviteRef, { active: false, updatedAt: serverTimestamp() })));
+    await assertFails(save('store.status', 'store_trilha', (batch) =>
+      batch.update(storeRef, { status: 'active', updatedAt: serverTimestamp() }), 'outro'));
+    assert.equal((await getDoc(storeRef)).data()?.status, 'suspended', 'sem o registro, a mudança também não entra');
+  });
+
+  it('SEGUNDO FATOR: quando é obrigatório, o administrador geral sem o código perde os poderes, e as lojas seguem iguais', async () => {
+    const email = 'superadmin@campopet.example';
+    const token = { email, email_verified: true, super_admin: true };
+    const plain = testEnv.authenticatedContext('super_1', token).firestore();
+    // O tipo da biblioteca de teste não conhece o campo que o Firebase manda para quem entrou com o código.
+    const firebase = { sign_in_provider: 'google.com' as const, identities: {}, sign_in_second_factor: 'totp' };
+    const coded = testEnv.authenticatedContext('super_1', { ...token, firebase }).firestore();
+    const adminA = testEnv.authenticatedContext('admin_a', { email: 'admin@alpha.com', email_verified: true }).firestore();
+    const setRequired = (isSecondFactorRequired: boolean) =>
+      testEnv.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), 'platformSettings', 'security'), { isSecondFactorRequired }));
+    const canListInvites = (db: typeof plain) => getDocs(collection(db, 'storeInvites'));
+
+    await setRequired(false);
+    await assertSucceeds(canListInvites(plain));
+    await setRequired(true);
+    try {
+      await assertFails(canListInvites(plain));
+      await assertFails(getDocs(collection(plain, 'platformAuditLogs')));
+      await assertSucceeds(canListInvites(coded));
+      await assertSucceeds(getDoc(doc(adminA, 'stores', 'store_a')));
+      await assertFails(setDoc(doc(coded, 'platformSettings', 'security'), { isSecondFactorRequired: false }));
+    } finally {
+      await setRequired(false);
+    }
   });
 });

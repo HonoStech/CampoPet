@@ -11,6 +11,7 @@ import {
 } from '../../src/lib/paymentProvidersCatalog.ts';
 import { verifyBearerToken } from '../firebaseAdmin.ts';
 import { newCorrelationId } from '../logger.ts';
+import { recordStoreAction } from '../storeAudit.ts';
 import { paymentOrchestrator } from '../storePayments.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
@@ -114,6 +115,8 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
         accountMetadata: body.accountMetadata,
         credentials: body.credentials,
         actorUid: decoded.uid,
+        actorEmail: decoded.email,
+        actorRole: access.effectiveRole,
         originUrl: ctx.extractRequestOrigin(req),
         correlationId,
       });
@@ -162,6 +165,14 @@ export function registerPaymentRoutes(app: Express, ctx: RouteContext): void {
       }
       const replace = (req.body as { replace?: unknown } | undefined)?.replace === true;
       const result = await paymentOrchestrator.registerWebhook(storeId, ctx.extractRequestOrigin(req), replace, correlationId);
+      if (result.status === 'registered') {
+        await recordStoreAction(storeId, { uid: decoded.uid, email: decoded.email, role: access.effectiveRole }, {
+          action: 'payments.webhook',
+          entityType: 'settings',
+          entityId: 'payments',
+          summary: 'Aviso de pagamento cadastrado na agência pagadora',
+        });
+      }
       res.status(200).json({ ok: result.status === 'registered', ...result, correlationId });
     } catch (err) {
       ctx.sendErrorResponse(res, err, 'PAYMENTS_WEBHOOK_REGISTER_ERROR', 'Erro ao ativar o aviso de pagamento.', correlationId);

@@ -41,6 +41,7 @@ import {
   type WebhookRegistration,
 } from './paymentAdapters.ts';
 import { normalizePixKey } from './pixBrCode.ts';
+import { recordStoreAction } from './storeAudit.ts';
 import {
   decryptSecret,
   preserveSecretIfMasked,
@@ -386,6 +387,8 @@ export class PaymentOrchestrator {
     accountMetadata?: Record<string, string>;
     credentials?: Record<string, string>;
     actorUid: string;
+    actorEmail?: string;
+    actorRole?: string;
     originUrl: string;
     correlationId: string;
   }): Promise<SanitizedPaymentConfigDTO> {
@@ -457,7 +460,10 @@ export class PaymentOrchestrator {
     const environment: 'sandbox' | 'production' =
       input.environment === 'production' && !runtime.isDemo ? 'production' : 'sandbox';
     const nextPublicKey = input.publicKey ?? nextAccountMeta.publicKey ?? (sameProvider ? stored.publicKey : '') ?? '';
-    const nextPixKey = input.pixKey ?? (nextAccountMeta.pixKey || stored.pixKey || '');
+    const nextPixKey = normalizePixKey(String(input.pixKey ?? (nextAccountMeta.pixKey || stored.pixKey || ''))).slice(0, 77);
+    const changedSecrets = spec.credentialFields.filter(
+      ({ key, secret }) => secret && nextSecretsPayload[`${key}Encrypted`] !== (baseSecrets[`${key}Encrypted`] || ''),
+    );
 
     await adminDb.doc(`stores/${input.storeId}/settings/payments`).set(
       {
@@ -473,7 +479,7 @@ export class PaymentOrchestrator {
         boletoDaysToExpire: clampInt(input.boletoDaysToExpire ?? stored.boletoDaysToExpire, 3, 1, 30),
         allowPayOnDelivery,
         publicKey: String(nextPublicKey).trim().slice(0, 300),
-        pixKey: normalizePixKey(String(nextPixKey)).slice(0, 77),
+        pixKey: nextPixKey,
         pixBeneficiaryName: (input.pixBeneficiaryName ?? stored.pixBeneficiaryName ?? runtime.storeName).trim().slice(0, 25),
         pixCity: (input.pixCity ?? stored.pixCity ?? runtime.pixCity).trim().slice(0, 15).trim(),
         accountMetadata: nextAccountMeta,
@@ -489,6 +495,19 @@ export class PaymentOrchestrator {
     await adminDb
       .doc(`stores/${input.storeId}/settings/payments`)
       .set({ connected: config.connected }, { merge: true });
+
+    // É por aqui que alguém desviaria o dinheiro da loja: a trilha diz o que mudou, sem mostrar a chave.
+    await recordStoreAction(input.storeId, { uid: input.actorUid, email: input.actorEmail, role: input.actorRole }, {
+      action: 'payments.config',
+      entityType: 'settings',
+      entityId: 'payments',
+      summary: [
+        `Recebimento: ${spec.name} em ${environment === 'production' ? 'produção' : 'teste'}`,
+        ...(sameProvider ? [] : ['agência trocada']),
+        ...(nextPixKey === String(stored.pixKey || '') ? [] : ['chave Pix trocada']),
+        ...(changedSecrets.length > 0 ? [`credenciais trocadas: ${changedSecrets.map(({ label }) => label).join(', ')}`] : []),
+      ].join('; '),
+    });
 
     logStructured('info', 'payments.config.updated', input.correlationId, {
       storeId: input.storeId,

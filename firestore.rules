@@ -49,9 +49,18 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    // Codigo do aplicativo autenticador. So passa a valer quando um administrador geral o torna obrigatorio na aba
+    // Seguranca; a mesma chave e conferida no servidor (server/platformSecurity.ts).
+    function hasRequiredSecondFactor() {
+      return request.auth.token.get('firebase', {}).get('sign_in_second_factor', '') != ''
+        || !exists(/databases/$(database)/documents/platformSettings/security)
+        || get(/databases/$(database)/documents/platformSettings/security).data.get('isSecondFactorRequired', false) != true;
+    }
+
     function isSuperAdmin() {
-      return hasSuperAdminClaim()
-        || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'super_admin');
+      return (hasSuperAdminClaim()
+        || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'super_admin'))
+        && hasRequiredSecondFactor();
     }
 
     function storeExistsAndActive(storeId) {
@@ -554,6 +563,19 @@ service cloud.firestore {
         && strRange(d.actorEmail, 0, 160)
         && d.actorEmail.lower() == authEmailLower()
         && d.actorRole in ['super_admin', 'admin', 'manager', 'cashier', 'stockist']
+        && d.createdAt is timestamp;
+    }
+
+    function isValidPlatformAuditLog(d) {
+      return d.keys().hasAll(['action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorEmail', 'createdAt'])
+        && d.keys().hasOnly(['action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorEmail', 'createdAt'])
+        && strRange(d.action, 2, 80)
+        && strRange(d.entityType, 2, 60)
+        && strRange(d.entityId, 1, 128)
+        && strRange(d.summary, 2, 240)
+        && d.actorUid == request.auth.uid
+        && strRange(d.actorEmail, 0, 160)
+        && d.actorEmail.lower() == authEmailLower()
         && d.createdAt is timestamp;
     }
 
@@ -1149,6 +1171,17 @@ service cloud.firestore {
           );
         allow delete: if false;
       }
+    }
+
+    // Trilha do administrador geral: so acrescenta. O servidor escreve as acoes dele; a tela, as mudancas de loja e de acesso.
+    match /platformAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(logId)
+        && isSuperAdmin()
+        && isValidPlatformAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
 
     match /platformLeads/{leadId} {

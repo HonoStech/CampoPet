@@ -28,6 +28,7 @@ import { newCorrelationId } from '../logger.ts';
 import { getMpSaasConfig } from '../mercadoPagoSaas.ts';
 import { PaymentError } from '../paymentAdapters.ts';
 import { refundIssue, requestAnnualEnd, requestWithdrawal, stopAutomaticCharge } from '../planCancellation.ts';
+import { recordPlatformAction } from '../platformAudit.ts';
 import { createBoundedRateLimiter } from '../rateLimiter.ts';
 import { addonsForPlan, confirmSimulatedInvoice } from '../saasBilling.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
@@ -288,18 +289,30 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   });
 
   route('put', '/api/super-admin/contracting', async (req) => {
-    const { uid } = await ctx.requireSuperAdmin(req.headers.authorization);
-    const settings = await saveContractingSettings(bodyOf(req), uid);
+    const actor = await ctx.requireSuperAdmin(req.headers.authorization);
+    const settings = await saveContractingSettings(bodyOf(req), actor.uid);
+    await recordPlatformAction(actor, {
+      action: 'contracting.settings',
+      entityType: 'platformSettings',
+      entityId: 'contracting',
+      summary: `Contratação pelo site ${settings.isEnabled ? 'aberta' : 'fechada'}; dados do prestador gravados`,
+    });
     return { settings, checklist: contractingChecklist(settings) };
   });
 
   const issueRoute = (action: string, run: (issue: BillingIssue, correlationId: string) => Promise<void>) =>
     route('post', `/api/super-admin/billing-issues/:issueId/${action}`, async (req, correlationId) => {
-      await ctx.requireSuperAdmin(req.headers.authorization);
+      const actor = await ctx.requireSuperAdmin(req.headers.authorization);
       const id = String(req.params.issueId || '');
       const issue = ctx.validIdRe.test(id) ? await readOpenIssue(id) : null;
       if (!issue) throw new PaymentError(404, 'ISSUE_NOT_FOUND', 'Esta pendência já foi resolvida.');
       await run(issue, correlationId);
+      await recordPlatformAction(actor, {
+        action: `billing.issue_${action}`,
+        entityType: 'billingIssue',
+        entityId: id,
+        summary: action === 'refund' ? 'Pagamento devolvido a quem pagou' : 'Pendência de cobrança marcada como resolvida',
+      });
       return { issues: await listOpenIssues() };
     });
   issueRoute('refund', refundIssue);
