@@ -5,7 +5,7 @@ import { db } from '../lib/firebase.ts';
 import { trackedGetDocs } from '../lib/queryMetrics.ts';
 import { addDaysIsoDate, formatDateBR, todayIsoDate } from '../lib/utils.ts';
 import type { RecurringSubscription } from '../types/domain.ts';
-import { CARD, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
+import { CARD, DANGER, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
 
 interface RecurringOrdersPanelProps {
   storeId: string;
@@ -31,22 +31,28 @@ export const RecurringOrdersPanel: React.FC<RecurringOrdersPanelProps> = ({ stor
     load().catch((err: unknown) => setErrorMsg(classifyError(err).userMessage));
   }, [load]);
 
-  const markServed = async (item: RecurringSubscription) => {
+  const save = async (item: RecurringSubscription, changes: Partial<Pick<RecurringSubscription, 'status' | 'nextDeliveryDate'>>) => {
     setBusyId(item.id);
     setErrorMsg(null);
     try {
-      const today = todayIsoDate();
-      const from = item.nextDeliveryDate > today ? item.nextDeliveryDate : today;
-      await updateDoc(doc(db, 'stores', storeId, 'subscriptions', item.id), {
-        nextDeliveryDate: addDaysIsoDate(from, item.frequencyDays),
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(doc(db, 'stores', storeId, 'subscriptions', item.id), { ...changes, updatedAt: serverTimestamp() });
       await load();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
     } finally {
       setBusyId('');
     }
+  };
+
+  const markServed = (item: RecurringSubscription) => {
+    const today = todayIsoDate();
+    const from = item.nextDeliveryDate > today ? item.nextDeliveryDate : today;
+    return save(item, { nextDeliveryDate: addDaysIsoDate(from, item.frequencyDays) });
+  };
+
+  const cancel = async (item: RecurringSubscription) => {
+    if (!window.confirm(`Cancelar a compra recorrente de ${item.customerName} (${item.productName})? O cliente vê o cancelamento na loja virtual.`)) return;
+    await save(item, { status: 'cancelada' });
   };
 
   if (items.length === 0 && !errorMsg) return null;
@@ -72,9 +78,14 @@ export const RecurringOrdersPanel: React.FC<RecurringOrdersPanelProps> = ({ stor
                 {item.nextDeliveryDate <= today ? 'Combinar desde' : 'Combinar em'} {formatDateBR(item.nextDeliveryDate)}, a cada {item.frequencyDays} dias
               </span>
             </span>
-            <button type="button" disabled={busyId !== ''} onClick={() => void markServed(item)} className={SECONDARY}>
-              Marcar como atendida
-            </button>
+            <span className="flex flex-wrap gap-2">
+              <button type="button" disabled={busyId !== ''} onClick={() => void markServed(item)} className={SECONDARY}>
+                Marcar como atendida
+              </button>
+              <button type="button" disabled={busyId !== ''} onClick={() => void cancel(item)} className={DANGER}>
+                Cancelar
+              </button>
+            </span>
           </li>
         ))}
       </ul>

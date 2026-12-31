@@ -2,14 +2,15 @@ import type {
   OrderLineItem,
   OrderStatus,
   Product,
+  ProductBatch,
   ProductVariant,
   StoreOrder,
   UserRole,
 } from '../types/domain.ts';
 import { needsRecipe } from './controlledSale.ts';
-import { roundQty3 } from './fefoEngine.ts';
+import { roundQty3, sellableQty } from './fefoEngine.ts';
 import { can } from './permissions.ts';
-import { lineTotalBrl, roundBrl } from './utils.ts';
+import { formatBRL, lineTotalBrl, roundBrl, todayIsoDate } from './utils.ts';
 
 export interface RequestedOrderItemInput {
   variantId: string;
@@ -78,6 +79,47 @@ export function resolveOnlineDiscountPercent(options: {
   );
 }
 
+/** Conta da sacola. A tela e o servidor usam a mesma, para o cliente ver o valor que será cobrado. */
+export function orderTotals(lines: Array<Pick<OrderLineItem, 'qty' | 'unitPrice'>>, discountPercent: number): Pick<OrderPricingResult, 'subtotalBrl' | 'discountBrl' | 'totalBrl'> {
+  const subtotalBrl = roundBrl(lines.reduce((sum, line) => sum + lineTotalBrl(line.qty, roundBrl(line.unitPrice)), 0));
+  const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
+  return { subtotalBrl, discountBrl, totalBrl: roundBrl(Math.max(0, subtotalBrl - discountBrl)) };
+}
+
+/** Quanto o site pode anunciar e vender: sem o que está separado para outros pedidos e sem os lotes vencidos. `lots` são só os do produto. */
+export const onlineStock = (
+  variant: Pick<ProductVariant, 'stockQty' | 'reservedQty'>,
+  lots: Array<Pick<ProductBatch, 'quantity' | 'expiresAt' | 'status'>>,
+  todayIso: string,
+): number => sellableQty(roundQty3(variant.stockQty - (variant.reservedQty || 0)), lots, todayIso);
+
+interface CartLine {
+  variant: ProductVariant;
+  product: Product;
+  qty: number;
+}
+
+/** A sacola com o cadastro de agora, e o que mudou desde que o cliente escolheu cada item. */
+export function reviewCart<T extends CartLine>(items: T[], products: Product[], variants: ProductVariant[]): { cart: T[]; changes: string[] } {
+  // Catálogo ainda não carregado não quer dizer que os itens saíram da loja.
+  if (products.length === 0 || variants.length === 0) return { cart: items, changes: [] };
+  const changes: string[] = [];
+  const cart = items.flatMap((item) => {
+    const name = `${item.product.name} (${item.variant.label})`;
+    const variant = variants.find((v) => v.id === item.variant.id && v.active);
+    const product = products.find((p) => p.id === item.product.id && p.active);
+    if (!variant || !product) {
+      changes.push(`${name} não está mais à venda.`);
+      return [];
+    }
+    if (variant.salePrice !== item.variant.salePrice) {
+      changes.push(`${name} mudou de ${formatBRL(item.variant.salePrice)} para ${formatBRL(variant.salePrice)}.`);
+    }
+    return [{ ...item, variant, product }];
+  });
+  return { cart, changes };
+}
+
 export function normalizeAndValidateOrderItems(
   requestedItems: RequestedOrderItemInput[],
   variantsById: ReadonlyMap<string, ProductVariant>,
@@ -88,6 +130,9 @@ export function normalizeAndValidateOrderItems(
     isRecurring: boolean;
     storePixDiscountPercent?: number;
     storeRecurringDiscountPercent?: number;
+    /** Lotes dos itens pedidos: com eles, o vencido não é vendido. */
+    lots?: ProductBatch[];
+    todayIso?: string;
   },
 ): OrderPricingResult {
   if (!Array.isArray(requestedItems) || requestedItems.length === 0) {
@@ -119,7 +164,6 @@ export function normalizeAndValidateOrderItems(
   }
 
   const lineItems: OrderLineItem[] = [];
-  let subtotalBrl = 0;
 
   for (const [variantId, qty] of mergedQtyByVariant.entries()) {
     const variant = variantsById.get(variantId);
@@ -183,7 +227,8 @@ export function normalizeAndValidateOrderItems(
       );
     }
 
-    const availableStock = roundQty3(variant.stockQty - (variant.reservedQty || 0));
+    const lots = (options.lots ?? []).filter((lot) => lot.variantId === variantId);
+    const availableStock = onlineStock(variant, lots, options.todayIso ?? todayIsoDate());
     if (qty > availableStock) {
       throw new OrderValidationError(
         'INSUFFICIENT_STOCK',
@@ -192,16 +237,13 @@ export function normalizeAndValidateOrderItems(
       );
     }
 
-    const serverUnitPrice = roundBrl(variant.salePrice);
-    subtotalBrl = roundBrl(subtotalBrl + lineTotalBrl(qty, serverUnitPrice));
-
     lineItems.push({
       variantId,
       productId: product.id,
       productName: product.name,
       label: variant.label,
       qty,
-      unitPrice: serverUnitPrice,
+      unitPrice: roundBrl(variant.salePrice),
       isBulk: Boolean(variant.isBulk),
       ...(variant.excludeFromFiscal ? { excludeFromFiscal: true } : {}),
     });
@@ -213,9 +255,6 @@ export function normalizeAndValidateOrderItems(
     storePixDiscountPercent: options.storePixDiscountPercent,
     storeRecurringDiscountPercent: options.storeRecurringDiscountPercent,
   });
-  const discountBrl = roundBrl(subtotalBrl * (discountPercent / 100));
-  const totalBrl = roundBrl(Math.max(0, subtotalBrl - discountBrl));
-
   const itemsSummary = lineItems
     .map((l) =>
       l.isBulk ? `${formatKgSafe(l.qty)} ${l.productName}` : `${l.qty}x ${l.productName} (${l.label})`,
@@ -226,9 +265,7 @@ export function normalizeAndValidateOrderItems(
   return {
     lineItems,
     itemsSummary,
-    subtotalBrl,
-    discountBrl,
-    totalBrl,
+    ...orderTotals(lineItems, discountPercent),
     itemCount: lineItems.length,
   };
 }

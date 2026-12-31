@@ -6,6 +6,7 @@ import {
   Link2,
   MessageCircle,
 } from 'lucide-react';
+import { copyText } from '../lib/copyText.ts';
 import { buildStorefrontUrl } from '../lib/storeLink.ts';
 
 interface StorefrontLinkCardProps {
@@ -19,7 +20,9 @@ export const StorefrontLinkCard: React.FC<StorefrontLinkCardProps> = ({
   storeName,
   compact = false,
 }) => {
-  const [copied, setCopied] = useState(false);
+  const [copyResult, setCopyResult] = useState<'copied' | 'failed' | null>(null);
+  const copied = copyResult === 'copied';
+  const failedLabel = copyResult === 'failed' ? 'Não copiou: selecione o link' : 'Copiar link';
 
   const origin =
     typeof window !== 'undefined' && window.location.origin
@@ -29,23 +32,8 @@ export const StorefrontLinkCard: React.FC<StorefrontLinkCardProps> = ({
 
   const handleCopy = async () => {
     if (!shareUrl) return;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = shareUrl;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      try {
-        document.execCommand('copy');
-      } finally {
-        document.body.removeChild(textarea);
-      }
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2400);
+    setCopyResult((await copyText(shareUrl)) ? 'copied' : 'failed');
+    window.setTimeout(() => setCopyResult(null), 2400);
   };
 
   const whatsappHref = shareUrl
@@ -73,7 +61,7 @@ export const StorefrontLinkCard: React.FC<StorefrontLinkCardProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3 py-1.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
           >
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? 'Link copiado!' : 'Copiar link'}
+            {copied ? 'Link copiado!' : failedLabel}
           </button>
           <a
             href={shareUrl}
@@ -119,7 +107,7 @@ export const StorefrontLinkCard: React.FC<StorefrontLinkCardProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#3D4C20] px-3.5 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer whitespace-nowrap"
           >
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? 'Copiado!' : 'Copiar link'}
+            {copied ? 'Copiado!' : failedLabel}
           </button>
           <a
             href={whatsappHref}
