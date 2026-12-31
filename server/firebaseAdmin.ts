@@ -130,6 +130,21 @@ export interface SignedInRequest {
 /** Requisição em andamento. Conferir o login anota nela a conta, para o registro de acesso. */
 export const signedInRequest = new AsyncLocalStorage<SignedInRequest>();
 
+const REFUSED_TOKEN_CODES = new Set([
+  'auth/argument-error',
+  'auth/invalid-id-token',
+  'auth/id-token-expired',
+  'auth/id-token-revoked',
+  'auth/user-disabled',
+  'auth/user-not-found',
+]);
+
+/** O token não vale. A biblioteca usa o mesmo código quando não consegue baixar as chaves do Google: isso é falha nossa, não do token. */
+function isRefusedToken(err: unknown): boolean {
+  const { code = '', message = '' } = (err || {}) as { code?: string; message?: string };
+  return REFUSED_TOKEN_CODES.has(code) && !/^Error (?:fetching|while making) /.test(message);
+}
+
 export async function verifyBearerToken(
   authorizationHeader: string | undefined,
 ): Promise<DecodedIdToken> {
@@ -144,7 +159,11 @@ export async function verifyBearerToken(
     (err as Error & { statusCode?: number }).statusCode = 401;
     throw err;
   }
-  const decoded = await adminAuth.verifyIdToken(token);
+  const decoded = await adminAuth.verifyIdToken(token).catch((err: unknown) => {
+    // Erro novo, sem o código do Firebase: a tela recebe 401 e a mensagem abaixo.
+    if (isRefusedToken(err)) throw Object.assign(new Error('Seu acesso venceu. Entre de novo na sua conta.'), { statusCode: 401 });
+    throw err;
+  });
   const request = signedInRequest.getStore();
   if (request) request.uid = decoded.uid;
   return decoded;

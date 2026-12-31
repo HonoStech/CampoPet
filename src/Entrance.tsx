@@ -9,6 +9,7 @@ import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { useBrowserBack } from './hooks/useBrowserBack.ts';
 import type { Account } from './lib/account.ts';
 import { startPublicStoreCatalog } from './lib/apiClient.ts';
+import { classifyError } from './lib/errorHandling.ts';
 import { isPlanPaymentReturn, readContractingLink, worksInAStore } from './lib/contracting.ts';
 import { isCopyToClear, readSession, rememberSession } from './lib/session.ts';
 import { separateScreen } from './lib/screen.ts';
@@ -77,6 +78,9 @@ export default function Entrance() {
   const [accountStep, setAccountStep] = useState<'checking' | 'reading' | 'known'>(mayHaveAccount ? 'checking' : 'known');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
+  // Por que o cadastro de quem entrou não abriu.
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const readAccountAgain = useRef(() => {});
 
   const [isReturningToPlan] = useState(() => isPlanPaymentReturn(window.location.search));
   const [section, setSection] = useState<StoreSection>(isReturningToPlan ? 'billing' : 'dashboard');
@@ -120,6 +124,7 @@ export default function Entrance() {
       rememberSession(user !== null);
       setFirebaseUser(user);
       setAccount(null);
+      setAccountError(null);
       if (!user) {
         setAccountStep('known');
         if (!hasLeft) return;
@@ -128,6 +133,7 @@ export default function Entrance() {
         if (!openPage.current.contracting) window.location.reload();
         return;
       }
+      readAccountAgain.current = () => void onAccountChange(user);
       setAccountStep((step) => (step === 'checking' ? step : 'reading'));
       if (!openPage.current.contracting && !openPage.current.storefrontId) void downloadEarly(downloadPanel);
       try {
@@ -137,6 +143,8 @@ export default function Entrance() {
         setAccount(loaded);
         setDemo('none');
         setPlansOpen(false);
+      } catch (err) {
+        if (current === user) setAccountError(classifyError(err).userMessage);
       } finally {
         if (current === user) setAccountStep('known');
       }
@@ -264,6 +272,33 @@ export default function Entrance() {
       );
     }
     if (accountStep === 'reading') return <Loading text="Carregando..." />;
+    if (accountError) {
+      return (
+        <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#FAF6EC] p-6">
+          <BrandLogo size="lg" />
+          <div className="w-full max-w-md rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 text-center">
+            <h1 className="text-xl font-bold text-[#964427]">Não foi possível abrir sua conta</h1>
+            <p role="alert" className="mt-2 text-sm text-[#4E5C2E]">{accountError}</p>
+            <div className="mt-5 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => readAccountAgain.current()}
+                className="w-full rounded-lg bg-[#3D4C20] px-4 py-2.5 text-sm font-semibold text-[#FFFDF7] cursor-pointer"
+              >
+                Tentar de novo
+              </button>
+              <button
+                type="button"
+                onClick={() => void logOut()}
+                className="w-full rounded-lg border border-[#DFD6BE] px-4 py-2.5 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+              >
+                Sair da conta
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     if (!account) return <LoginScreen onOpenPlansInfo={() => setPlansOpen(true)} />;
     return (
       <Panel
@@ -286,6 +321,15 @@ export default function Entrance() {
 
   return (
     <ErrorBoundary>
+      {/* Na loja virtual, na contratação e nos planos a página continua aberta, com o aviso em cima. */}
+      {accountError && (storefrontId || contracting || plansOpen) && (
+        <div role="alert" className="flex flex-wrap items-center justify-center gap-3 bg-[#F8E9DF] px-4 py-2.5 text-sm text-[#964427]">
+          <span>Não foi possível abrir sua conta. {accountError}</span>
+          <button type="button" onClick={() => readAccountAgain.current()} className="font-semibold underline cursor-pointer">
+            Tentar de novo
+          </button>
+        </div>
+      )}
       <Suspense fallback={<Loading text={storefrontId ? 'Carregando catálogo da loja...' : 'Carregando...'} />}>{page()}</Suspense>
       {codeRequest && (
         <Suspense fallback={null}>

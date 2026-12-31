@@ -30,6 +30,7 @@ import { PaymentError } from '../paymentAdapters.ts';
 import { refundIssue, requestAnnualEnd, requestWithdrawal, stopAutomaticCharge } from '../planCancellation.ts';
 import { recordPlatformAction } from '../platformAudit.ts';
 import { createBoundedRateLimiter } from '../rateLimiter.ts';
+import { clientKey } from '../requestGuard.ts';
 import { addonsForPlan, confirmSimulatedInvoice } from '../saasBilling.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
@@ -134,7 +135,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   route('post', '/api/contracts', async (req, correlationId) => {
     const signer = await requireSigner(req, correlationId);
     // As duas contagens andam sempre: trocar de conta não zera a do endereço.
-    requireWithinLimit([perAccount.checkAndRecord(signer.uid), perAddress.checkAndRecord(req.ip || 'unknown')]);
+    requireWithinLimit([perAccount.checkAndRecord(signer.uid), perAddress.checkAndRecord(clientKey(req.ip))]);
     const body = bodyOf(req);
     const { contractId, invoice, checkoutMode } = await contractNewStore({
       signer,

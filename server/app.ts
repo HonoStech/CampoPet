@@ -34,6 +34,7 @@ import type {
   Product,
   ProductBatch,
   ProductVariant,
+  RecurringSubscription,
   RegisterCashMovement,
   RegisterSession,
   StockTransfer,
@@ -99,7 +100,7 @@ import { makeServerId } from './serverIds.ts';
 import { recordPlatformAction } from './platformAudit.ts';
 import { assertSecondFactor, hasSecondFactor, isSecondFactorRequired, saveSecondFactorRequired } from './platformSecurity.ts';
 import { sendPage, servePublicPages } from './publicPages.ts';
-import { blockSuspiciousRequests, limitRequestRate, rejectUnsafeBody } from './requestGuard.ts';
+import { blockSuspiciousRequests, clientKey, limitRequestRate, rejectUnsafeBody } from './requestGuard.ts';
 import { isStaticFilePath, serveImages, setImageCache } from './staticImages.ts';
 import { transferStock } from './stockTransfer.ts';
 import { categoriesRef, toCategories, writeCategories } from './storeCategories.ts';
@@ -304,8 +305,12 @@ async function identifyCaller(caller: DecodedIdToken, storeId: string, allowSusp
   };
 }
 
-/** A permissão vem do token da conta ou do cadastro ativo de administrador geral. Nenhum e-mail fixo dá acesso. */
+/**
+ * A permissão vem do token da conta ou do cadastro ativo de administrador geral. Nenhum e-mail fixo dá acesso.
+ * O token vale até 1 hora depois de o acesso ser tirado: o cadastro inativo recusa antes.
+ */
 function isSuperAdmin(caller: DecodedIdToken, profile: Partial<UserProfile> | null): boolean {
+  if (profile?.active === false) return false;
   return caller.super_admin === true || (profile?.active === true && profile.role === 'super_admin');
 }
 
@@ -1661,6 +1666,7 @@ export function createApiApp(): express.Express {
       const isOfflineReplay = soldAt !== null;
       const today = soldAt ? todayIsoDate(soldAt) : todayIsoDate();
 
+      let priceChanges: Array<{ variantId: string; name: string; salePrice: number }> = [];
       const txRes = await adminDb.runTransaction(async (tx) => {
         const idempSnap = await tx.get(idempRef);
         if (idempSnap.exists) {
@@ -1698,6 +1704,8 @@ export function createApiApp(): express.Express {
         }
 
         const credit = paymentMethod === 'crediario' ? await readCustomerCredit(adminDb, tx, storeId, customerId) : null;
+        const buyerRef = credit?.customerRef ?? (VALID_ID_RE.test(customerId) ? adminDb.doc(`stores/${storeId}/customers/${customerId}`) : null);
+        const buyer = credit ? credit.customer : buyerRef && ((await tx.get(buyerRef)).data() as { lastPurchaseAt?: string } | undefined);
         const reviews: string[] = [];
         if (credit && !credit.customer && !isOfflineReplay) {
           throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente do crediário não encontrado no cadastro.', 422);
@@ -1745,6 +1753,19 @@ export function createApiApp(): express.Express {
           }
           qtyMap.set(vid, roundQty3((qtyMap.get(vid) || 0) + q));
         }
+
+        // O cliente viu e pagou o preço da tela. Se ele mudou, o caixa confere o total novo antes de gravar.
+        priceChanges = [];
+        for (const vid of isOfflineReplay ? [] : qtyMap.keys()) {
+          const { productName, label, salePrice } = variantsById.get(vid)!;
+          const priceNow = roundBrl(salePrice);
+          const isChanged = items.some((item) => {
+            const shown = String(item.variantId).trim() === vid ? parseMoneyInput(item.unitPrice) : null;
+            return shown !== null && shown !== priceNow;
+          });
+          if (isChanged) priceChanges.push({ variantId: vid, name: `${productName} (${label})`, salePrice: priceNow });
+        }
+        if (priceChanges.length > 0) return null;
 
         const batchById = new Map(allBatches.map((b) => [b.id, b]));
         const lineItems: OrderLineItem[] = [];
@@ -1849,9 +1870,10 @@ export function createApiApp(): express.Express {
           }
           reviews.push(`Passou do limite de crédito do cliente (${detail}, venda ${formatBRL(totalBrl)}).`);
         }
-        if (credit?.customer) {
-          tx.update(credit.customerRef, {
-            creditBalance: roundBrl(credit.openBrl + totalBrl),
+        if (buyerRef && buyer) {
+          tx.update(buyerRef, {
+            ...(credit ? { creditBalance: roundBrl(credit.openBrl + totalBrl) } : {}),
+            ...(today > (buyer.lastPurchaseAt || '') ? { lastPurchaseAt: today } : {}),
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
@@ -1989,6 +2011,17 @@ export function createApiApp(): express.Express {
         };
       });
 
+      if (!txRes) {
+        const list = priceChanges.map((p) => `${p.name} agora custa ${formatBRL(p.salePrice)}`).join('; ');
+        res.status(409).json({
+          error: 'PRICE_CHANGED',
+          message: `O preço mudou: ${list}. A venda não foi gravada. Confira o novo total com o cliente e finalize de novo.`,
+          prices: priceChanges.map(({ variantId, salePrice }) => ({ variantId, salePrice })),
+          correlationId,
+        });
+        return;
+      }
+
       let fiscalDoc: FiscalDocument | null = null;
       let fiscalWarning = txRes.fiscalNotice || undefined;
       let isFiscalPending = false;
@@ -2125,6 +2158,22 @@ export function createApiApp(): express.Express {
         `stores/${storeId}/idempotencyKeys/${`${decoded.uid}_${idempotencyKey}`.slice(0, 128)}`,
       );
 
+      // O mesmo envio repetido dá o mesmo resumo; com qualquer dado trocado, dá outro.
+      const requestHash = crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify([
+            requestedItems.map((i) => `${i?.variantId}:${Number(i?.qty)}`).sort(),
+            fulfillmentType,
+            fulfillmentType === 'entrega' ? [rawAddress, deliveryFiscalAddress] : null,
+            customerDocument,
+            customerPhone,
+            paymentMethod,
+            isRecurring && frequencyDays,
+          ]),
+        )
+        .digest('hex');
+
       const uniqueVariantIds = Array.from(
         new Set(
           requestedItems
@@ -2141,18 +2190,26 @@ export function createApiApp(): express.Express {
       const txResult = await adminDb.runTransaction(async (tx) => {
         const idempSnap = await tx.get(idempRef);
         if (idempSnap.exists) {
-          const existingIdemp = idempSnap.data() as { orderId: string };
+          const existingIdemp = idempSnap.data() as { orderId: string; subscriptionId?: string | null; requestHash?: string };
           const existingOrderSnap = await tx.get(
             adminDb.doc(`stores/${storeId}/orders/${existingIdemp.orderId}`),
           );
           if (existingOrderSnap.exists) {
+            if (existingIdemp.requestHash && existingIdemp.requestHash !== requestHash) {
+              const { orderNumber: placedNumber } = existingOrderSnap.data() as StoreOrder;
+              throw new OrderValidationError(
+                'ORDER_ALREADY_PLACED',
+                `O pedido ${placedNumber} já foi feito, com os dados de antes da mudança. Confira em Meus Pedidos. Se quiser outro pedido, confirme a sacola de novo.`,
+                409,
+              );
+            }
             return {
               idempotentReplay: true,
               order: {
                 id: existingOrderSnap.id,
                 ...(existingOrderSnap.data() as Omit<StoreOrder, 'id'>),
               },
-              subscriptionId: null,
+              subscriptionId: existingIdemp.subscriptionId ?? null,
             };
           }
         }
@@ -2183,6 +2240,10 @@ export function createApiApp(): express.Express {
           }
         }
 
+        const lotSnaps = await Promise.all(
+          uniqueVariantIds.map((vid) => tx.get(adminDb.collection(`stores/${storeId}/batches`).where('variantId', '==', vid))),
+        );
+
         const pricing = normalizeAndValidateOrderItems(
           requestedItems,
           variantsById,
@@ -2193,8 +2254,15 @@ export function createApiApp(): express.Express {
             isRecurring,
             storePixDiscountPercent: pixDiscountPercent,
             storeRecurringDiscountPercent: recurringDiscountPercent,
+            // O pedido não baixa lote: a equipe escolhe qual sai na entrega. Aqui só conta o que está na validade.
+            lots: lotSnaps.flatMap((snap) => snap.docs.map((d) => ({ ...(d.data() as ProductBatch), id: d.id }))),
+            todayIso: today,
           },
         );
+        // A tela aberta antes desta conferência não manda o total.
+        if (body.expectedTotalBrl !== undefined && Number(body.expectedTotalBrl) !== pricing.totalBrl) {
+          throw new OrderValidationError('TOTAL_CHANGED', `O total do pedido agora é ${formatBRL(pricing.totalBrl)}. Confira a sacola e confirme de novo.`, 409);
+        }
 
         const orderId = makeServerId('ord');
         const orderRef = adminDb.doc(`stores/${storeId}/orders/${orderId}`);
@@ -2254,21 +2322,21 @@ export function createApiApp(): express.Express {
         };
         tx.set(orderRef, orderDoc);
 
-        let subscriptionId: string | null = null;
-        if (isRecurring && pricing.lineItems[0]) {
-          const first = pricing.lineItems[0];
-          const requestedPetName =
-            typeof body.petName === 'string' ? body.petName.trim().slice(0, 80) : '';
-          subscriptionId = makeServerId('sub');
-          tx.set(adminDb.doc(`stores/${storeId}/subscriptions/${subscriptionId}`), {
+        // Uma por item: o desconto da recorrente vale para a sacola toda.
+        const recurringItems = isRecurring ? pricing.lineItems : [];
+        const makeSubscriptionId = (index: number) => `sub_${orderId}_${index + 1}`;
+        const subscriptionId = recurringItems.length > 0 ? makeSubscriptionId(0) : null;
+        const requestedPetName = typeof body.petName === 'string' ? body.petName.trim().slice(0, 80) : '';
+        for (const [index, item] of recurringItems.entries()) {
+          tx.set(adminDb.doc(`stores/${storeId}/subscriptions/${makeSubscriptionId(index)}`), {
             customerUid: decoded.uid,
             customerName: customerLabel.slice(0, 140),
             petName: requestedPetName || (store.isDemo ? 'Thor' : ''),
-            variantId: first.variantId,
-            productName: first.productName.slice(0, 140),
-            variantLabel: first.label.slice(0, 60),
-            quantity: first.qty,
-            unitPriceBrl: first.unitPrice,
+            variantId: item.variantId,
+            productName: item.productName.slice(0, 140),
+            variantLabel: item.label.slice(0, 60),
+            quantity: item.qty,
+            unitPriceBrl: item.unitPrice,
             discountPercent: recurringDiscountPercent,
             frequencyDays,
             status: 'ativa',
@@ -2283,6 +2351,7 @@ export function createApiApp(): express.Express {
         tx.set(idempRef, {
           orderId,
           subscriptionId,
+          requestHash,
           uid: decoded.uid,
           totalBrl: pricing.totalBrl,
           createdAt: FieldValue.serverTimestamp(),
@@ -2306,6 +2375,8 @@ export function createApiApp(): express.Express {
         correlationId,
       });
     } catch (err) {
+      // O cliente vai reler o catálogo para ver o preço novo: a cópia em memória ainda pode ter o antigo.
+      if (err instanceof OrderValidationError && err.code === 'TOTAL_CHANGED') publicCatalogCache.invalidate(String(req.body.storeId).trim());
       sendErrorResponse(res, err, 'ORDER_CREATE_ERROR', 'Erro ao criar pedido.', correlationId);
     }
   });
@@ -2608,9 +2679,11 @@ export function createApiApp(): express.Express {
           access.store,
         );
 
-        await adminDb.runTransaction(async (tx) => {
-          const fresh = (await tx.get(entryRef)).data() as FinancialEntry;
-          if (fresh.status === 'pago') return;
+        const alreadyPaid = await adminDb.runTransaction(async (tx) => {
+          const fresh = (await tx.get(entryRef)).data() as FinancialEntry | undefined;
+          // A venda no fiado pode ter sido desfeita agora há pouco, e a conta sai junto.
+          if (!fresh) throw new OrderValidationError('ENTRY_NOT_FOUND', 'Esta conta não existe mais. Atualize a lista.', 404);
+          if (fresh.status === 'pago') return true;
           const saleRef =
             fresh.type === 'crediario' && VALID_ID_RE.test(fresh.saleId || '')
               ? adminDb.doc(`stores/${storeId}/orders/${fresh.saleId}`)
@@ -2663,8 +2736,9 @@ export function createApiApp(): express.Express {
               updatedAt: FieldValue.serverTimestamp(),
             });
           }
+          return false;
         });
-        res.status(200).json({ ok: true, entryId, status: 'pago', correlationId });
+        res.status(200).json({ ok: true, entryId, status: 'pago', alreadyPaid, correlationId });
       } catch (err) {
         sendErrorResponse(res, err, 'FINANCIAL_SETTLE_ERROR', 'Falha na baixa do título.', correlationId);
       }
@@ -2744,10 +2818,12 @@ export function createApiApp(): express.Express {
         targetStoreId?: string;
         variantId?: string;
         quantity?: number;
+        transferKey?: string;
       };
       const sourceStoreId = String(body.sourceStoreId || '').trim();
       const targetStoreId = String(body.targetStoreId || '').trim();
       const variantId = String(body.variantId || '').trim();
+      const transferKey = String(body.transferKey || '').trim();
       const qty = roundQty3(Number(body.quantity || 0));
 
       if (
@@ -2755,6 +2831,7 @@ export function createApiApp(): express.Express {
         !VALID_ID_RE.test(targetStoreId) ||
         sourceStoreId === targetStoreId ||
         !VALID_ID_RE.test(variantId) ||
+        (transferKey && !VALID_ID_RE.test(transferKey)) ||
         !(qty > 0)
       ) {
         res.status(400).json({ error: 'INVALID_TRANSFER_INPUT', message: 'Informe o produto, a loja de destino e a quantidade.', correlationId });
@@ -2790,6 +2867,7 @@ export function createApiApp(): express.Express {
         variantId,
         quantity: qty,
         actor: { uid: decoded.uid, name: access.displayName },
+        transferKey,
       });
       publicCatalogCache.invalidate(sourceStoreId);
       publicCatalogCache.invalidate(targetStoreId);
@@ -2813,8 +2891,7 @@ export function createApiApp(): express.Express {
   app.get('/api/public/stores/:storeId/catalog', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
-      const rate = publicCatalogRateLimiter.checkAndRecord(ip);
+      const rate = publicCatalogRateLimiter.checkAndRecord(clientKey(req.ip));
       if (!rate.allowed) {
         res.setHeader('Retry-After', String(rate.retryAfterSec));
         res.status(429).json({
@@ -2961,6 +3038,79 @@ export function createApiApp(): express.Express {
     }
   });
 
+  /** O que o cliente vê da própria compra recorrente. */
+  const subscriptionForCustomer = ({ customerUid: _uid, createdAt: _createdAt, updatedAt: _updatedAt, ...sub }: RecurringSubscription) => sub;
+
+  // As regras do banco não deixam o cliente da loja virtual ler nem mudar as recorrentes: ele passa por aqui.
+  app.get('/api/stores/:storeId/my-subscriptions', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const decoded = await verifyBearerToken(req.headers.authorization);
+      const storeId = String(req.params.storeId || '').trim();
+      if (!VALID_ID_RE.test(storeId)) {
+        res.status(400).json({ error: 'INVALID_STORE_ID', correlationId });
+        return;
+      }
+      await resolveStorefrontCustomerAccess(decoded, storeId);
+      const snap = await adminDb.collection(`stores/${storeId}/subscriptions`).where('customerUid', '==', decoded.uid).get();
+      const subscriptions = snap.docs
+        .map((d) => subscriptionForCustomer({ ...(d.data() as RecurringSubscription), id: d.id }))
+        .sort((a, b) => Number(a.status === 'cancelada') - Number(b.status === 'cancelada') || a.nextDeliveryDate.localeCompare(b.nextDeliveryDate));
+      res.status(200).json({ ok: true, subscriptions, correlationId });
+    } catch (err) {
+      sendErrorResponse(res, err, 'MY_SUBSCRIPTIONS_ERROR', 'Erro ao consultar suas compras recorrentes.', correlationId);
+    }
+  });
+
+  app.post('/api/stores/:storeId/my-subscriptions/:subscriptionId', async (req: RequestWithCorrelation, res: Response) => {
+    const correlationId = req.correlationId || newCorrelationId();
+    try {
+      const decoded = await verifyBearerToken(req.headers.authorization);
+      const storeId = String(req.params.storeId || '').trim();
+      const subscriptionId = String(req.params.subscriptionId || '').trim();
+      const { status, frequencyDays, nextDeliveryDate, ...unknown } = (req.body || {}) as Record<string, unknown>;
+      const today = todayIsoDate();
+      const isDateOk =
+        typeof nextDeliveryDate === 'string' &&
+        isRealIsoDate(nextDeliveryDate) &&
+        nextDeliveryDate >= today &&
+        nextDeliveryDate <= addDaysIsoDate(today, 180);
+      const changes = {
+        ...(status !== undefined ? { status } : {}),
+        ...(frequencyDays !== undefined ? { frequencyDays } : {}),
+        ...(nextDeliveryDate !== undefined ? { nextDeliveryDate } : {}),
+      };
+      if (
+        !VALID_ID_RE.test(storeId) ||
+        !VALID_ID_RE.test(subscriptionId) ||
+        Object.keys(unknown).length > 0 ||
+        Object.keys(changes).length === 0 ||
+        (status !== undefined && !['ativa', 'pausada', 'cancelada'].includes(String(status))) ||
+        (frequencyDays !== undefined && ![15, 30, 45, 60].includes(frequencyDays as number)) ||
+        (nextDeliveryDate !== undefined && !isDateOk)
+      ) {
+        res.status(400).json({ error: 'INVALID_INPUT', message: 'Confira a mudança pedida na compra recorrente.', correlationId });
+        return;
+      }
+      await resolveStorefrontCustomerAccess(decoded, storeId);
+
+      const ref = adminDb.doc(`stores/${storeId}/subscriptions/${subscriptionId}`);
+      await adminDb.runTransaction(async (tx) => {
+        const current = (await tx.get(ref)).data() as RecurringSubscription | undefined;
+        if (!current || current.customerUid !== decoded.uid) {
+          throw new OrderValidationError('SUBSCRIPTION_NOT_FOUND', 'Compra recorrente não encontrada.', 404);
+        }
+        if (current.status === 'cancelada') {
+          throw new OrderValidationError('SUBSCRIPTION_CANCELLED', 'Esta compra recorrente foi cancelada. Para voltar, marque a opção na sacola em um novo pedido.', 409);
+        }
+        tx.update(ref, { ...changes, updatedAt: FieldValue.serverTimestamp() });
+      });
+      res.status(200).json({ ok: true, correlationId });
+    } catch (err) {
+      sendErrorResponse(res, err, 'SUBSCRIPTION_UPDATE_ERROR', 'Erro ao mudar a compra recorrente.', correlationId);
+    }
+  });
+
   // Rate limit em memória limitada para formulário comercial público (máx. 5 envios / 15 min por IP)
   const contactLeadRateLimiter = createBoundedRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -3031,7 +3181,7 @@ export function createApiApp(): express.Express {
   app.post('/api/public/contact-lead', async (req: RequestWithCorrelation, res: Response) => {
     const correlationId = req.correlationId || newCorrelationId();
     try {
-      const rate = contactLeadRateLimiter.checkAndRecord(req.ip || 'unknown');
+      const rate = contactLeadRateLimiter.checkAndRecord(clientKey(req.ip));
       if (!rate.allowed) {
         res.setHeader('Retry-After', String(rate.retryAfterSec));
         res.status(429).json({
@@ -3261,68 +3411,74 @@ export function createApiApp(): express.Express {
       let resetIntegrationsCount = 0;
       let revokedApiKeysCount = 0;
 
-      const storesSnap = await adminDb.collection('stores').get();
-      for (const storeDoc of storesSnap.docs) {
-        const secretPaths = [
-          `stores/${storeDoc.id}/secrets/mercadopago`,
-          `stores/${storeDoc.id}/private_secrets/payments`,
-        ];
-        // Chaves do emissor de notas antigo. O certificado A1 da loja não é chave de API e fica guardado.
-        const legacyFiscal = adminDb.doc(`stores/${storeDoc.id}/private_secrets/fiscal`);
-        if ((await legacyFiscal.get()).exists) {
-          const legacyFields = ['apiKeyEncrypted', 'apiSecretEncrypted', 'cscEncrypted', 'cscTokenEncrypted'];
-          await legacyFiscal.update(Object.fromEntries(legacyFields.map((field) => [field, FieldValue.delete()])));
-        }
-        for (const sp of secretPaths) {
-          const ref = adminDb.doc(sp);
-          const snap = await ref.get();
-          if (snap.exists) {
-            await ref.delete();
-            clearedSecretsCount += 1;
+      let isComplete = false;
+      try {
+        const storesSnap = await adminDb.collection('stores').get();
+        for (const storeDoc of storesSnap.docs) {
+          const secretPaths = [
+            `stores/${storeDoc.id}/secrets/mercadopago`,
+            `stores/${storeDoc.id}/private_secrets/payments`,
+          ];
+          // Chaves do emissor de notas antigo. O certificado A1 da loja não é chave de API e fica guardado.
+          const legacyFiscal = adminDb.doc(`stores/${storeDoc.id}/private_secrets/fiscal`);
+          if ((await legacyFiscal.get()).exists) {
+            const legacyFields = ['apiKeyEncrypted', 'apiSecretEncrypted', 'cscEncrypted', 'cscTokenEncrypted'];
+            await legacyFiscal.update(Object.fromEntries(legacyFields.map((field) => [field, FieldValue.delete()])));
+          }
+          for (const sp of secretPaths) {
+            const ref = adminDb.doc(sp);
+            const snap = await ref.get();
+            if (snap.exists) {
+              await ref.delete();
+              clearedSecretsCount += 1;
+            }
+          }
+
+          const integRef = adminDb.doc(`stores/${storeDoc.id}/settings/integrations`);
+          const integSnap = await integRef.get();
+          if (integSnap.exists) {
+            await integRef.update({
+              mpConnected: false,
+              mpPublicKey: '',
+              mpMaskedAccessToken: '',
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            resetIntegrationsCount += 1;
           }
         }
 
-        const integRef = adminDb.doc(`stores/${storeDoc.id}/settings/integrations`);
-        const integSnap = await integRef.get();
-        if (integSnap.exists) {
-          await integRef.update({
-            mpConnected: false,
-            mpPublicKey: '',
-            mpMaskedAccessToken: '',
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-          resetIntegrationsCount += 1;
+        const orgsSnap = await adminDb.collection('organizations').get();
+        for (const orgDoc of orgsSnap.docs) {
+          const keysSnap = await adminDb
+            .collection(`organizations/${orgDoc.id}/apiKeys`)
+            .where('active', '==', true)
+            .get();
+          for (const keyDoc of keysSnap.docs) {
+            await keyDoc.ref.update({
+              active: false,
+              revokedAt: FieldValue.serverTimestamp(),
+              revokedByUid: decoded.uid,
+            });
+            revokedApiKeysCount += 1;
+          }
         }
+        isComplete = true;
+      } finally {
+        // O que já foi apagado fica na trilha, mesmo quando a limpeza para no meio.
+        logStructured('warn', 'super_admin.api_keys_reset', correlationId, {
+          actorUid: decoded.uid,
+          isComplete,
+          clearedSecretsCount,
+          resetIntegrationsCount,
+          revokedApiKeysCount,
+        });
+        await recordPlatformAction(decoded, {
+          action: 'platform.api_keys_reset',
+          entityType: 'platform',
+          entityId: 'api_keys',
+          summary: `${isComplete ? '' : 'Interrompido por falha. '}Chaves apagadas: ${clearedSecretsCount} cofres de pagamento, ${resetIntegrationsCount} integrações e ${revokedApiKeysCount} chaves de API`,
+        });
       }
-
-      const orgsSnap = await adminDb.collection('organizations').get();
-      for (const orgDoc of orgsSnap.docs) {
-        const keysSnap = await adminDb
-          .collection(`organizations/${orgDoc.id}/apiKeys`)
-          .where('active', '==', true)
-          .get();
-        for (const keyDoc of keysSnap.docs) {
-          await keyDoc.ref.update({
-            active: false,
-            revokedAt: FieldValue.serverTimestamp(),
-            revokedByUid: decoded.uid,
-          });
-          revokedApiKeysCount += 1;
-        }
-      }
-
-      logStructured('warn', 'super_admin.api_keys_reset', correlationId, {
-        actorUid: decoded.uid,
-        clearedSecretsCount,
-        resetIntegrationsCount,
-        revokedApiKeysCount,
-      });
-      await recordPlatformAction(decoded, {
-        action: 'platform.api_keys_reset',
-        entityType: 'platform',
-        entityId: 'api_keys',
-        summary: `Chaves apagadas: ${clearedSecretsCount} cofres de pagamento, ${resetIntegrationsCount} integrações e ${revokedApiKeysCount} chaves de API`,
-      });
 
       res.status(200).json({
         ok: true,

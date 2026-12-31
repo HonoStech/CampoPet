@@ -42,6 +42,7 @@ import type {
   PlanId,
   PurchaseAnswer,
   PurchasePreview,
+  RecurringSubscription,
   RegisterSession,
   SettlePayment,
   SanitizedFiscalConfigDTO,
@@ -66,7 +67,18 @@ import type {
   UserRole,
 } from '../types/domain.ts';
 import { encodeSelection, type PlanPaymentMethod, type PlanQuote, type PlanSelection } from './contracting.ts';
+import type { PriceChange } from './pdvCart.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
+
+/** O preço mudou com o item no cupom: a venda não foi gravada. */
+export class PriceChangedError extends AppOperationalError {
+  readonly prices: PriceChange[];
+
+  constructor(message: string, correlationId: string, prices: PriceChange[]) {
+    super({ message, userMessage: message, category: 'conflict', correlationId, statusCode: 409, code: 'PRICE_CHANGED' });
+    this.prices = prices;
+  }
+}
 
 export class ApiEntitlementError extends AppOperationalError {
   declare readonly code: string;
@@ -112,6 +124,8 @@ export interface ServerOrderRequestPayload {
   isRecurring: boolean;
   frequencyDays: number;
   idempotencyKey: string;
+  /** O total que o cliente viu: o servidor recusa se for outro. */
+  expectedTotalBrl: number;
 }
 
 export interface ServerOrderResponse {
@@ -207,10 +221,12 @@ async function apiFetch<T>(
     addonId?: AddonId;
     current?: number;
     limit?: number;
+    prices?: PriceChange[];
   };
 
   if (!response.ok) {
     const serverCid = data.correlationId || correlationId;
+    if (data.error === 'PRICE_CHANGED' && data.prices) throw new PriceChangedError(data.message || '', serverCid, data.prices);
     if (
       response.status === 403 &&
       (data.error === 'PLAN_LIMIT_EXCEEDED' ||
@@ -282,13 +298,14 @@ export function startPublicStoreCatalog(storeId: string): void {
   startedCatalog = { storeId, catalog };
 }
 
-export function fetchPublicStoreCatalog(storeId: string): ReturnType<typeof requestPublicStoreCatalog> {
+/** `fresh` não aproveita a cópia do navegador: quem acabou de comprar, ou viu o preço mudar, precisa do catálogo de agora. */
+export function fetchPublicStoreCatalog(storeId: string, fresh = false): ReturnType<typeof requestPublicStoreCatalog> {
   const started = startedCatalog;
   startedCatalog = null;
-  return started?.storeId === storeId ? started.catalog : requestPublicStoreCatalog(storeId);
+  return started?.storeId === storeId && !fresh ? started.catalog : requestPublicStoreCatalog(storeId, fresh);
 }
 
-async function requestPublicStoreCatalog(storeId: string): Promise<{
+async function requestPublicStoreCatalog(storeId: string, fresh = false): Promise<{
   store: {
     id: string;
     name: string;
@@ -301,7 +318,10 @@ async function requestPublicStoreCatalog(storeId: string): Promise<{
   variants: import('../types/domain.ts').ProductVariant[];
 }> {
   // Sem cabeçalho próprio: com ele, o navegador não aproveita o pedido que a página já fez (`server/publicPages.ts`).
-  const response = await fetch(`/api/public/stores/${encodeURIComponent(storeId)}/catalog`, { signal: AbortSignal.timeout(12_000) });
+  const response = await fetch(`/api/public/stores/${encodeURIComponent(storeId)}/catalog`, {
+    signal: AbortSignal.timeout(12_000),
+    ...(fresh ? { cache: 'no-cache' as const } : {}),
+  });
   const data = (await response.json().catch(() => ({}))) as {
     ok?: boolean;
     message?: string;
@@ -339,6 +359,22 @@ export function fetchMyStoreOrders(
 ): Promise<{ ok: boolean; orders: StoreOrder[]; correlationId: string }> {
   return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/my-orders`, {
     method: 'GET',
+  });
+}
+
+/** Compras recorrentes do próprio cliente na loja virtual. */
+export function fetchMyStoreSubscriptions(storeId: string): Promise<{ subscriptions: RecurringSubscription[] }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/my-subscriptions`, { method: 'GET' });
+}
+
+export function updateMyStoreSubscription(
+  storeId: string,
+  subscriptionId: string,
+  changes: Partial<Pick<RecurringSubscription, 'status' | 'frequencyDays' | 'nextDeliveryDate'>>,
+): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/stores/${encodeURIComponent(storeId)}/my-subscriptions/${encodeURIComponent(subscriptionId)}`, {
+    method: 'POST',
+    body: changes,
   });
 }
 
@@ -639,7 +675,7 @@ export function settleFinancialEntryViaServer(
   entryId: string,
   storeId: string,
   payment: SettlePayment,
-): Promise<{ ok: boolean; entryId: string; status: 'pago' }> {
+): Promise<{ ok: boolean; entryId: string; status: 'pago'; /** Outra pessoa já tinha dado baixa. */ alreadyPaid: boolean }> {
   return apiFetch(`/api/financial/entries/${encodeURIComponent(entryId)}/settle`, {
     method: 'POST',
     body: { storeId, ...payment },
@@ -664,6 +700,8 @@ export function createStockTransferViaServer(payload: {
   targetStoreId: string;
   variantId: string;
   quantity: number;
+  /** Uma por tentativa: o servidor não repete a transferência com a mesma chave. */
+  transferKey: string;
 }): Promise<{ ok: boolean; transferId: string }> {
   return apiFetch('/api/pro/stock-transfer', {
     method: 'POST',

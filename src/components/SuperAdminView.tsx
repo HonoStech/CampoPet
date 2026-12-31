@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { doc, serverTimestamp, writeBatch, type WriteBatch } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, writeBatch, type WriteBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   Building2,
@@ -35,6 +35,9 @@ import { CityPicker, EMPTY_CITY, cityLabel } from './CityPicker.tsx';
 import { ContractingAdminPanel } from './contracting/ContractingAdminPanel.tsx';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
+import { countLabel } from '../lib/pagedList.ts';
+import { statusAfterReactivation, statusFromForm } from '../lib/storeStatus.ts';
+import type { PlatformList, usePlatformLists } from '../hooks/usePlatformLists.ts';
 import { formatCnpj } from '../lib/fiscalIdentifiers.ts';
 import { maskEmail, maskPhone } from '../lib/masking.ts';
 import { usePrivacy } from './Privacy.tsx';
@@ -48,6 +51,7 @@ import {
   ROLE_LABELS,
   STORE_PLAN_LABELS,
   STORE_STATUS_LABELS,
+  type OrganizationSubscription,
   type StoreInvite,
   type StorePlan,
   type StoreStatus,
@@ -60,6 +64,8 @@ interface SuperAdminViewProps {
   stores: StoreTenant[];
   invites: StoreInvite[];
   usersList: UserProfile[];
+  /** O que falta carregar das listas, e por que falhou. */
+  paging?: Pick<ReturnType<typeof usePlatformLists>, 'hasMore' | 'loadingMore' | 'loadMore' | 'error'>;
   actorUid: string;
   onRefresh: () => Promise<void>;
   onOpenDemoStore: () => Promise<void>;
@@ -68,6 +74,13 @@ interface SuperAdminViewProps {
 }
 
 type SuperTab = 'stores' | 'access' | 'contracting' | 'campopet' | 'security';
+
+const ALL_LOADED: NonNullable<SuperAdminViewProps['paging']> = {
+  hasMore: { stores: false, invites: false, users: false },
+  loadingMore: null,
+  loadMore: async () => undefined,
+  error: null,
+};
 
 const EMPTY_STORE_FORM = {
   name: '',
@@ -85,12 +98,14 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   stores,
   invites,
   usersList,
+  paging = ALL_LOADED,
   actorUid,
   onRefresh,
   onOpenDemoStore,
   onOpenCustomerDemo,
   openingDemo,
 }) => {
+  const { hasMore } = paging;
   const privacy = usePrivacy();
   const [activeTab, setActiveTab] = useState<SuperTab>('stores');
   // Sem o código obrigatório, o banco não entrega as lojas: a pessoa cai na aba em que resolve isso.
@@ -161,6 +176,24 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     );
   });
 
+  /** Aviso de lista cortada, com o botão que traz o resto. */
+  const moreButton = (list: PlatformList, count: number, noun: string, note = '') =>
+    hasMore[list] && (
+      <div className="mt-3 flex flex-wrap items-center justify-center gap-3 text-xs text-[#4E5C2E]">
+        <span>
+          Só {count} {noun} na tela. Há mais.{note}
+        </span>
+        <button
+          type="button"
+          disabled={paging.loadingMore !== null}
+          onClick={() => void paging.loadMore(list)}
+          className="rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-1.5 font-medium text-[#2C3618] hover:bg-[#F1EBDB] disabled:opacity-60 cursor-pointer"
+        >
+          {paging.loadingMore === list ? 'Carregando...' : 'Carregar mais'}
+        </button>
+      </div>
+    );
+
   const openNewStoreModal = () => {
     setEditingStore(null);
     setStoreForm(EMPTY_STORE_FORM);
@@ -211,21 +244,20 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     try {
       if (editingStore) {
         const batch = writeBatch(db);
+        const changedStatus = statusFromForm(editingStore.status, storeForm.status);
         batch.update(doc(db, 'stores', editingStore.id), {
           name,
-          status: storeForm.status,
-          plan: storeForm.plan,
+          ...changedStatus,
           ownerName,
           ownerEmail,
           contactPhone,
-          maxUsers,
           updatedAt: serverTimestamp(),
         });
         addPlatformAudit(batch, {
           action: 'store.update',
           entityType: 'store',
           entityId: editingStore.id,
-          summary: `Cadastro de "${name}": plano ${STORE_PLAN_LABELS[storeForm.plan]}, situação ${STORE_STATUS_LABELS[storeForm.status]}, até ${maxUsers} pessoa(s)`,
+          summary: `Cadastro de "${name}" alterado, situação ${STORE_STATUS_LABELS[changedStatus.status ?? editingStore.status]}`,
         });
         await batch.commit();
         setFeedback(`Unidade "${name}" atualizada com sucesso.`);
@@ -292,22 +324,29 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     });
   };
 
+  const readStatusToRestore = async (store: StoreTenant): Promise<StoreStatus> => {
+    if (!store.organizationId) return statusAfterReactivation(undefined);
+    const subscription = await getDoc(doc(db, 'organizations', store.organizationId, 'subscriptions', 'current'));
+    return statusAfterReactivation(subscription.data() as OrganizationSubscription | undefined);
+  };
+
   const handleToggleStoreStatus = async (store: StoreTenant) => {
     setErrorMsg(null);
     setFeedback(null);
-    const nextStatus: StoreStatus =
-      store.status === 'suspended' ? 'active' : 'suspended';
+    const isSuspending = store.status !== 'suspended';
     // O contrato promete explicar o motivo e dar prazo (cláusula 19.2).
     const reason =
-      nextStatus === 'suspended'
+      isSuspending
         ? (window.prompt(`Por que suspender "${store.name}"? Escreva o motivo e o prazo para corrigir. O proprietário lê este texto.`) ?? '').trim()
         : '';
-    if (nextStatus === 'suspended' && reason.length < 10) {
+    if (isSuspending && reason.length < 10) {
       setErrorMsg('A loja não foi suspensa. Escreva o motivo e o prazo para corrigir.');
       return;
     }
     setSaving(true);
     try {
+      const nextStatus = isSuspending ? 'suspended' : await readStatusToRestore(store);
+      const reactivated = `reativada, com a situação "${STORE_STATUS_LABELS[nextStatus]}"`;
       const batch = writeBatch(db);
       batch.update(doc(db, 'stores', store.id), {
         status: nextStatus,
@@ -318,13 +357,13 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         action: 'store.status',
         entityType: 'store',
         entityId: store.id,
-        summary: nextStatus === 'suspended' ? `Loja "${store.name}" suspensa: ${reason}` : `Loja "${store.name}" reativada`,
+        summary: isSuspending ? `Loja "${store.name}" suspensa: ${reason}` : `Loja "${store.name}" ${reactivated}`,
       });
       await batch.commit();
       setFeedback(
-        nextStatus === 'suspended'
+        isSuspending
           ? `Unidade "${store.name}" suspensa.`
-          : `Unidade "${store.name}" reativada.`,
+          : `Unidade "${store.name}" ${reactivated}.`,
       );
       await onRefresh();
     } catch (err) {
@@ -547,6 +586,16 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         </div>
       )}
 
+      {/* Na aba Segurança a pessoa resolve a falta do código, que é o motivo mais comum desta falha. */}
+      {paging.error && activeTab !== 'security' && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#B55835]/30 bg-[#F8E9DF] px-4 py-3 text-sm text-[#964427]">
+          <span>Não foi possível carregar as listas. {paging.error}</span>
+          <button type="button" onClick={() => void onRefresh()} className="font-semibold underline cursor-pointer">
+            Tentar de novo
+          </button>
+        </div>
+      )}
+
       {/* Loja Demonstracao para apresentacao comercial */}
       <div className="flex flex-col gap-4 rounded-xl border border-[#556B2F]/40 bg-[#FFFDF7] p-5 sm:flex-row sm:items-center sm:justify-between">
         <div className="space-y-1">
@@ -599,7 +648,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
           <p className="text-xs font-medium text-[#4E5C2E]">Lojas cadastradas</p>
           <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
-            {realStores.length}
+            {countLabel(realStores.length, hasMore.stores)}
           </p>
           <p className="mt-1 text-xs text-[#4E5C2E]">Unidades assinantes</p>
         </div>
@@ -607,7 +656,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
           <p className="text-xs font-medium text-[#4E5C2E]">Lojas ativas</p>
           <p className="mt-2 text-2xl font-bold text-[#3D4C20] tabular-nums">
-            {activeStoresCount}
+            {countLabel(activeStoresCount, hasMore.stores)}
           </p>
           <p className="mt-1 text-xs text-[#4E5C2E]">Operando normalmente</p>
         </div>
@@ -615,7 +664,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
           <p className="text-xs font-medium text-[#4E5C2E]">Em teste ou suspensas</p>
           <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
-            {trialOrSuspendedCount}
+            {countLabel(trialOrSuspendedCount, hasMore.stores)}
           </p>
           <p className="mt-1 text-xs text-[#4E5C2E]">Acompanhamento comercial</p>
         </div>
@@ -623,10 +672,10 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
         <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
           <p className="text-xs font-medium text-[#4E5C2E]">Usuários e convites</p>
           <p className="mt-2 text-2xl font-bold text-[#2C3618] tabular-nums">
-            {storeUsers.length}
+            {countLabel(storeUsers.length, hasMore.users)}
           </p>
           <p className="mt-1 text-xs text-[#4E5C2E] tabular-nums">
-            {activeInvitesCount} convites ativos
+            {countLabel(activeInvitesCount, hasMore.invites)} convites ativos
           </p>
         </div>
       </div>
@@ -643,7 +692,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           }`}
         >
           <Building2 className="h-3.5 w-3.5" />
-          Lojas usuárias ({realStores.length})
+          Lojas usuárias ({countLabel(realStores.length, hasMore.stores)})
         </button>
         <button
           type="button"
@@ -723,7 +772,11 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
             </select>
           </div>
 
-          {filteredStores.length === 0 ? (
+          {filteredStores.length === 0 && (paging.error || realStores.length > 0 || hasMore.stores) ? (
+            <p className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
+              {paging.error ? 'As lojas não carregaram.' : 'Nenhuma loja encontrada com essa busca.'}
+            </p>
+          ) : filteredStores.length === 0 ? (
             <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center">
               <Store className="mx-auto h-8 w-8 text-[#687745]" />
               <p className="mt-2 text-sm font-semibold text-[#2C3618]">
@@ -860,6 +913,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
               })}
             </div>
           )}
+          {moreButton('stores', stores.length, 'lojas', ' A busca só olha as que estão na tela.')}
         </div>
       )}
 
@@ -950,11 +1004,11 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
           {/* Convites emitidos */}
           <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
             <h2 className="text-base font-semibold text-[#2C3618]">
-              Convites por e-mail ({invites.length})
+              Convites por e-mail ({countLabel(invites.length, hasMore.invites)})
             </h2>
             {invites.length === 0 ? (
               <p className="mt-3 text-xs text-[#4E5C2E]">
-                Nenhum convite criado até o momento.
+                {paging.error ? 'Os convites não carregaram.' : 'Nenhum convite criado até o momento.'}
               </p>
             ) : (
               <div className="mt-4 overflow-x-auto">
@@ -999,16 +1053,17 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                 </table>
               </div>
             )}
+            {moreButton('invites', invites.length, 'convites')}
           </div>
 
           {/* Contas já registradas */}
           <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5">
             <h2 className="text-base font-semibold text-[#2C3618]">
-              Usuários vinculados ({storeUsers.length})
+              Usuários vinculados ({countLabel(storeUsers.length, hasMore.users)})
             </h2>
             {storeUsers.length === 0 ? (
               <p className="mt-3 text-xs text-[#4E5C2E]">
-                Nenhum usuário de loja entrou no sistema ainda.
+                {paging.error ? 'Os usuários não carregaram.' : 'Nenhum usuário de loja nesta lista.'}
               </p>
             ) : (
               <div className="mt-4 overflow-x-auto">
@@ -1087,6 +1142,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                 </table>
               </div>
             )}
+            {moreButton('users', usersList.length, 'contas')}
           </div>
         </div>
       )}
@@ -1397,6 +1453,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     Plano
                   </label>
                   <select
+                    disabled={editingStore !== null}
                     value={storeForm.plan}
                     onChange={(e) =>
                       setStoreForm({
@@ -1422,6 +1479,9 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                   <label className="block text-xs font-medium text-[#4E5C2E]">
                     Status
                   </label>
+                  {editingStore?.status === 'suspended' ? (
+                    <span className="mt-2 block text-sm text-[#2C3618]">Suspensa. Para voltar, use o botão Reativar.</span>
+                  ) : (
                   <select
                     value={storeForm.status}
                     onChange={(e) =>
@@ -1434,8 +1494,8 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                   >
                     <option value="trial">Em teste (20 dias Essential)</option>
                     <option value="active">Ativa</option>
-                    <option value="suspended">Suspensa</option>
                   </select>
+                  )}
                 </div>
 
                 <div className="sm:col-span-2">
@@ -1446,6 +1506,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                     type="number"
                     min={1}
                     max={500}
+                    disabled={editingStore !== null}
                     value={storeForm.maxUsers}
                     onChange={(e) =>
                       setStoreForm({
@@ -1453,8 +1514,13 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                         maxUsers: Number(e.target.value),
                       })
                     }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618] tabular-nums"
+                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm text-[#2C3618] tabular-nums disabled:opacity-60"
                   />
+                  {editingStore && (
+                    <p className="mt-1 text-xs text-[#4E5C2E]">
+                      O plano e o limite de usuários vêm da assinatura. Para mudar, o proprietário usa a tela Meu Plano.
+                    </p>
+                  )}
                 </div>
               </div>
 

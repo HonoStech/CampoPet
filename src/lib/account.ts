@@ -74,9 +74,14 @@ async function readAccount(user: User): Promise<Omit<Account, 'user'>> {
     inviteId: raw.inviteId || '',
     active: raw.active ?? true,
   };
-  if (hasSuperAdminClaim && (profile.role !== 'super_admin' || profile.storeId !== '')) {
-    await updateDoc(userRef, { ...SUPER_ADMIN, updatedAt: serverTimestamp() });
-    return { profile: { ...profile, ...SUPER_ADMIN }, inviteError };
+  if (hasSuperAdminClaim && profile.active && (profile.role !== 'super_admin' || profile.storeId !== '')) {
+    // O token guardado vale até 1 hora depois de o acesso ser tirado. Só um token novo confirma a permissão.
+    const fresh = await user.getIdTokenResult(true).catch(() => null);
+    if (fresh?.claims.super_admin === true) {
+      await updateDoc(userRef, { ...SUPER_ADMIN, updatedAt: serverTimestamp() });
+      return { profile: { ...profile, ...SUPER_ADMIN }, inviteError };
+    }
+    return { profile, inviteError };
   }
   if (profile.role === 'customer' || !profile.active) {
     return { profile: (await acceptOpenInvite(profile.inviteId)) ?? profile, inviteError };

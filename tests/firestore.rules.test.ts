@@ -924,4 +924,24 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
       await setRequired(false);
     }
   });
+
+  it('ACESSO TIRADO: o administrador geral desativado perde os poderes, mesmo com o token antigo', async () => {
+    const email = 'exadmin@campopet.example';
+    const db = testEnv.authenticatedContext('ex_super', { email, email_verified: true, super_admin: true }).firestore();
+    const profile = { uid: 'ex_super', email, displayName: 'Ex Admin', storeId: '', inviteId: '', createdAt: Timestamp.now(), updatedAt: Timestamp.now() };
+    const setProfile = (changes: { role: string; active: boolean }) =>
+      testEnv.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), 'users', 'ex_super'), { ...profile, ...changes }));
+
+    await setProfile({ role: 'super_admin', active: true });
+    await assertSucceeds(getDocs(collection(db, 'storeInvites')));
+
+    await setProfile({ role: 'customer', active: false });
+    await assertFails(getDocs(collection(db, 'storeInvites')));
+    await assertFails(getDocs(collection(db, 'users')));
+    await assertFails(updateDoc(doc(db, 'users', 'ex_super'), { role: 'super_admin', active: true, updatedAt: serverTimestamp() }));
+
+    // Quem recebeu a permissão agora, com o cadastro ativo, ainda é promovido na primeira entrada.
+    await setProfile({ role: 'customer', active: true });
+    await assertSucceeds(updateDoc(doc(db, 'users', 'ex_super'), { role: 'super_admin', active: true, updatedAt: serverTimestamp() }));
+  });
 });
