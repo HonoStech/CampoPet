@@ -4,13 +4,12 @@ import {
   limit,
   orderBy,
   query,
-  startAfter,
   where,
-  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
-import { trackedGetDocs, trackedOnSnapshot } from '../lib/queryMetrics.ts';
+import { findArrivedOrders } from '../lib/orderWindow.ts';
+import { trackedOnSnapshot } from '../lib/queryMetrics.ts';
 import { sortNewestOrders } from '../lib/utils.ts';
 import { DEMO_STORE_ID, type StoreOrder } from '../types/domain.ts';
 
@@ -28,6 +27,8 @@ interface UseOrdersListenerOptions {
   onActionError: (msg: string) => void;
 }
 
+const PAGE = 25;
+
 export function useOrdersListener({
   authReady,
   firebaseUid,
@@ -41,15 +42,18 @@ export function useOrdersListener({
   onActionError,
 }: UseOrdersListenerOptions) {
   const [storeOrders, setStoreOrders] = useState<StoreOrder[]>([]);
-  const [extraStoreOrders, setExtraStoreOrders] = useState<StoreOrder[]>([]);
   const [hasMoreOrders, setHasMoreOrders] = useState(false);
   const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
   const [orderPopupQueue, setOrderPopupQueue] = useState<StoreOrder[]>([]);
 
-  const lastOrderDocRef = useRef<QueryDocumentSnapshot | null>(null);
+  // A lista inteira é acompanhada ao vivo: "Carregar mais" só aumenta o tamanho dela. Outra loja volta ao começo.
+  const [orderWindow, setOrderWindow] = useState({ storeId: '', size: PAGE });
+  const windowSize = orderWindow.storeId === activeStoreId ? orderWindow.size : PAGE;
   const seenOrderIdsRef = useRef<Set<string>>(new Set());
   const dismissedPopupIdsRef = useRef<Set<string>>(new Set());
   const ordersInitialLoadedRef = useRef(false);
+  const onActionErrorRef = useRef(onActionError);
+  onActionErrorRef.current = onActionError;
 
   const dismissOrderPopup = useCallback((orderId: string) => {
     dismissedPopupIdsRef.current.add(orderId);
@@ -62,10 +66,12 @@ export function useOrdersListener({
     seenOrderIdsRef.current.clear();
     ordersInitialLoadedRef.current = false;
     setOrderPopupQueue([]);
-    setExtraStoreOrders([]);
+    setStoreOrders([]);
     setHasMoreOrders(false);
-    lastOrderDocRef.current = null;
+    setLoadingMoreOrders(false);
+  }, [authReady, firebaseUid, activeStoreId, canSell, isDemoReadonly, demoMode, currentStoreId, currentStoreStatus]);
 
+  useEffect(() => {
     if (
       !authReady ||
       !firebaseUid ||
@@ -75,7 +81,6 @@ export function useOrdersListener({
       !currentStoreId ||
       currentStoreStatus === 'suspended'
     ) {
-      setStoreOrders([]);
       return;
     }
 
@@ -89,7 +94,7 @@ export function useOrdersListener({
       : query(
           collection(db, 'stores', activeStoreId, 'orders'),
           orderBy('createdAt', 'desc'),
-          limit(25),
+          limit(windowSize),
         );
 
     const unsubscribe = trackedOnSnapshot(
@@ -99,11 +104,12 @@ export function useOrdersListener({
         logicalPath: 'stores/{storeId}/orders',
       },
       (snapshot) => {
-        const list = sortNewestOrders(snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as StoreOrder));
+        const newestFirst = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as StoreOrder);
+        const list = sortNewestOrders(newestFirst);
         setStoreOrders(list);
-        lastOrderDocRef.current = snapshot.docs[snapshot.docs.length - 1] || null;
+        setLoadingMoreOrders(false);
         if (!isDemoReadonly) {
-          setHasMoreOrders(snapshot.docs.length === 25);
+          setHasMoreOrders(snapshot.docs.length === windowSize);
         }
 
         if (!ordersInitialLoadedRef.current) {
@@ -125,32 +131,17 @@ export function useOrdersListener({
           return;
         }
 
-        if (!isDemoReadonly) {
-          for (const change of snapshot.docChanges()) {
-            if (
-              change.type === 'added' &&
-              !seenOrderIdsRef.current.has(change.doc.id)
-            ) {
-              seenOrderIdsRef.current.add(change.doc.id);
-              const incomingOrder = {
-                id: change.doc.id,
-                ...change.doc.data(),
-              } as StoreOrder;
-              if (
-                incomingOrder.status === 'aguardando_pagamento' &&
-                !dismissedPopupIdsRef.current.has(incomingOrder.id)
-              ) {
-                setOrderPopupQueue((prev) =>
-                  prev.some((p) => p.id === incomingOrder.id)
-                    ? prev
-                    : [incomingOrder, ...prev],
-                );
-              }
-            }
-          }
+        if (isDemoReadonly) return;
+        const arrived = findArrivedOrders(newestFirst, seenOrderIdsRef.current);
+        for (const order of newestFirst) seenOrderIdsRef.current.add(order.id);
+        for (const order of arrived) {
+          if (order.status !== 'aguardando_pagamento' || dismissedPopupIdsRef.current.has(order.id)) continue;
+          setOrderPopupQueue((prev) => (prev.some((p) => p.id === order.id) ? prev : [order, ...prev]));
         }
       },
       (err) => {
+        setLoadingMoreOrders(false);
+        onActionErrorRef.current(`Os pedidos pararam de atualizar. ${classifyError(err).userMessage} Depois recarregue a página.`);
         handleFirestoreError(err, OperationType.LIST, ordersPath);
       },
     );
@@ -165,6 +156,7 @@ export function useOrdersListener({
     demoMode,
     currentStoreId,
     currentStoreStatus,
+    windowSize,
   ]);
 
   // Real-time orders listener for customer demo mode (scoped strictly to current uid)
@@ -209,41 +201,14 @@ export function useOrdersListener({
     return unsubscribe;
   }, [authReady, firebaseUid, demoMode]);
 
-  const handleLoadMoreOrders = useCallback(async () => {
-    if (!activeStoreId || !lastOrderDocRef.current || isDemoReadonly) return;
+  const handleLoadMoreOrders = useCallback(() => {
+    if (!activeStoreId || isDemoReadonly) return;
     setLoadingMoreOrders(true);
-    try {
-      const nextSnap = await trackedGetDocs(
-        query(
-          collection(db, 'stores', activeStoreId, 'orders'),
-          orderBy('createdAt', 'desc'),
-          startAfter(lastOrderDocRef.current),
-          limit(25),
-        ),
-        {
-          module: 'ordersPagination',
-          logicalPath: 'stores/{storeId}/orders',
-        },
-      );
-      const more = nextSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StoreOrder);
-      setExtraStoreOrders((prev) => {
-        const map = new Map(prev.map((o) => [o.id, o]));
-        for (const o of more) map.set(o.id, o);
-        return Array.from(map.values());
-      });
-      lastOrderDocRef.current = nextSnap.docs[nextSnap.docs.length - 1] || null;
-      setHasMoreOrders(nextSnap.docs.length === 25);
-    } catch (err) {
-      const classified = classifyError(err);
-      onActionError(classified.userMessage);
-    } finally {
-      setLoadingMoreOrders(false);
-    }
-  }, [activeStoreId, isDemoReadonly, onActionError]);
+    setOrderWindow({ storeId: activeStoreId, size: windowSize + PAGE });
+  }, [activeStoreId, isDemoReadonly, windowSize]);
 
   return {
     storeOrders,
-    extraStoreOrders,
     hasMoreOrders,
     loadingMoreOrders,
     orderPopupQueue,

@@ -1,5 +1,5 @@
 import { formatDocument } from '../lib/fiscalIdentifiers.ts';
-import { formatBRL, formatKg } from '../lib/utils.ts';
+import { formatBRL, formatKg, lineTotalBrl } from '../lib/utils.ts';
 import type { FiscalDocument } from '../types/domain.ts';
 
 export interface SaleReceiptData {
@@ -49,7 +49,7 @@ export function SaleReceipt({ receipt, storeTitle, storeCnpj, storeCityUf }: Sal
               {item.isBulk ? formatKg(item.qty) : `${item.qty}x`} {item.name}
             </span>
             <span className="tabular-nums shrink-0">
-              {formatBRL(item.qty * item.unitPrice)}
+              {formatBRL(lineTotalBrl(item.qty, item.unitPrice))}
             </span>
           </div>
         ))}

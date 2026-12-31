@@ -15,7 +15,8 @@ import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '.
 import { classifyError } from '../lib/errorHandling.ts';
 import { needsRecipientReview, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
 import { isCounterSale as isCounterOrder } from '../lib/orderDomain.ts';
-import { formatBRL, formatDateBR, formatKg, textFilter } from '../lib/utils.ts';
+import { refreshProblem } from '../lib/afterSave.ts';
+import { formatBRL, formatDateBR, formatKg, lineTotalBrl, textFilter } from '../lib/utils.ts';
 import {
   ORDER_STATUS_LABELS,
   type FiscalDocumentStatus,
@@ -38,7 +39,7 @@ interface OrdersViewProps {
   canUndoSale?: boolean;
   hasMoreOrders?: boolean;
   loadingMoreOrders?: boolean;
-  onLoadMoreOrders?: () => Promise<void>;
+  onLoadMoreOrders?: () => void;
   /** Devolve a situação da nota para o operador; null quando a ação foi tratada fora daqui. */
   onIssueFiscalForOrder?: (order: StoreOrder, recipient?: OrderNoteRecipient) => Promise<string | null>;
   onRefresh: () => Promise<void>;
@@ -123,6 +124,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     );
   }, [orders, statusFilter, searchTerm]);
 
+  /** O que já foi gravado continua valendo se a tela não atualizar: a falha entra no fim do aviso. */
+  const refreshScreen = async () => {
+    const problem = await refreshProblem(onRefresh);
+    if (problem) setFeedback((shown) => (shown ?? '') + problem);
+  };
+
   const handleUpdateStatus = async (order: StoreOrder, nextStatus: OrderStatus) => {
     if (readOnly) return;
     setUpdatingId(order.id);
@@ -137,7 +144,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           ? `Pedido ${order.orderNumber} cancelado. O pagamento de ${formatBRL(order.totalBrl)} não volta sozinho: devolva o valor ao cliente.`
           : `Pedido ${order.orderNumber} atualizado para "${ORDER_STATUS_LABELS[nextStatus]}".`;
       setFeedback([outcome, fiscalMessage].filter(Boolean).join(' '));
-      await onRefresh();
+      await refreshScreen();
     } catch (err) {
       const classified = classifyError(err);
       setErrorMsg(err instanceof Error ? err.message : classified.userMessage);
@@ -158,7 +165,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           ? `Pix do pedido ${order.orderNumber} confirmado.`
           : `O Pix do pedido ${order.orderNumber} ainda não foi confirmado pela Efí.`,
       );
-      if (status !== 'pending') await onRefresh();
+      if (status !== 'pending') await refreshScreen();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : classifyError(err).userMessage);
     } finally {
@@ -424,7 +431,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <span className="text-[#4E5C2E] dark:text-[#B4BEA3]">({line.label})</span>
                         </div>
                         <span className="shrink-0 font-semibold text-[#2C3618] dark:text-[#F4F1E6] tabular-nums">
-                          {formatBRL(line.unitPrice * line.qty)}
+                          {formatBRL(lineTotalBrl(line.qty, line.unitPrice))}
                         </span>
                       </div>
                     ))}

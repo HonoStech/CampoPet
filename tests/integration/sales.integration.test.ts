@@ -481,9 +481,10 @@ test('PDV-25: venda feita sem internet entra com a data e o preço do cupom, e o
   assert.deepEqual([move.previousQty, move.quantityDelta, move.newQty], [1, -1, 0]);
   assert.ok((await rows('auditLogs')).some((log) => log.action === 'OFFLINE_SALE_TO_REVIEW'));
 
-  // Com internet, o preço mandado pela tela não vale. Data no futuro ou antiga demais vira a de hoje.
+  // Com internet, o preço da tela não vale: se for outro, a venda é recusada até o caixa conferir. Data no futuro ou antiga demais vira a de hoje.
   await h.db.doc(`${STORE}/productVariants/item_a`).update({ stockQty: 20 });
-  assert.equal(orderOf(await sell({ items: [{ variantId: 'item_a', qty: 1, unitPrice: 1 }] })).totalBrl, 120);
+  const wrongPrice = await sell({ items: [{ variantId: 'item_a', qty: 1, unitPrice: 1 }] });
+  assert.deepEqual([wrongPrice.status, wrongPrice.json?.error], [409, 'PRICE_CHANGED']);
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
   for (const days of [-5, 40]) {
     const late = await sell({ items: [{ variantId: 'item_a', qty: 1, unitPrice: 120 }], createdOfflineAt: new Date(Date.now() - days * 86_400_000).toISOString() });
