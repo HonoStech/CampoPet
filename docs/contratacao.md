@@ -44,6 +44,7 @@ O sistema não envia e-mail. Estes avisos são feitos por você, pelo contato qu
 | Retirada de um item contratado ou troca da empresa que presta o serviço | Avise com 30 dias de antecedência |
 | Novo fornecedor com acesso aos dados dos clientes das lojas | Avise com 15 dias de antecedência |
 | Suspensão de uma loja | Escreva o motivo e o prazo na hora de suspender: a tela da loja mostra os dois. Avise também por e-mail |
+| Loja encerrada há 30 dias | Apague o certificado A1 dela, se a loja ainda não tirou: abra as Configurações Fiscais da loja e escolha remover o certificado |
 | Loja encerrada há 90 dias | Avise por e-mail. Quinze dias depois, comece a apagar os dados e termine em até 60 dias. Guarde só o que a lei manda, e anote a data |
 | Pedido de exclusão ou de cópia de dados | Responda por escrito e guarde o pedido e a resposta |
 | Vazamento ou acesso indevido | Avise o proprietário da loja em até 2 dias úteis depois de confirmar. Guarde o registro por 5 anos |
@@ -56,6 +57,9 @@ O sistema não envia e-mail. Estes avisos são feitos por você, pelo contato qu
 | O link vence sem pagamento | Fecha o pedido. Um pagamento atrasado vira uma devolução para o administrador geral confirmar |
 | O CNPJ ganhou outra loja durante o pagamento | Não cria a loja, e a devolução espera a confirmação do administrador geral |
 | A pessoa desiste em 7 dias | Encerra o plano e pede a devolução ao Mercado Pago na hora. Sem saldo, tenta de novo a cada hora |
+| O Pix de um adicional é pago depois que o plano foi renovado, trocado ou venceu | Não libera o adicional, e a devolução espera a confirmação do administrador geral |
+| A loja renova antes do vencimento sem um adicional que já pagou | Os dias já pagos do adicional viram dias a mais do plano |
+| A loja quer renovar antes do vencimento com um adicional que ainda não tem | Pede para contratar o adicional antes, pagando só os dias que faltam |
 | Alguém contesta no cartão | Avisa o administrador geral. O acesso só cai se o banco devolver o valor |
 | A loja encerra o plano anual | Mostra a conta antes, mantém o acesso até o fim do mês em curso e abre a devolução para o administrador geral confirmar |
 

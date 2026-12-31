@@ -23,10 +23,12 @@ import { openProvider, requireOpenContracting } from './contractingSettings.ts';
 import { buildAddonTerms, buildContractTerms } from './contractTerms.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { cityUfLabel, requireMunicipio } from './municipios.ts';
+import { isSimulatedInvoice } from './paidPurchases.ts';
 import { PaymentError } from './paymentAdapters.ts';
 import {
   addDemoAddon,
   assertBillingConfigured,
+  assertNoNewAddonOnRenewal,
   cancelPendingInvoice,
   chargeAddon,
   createPlanCharge,
@@ -36,7 +38,7 @@ import {
   writeInvoice,
   type CheckoutMode,
 } from './saasBilling.ts';
-import { closeCharge, hasActiveRecurrence, isSimulatedInvoice } from './saasSettlement.ts';
+import { closeCharge, hasActiveRecurrence } from './saasSettlement.ts';
 import { makeServerId } from './serverIds.ts';
 import { countSeats, readTeam } from './storeTeam.ts';
 
@@ -365,6 +367,7 @@ export async function termsToAccept(
 ): Promise<ContractTerms | null> {
   if (store.isDemo) return null;
   await assertUsageFits(subscription, store, selection);
+  assertNoNewAddonOnRenewal(subscription, selection);
   const terms = buildContractTerms(selection, paymentMethod, await requireProviderToCharge());
   return (await hasAcceptedSameTerms(subscription, terms.hash)) ? null : terms;
 }

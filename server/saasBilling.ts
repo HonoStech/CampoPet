@@ -1,11 +1,11 @@
 /** Cobranças do plano: contratação, troca de plano e adicionais. O pagamento confirmado é aplicado em `saasSettlement.ts`. */
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
-import { changeAddonUnits, contractedAddonPrices, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
+import { changeAddonUnits, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
 import { getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
 import type { AddonDefinition, AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
-import { addDaysIso, isoToday, unusedWholeMonths } from './brDates.ts';
+import { isoToday, unusedWholeMonths } from './brDates.ts';
 import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
@@ -17,15 +17,17 @@ import {
   findPayments,
   getMpSaasConfig,
 } from './mercadoPagoSaas.ts';
+import { currentPurchases, isSimulatedInvoice, recentInvoices, withoutAddonUnit } from './paidPurchases.ts';
 import { PaymentError } from './paymentAdapters.ts';
-import { boughtAddons, currentPurchases, recentInvoices, refundInvoice, REFUND_RETRY_MS } from './planCancellation.ts';
+import { refundInvoice, REFUND_RETRY_MS } from './planCancellation.ts';
 import {
   closeCharge,
   closeContract,
   closeLatePayments,
   findUnpaidContracts,
+  periodBought,
   hasActiveRecurrence,
-  isSimulatedInvoice,
+  isEarlyRenewal,
   processSaasWebhook,
   settleInvoice,
   syncRecurrences,
@@ -278,34 +280,6 @@ function daysLeftInPaidPeriod(subscription: OrganizationSubscription): number {
   return recurring && days < 1 ? 30 : Math.max(0, days);
 }
 
-/**
- * A assinatura sem uma unidade do adicional, que é a comprada por último, e as compras que a pagaram: a do adicional ou
- * do plano e as renovações feitas depois. Os dias já pagos dela viram dias a mais do plano.
- */
-function withoutAddonUnit(sub: OrganizationSubscription, purchases: BillingInvoice[], id: AddonId) {
-  const isPaidPeriod = sub.status === 'active' && sub.expirationEnforced === true;
-  const converted: Array<Pick<BillingInvoice, 'id' | 'convertedAddons'>> = [];
-  // Sai pelo preço da própria compra. Na compra sem o preço gravado, pela média do que a loja contratou, e não pelo de hoje.
-  let unitBrl = Number(contractedAddonPrices(sub)[id] || 0) / Number(sub.addons?.[id] || 1);
-  for (const invoice of isPaidPeriod ? purchases : []) {
-    const unit = boughtAddons(invoice).find((bought) => bought.id === id);
-    if (!unit || unit.converted >= unit.qty) continue;
-    if (converted.length === 0 && invoice.addonsBrl) unitBrl = unit.unitBrl;
-    converted.push({ id: invoice.id, convertedAddons: { ...invoice.convertedAddons, [id]: unit.converted + 1 } });
-    if (invoice.kind === 'addon') break;
-  }
-  const change = changeAddonUnits(sub, id, -1, -unitBrl);
-  const extraDays = isPaidPeriod ? Math.floor((Math.max(0, getDaysUntilPeriodEnd(sub)) * unitBrl) / change.monthlyRecurringBrl) : 0;
-  const subscription: OrganizationSubscription = {
-    ...sub,
-    ...change,
-    ...(extraDays > 0
-      ? { currentPeriodEnd: addDaysIso(sub.currentPeriodEnd, extraDays), addonDays: (sub.addonDays || 0) + extraDays }
-      : {}),
-  };
-  return { subscription, converted };
-}
-
 /** Desliga uma unidade do adicional. Vale na hora. */
 async function turnOffAddon(
   organizationId: string,
@@ -346,6 +320,21 @@ async function turnOffAddon(
   if (updated.monthlyRecurringBrl !== planned.monthlyRecurringBrl) await syncRecurrences(organizationId, correlationId);
   invalidateOrganizationEntitlementCache(organizationId);
   return updated;
+}
+
+/**
+ * Renovar antes do vencimento com um módulo que a loja ainda não tem o liberaria de graça até o fim do período de agora.
+ * Os dias que faltam se pagam na compra do módulo, e a renovação já sai com ele.
+ */
+export function assertNoNewAddonOnRenewal(subscription: OrganizationSubscription, selection: PlanSelection): void {
+  if (!isEarlyRenewal(subscription, selection.planId, selection.billingCycle) || daysLeftInPaidPeriod(subscription) < 1) return;
+  const added = Object.values(ADDON_CATALOG).filter((def) => Number(selection.addons[def.id] || 0) > unitsOf(subscription, def));
+  if (added.length === 0) return;
+  throw new PaymentError(
+    409,
+    'ADDON_BEFORE_RENEWAL',
+    `Contrate antes ${added.map((def) => `"${def.name}"`).join(' e ')}, em Meu Plano & Uso: você paga só os dias que faltam. Depois renove, já com ${added.length > 1 ? 'eles' : 'ele'} no valor.`,
+  );
 }
 
 interface AddonRequest {
@@ -442,6 +431,7 @@ export async function chargeAddon(params: {
     status: 'pending',
     paymentMethod: 'pix',
     contractId: subscription.contractId,
+    addonFor: periodBought(subscription),
     hasAcceptance: true,
     reference: invoiceId,
     ...charge,

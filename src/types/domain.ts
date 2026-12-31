@@ -163,6 +163,8 @@ export interface OrganizationSubscription {
   carriedDays?: number;
   /** Dias ganhos ao desligar um adicional já pago, também pelo preço do plano atual. */
   addonDays?: number;
+  /** Vencimento antes da última renovação adiantada, para voltar a ele se ela for devolvida. */
+  previousPeriodEnd?: string;
   /** Pedido de encerrar o plano anual antes do fim. O acesso já vai só até `accessUntil`; a devolução é feita pela plataforma. */
   endRequest?: { requestedAt: string; accessUntil: string; monthsToRefund: number; amountBrl: number };
   /** Por que a assinatura terminou antes do fim, para a tela explicar o bloqueio. */
@@ -206,6 +208,8 @@ export interface BillingInvoice {
   status: 'pending' | 'paid' | 'failed' | 'canceled' | 'refund_required' | 'refunded' | 'charged_back';
   /** 'addon' cobra só um adicional pelo restante do período; o plano e o vencimento não mudam. */
   kind?: 'plan' | 'addon';
+  /** Período que o adicional avulso completa. Pago depois que ele mudou, o valor volta. */
+  addonFor?: { chainId: string; periodEnd: string };
   /** Contrato aceito que esta cobrança paga. */
   contractId?: string;
   /** Adicional confirmado com resumo na tela. A cópia do aceite pode ser baixada. */

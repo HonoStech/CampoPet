@@ -298,17 +298,13 @@ export async function ensureOrganizationStateForStore(
         ...(usageSnap.data() as Omit<UsageMeters, 'id'>),
       };
       if (usage.periodKey !== periodKey) {
-        usage = {
-          ...usage,
-          periodKey,
-          fiscalDocumentsCount: 0,
-          whatsappMessagesCount: 0,
-        };
-        await usageRef.update({
-          periodKey,
-          fiscalDocumentsCount: 0,
-          whatsappMessagesCount: 0,
-          updatedAt: FieldValue.serverTimestamp(),
+        // Lê de novo dentro da transação: outro pedido pode ter virado o mês e já contado uma nota.
+        usage = await adminDb.runTransaction(async (tx) => {
+          const saved = { id: 'current', ...((await tx.get(usageRef)).data() as Omit<UsageMeters, 'id'>) };
+          if (saved.periodKey === periodKey) return saved;
+          const reset = { periodKey, fiscalDocumentsCount: 0, whatsappMessagesCount: 0 };
+          tx.update(usageRef, { ...reset, updatedAt: FieldValue.serverTimestamp() });
+          return { ...saved, ...reset };
         });
       }
     }

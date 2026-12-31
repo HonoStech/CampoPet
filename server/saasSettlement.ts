@@ -29,6 +29,7 @@ import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
 import { cancelPayment, cancelRecurrence, closeCheckoutPreference, findPayments, getMpSaasConfig, requestMercadoPago } from './mercadoPagoSaas.ts';
+import { currentPurchases, isSimulatedInvoice, recentInvoices, renewedAddonDays, withoutDroppedAddons } from './paidPurchases.ts';
 
 type Tx = FirebaseFirestore.Transaction;
 type OrgRefs = ReturnType<typeof refsOf>;
@@ -42,19 +43,41 @@ const refsOf = (organizationId: string) => ({
 const withoutUndefined = (value: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined));
 
-export function isSimulatedInvoice(invoice: Pick<BillingInvoice, 'mpPaymentId' | 'mpPreapprovalId'>): boolean {
-  return (
-    String(invoice.mpPaymentId || '').startsWith('mp_sim_') ||
-    String(invoice.mpPreapprovalId || '').startsWith('pre_sim_')
-  );
-}
-
 export function isLivePreapproval(id: string | undefined): id is string {
   return Boolean(id) && !String(id).startsWith('pre_sim_');
 }
 
 export function hasActiveRecurrence(sub: OrganizationSubscription): boolean {
   return isLivePreapproval(sub.mpPreapprovalId) && !sub.recurrenceStatus;
+}
+
+/** Pagar agora este plano soma ao período em curso, sem perder os dias já pagos. */
+export function isEarlyRenewal(sub: OrganizationSubscription | undefined, planId: PlanId, billingCycle: BillingCycle): boolean {
+  return (
+    Boolean(sub?.mpLastPaymentId || sub?.mpPreapprovalId) &&
+    sub?.status === 'active' &&
+    sub.planId === planId &&
+    sub.billingCycle === billingCycle &&
+    sub.currentPeriodEnd > isoToday()
+  );
+}
+
+/** Período que o adicional avulso paga. Os dias ganhos ao desligar outro adicional não contam: não são outro período. */
+export const periodBought = (sub: OrganizationSubscription): NonNullable<BillingInvoice['addonFor']> => ({
+  chainId: sub.chainId || '',
+  periodEnd: addDaysIso(sub.currentPeriodEnd, -(sub.addonDays || 0)),
+});
+
+/** O período que o adicional pagaria já acabou, foi renovado ou trocado. Compras antigas não dizem o período. */
+function isAddonLate(invoice: BillingInvoice, sub: OrganizationSubscription): boolean {
+  if (sub.status !== 'active') return true;
+  if (!invoice.addonFor) return false;
+  const now = periodBought(sub);
+  return (
+    now.chainId !== invoice.addonFor.chainId ||
+    now.periodEnd !== invoice.addonFor.periodEnd ||
+    (!hasActiveRecurrence(sub) && sub.currentPeriodEnd < isoToday())
+  );
 }
 
 /** Cartão que ainda vai ser cobrado, ou que pode voltar a ser quando a pausa acabar. */
@@ -395,17 +418,18 @@ export async function settleInvoice(params: {
   const mainCharge = chargeIds[0] as string | undefined;
 
   const result = await adminDb.runTransaction(async (tx): Promise<SettlementResult> => {
-    const [invoiceSnap, subSnap, stores, pending] = await Promise.all([
+    const [invoiceSnap, subSnap, stores, pending, recent] = await Promise.all([
       tx.get(invoiceRef),
       tx.get(refs.subscription),
       tx.get(refs.stores),
       tx.get(refs.invoices.where('status', '==', 'pending')),
+      tx.get(recentInvoices(organizationId)),
     ]);
     if (!invoiceSnap.exists) return { reason: 'invoice_not_found' };
     const invoice = { ...(invoiceSnap.data() as BillingInvoice), id: invoiceId };
     const sub = subSnap.data() as OrganizationSubscription | undefined;
     const signup = invoice.contractId ? await readPendingStore(tx, invoice.contractId) : null;
-    const others = differentPurchases(pending, invoice);
+    const others = invoice.kind === 'addon' ? openRenewals(pending, sub) : differentPurchases(pending, invoice);
     const unpaidContracts = await findUnpaidContracts(tx, others);
 
     // Fatura paga antes desta versão não tem `chargeIds`: o pagamento dela é o `mpPaymentId`.
@@ -470,6 +494,16 @@ export async function settleInvoice(params: {
       return { reason: 'refund_required' };
     };
 
+    const cancelOthers = (): SettlementResult => {
+      for (const other of others) {
+        writeCanceledInvoice(tx, other);
+        if (other.contractId && other.contractId !== invoice.contractId && unpaidContracts.has(other.contractId)) {
+          closeContract(tx, other.contractId, 'replaced');
+        }
+      }
+      return { replacedInvoices: others };
+    };
+
     // Contratação encerrada antes do pagamento, ou CNPJ que ganhou outra loja enquanto o cliente pagava.
     if (invoice.status === 'canceled' || signup?.cnpjInUse) {
       stopThisRecurrence();
@@ -487,9 +521,11 @@ export async function settleInvoice(params: {
       if (bought.some(([id, qty]) => Number(sub.addons?.[id] || 0) + qty > (ADDON_CATALOG[id].repeatable ? 20 : 1))) {
         return refundThis('Pagamento de um adicional que a loja já tinha.');
       }
+      if (isAddonLate(invoice, sub)) return refundThis('O adicional foi pago depois que o período dele acabou, foi renovado ou trocado.');
       tx.update(invoiceRef, markPaid);
       writeAddons(tx, refs, sub, invoice, 1, stores);
-      return {};
+      // A renovação em aberto foi pedida sem este adicional: paga depois, ela o desligaria.
+      return cancelOthers();
     }
     if (invoice.status === 'pending' && isCurrentRecurrence) {
       // A autorização do cartão já liberou o plano; a primeira cobrança só quita a fatura.
@@ -498,6 +534,10 @@ export async function settleInvoice(params: {
       return { reason: 'first_charge_of_active_plan' };
     }
     if (invoice.status === 'pending' || invoice.status === 'failed') {
+      const { subscription: base, converted } =
+        sub && isEarlyRenewal(sub, invoice.planId, invoice.billingCycle)
+          ? withoutDroppedAddons(sub, currentPurchases(sub, recent), sanitizeAddons(invoice.addons))
+          : { subscription: sub, converted: [] };
       const next = writeActivation(
         tx,
         {
@@ -513,17 +553,12 @@ export async function settleInvoice(params: {
           chargeIds,
           ...(isRecurring || params.preapprovalId ? { mpPreapprovalId: invoice.mpPreapprovalId || params.preapprovalId } : {}),
         },
-        sub,
+        base,
         stores,
       );
+      for (const { id, convertedAddons } of converted) tx.update(refs.invoices.doc(id), { convertedAddons });
       if (signup) writeNewStore(tx, signup, next);
-      for (const other of others) {
-        writeCanceledInvoice(tx, other);
-        if (other.contractId && other.contractId !== invoice.contractId && unpaidContracts.has(other.contractId)) {
-          closeContract(tx, other.contractId, 'replaced');
-        }
-      }
-      return { replacedInvoices: others };
+      return cancelOthers();
     }
     if (!mainCharge) return { reason: 'already_active' };
     if (invoice.status !== 'paid') return oweRefund();
@@ -591,12 +626,14 @@ function writeAddons(
   invoice: BillingInvoice,
   direction: 1 | -1,
   stores: FirebaseFirestore.QuerySnapshot,
-): void {
+): { next: OrganizationSubscription; removed: AddonId[] } {
+  const removed: AddonId[] = [];
   const prices = invoice.addonsBrl || priceAddons(invoice.addons);
   let next = sub;
   for (const [id, qty] of Object.entries(sanitizeAddons(invoice.addons)) as Array<[AddonId, number]>) {
     // Só sai o que ainda está na assinatura: a unidade que a loja desligou já saiu.
     const units = direction > 0 ? qty : Math.min(qty - Number(invoice.convertedAddons?.[id] || 0), Number(next.addons?.[id] || 0));
+    if (direction < 0) for (let i = 0; i < units; i += 1) removed.push(id);
     next = { ...next, ...changeAddonUnits(next, id, direction * units, (direction * Number(prices[id] || 0) * units) / qty) };
   }
   tx.update(refs.subscription, {
@@ -607,6 +644,14 @@ function writeAddons(
     updatedAt: FieldValue.serverTimestamp(),
   });
   copyPlanToStores(tx, stores, next, { reactivate: false });
+  return { next, removed };
+}
+
+/** Renovações do plano de agora que ficaram em aberto. */
+function openRenewals(pending: FirebaseFirestore.QuerySnapshot, sub: OrganizationSubscription | undefined): BillingInvoice[] {
+  return pending.docs
+    .map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }))
+    .filter((i) => i.kind !== 'addon' && !i.chainId && i.planId === sub?.planId && i.billingCycle === sub.billingCycle);
 }
 
 /** Contratações diferentes que ficaram em aberto: pagas depois, trocariam o plano que a loja acabou de escolher. */
@@ -645,11 +690,12 @@ async function returnPayment(params: {
   const refs = refsOf(organizationId);
   const reason = await adminDb.runTransaction(async (tx) => {
     // A renovação e a cobrança repetida têm fatura própria, com o número do pagamento no fim.
-    const [baseSnap, ownSnap, subSnap, stores] = await Promise.all([
+    const [baseSnap, ownSnap, subSnap, stores, recent] = await Promise.all([
       tx.get(refs.invoices.doc(params.invoiceId)),
       tx.get(refs.invoices.doc(`${params.invoiceId}-${chargeId}`)),
       tx.get(refs.subscription),
       tx.get(refs.stores),
+      tx.get(recentInvoices(organizationId)),
     ]);
     const snap = ownSnap.exists ? ownSnap : baseSnap;
     if (!snap.exists) return 'invoice_not_found';
@@ -673,7 +719,7 @@ async function returnPayment(params: {
     }
     // Na desistência e no fim do plano anual, o período sai na hora do pedido: a devolução não tira de novo.
     if (invoice.status === 'paid' && sub && !invoice.isUndone) {
-      undoInvoice(tx, refs, invoice, sub, stores, invoice.withdrawal ? 'withdrawal' : status);
+      undoInvoice(tx, refs, invoice, sub, stores, recent, invoice.withdrawal ? 'withdrawal' : status);
     }
     return status;
   });
@@ -687,8 +733,9 @@ export function undoWithdrawnInvoice(
   invoice: BillingInvoice,
   sub: OrganizationSubscription,
   stores: FirebaseFirestore.QuerySnapshot,
+  recent: FirebaseFirestore.QuerySnapshot,
 ): void {
-  undoInvoice(tx, refsOf(invoice.organizationId), invoice, sub, stores, 'withdrawal');
+  undoInvoice(tx, refsOf(invoice.organizationId), invoice, sub, stores, recent, 'withdrawal');
 }
 
 /** Tira da assinatura o que a fatura liberou: as unidades do adicional ou o período do plano. */
@@ -698,10 +745,19 @@ function undoInvoice(
   invoice: BillingInvoice,
   sub: OrganizationSubscription,
   stores: FirebaseFirestore.QuerySnapshot,
+  recent: FirebaseFirestore.QuerySnapshot,
   closedReason: NonNullable<OrganizationSubscription['endedReason']>,
 ): void {
-  if (invoice.kind === 'addon') writeAddons(tx, refs, sub, invoice, -1, stores);
-  else undoPeriod(tx, refs, invoice, sub, stores, closedReason);
+  if (invoice.kind !== 'addon') {
+    undoPeriod(tx, refs, invoice, sub, stores, closedReason);
+    return;
+  }
+  const { next, removed } = writeAddons(tx, refs, sub, invoice, -1, stores);
+  const purchases = sub.status === 'active' ? currentPurchases(sub, recent) : [];
+  // Cada compra avulsa tem uma unidade só.
+  const { converted, period } = removed[0] ? renewedAddonDays(next, purchases, invoice, removed[0]) : { converted: [], period: null };
+  if (period) tx.update(refs.subscription, period);
+  for (const { id, convertedAddons } of converted) tx.update(refs.invoices.doc(id), { convertedAddons });
 }
 
 /** A fatura pagou um período desta assinatura. As gravadas antes do `chainId` valem pelo plano, o ciclo e a data. */
@@ -714,8 +770,12 @@ function paidFor(invoice: BillingInvoice, sub: Pick<OrganizationSubscription, 'c
 /** Dias do período que não vieram de uma cobrança deste plano: o valor deles já foi pago em outro plano ou adicional. */
 export const daysWithoutCharge = (sub: Pick<OrganizationSubscription, 'carriedDays' | 'addonDays'>) => (sub.carriedDays || 0) + (sub.addonDays || 0);
 
-const oneCycleBefore = (sub: Pick<OrganizationSubscription, 'currentPeriodEnd' | 'billingCycle'>) =>
-  addMonthsIso(sub.currentPeriodEnd, sub.billingCycle === 'annual' ? -12 : -1);
+/** Vencimento sem o último período somado. Voltar pelo calendário perderia dias: de 31/01 para 28/02, e daí para 28/01. */
+function oneCycleBefore(sub: Pick<OrganizationSubscription, 'currentPeriodEnd' | 'previousPeriodEnd' | 'billingCycle'>): string {
+  const months = sub.billingCycle === 'annual' ? 12 : 1;
+  const saved = sub.previousPeriodEnd;
+  return saved && addMonthsIso(saved, months) === sub.currentPeriodEnd ? saved : addMonthsIso(sub.currentPeriodEnd, -months);
+}
 
 /**
  * Devolvido um período do plano que a loja já trocou: os dias dele que viraram dias do plano atual saem, porque o dinheiro
@@ -841,14 +901,7 @@ function writeActivation(
   const monthlyRecurringBrl = params.monthlyBrl ?? calculateRecurringMonthlyBrl(params.targetPlanId, params.billingCycle, addons);
 
   // Renovar antes do vencimento soma ao período em curso, sem perder os dias já pagos.
-  const renewed =
-    Boolean(existing?.mpLastPaymentId || existing?.mpPreapprovalId) &&
-    existing?.status === 'active' &&
-    existing.planId === params.targetPlanId &&
-    existing.billingCycle === params.billingCycle &&
-    existing.currentPeriodEnd > today
-      ? existing
-      : undefined;
+  const renewed = isEarlyRenewal(existing, params.targetPlanId, params.billingCycle) ? existing : undefined;
   const isRealCharge =
     Boolean(paymentId || params.mpPreapprovalId) && !isSimulatedInvoice({ mpPaymentId: paymentId, mpPreapprovalId: params.mpPreapprovalId });
   // Pagamento avulso encerra a recorrência no cartão; plano novo no cartão substitui a recorrência anterior.
@@ -880,6 +933,8 @@ function writeActivation(
     ...(contractId ? { contractId } : {}),
     ...(chainId ? { chainId } : {}),
     ...(carriedDays > 0 ? { carriedDays } : {}),
+    ...(renewed?.addonDays ? { addonDays: renewed.addonDays } : {}),
+    ...(renewed ? { previousPeriodEnd: renewed.currentPeriodEnd } : {}),
     addons,
     monthlyRecurringBrl,
     ...(addonsBrl ? { addonsBrl } : {}),
@@ -895,7 +950,7 @@ function writeActivation(
       ...(params.mpPreapprovalId ? {} : { mpPreapprovalId: FieldValue.delete() }),
       ...(chainId ? {} : { chainId: FieldValue.delete() }),
       ...(carriedDays > 0 ? {} : { carriedDays: FieldValue.delete() }),
-      ...(renewed ? {} : { addonDays: FieldValue.delete() }),
+      ...(renewed ? {} : { addonDays: FieldValue.delete(), previousPeriodEnd: FieldValue.delete() }),
       replaced: replaced || FieldValue.delete(),
       recurrenceStatus: FieldValue.delete(),
       endRequest: FieldValue.delete(),
