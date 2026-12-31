@@ -71,11 +71,14 @@ const OUTBOX_STORE = 'syncOutbox';
 // Fallback em memoria para ambientes sem IndexedDB (ex.: Node/testes unitarios)
 const memorySnapshots = new Map<string, OfflineStoreSnapshot>();
 const memoryOutbox = new Map<string, OutboxTransactionRecord>();
+/** Vendas que o navegador não deixou gravar: existem só enquanto a página está aberta. */
+const unsavedSales = new Set<string>();
 
 function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
 }
 
+// As gravações ouvem `onabort`: sem espaço no aparelho o navegador só cancela, sem disparar `onerror`. Erro também cancela.
 function openOfflineDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -108,7 +111,7 @@ export async function saveOfflineStoreSnapshot(
       const tx = db.transaction(SNAPSHOT_STORE, 'readwrite');
       tx.objectStore(SNAPSHOT_STORE).put(snapshot);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
     db.close();
   } catch {
@@ -146,7 +149,7 @@ export async function clearOfflineSnapshots(): Promise<void> {
       const tx = db.transaction(SNAPSHOT_STORE, 'readwrite');
       tx.objectStore(SNAPSHOT_STORE).clear();
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
     db.close();
   } catch {
@@ -154,32 +157,36 @@ export async function clearOfflineSnapshots(): Promise<void> {
   }
 }
 
+/** Devolve `false` quando a venda ficou só na memória e se perde ao fechar a página. */
 export async function enqueueOfflineTransaction(
   record: OutboxTransactionRecord,
-): Promise<void> {
+): Promise<boolean> {
   memoryOutbox.set(record.clientTransactionId, record);
-  if (!hasIndexedDb()) return;
+  unsavedSales.add(record.clientTransactionId);
+  if (!hasIndexedDb()) return false;
   try {
     const db = await openOfflineDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(OUTBOX_STORE, 'readwrite');
       tx.objectStore(OUTBOX_STORE).put(record);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
     db.close();
+    unsavedSales.delete(record.clientTransactionId);
+    return true;
   } catch {
-    // Fallback already stored in memoryOutbox
+    return false;
   }
 }
+
+const memorySales = (storeId: string) => Array.from(memoryOutbox.values()).filter((r) => r.storeId === storeId);
 
 export async function listOfflineOutbox(
   storeId: string,
 ): Promise<OutboxTransactionRecord[]> {
   if (!hasIndexedDb()) {
-    return Array.from(memoryOutbox.values())
-      .filter((r) => r.storeId === storeId)
-      .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+    return memorySales(storeId).sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   }
   try {
     const db = await openOfflineDb();
@@ -190,11 +197,10 @@ export async function listOfflineOutbox(
       req.onerror = () => reject(req.error);
     });
     db.close();
-    return rows.sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+    const unsaved = memorySales(storeId).filter((r) => unsavedSales.has(r.clientTransactionId));
+    return [...rows, ...unsaved].sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   } catch {
-    return Array.from(memoryOutbox.values())
-      .filter((r) => r.storeId === storeId)
-      .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+    return memorySales(storeId).sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   }
 }
 
@@ -207,10 +213,10 @@ export async function updateOfflineOutboxRecord(
   if (existingMem) {
     memoryOutbox.set(clientTransactionId, { ...existingMem, ...patch });
   }
-  if (!hasIndexedDb()) return Boolean(existingMem);
+  if (!hasIndexedDb() || unsavedSales.has(clientTransactionId)) return Boolean(existingMem);
+  let isListed = false;
   try {
     const db = await openOfflineDb();
-    let isListed = false;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(OUTBOX_STORE, 'readwrite');
       const store = tx.objectStore(OUTBOX_STORE);
@@ -223,19 +229,20 @@ export async function updateOfflineOutboxRecord(
         }
       };
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
     db.close();
     return isListed;
   } catch {
-    return Boolean(existingMem);
+    // A mudança não coube no aparelho, mas a venda está lá e precisa ser enviada.
+    return isListed || Boolean(existingMem);
   }
 }
 
 /** Apaga uma venda que o sistema recusou. A que está sendo enviada, ou ficou sem resposta, continua na lista. */
 export async function discardRefusedSale(clientTransactionId: string): Promise<void> {
   if (memoryOutbox.get(clientTransactionId)?.status === 'error') memoryOutbox.delete(clientTransactionId);
-  if (!hasIndexedDb()) return;
+  if (!hasIndexedDb() || unsavedSales.has(clientTransactionId)) return;
   const db = await openOfflineDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(OUTBOX_STORE, 'readwrite');
@@ -245,7 +252,7 @@ export async function discardRefusedSale(clientTransactionId: string): Promise<v
       if ((getReq.result as OutboxTransactionRecord | undefined)?.status === 'error') store.delete(clientTransactionId);
     };
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
   });
   db.close();
 }
@@ -269,7 +276,7 @@ export async function clearSyncedOutbox(storeId: string): Promise<void> {
         }
       }
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
     db.close();
   } catch {

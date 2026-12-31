@@ -44,15 +44,16 @@ export function OpenCreditPanel({ storeId }: { storeId: string }) {
   const handleSettle = async (entry: OpenCredit, payment: SettlePayment) => {
     setIsBusy(true);
     setProblem('');
+    let isRepeated = false;
     try {
-      await settleFinancialEntryViaServer(entry.id, storeId, payment);
+      isRepeated = (await settleFinancialEntryViaServer(entry.id, storeId, payment)).alreadyPaid;
     } catch (err) {
       setProblem(classifyError(err).userMessage);
       setIsBusy(false);
       return;
     }
     setSettling(null);
-    setNotice(`Baixa de ${formatBRL(entry.amountBrl)} gravada.`);
+    setNotice(isRepeated ? 'Esta conta já estava paga. Nada foi lançado agora.' : `Baixa de ${formatBRL(entry.amountBrl)} gravada.`);
     await load(query);
   };
 

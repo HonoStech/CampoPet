@@ -15,7 +15,9 @@ import {
 import { classifyError } from '../lib/errorHandling.ts';
 import { summarizeEntries } from '../lib/financialSummary.ts';
 import { ASK_OWNER_FOR_PLAN } from '../lib/plans.ts';
-import { daysUntil, formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
+import { refreshProblem } from '../lib/afterSave.ts';
+import { findRepurchaseCandidates } from '../lib/repurchase.ts';
+import { formatBRL, formatDateBR, parseBrlInput, todayIsoDate } from '../lib/utils.ts';
 import type { Customer, FinancialEntry, SettlePayment } from '../types/domain.ts';
 import { CUSTOMER_SEARCH, SearchPicker } from './SearchPicker.tsx';
 import { SettleEntryDialog } from './SettleEntryDialog.tsx';
@@ -75,23 +77,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
 
   const summary = useMemo(() => summarizeEntries(entries), [entries]);
 
-  const repurchaseCandidates = useMemo(() => {
-    const today = todayIsoDate();
-    const openDebts = new Map<string, number>();
-    for (const e of entries) {
-      if (e.customerId && e.status !== 'pago') openDebts.set(e.customerId, (openDebts.get(e.customerId) ?? 0) + e.amountBrl);
-    }
-    return customers
-      .filter((c) => !c.anonymized && Boolean(c.whatsapp))
-      .map((c) => {
-        const daysSince = c.lastPurchaseAt
-          ? Math.max(0, -daysUntil(c.lastPurchaseAt, today))
-          : 30;
-        return { customer: c, daysSince, openDebt: openDebts.get(c.id) ?? 0 };
-      })
-      .filter((item) => item.daysSince >= 20 || item.openDebt > 0)
-      .sort((a, b) => b.daysSince - a.daysSince);
-  }, [customers, entries]);
+  const repurchaseCandidates = useMemo(
+    () => findRepurchaseCandidates(customers, entries, todayIsoDate()),
+    [customers, entries],
+  );
 
   if (!hasCrediarioFeature && !hasFinancialFeature) {
     return (
@@ -139,6 +128,12 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     setModalOpen(true);
   };
 
+  /** O que já foi gravado continua valendo se a tela não atualizar: a falha entra no fim do aviso. */
+  const refreshScreen = async () => {
+    const problem = await refreshProblem(onRefresh);
+    if (problem) setFeedback((shown) => (shown ?? '') + problem);
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -167,7 +162,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
       });
       setModalOpen(false);
       setFeedback('Lançamento financeiro registrado.');
-      await onRefresh();
+      await refreshScreen();
     } catch (err) {
       if (err instanceof ApiEntitlementError) onEntitlementError(err);
       else setErrorMsg(classifyError(err).userMessage);
@@ -180,10 +175,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      await settleFinancialEntryViaServer(entry.id, storeId, payment);
+      const { alreadyPaid } = await settleFinancialEntryViaServer(entry.id, storeId, payment);
       setSettling(null);
-      setFeedback(payment.paymentMethod === 'dinheiro' && entry.type !== 'pagar' && !payment.isOutsideRegister ? 'Baixa feita, e o dinheiro entrou no caixa.' : 'Baixa feita.');
-      await onRefresh();
+      setFeedback(alreadyPaid ? 'Esta conta já tinha baixa. Nada foi lançado agora.' : payment.paymentMethod === 'dinheiro' && entry.type !== 'pagar' && !payment.isOutsideRegister ? 'Baixa feita, e o dinheiro entrou no caixa.' : 'Baixa feita.');
+      await refreshScreen();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
     } finally {
@@ -332,7 +327,7 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
                     <p className="text-xs font-bold text-[#2C3618] dark:text-[#F4F1E6]">
                       {customer.name} ·{' '}
                       <span className="font-normal text-[#4E5C2E] dark:text-[#B4BEA3]">
-                        {daysSince} dias desde a última compra
+                        {daysSince === null ? 'sem compra registrada' : `${daysSince} dias desde a última compra`}
                       </span>
                     </p>
                     {openDebt > 0 && (
