@@ -25,10 +25,12 @@ import {
   type ManualEntryFactor,
 } from '../lib/batchFactoring.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
-import { roundQty3 } from '../lib/fefoEngine.ts';
+import { bagOpeningProblem, isLotSellable, roundQty3 } from '../lib/fefoEngine.ts';
+import { refreshProblem } from '../lib/afterSave.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
+import { isCountable } from '../lib/packaging.ts';
 import { mixedUnitCost, roundCost } from '../lib/stockCost.ts';
 import {
   calculateAbcCurve,
@@ -44,6 +46,7 @@ import {
   roundBrl,
   sortBatchesFefo,
   textFilter,
+  todayIsoDate,
 } from '../lib/utils.ts';
 import type {
   ProductBatch,
@@ -129,6 +132,7 @@ export const StockView: React.FC<StockViewProps> = ({
   const [adjustVariant, setAdjustVariant] = useState<ProductVariant | null>(null);
   const [adjustNewQty, setAdjustNewQty] = useState(0);
   const [adjustReason, setAdjustReason] = useState('');
+  const [expiryEdit, setExpiryEdit] = useState<{ batchId: string; date: string } | null>(null);
 
   // Modal Novo Lote Manual (com suporte a fatoramento 5, 10 e 15 e marcação Sem NF)
   const [showNewBatchModal, setShowNewBatchModal] = useState(false);
@@ -240,20 +244,22 @@ export const StockView: React.FC<StockViewProps> = ({
     setShowFactorModal(true);
   };
 
+  /** O que foi gravado continua valendo se a lista não atualizar: a falha entra no fim do aviso. */
+  const refreshList = async () => {
+    const problem = await refreshProblem(onRefresh);
+    if (problem) setFeedback((shown) => (shown ?? '') + problem);
+  };
+
+  /** Sacos que podem ser abertos, com o que vence antes na frente. */
+  const lotsToOpen = (sourceVariantId: string) =>
+    sortBatchesFefo(batches.filter((b) => b.variantId === sourceVariantId && isLotSellable(b, todayIsoDate())));
+
   const openBulkConversionModal = (bulkVar: ProductVariant) => {
     setErrorMsg(null);
     setFeedback(null);
     setBulkModalVariant(bulkVar);
     setBagsToConvert(1);
-    const validFefoBatches = sortBatchesFefo(
-      batches.filter(
-        (b) =>
-          b.variantId === bulkVar.bulkSourceVariantId &&
-          b.quantity > 0 &&
-          !isBatchExpired(b.expiresAt),
-      ),
-    );
-    setSelectedSourceBatchId(validFefoBatches[0]?.id || '');
+    setSelectedSourceBatchId(lotsToOpen(bulkVar.bulkSourceVariantId)[0]?.id || '');
   };
 
   const handleConfirmBulkConversion = async (e: React.FormEvent) => {
@@ -268,26 +274,15 @@ export const StockView: React.FC<StockViewProps> = ({
     }
 
     const qtyBags = Math.max(1, Math.floor(bagsToConvert));
-    if (sourceVar.stockQty < qtyBags) {
-      setErrorMsg(
-        `Saldo insuficiente de ${sourceVar.label}. Disponível: ${sourceVar.stockQty}.`,
-      );
+    const sourceLots = batches.filter((b) => b.variantId === sourceVar.id);
+    const problem = bagOpeningProblem(sourceVar, sourceLots, selectedSourceBatchId, qtyBags, todayIsoDate());
+    if (problem) {
+      setErrorMsg(problem);
       return;
     }
 
-    const batchDoc = batches.find((b) => b.id === selectedSourceBatchId);
-    if (batchDoc && isBatchExpired(batchDoc.expiresAt)) {
-      setErrorMsg('Bloqueado: o lote selecionado já está vencido.');
-      return;
-    }
-    if (batchDoc && batchDoc.quantity < qtyBags) {
-      setErrorMsg(
-        `O lote ${batchDoc.batchCode} possui apenas ${batchDoc.quantity} unidades.`,
-      );
-      return;
-    }
-
-    const kgAdded = Number((qtyBags * sourceVar.packWeightKg).toFixed(3));
+    let kgAdded = 0;
+    let refusal = '';
     setSaving(true);
     setErrorMsg(null);
 
@@ -319,27 +314,11 @@ export const StockView: React.FC<StockViewProps> = ({
           const prevSourceQty = Number(freshSource.stockQty) || 0;
           const prevBulkQty = Number(freshBulk.stockQty) || 0;
 
-          if (prevSourceQty < qtyBags) {
-            throw new Error(
-              `Saldo insuficiente de ${freshSource.label}. Disponível: ${prevSourceQty}.`,
-            );
-          }
-
-          let freshBatch: ProductBatch | null = null;
-          if (batchRef && freshBatchSnap) {
-            if (!freshBatchSnap.exists()) {
-              throw new Error('O lote selecionado não existe mais.');
-            }
-            freshBatch = freshBatchSnap.data() as ProductBatch;
-            if (isBatchExpired(freshBatch.expiresAt)) {
-              throw new Error('Bloqueado: o lote selecionado já está vencido.');
-            }
-            if ((Number(freshBatch.quantity) || 0) < qtyBags) {
-              throw new Error(
-                `O lote ${freshBatch.batchCode} possui apenas ${freshBatch.quantity} unidades.`,
-              );
-            }
-          }
+          const freshBatch = freshBatchSnap?.exists() ? ({ ...freshBatchSnap.data(), id: freshBatchSnap.id } as ProductBatch) : null;
+          const freshLots = batchRef ? (freshBatch ? [freshBatch] : []) : sourceLots;
+          refusal = bagOpeningProblem(freshSource, freshLots, selectedSourceBatchId, qtyBags, todayIsoDate());
+          if (refusal) throw new Error(refusal);
+          kgAdded = roundQty3(qtyBags * freshSource.packWeightKg);
 
           const newSourceQty = Number((prevSourceQty - qtyBags).toFixed(3));
           const newBulkQty = Number((prevBulkQty + kgAdded).toFixed(3));
@@ -417,13 +396,10 @@ export const StockView: React.FC<StockViewProps> = ({
       setFeedback(
         `Conversão concluída: -${qtyBags}x ${sourceVar.label} e +${formatKg(kgAdded)} no granel.`,
       );
-      await onRefresh();
+      await refreshList();
     } catch (err) {
-      if (
-        err instanceof Error &&
-        /(insuficiente|vencido|apenas|não encontrad|não existe)/i.test(err.message)
-      ) {
-        setErrorMsg(err.message);
+      if (err instanceof Error && (refusal || /não encontrad/i.test(err.message))) {
+        setErrorMsg(refusal || err.message);
       } else {
         setErrorMsg(classifyError(err).userMessage);
       }
@@ -440,6 +416,10 @@ export const StockView: React.FC<StockViewProps> = ({
     }
 
     const nextQty = Math.max(0, Number(adjustNewQty) || 0);
+    if (!isCountable(adjustVariant.isBulk, nextQty)) {
+      setErrorMsg(adjustVariant.isBulk ? 'Use até 3 casas depois da vírgula.' : 'Este produto é contado por unidade inteira.');
+      return;
+    }
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -486,7 +466,7 @@ export const StockView: React.FC<StockViewProps> = ({
       invalidateStoreCatalogCache(storeId);
       setAdjustVariant(null);
       setFeedback('Inventário ajustado e registrado no histórico.');
-      await onRefresh();
+      await refreshList();
     } catch (err) {
       if (err instanceof Error && /não encontrada/i.test(err.message)) {
         setErrorMsg(err.message);
@@ -524,6 +504,10 @@ export const StockView: React.FC<StockViewProps> = ({
     }
 
     const qty = entryCalc.finalQuantity;
+    if (!isCountable(variant.isBulk, qty)) {
+      setErrorMsg('Este produto é contado por unidade inteira.');
+      return;
+    }
     const cleanCode = newBatchForm.batchCode.trim().slice(0, 60);
 
     setSaving(true);
@@ -614,7 +598,7 @@ export const StockView: React.FC<StockViewProps> = ({
           ? `Lote ${cleanCode} lançado com fator ${entryCalc.factor}x (${entryCalc.baseQuantity} × ${entryCalc.factor} = +${qty}).`
           : `Lote ${cleanCode} cadastrado manualmente com +${qty}.`,
       );
-      await onRefresh();
+      await refreshList();
     } catch (err) {
       if (err instanceof Error && /não encontrada/i.test(err.message)) {
         setErrorMsg(err.message);
@@ -823,7 +807,7 @@ export const StockView: React.FC<StockViewProps> = ({
       setFeedback(
         `Fatoramento ${factorMultiple}x concluído: -${volumesSummary} do lote ${sourceBatch.batchCode} → +${factoredQtySummary} no lote ${cleanTargetCode}.`,
       );
-      await onRefresh();
+      await refreshList();
     } catch (err) {
       if (
         err instanceof Error &&
@@ -868,7 +852,7 @@ export const StockView: React.FC<StockViewProps> = ({
           ? `${v.productName} (${v.label}) marcado como Manual · Sem NF (não será lançado na nota fiscal).`
           : `${v.productName} (${v.label}) reabilitado para lançamento na nota fiscal.`,
       );
-      await onRefresh();
+      await refreshList();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
     } finally {
@@ -904,7 +888,7 @@ export const StockView: React.FC<StockViewProps> = ({
           ? `Lote ${b.batchCode} marcado como Manual · Sem NF (não será lançado na nota fiscal).`
           : `Lote ${b.batchCode} liberado para lançamento na nota fiscal.`,
       );
-      await onRefresh();
+      await refreshList();
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
     } finally {
@@ -914,34 +898,38 @@ export const StockView: React.FC<StockViewProps> = ({
 
   const handleSetBatchExpiry = async (b: ProductBatch, expiresAt: string) => {
     // Enquanto o ano é digitado, o campo de data devolve anos como 0002.
-    if (!/^20\d{2}-\d{2}-\d{2}$/.test(expiresAt)) return;
-    if (
-      isBatchExpired(expiresAt) &&
-      !window.confirm(
-        `${formatDateBR(expiresAt)} já passou. O lote ${b.batchCode} ficará vencido e com a venda bloqueada. Confirmar?`,
-      )
-    ) {
+    if (!/^20\d{2}-\d{2}-\d{2}$/.test(expiresAt)) {
+      setErrorMsg('Informe a validade completa.');
       return;
     }
+    const warning = isBatchExpired(expiresAt)
+      ? `${formatDateBR(expiresAt)} já passou. O lote ${b.batchCode} ficará vencido e com a venda bloqueada. Confirmar?`
+      : isBatchExpired(b.expiresAt)
+        ? `O lote ${b.batchCode} estava vencido e voltará a ser vendido, com validade ${formatDateBR(expiresAt)}. Confira a embalagem. Confirmar?`
+        : '';
+    if (warning && !window.confirm(warning)) return;
     setSaving(true);
     setErrorMsg(null);
     try {
       await trackedRunTransaction(
         db,
         async (tx) => {
-          tx.update(doc(db, 'stores', storeId, 'batches', b.id), {
+          const batchRef = doc(db, 'stores', storeId, 'batches', b.id);
+          const isEmpty = !(Number((await tx.get(batchRef)).data()?.quantity) > 0);
+          tx.update(batchRef, {
             expiresAt,
-            status: isBatchExpired(expiresAt) ? 'vencido' : 'ativo',
+            status: isEmpty ? 'esgotado' : isBatchExpired(expiresAt) ? 'vencido' : 'ativo',
             updatedAt: serverTimestamp(),
           });
         },
         { module: 'StockView', logicalPath: 'stores/{storeId}/batches/expiry', docsEstimate: 1 },
       );
       invalidateStoreCatalogCache(storeId);
+      setExpiryEdit(null);
       setFeedback(`Validade do lote ${b.batchCode} registrada: ${formatDateBR(expiresAt)}.`);
-      await onRefresh();
+      await refreshList();
     } catch {
-      setErrorMsg('Não foi possível salvar a validade. Só gerente ou administrador pode alterá-la.');
+      setErrorMsg('Não foi possível salvar a validade. Só o dono da loja pode alterá-la.');
     } finally {
       setSaving(false);
     }
@@ -1018,7 +1006,7 @@ export const StockView: React.FC<StockViewProps> = ({
       );
       invalidateStoreCatalogCache(storeId);
       setFeedback(`Lote vencido ${b.batchCode} baixado do estoque.`);
-      await onRefresh();
+      await refreshList();
     } catch (err) {
       if (
         err instanceof Error &&
@@ -1043,7 +1031,7 @@ export const StockView: React.FC<StockViewProps> = ({
   const finishPurchase = (message: string) => {
     setErrorMsg(null);
     setFeedback(message);
-    void onRefresh();
+    void refreshList();
   };
 
   return (
@@ -1383,21 +1371,37 @@ export const StockView: React.FC<StockViewProps> = ({
                           </p>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-[#2C3618]">
-                          {b.expiresAt === NO_EXPIRY_DATE ? (
-                            <div className="space-y-1 font-sans">
-                              <p className="text-[#8C5310]">Não informada</p>
-                              {!readOnly && b.quantity > 0 && (
-                                <input
-                                  type="date"
-                                  aria-label={`Informar validade do lote ${b.batchCode}`}
-                                  disabled={saving}
-                                  onBlur={(e) => void handleSetBatchExpiry(b, e.target.value)}
-                                  className="rounded-md border border-[#DFD6BE] bg-[#FFFDF7] px-2 py-1 text-xs text-[#2C3618]"
-                                />
-                              )}
+                          {expiryEdit?.batchId === b.id ? (
+                            <div className="flex flex-wrap items-center gap-2 font-sans">
+                              <input
+                                type="date"
+                                aria-label={`Validade do lote ${b.batchCode}`}
+                                disabled={saving}
+                                value={expiryEdit.date}
+                                onChange={(e) => setExpiryEdit({ batchId: b.id, date: e.target.value })}
+                                className="rounded-md border border-[#DFD6BE] bg-[#FFFDF7] px-2 py-1 text-xs text-[#2C3618]"
+                              />
+                              <button type="button" disabled={saving} onClick={() => void handleSetBatchExpiry(b, expiryEdit.date)} className="font-semibold text-[#3D4C20] hover:underline cursor-pointer">
+                                Salvar
+                              </button>
+                              <button type="button" onClick={() => setExpiryEdit(null)} className="text-[#4E5C2E] hover:underline cursor-pointer">
+                                Cancelar
+                              </button>
                             </div>
                           ) : (
-                            formatDateBR(b.expiresAt)
+                            <>
+                              {b.expiresAt === NO_EXPIRY_DATE ? <span className="font-sans text-[#8C5310]">Não informada</span> : formatDateBR(b.expiresAt)}
+                              {!readOnly && b.quantity > 0 && (
+                                <button
+                                  type="button"
+                                  aria-label={`Alterar validade do lote ${b.batchCode}`}
+                                  onClick={() => setExpiryEdit({ batchId: b.id, date: b.expiresAt === NO_EXPIRY_DATE ? '' : b.expiresAt })}
+                                  className="ml-2 font-sans text-[#3D4C20] hover:underline cursor-pointer"
+                                >
+                                  {b.expiresAt === NO_EXPIRY_DATE ? 'Informar' : 'Corrigir'}
+                                </button>
+                              )}
+                            </>
                           )}
                         </td>
                         <td className="px-4 py-3 text-right font-semibold tabular-nums text-[#2C3618]">
@@ -1650,14 +1654,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 const source = variants.find(
                   (v) => v.id === bulkModalVariant.bulkSourceVariantId,
                 );
-                const fefoBatches = sortBatchesFefo(
-                  batches.filter(
-                    (b) =>
-                      b.variantId === bulkModalVariant.bulkSourceVariantId &&
-                      b.quantity > 0 &&
-                      !isBatchExpired(b.expiresAt),
-                  ),
-                );
+                const fefoBatches = lotsToOpen(bulkModalVariant.bulkSourceVariantId);
                 return (
                   <>
                     <div className="rounded-lg bg-[#FAF6EC] p-3 text-xs space-y-1">
@@ -1680,7 +1677,7 @@ export const StockView: React.FC<StockViewProps> = ({
                         }
                         className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FFFDF7] px-3 py-2 text-sm"
                       >
-                        <option value="">Sem vínculo de lote específico</option>
+                        {fefoBatches.length === 0 && <option value="">Saldo sem lote</option>}
                         {fefoBatches.map((b) => (
                           <option key={b.id} value={b.id}>
                             Lote {b.batchCode} · {describeBatchExpiry(b.expiresAt)} · Saldo {b.quantity}
@@ -1759,7 +1756,7 @@ export const StockView: React.FC<StockViewProps> = ({
                 </label>
                 <input
                   type="number"
-                  step="0.1"
+                  step={adjustVariant.isBulk ? 0.001 : 1}
                   min={0}
                   value={adjustNewQty}
                   onChange={(e) => setAdjustNewQty(Number(e.target.value))}
@@ -1948,8 +1945,8 @@ export const StockView: React.FC<StockViewProps> = ({
                         </label>
                         <input
                           type="number"
-                          min={newBatchForm.factor > 1 ? 1 : 0.1}
-                          step={newBatchForm.factor > 1 ? '1' : '0.1'}
+                          min={newBatchForm.factor > 1 || !selectedVar?.isBulk ? 1 : 0.001}
+                          step={newBatchForm.factor > 1 || !selectedVar?.isBulk ? 1 : 0.001}
                           value={newBatchForm.quantity}
                           onChange={(e) =>
                             setNewBatchForm({
@@ -1989,7 +1986,7 @@ export const StockView: React.FC<StockViewProps> = ({
                         <input
                           type="number"
                           min={0}
-                          step="0.01"
+                          step="any"
                           placeholder={
                             selectedVar
                               ? `Padrão ${formatBRL(selectedVar.costPrice)}`

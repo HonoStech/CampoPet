@@ -59,6 +59,14 @@ export const FACTOR_PLACES = 10;
 export const isWeight = (unit: string) => /^(KG|KGS|QUILO|QUILOS)$/.test(unit.trim().toUpperCase());
 /** Peso da embalagem escrito no nome: "saco 22,5 kg". */
 const namedWeight = (name: string) => Number((/(\d{1,4}(?:[.,]\d{1,3})?)\s?KG\b/i.exec(name)?.[1] ?? '0').replace(',', '.'));
+/** "Para cães de 10 a 20 kg" é o peso do animal. */
+const ANIMAL_WEIGHT = /\bAT[EÉ]\b|\d\s?(?:KG)?\s?(?:A|-|\/)\s?\d+(?:[.,]\d+)?\s?KG\b/i;
+
+/** Peso de uma embalagem fechada que entra pela nota; zero quando a nota não prova. */
+export function packageWeightKg(item: Pick<ParsedNfeItem, 'name' | 'unit'>, unitsPerPackage: number): number {
+  if (isWeight(item.unit)) return roundTo(1 / unitsPerPackage, 3);
+  return unitsPerPackage === 1 && !ANIMAL_WEIGHT.test(item.name) ? namedWeight(item.name) : 0;
+}
 /** Peso, volume e medida não dizem quantas embalagens vieram. */
 const MEASURE_UNIT = /^(KGS?|QUILOS?|GR?S?|TON|T|L|LTS?|LITROS?|ML|MT?S?|M[23]|CM)$/;
 const PACKAGE_UNIT = /^(CX|CXA|CAIXA|FD|FARDO|PCT|PCTE|PACOTE|DP|DISPLAY|DZ|DUZIA|KIT|BDJ|EMB|MC|MACO|RL|PALLET|PLT)\d*$/;

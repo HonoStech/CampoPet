@@ -1,4 +1,5 @@
 /** Transferência de saldo entre lojas da mesma empresa. Leva o lote que vence antes, com validade e custo. Não emite nota. */
+import { createHash } from 'node:crypto';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { allocateBatchesFEFO, roundQty3, sellableQty } from '../src/lib/fefoEngine.ts';
 import { OrderValidationError } from '../src/lib/orderDomain.ts';
@@ -14,6 +15,8 @@ export interface StockTransferInput {
   variantId: string;
   quantity: number;
   actor: { uid: string; name: string };
+  /** Uma por tentativa da tela: a repetição por queda da internet não move o estoque de novo. */
+  transferKey?: string;
 }
 
 /** O cadastro vai junto na primeira vez. O ajuste de imposto e o ICMS-ST já pago só valem no mesmo estado. */
@@ -23,12 +26,18 @@ function productForStore(product: Product, isSameState: boolean): Product {
   return rest;
 }
 
-export async function transferStock(db: Firestore, { organizationId, source, target, variantId, quantity, actor }: StockTransferInput): Promise<string> {
+export async function transferStock(db: Firestore, { organizationId, source, target, variantId, quantity, actor, transferKey }: StockTransferInput): Promise<string> {
   if (target.status === 'suspended') {
     throw new OrderValidationError('TARGET_STORE_SUSPENDED', `A loja ${target.name} está suspensa e não recebe estoque.`, 409);
   }
-  const transferId = makeServerId('trf');
+  const transferId = transferKey ? `trf_${createHash('sha256').update(`${source.id}:${transferKey}`).digest('hex').slice(0, 32)}` : makeServerId('trf');
+  const recordRef = db.doc(`organizations/${organizationId}/stockTransfers/${transferId}`);
   await db.runTransaction(async (tx) => {
+    const done = (await tx.get(recordRef)).data() as StockTransfer | undefined;
+    if (done) {
+      if (done.targetStoreId === target.id && done.variantId === variantId && done.quantity === quantity) return;
+      throw new OrderValidationError('TRANSFER_KEY_REUSED', 'Esta transferência já foi feita com outros dados. Atualize a tela e confira o saldo.', 409);
+    }
     const inStore = (store: StoreTenant, path: string) => db.doc(`stores/${store.id}/${path}`);
     const [from, sameId, fiscalFrom, fiscalTo] = await tx.getAll(
       inStore(source, `productVariants/${variantId}`),
@@ -39,10 +48,20 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
     if (!from.exists) throw new OrderValidationError('VARIANT_NOT_FOUND', 'Este produto não existe mais na loja de origem.', 404);
     const variant = from.data() as ProductVariant;
     // Cada loja pode ter cadastrado o mesmo produto por conta própria: o código de barras diz que é o mesmo.
-    const sameBarcode =
+    // Saco e granel do mesmo produto podem ter o mesmo código, e um não recebe o saldo do outro.
+    const isSameKind = (data: unknown) => Boolean((data as ProductVariant).isBulk) === Boolean(variant.isBulk);
+    const withBarcode =
       !sameId.exists && variant.barcode
-        ? (await tx.get(db.collection(`stores/${target.id}/productVariants`).where('barcode', '==', variant.barcode).limit(1))).docs[0]
-        : undefined;
+        ? (await tx.get(db.collection(`stores/${target.id}/productVariants`).where('barcode', '==', variant.barcode))).docs.filter((snap) => isSameKind(snap.data()))
+        : [];
+    const onSale = withBarcode.filter((snap) => snap.data().active);
+    const [sameBarcode, ...repeated] = onSale.length > 0 ? onSale : withBarcode;
+    if (repeated.length > 0) {
+      throw new OrderValidationError('TARGET_BARCODE_REPEATED', `Na loja ${target.name}, mais de um produto usa o código de barras ${variant.barcode}. Corrija o cadastro antes de transferir.`, 409);
+    }
+    if (sameId.exists && !isSameKind(sameId.data())) {
+      throw new OrderValidationError('TARGET_KIND_DIFFERS', `Na loja ${target.name}, ${variant.productName} é vendido de outra forma (quilo ou unidade). Corrija o cadastro antes de transferir.`, 409);
+    }
     const to = sameBarcode ?? sameId;
     const there = to.exists ? (to.data() as ProductVariant) : variant;
     const productPath = `products/${there.productId}`;
@@ -170,7 +189,7 @@ export async function transferStock(db: Firestore, { organizationId, source, tar
       actorName: actor.name,
       createdAtIso: new Date().toISOString(),
     };
-    tx.set(db.doc(`organizations/${organizationId}/stockTransfers/${transferId}`), record);
+    tx.set(recordRef, record);
   });
   return transferId;
 }

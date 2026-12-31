@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Building2,
@@ -17,8 +17,10 @@ import {
 } from '../lib/apiClient.ts';
 import { CityPicker, EMPTY_CITY } from './CityPicker.tsx';
 import { SearchPicker, VARIANT_SEARCH } from './SearchPicker.tsx';
+import { refreshProblem } from '../lib/afterSave.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { calculateAbcCurve, daysUntil, formatBRL, formatQty, parseDecimalInput, todayIsoDate } from '../lib/utils.ts';
+import { expiredStockCostBrl } from '../lib/packaging.ts';
+import { calculateAbcCurve, formatBRL, formatQty, makeSafeId, parseDecimalInput, todayIsoDate } from '../lib/utils.ts';
 import { formatCnpj } from '../lib/fiscalIdentifiers.ts';
 import type { ProductBatch, ProductVariant, StockTransfer, TaxAudit } from '../types/domain.ts';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
@@ -59,6 +61,8 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
   const [transferTargetId, setTransferTargetId] = useState('');
   const [transferVariantId, setTransferVariantId] = useState('');
   const [transferQty, setTransferQty] = useState('');
+  /** A chave dura até dar certo ou os dados mudarem: repetir depois de uma queda da internet não move o estoque de novo. */
+  const transferAttempt = useRef({ data: '', key: '' });
 
   const [auditResult, setAuditResult] = useState<TaxAudit | null>(null);
   const [shownFindings, setShownFindings] = useState(LIST_STEP);
@@ -69,12 +73,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
 
   const abcRows = useMemo(() => calculateAbcCurve(variants, batches).slice(0, 12), [variants, batches]);
 
-  const expiryLosses = useMemo(() => {
-    const today = todayIsoDate();
-    return batches
-      .filter((b) => b.quantity > 0 && daysUntil(b.expiresAt, today) < 0)
-      .reduce((sum, b) => sum + b.quantity * b.costPrice, 0);
-  }, [batches]);
+  const expiryLosses = useMemo(() => expiredStockCostBrl(variants, batches, todayIsoDate()), [variants, batches]);
 
   const stores = overview?.stores || [];
   const otherStores = overview?.transferTargets || [];
@@ -134,18 +133,21 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
       setErrorMsg('Informe a quantidade que vai para a outra loja.');
       return;
     }
+    const data = [storeId, transferTargetId, transferVariantId, quantity].join('|');
+    if (transferAttempt.current.data !== data) transferAttempt.current = { data, key: makeSafeId('tent') };
     setBusy(true);
     setErrorMsg(null);
     try {
       await createStockTransferViaServer({
+        transferKey: transferAttempt.current.key,
         sourceStoreId: storeId,
         targetStoreId: transferTargetId,
         variantId: transferVariantId,
         quantity,
       });
+      transferAttempt.current = { data: '', key: '' };
       setTransferQty('');
-      setFeedback('Transferência de saldo entre as lojas concluída.');
-      await onRefresh();
+      setFeedback(`Transferência de saldo entre as lojas concluída.${await refreshProblem(onRefresh)}`);
     } catch (err) {
       if (err instanceof ApiEntitlementError) onEntitlementError(err);
       else setErrorMsg(classifyError(err).userMessage);

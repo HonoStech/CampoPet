@@ -9,6 +9,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   Download,
@@ -22,6 +23,8 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { refreshProblem } from '../lib/afterSave.ts';
+import { anonymizedCustomer, anonymizeWarning } from '../lib/customerPrivacy.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { formatDocument } from '../lib/fiscalIdentifiers.ts';
@@ -117,7 +120,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [animals, setAnimals] = useState<CustomerAnimal[]>([]);
   const [properties, setProperties] = useState<RuralProperty[]>([]);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  /** Cliente a que os animais e as propriedades na tela pertencem; vazio durante a carga e se ela falhar. */
+  const [detailsOf, setDetailsOf] = useState('');
   const detailsReqIdRef = useRef(0);
+  const selectedIdRef = useRef('');
+  const [notice, setNotice] = useState('');
 
   const [showCustomerModal, setShowCustomerModal] = useState(false);
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
@@ -143,6 +150,17 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const loadCustomerDetails = async (customer: Customer) => {
     const reqId = ++detailsReqIdRef.current;
     setDetailError(null);
+    setDetailsOf('');
+    setAnimals([]);
+    setProperties([]);
+    if (selectedIdRef.current !== customer.id) {
+      setNotice('');
+      setAnimalForm(EMPTY_ANIMAL_FORM);
+      setPropertyForm(EMPTY_PROPERTY_FORM);
+      setShowAnimalForm(false);
+      setShowPropertyForm(false);
+    }
+    selectedIdRef.current = customer.id;
     setSelectedCustomer(customer);
     setLoadingDetails(true);
     try {
@@ -181,9 +199,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           (d) => ({ id: d.id, ...d.data() }) as RuralProperty,
         ),
       );
+      setDetailsOf(customer.id);
     } catch (err) {
       if (detailsReqIdRef.current !== reqId) return;
-      setDetailError(classifyError(err).userMessage);
+      setDetailError(`Animais e propriedades não foram carregados: ${classifyError(err).userMessage}`);
     } finally {
       if (detailsReqIdRef.current === reqId) {
         setLoadingDetails(false);
@@ -366,7 +385,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       }
 
       setShowCustomerModal(false);
-      await onRefresh();
+      setNotice(`Cadastro de ${customerForm.name.trim()} salvo.${await refreshProblem(onRefresh)}`);
     } catch (err) {
       setFormError(classifyError(err).userMessage);
     } finally {
@@ -453,6 +472,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   };
 
   const handleExportCustomerLgpd = (c: Customer) => {
+    if (detailsOf !== c.id) return;
     const payload = {
       exportadoEm: new Date().toISOString(),
       cliente: c,
@@ -471,30 +491,29 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   };
 
   const handleAnonymizeCustomerLgpd = async (c: Customer) => {
-    if (!canManageCreditAndLgpd) return;
+    if (!canManageCreditAndLgpd || readOnly || !window.confirm(anonymizeWarning(c))) return;
+    setSaving(true);
     setDetailError(null);
     try {
-      await updateDoc(doc(db, 'stores', storeId, 'customers', c.id), {
-        name: `Cliente Anonimizado ${c.id.slice(-4)}`,
-        document: '',
-        whatsapp: '0000000000',
-        email: '',
-        cep: '',
-        street: '',
-        number: '',
-        complement: '',
-        neighborhood: '',
-        ruralReference: '',
-        marketingConsent: false,
-        consentDate: '',
-        consentOrigin: 'Exclusão LGPD solicitada',
-        notes: 'Dados pessoais anonimizados conforme LGPD (guarda fiscal mantida).',
-        anonymized: true,
-        updatedAt: serverTimestamp(),
-      });
-      await onRefresh();
+      const customerRef = doc(db, 'stores', storeId, 'customers', c.id);
+      const lists = await Promise.all(
+        ['animals', 'ruralProperties'].map((name) =>
+          trackedGetDocs(query(collection(customerRef, name)), { module: 'CustomersView', logicalPath: `stores/{storeId}/customers/{id}/${name}` }),
+        ),
+      );
+      const batch = writeBatch(db);
+      for (const { docs } of lists) for (const { ref } of docs) batch.delete(ref);
+      batch.update(customerRef, { ...anonymizedCustomer(c.id), updatedAt: serverTimestamp() });
+      await batch.commit();
+      if (selectedIdRef.current === c.id) {
+        setAnimals([]);
+        setProperties([]);
+      }
+      setNotice(`Dados pessoais do cliente apagados do cadastro.${await refreshProblem(onRefresh)}`);
     } catch (err) {
       setDetailError(classifyError(err).userMessage);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -521,6 +540,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           </button>
         )}
       </div>
+
+      {notice && (
+        <p role="status" className="rounded-lg border border-[#DFD6BE] bg-[#EBF0DB] px-3.5 py-2.5 text-xs font-medium text-[#2C3618]">
+          {notice}
+        </p>
+      )}
 
       {/* Filtros */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -851,7 +876,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
                 {loadingDetails ? (
                   <p className="mt-2 text-xs text-[#4E5C2E]">Carregando...</p>
-                ) : animals.length === 0 ? (
+                ) : animals.length === 0 && detailsOf === selectedCustomer.id ? (
                   <p className="mt-2 text-xs text-[#4E5C2E]">
                     Nenhum pet cadastrado para este cliente.
                   </p>
@@ -986,7 +1011,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   </form>
                 )}
 
-                {properties.length === 0 ? (
+                {properties.length === 0 && detailsOf === selectedCustomer.id ? (
                   <p className="mt-2 text-xs text-[#4E5C2E]">
                     Nenhuma criação rural vinculada.
                   </p>
@@ -1013,15 +1038,17 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#DFD6BE] pt-4">
                 <button
                   type="button"
+                  disabled={detailsOf !== selectedCustomer.id}
                   onClick={() => handleExportCustomerLgpd(selectedCustomer)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] px-3 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
+                  className="disabled:opacity-50 inline-flex items-center gap-1.5 rounded-lg border border-[#DFD6BE] px-3 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" />
                   Exportar dados (LGPD)
                 </button>
-                {canManageCreditAndLgpd && !selectedCustomer.anonymized && (
+                {canManageCreditAndLgpd && !readOnly && !selectedCustomer.anonymized && (
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => handleAnonymizeCustomerLgpd(selectedCustomer)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[#B55835]/40 px-3 py-1.5 text-xs font-medium text-[#964427] hover:bg-[#F8E9DF] cursor-pointer"
                   >

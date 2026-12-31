@@ -1,5 +1,5 @@
 import type { ProductBatch, ProductVariant } from '../types/domain.ts';
-import { roundBrl } from './utils.ts';
+import { formatQty, isBatchExpired, roundBrl } from './utils.ts';
 
 export interface BatchAllocation {
   batchId: string;
@@ -81,6 +81,30 @@ export function sellableQty(stockQty: number, lots: Array<Pick<ProductBatch, 'qu
   const inLots = lots.reduce((sum, lot) => sum + Math.max(0, lot.quantity), 0);
   const expired = lots.reduce((sum, lot) => sum + (lot.expiresAt < todayIso || lot.status === 'vencido' ? Math.max(0, lot.quantity) : 0), 0);
   return roundQty3(Math.max(0, Math.min(stockQty, inLots - expired + Math.max(0, stockQty - inLots))));
+}
+
+export const isLotSellable = (lot: Pick<ProductBatch, 'quantity' | 'expiresAt' | 'status'>, todayIso: string) =>
+  lot.quantity > 0 && lot.status !== 'vencido' && !isBatchExpired(lot.expiresAt, todayIso);
+
+/** Por que o saco não pode ser aberto; vazio quando pode. `lots` são só os do saco. */
+export function bagOpeningProblem(
+  bag: Pick<ProductVariant, 'stockQty' | 'packWeightKg' | 'label'>,
+  lots: ProductBatch[],
+  lotId: string,
+  bags: number,
+  todayIso: string,
+): string {
+  if (!(bag.packWeightKg > 0)) return `Informe o peso de ${bag.label} no Catálogo antes de abrir.`;
+  if (bag.stockQty < bags) return `Saldo insuficiente de ${bag.label}. Disponível: ${formatQty(bag.stockQty)}.`;
+  if (lotId) {
+    const lot = lots.find(({ id }) => id === lotId);
+    if (!lot) return 'O lote selecionado não existe mais.';
+    if (lot.quantity < bags) return `O lote ${lot.batchCode} possui apenas ${formatQty(lot.quantity)} unidades.`;
+    return isLotSellable(lot, todayIso) ? '' : 'Bloqueado: o lote selecionado já está vencido.';
+  }
+  if (lots.some((lot) => isLotSellable(lot, todayIso))) return 'Escolha o lote que vai ser aberto.';
+  const sellable = sellableQty(bag.stockQty, lots, todayIso);
+  return bags > sellable ? `Só há ${formatQty(sellable)} de ${bag.label} dentro da validade. Dê baixa no lote vencido.` : '';
 }
 
 /**
