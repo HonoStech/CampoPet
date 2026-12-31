@@ -1113,7 +1113,8 @@ test('CTR-37: o preço do adicional sobe: quem já contratou segue pelo preço c
   assert.deepEqual([after.monthlyRecurringBrl, after.addonDays, after.currentPeriodEnd], [126.3, 13, '2027-05-14']);
   assert.equal(recurrence.auto_recurring.transaction_amount, 126.3);
 
-  // Quem renova ou contrata de novo vê o preço de hoje e aceita outra vez.
+  // Vencido o período, quem renova ou contrata de novo vê o preço de hoje e aceita outra vez.
+  at(t, '2027-05-15T15:00:00Z');
   const terms = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(starter)}`, { token: visitor });
   assert.match((terms.json?.terms as Terms).text, /89,90 por mês/);
   assert.equal((await order(storeId, starter)).amountBrl, 166.3);

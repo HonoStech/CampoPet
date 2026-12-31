@@ -1,19 +1,18 @@
 /** O que o cliente pede depois de contratar: desistir em 7 dias, parar a cobrança automática ou encerrar o plano anual. */
 import { FieldValue } from 'firebase-admin/firestore';
-import { contractedAddonPrices, priceAddons } from '../src/lib/contracting.ts';
-import type { AddonId, BillingInvoice, BillingIssue, OrganizationSubscription } from '../src/types/domain.ts';
+import type { BillingInvoice, BillingIssue, OrganizationSubscription } from '../src/types/domain.ts';
 import { closeIssue, issueRecord, issueRef, readOpenIssue } from './billingIssues.ts';
 import { addDaysIso, addMonthsIso, daysBetweenIso, isoToday, nextBusinessDay, unusedWholeMonths } from './brDates.ts';
 import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
 import { cancelRecurrence, MercadoPagoError, readPaidAndReturned, refundPayment } from './mercadoPagoSaas.ts';
+import { boughtAddons, currentPurchases, isSimulatedInvoice, recentInvoices } from './paidPurchases.ts';
 import { PaymentError } from './paymentAdapters.ts';
 import {
   daysWithoutCharge,
   hasActiveRecurrence,
   isLivePreapproval,
-  isSimulatedInvoice,
   processSaasWebhook,
   syncRecurrences,
   undoWithdrawnInvoice,
@@ -45,38 +44,6 @@ export function canWithdraw(invoice: BillingInvoice): boolean {
 const isConvertedAddon = (invoice: BillingInvoice) =>
   invoice.kind === 'addon' && Object.values(invoice.convertedAddons || {}).some((units) => Number(units) > 0);
 
-export const recentInvoices = (organizationId: string) =>
-  adminDb.collection(`organizations/${organizationId}/invoices`).orderBy('issuedAt', 'desc').limit(50);
-
-/** Compras que sustentam a assinatura de agora, da mais nova para a mais antiga: o plano, as renovações dele e os adicionais. */
-export function currentPurchases(sub: OrganizationSubscription, found: FirebaseFirestore.QuerySnapshot): BillingInvoice[] {
-  const paidMs = (i: BillingInvoice) => i.paidAtMs ?? Date.parse(`${i.paidAt}T00:00:00-03:00`);
-  return found.docs
-    .map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }))
-    .filter((i) => i.status === 'paid' && !i.isUndone && i.paidAt && !isSimulatedInvoice(i))
-    .filter((i) =>
-      i.kind === 'addon'
-        ? // O comprado antes da troca de plano, no mesmo dia, já virou dias do plano novo.
-          String(i.paidAt) > sub.currentPeriodStart || (i.paidAt === sub.currentPeriodStart && i.contractId === sub.contractId)
-        : i.billingCycle === sub.billingCycle && (!sub.chainId || i.chainId === sub.chainId),
-    )
-    .sort((a, b) => paidMs(b) - paidMs(a));
-}
-
-/** Adicionais da compra: unidades, quantas já viraram dias do plano e quanto cada uma custa por mês, pelo preço da compra. */
-export function boughtAddons(invoice: BillingInvoice): Array<{ id: AddonId; qty: number; converted: number; unitBrl: number }> {
-  const months = invoice.billingCycle === 'annual' ? 12 : 1;
-  // O adicional avulso é cobrado pelos dias que faltam: o valor dele não diz o preço do mês.
-  const prices =
-    invoice.kind === 'addon'
-      ? invoice.addonsBrl || priceAddons(invoice.addons)
-      : contractedAddonPrices({ ...invoice, addons: invoice.addons || {}, monthlyRecurringBrl: invoice.amountBrl / months });
-  return (Object.entries(prices) as Array<[AddonId, number]>).map(([id, brl]) => {
-    const qty = Number(invoice.addons?.[id] || 1);
-    return { id, qty, converted: Number(invoice.convertedAddons?.[id] || 0), unitBrl: brl / qty };
-  });
-}
-
 /**
  * Registra a desistência, encerra o que a compra liberou e pede a devolução ao Mercado Pago. O registro vem primeiro e
  * vale mesmo que a devolução falhe: o relógio do servidor tenta de novo, e o pedido aparece para a equipe do CampoPet.
@@ -91,10 +58,11 @@ export async function requestWithdrawal(params: {
   const { organizationId, invoiceId } = params;
   const invoiceRef = orgDoc(organizationId, `invoices/${invoiceId}`);
   const invoice = await adminDb.runTransaction(async (tx) => {
-    const [invoiceSnap, subSnap, stores] = await Promise.all([
+    const [invoiceSnap, subSnap, stores, recent] = await Promise.all([
       tx.get(invoiceRef),
       tx.get(orgDoc(organizationId, 'subscriptions/current')),
       tx.get(adminDb.collection('stores').where('organizationId', '==', organizationId)),
+      tx.get(recentInvoices(organizationId)),
     ]);
     if (!invoiceSnap.exists) throw new PaymentError(404, 'INVOICE_NOT_FOUND', 'Pagamento não encontrado.');
     const saved = { ...(invoiceSnap.data() as BillingInvoice), id: invoiceId, organizationId };
@@ -112,7 +80,7 @@ export async function requestWithdrawal(params: {
     const withdrawal = { requestedAt: new Date().toISOString(), uid: params.uid, name: params.name.slice(0, 120) };
     tx.update(invoiceRef, { withdrawal, isUndone: true, updatedAt: FieldValue.serverTimestamp() });
     // O fim do plano anual já pode ter tirado este período: tirar de novo cortaria o mês que continua pago.
-    if (sub && !saved.isUndone) undoWithdrawnInvoice(tx, saved, sub, stores);
+    if (sub && !saved.isUndone) undoWithdrawnInvoice(tx, saved, sub, stores, recent);
     tx.set(
       issueRef('refund_due', invoiceId),
       issueRecord({
