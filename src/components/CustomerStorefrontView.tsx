@@ -1865,7 +1865,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                             <option value={45}>A cada 45 dias</option>
                             <option value={60}>A cada 60 dias</option>
                           </select>
-  
+
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
