@@ -21,8 +21,6 @@ Mais de um agente trabalha aqui ao mesmo tempo. Estas regras existem porque uma 
 
 Escreva aqui o que está fazendo antes de começar e apague a linha ao terminar. Assim dois agentes não corrigem o mesmo ponto.
 
-- 31/12/2026: revisão do código inteiro, na branch `claude/revisao-completa-1798747231` (caixa, loja virtual, estoque, notas, assinatura e acesso).
-
 ## O que falta no código
 
 Só o que depende de fora. O resto está pronto e testado: não refaça.
