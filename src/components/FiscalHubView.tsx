@@ -40,6 +40,7 @@ import {
 import { classifyError } from '../lib/errorHandling.ts';
 import { describeFiscalOutcome, getMonthlyXmlAvailability, getPreviousClosedMonth, isUnansweredLegacyNote } from '../lib/fiscalAutomation.ts';
 import { formatCnpj, formatDocument, noteCustomerDocument } from '../lib/fiscalIdentifiers.ts';
+import { hasPrintableDanfe, notesToShow, type NoteSearch } from '../lib/fiscalScreens.ts';
 import { can, type Permission } from '../lib/permissions.ts';
 import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
@@ -135,7 +136,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   onEntitlementError,
   onRefresh,
 }) => {
-  /** Só o proprietário liga a automática e passa a loja para produção. */
+  /** Só o proprietário liga a automática, pausa o envio e muda os dados da empresa. */
   const isOwner = can(role, 'ownStore');
   const canSell = can(role, 'sell');
   const canManage = can(role, 'manageNotes');
@@ -156,7 +157,8 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   const [sefazCheck, setSefazCheck] = useState<Awaited<ReturnType<typeof testFiscalConnectionViaServer>> | null>(null);
 
   // Busca & Consulta de Notas
-  const [docsList, setDocsList] = useState<FiscalDocument[]>(fiscalDocuments);
+  const [noteSearch, setNoteSearch] = useState<NoteSearch | null>(null);
+  const docsList = notesToShow(noteSearch, fiscalDocuments, storeId);
   const [devicesVersion, setDevicesVersion] = useState(0);
   const [filterModel, setFilterModel] = useState<'' | '55' | '65'>('');
   const [filterStatus, setFilterStatus] = useState<'' | FiscalDocumentStatus>('');
@@ -205,10 +207,6 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
       return null;
     }
   }, [selectedXmlMonth]);
-
-  useEffect(() => {
-    setDocsList(fiscalDocuments);
-  }, [fiscalDocuments]);
 
   const loadConfig = useCallback(async () => {
     if (!storeId) return;
@@ -283,15 +281,15 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
   };
 
   const loadDocuments = async (refreshRemote = false) => {
-    const res = await searchStoreFiscalDocumentsViaServer(storeId, {
+    const filters = {
       model: filterModel || undefined,
       status: filterStatus || undefined,
       query: filterQuery || undefined,
       startDate: filterStartDate || undefined,
       endDate: filterEndDate || undefined,
-      refresh: refreshRemote,
-    });
-    setDocsList(res.items);
+    };
+    const res = await searchStoreFiscalDocumentsViaServer(storeId, { ...filters, refresh: refreshRemote });
+    setNoteSearch({ storeId, hasFilter: Object.values(filters).some(Boolean), base: fiscalDocuments, items: res.items });
     return res;
   };
 
@@ -386,7 +384,11 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     setErrorMsg(null);
     try {
       const res = await refreshFiscalDocumentStatusViaServer(storeId, doc.id);
-      setDocsList((prev) => prev.map((d) => (d.id === doc.id ? res.document : d)));
+      setNoteSearch((prev) => ({
+        ...(prev?.storeId === storeId ? prev : { storeId, hasFilter: false }),
+        base: fiscalDocuments,
+        items: notesToShow(prev, fiscalDocuments, storeId).map((d) => (d.id === doc.id ? res.document : d)),
+      }));
       setFeedback(`Nota #${res.document.number} atualizada: ${STATUS_BADGES[res.document.status]?.label || res.document.status}.`);
     } catch (err) {
       handleApiError(err, 'Erro ao consultar status na SEFAZ.');
@@ -475,7 +477,8 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
     }
   };
 
-  const emittedCount = usageMeters?.fiscalDocumentsCount || docsList.length;
+  /** Sem o consumo do plano, o contador some: o tamanho da lista não é o do mês. */
+  const emittedCount = usageMeters?.fiscalDocumentsCount;
 
   return (
     <div className="space-y-5">
@@ -504,10 +507,12 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
               <span className="font-semibold">
                 {serverConfig?.emissionPaused ? 'pausada' : serverConfig?.automation.issue.enabled ? 'automática' : 'manual'}
               </span>
-              {' · '}Notas no mês: <span className="font-mono font-semibold">{emittedCount}/{fiscalQuota < 0 ? '∞' : fiscalQuota}</span>
+              {emittedCount !== undefined && (
+                <>{' · '}Notas no mês: <span className="font-mono font-semibold">{emittedCount}/{fiscalQuota < 0 ? '∞' : fiscalQuota}</span></>
+              )}
               </>}
             </p>
-            {fiscalQuota > 0 && emittedCount >= fiscalQuota * 0.8 && (
+            {emittedCount !== undefined && fiscalQuota > 0 && emittedCount >= fiscalQuota * 0.8 && (
               <p className="mt-1 text-xs font-semibold text-[#9A5B13] dark:text-[#E0B36A]">
                 {emittedCount >= fiscalQuota
                   ? 'As notas do seu plano acabaram neste mês. As próximas vendas ficam em Pendências. Depois de ampliar o plano ou virar o mês, use "Enviar as pendentes".'
@@ -666,7 +671,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           </button>
         </div>
       )}
-      {serverConfig && canManage && hasFiscalFeature && (
+      {serverConfig && isOwner && hasFiscalFeature && (
         <SetupSteps
           storeId={storeId}
           config={serverConfig}
@@ -830,7 +835,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={busy || !(['authorized', 'canceled'].includes(doc.status) || doc.contingency === 9)}
+                          disabled={busy || !hasPrintableDanfe(doc)}
                           onClick={() => handleDownloadArtifact(doc, 'pdf')}
                           className="disabled:opacity-50 inline-flex items-center gap-1 rounded-md border border-[#DFD6BE] dark:border-[#323A27] px-2 py-1 text-[11px] font-medium text-[#2C3618] dark:text-[#F4F1E6] hover:bg-[#EFE9D8] dark:hover:bg-[#252B1E] cursor-pointer"
                         >
@@ -913,7 +918,7 @@ export const FiscalHubView: React.FC<FiscalHubViewProps> = ({
           errorMsg={errorMsg}
           run={runPanelAction}
           jobs={jobs}
-          canCancel={canManage}
+          canManage={canManage}
           onChanged={async () => {
             await Promise.all([loadJobs(), loadDocuments()]);
             await onRefresh();

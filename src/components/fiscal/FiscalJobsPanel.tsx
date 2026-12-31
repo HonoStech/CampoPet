@@ -17,11 +17,12 @@ interface FiscalJobsPanelProps extends FiscalPanelProps {
   /** Recarrega a lista de pendências e a de notas. */
   onChanged: () => Promise<void>;
   onOpenNote: (fiscalDocId: string) => void;
-  canCancel: boolean;
+  /** Cancelar a nota e dispensar a pendência ficam com o gerente e o proprietário. */
+  canManage: boolean;
 }
 
 /** Notas que ainda não saíram ou que precisam ser canceladas. A venda já está valendo em todos os casos. */
-export const FiscalJobsPanel: React.FC<FiscalJobsPanelProps> = ({ storeId, busy, run, jobs, onChanged, onOpenNote, canCancel }) => {
+export const FiscalJobsPanel: React.FC<FiscalJobsPanelProps> = ({ storeId, busy, run, jobs, onChanged, onOpenNote, canManage }) => {
   const retry = (job: FiscalJobView) => {
     if (job.askedScope && !window.confirm(`${job.lastError} Emitir a nota do pedido ${job.orderNumber}?`)) return;
     void run(async () => {
@@ -97,16 +98,18 @@ export const FiscalJobsPanel: React.FC<FiscalJobsPanelProps> = ({ storeId, busy,
               <div className="flex flex-wrap gap-2">
                 {isCancel ? (
                   <button type="button" disabled={busy} onClick={() => onOpenNote(job.fiscalDocId)} className={PRIMARY}>
-                    {canCancel ? 'Ver a nota e cancelar' : 'Ver a nota'}
+                    {canManage ? 'Ver a nota e cancelar' : 'Ver a nota'}
                   </button>
                 ) : (
                   <button type="button" disabled={busy || job.status === 'running'} onClick={() => retry(job)} className={PRIMARY}>
                     Enviar agora
                   </button>
                 )}
-                <button type="button" disabled={busy || job.status === 'running'} onClick={() => dismiss(job)} className={SECONDARY}>
-                  Tirar da lista
-                </button>
+                {canManage && (
+                  <button type="button" disabled={busy || job.status === 'running'} onClick={() => dismiss(job)} className={SECONDARY}>
+                    Tirar da lista
+                  </button>
+                )}
               </div>
             </li>
           );

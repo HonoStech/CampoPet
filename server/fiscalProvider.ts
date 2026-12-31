@@ -48,6 +48,7 @@ import {
   noteCustomerDocument,
 } from '../src/lib/fiscalIdentifiers.ts';
 import { isTaxCollected, officialIbsCbsRates, resolveTaxDate } from '../src/lib/ibsCbsRates.ts';
+import { hasPrintableDanfe } from '../src/lib/fiscalScreens.ts';
 import { digitsOf } from '../src/lib/itemTaxes.ts';
 import { decodeXmlText, parseNfeSupplierXml, type ParsedNfeItem } from '../src/lib/nfeXmlParser.ts';
 import { resolveEmissionTaxes, type EmissionOperation } from './emissionTaxes.ts';
@@ -69,7 +70,7 @@ import {
   type InboundQueue,
 } from './fiscalContext.ts';
 import { FiscalError } from './fiscalErrors.ts';
-import { cancelJobRef, closeJobOf, fiscalJobRef, queueNoteToCancel, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
+import { closeCancelNotice, closeJobOf, fiscalJobRef, queueNoteToCancel, syncJobWithDocument, type FiscalJob } from './fiscalJobs.ts';
 import type {
   ContingencyType,
   FiscalEmissionInput,
@@ -244,6 +245,46 @@ interface StoredEmissionLock {
   sentNotes?: SentNote[];
   /** Serviço antigo: nota transmitida que não pôde ser gravada. */
   transmitted?: FiscalDocument;
+  /** Devolução: chave da nota original e o que está voltando. Segura o saldo enquanto a nota não é gravada. */
+  returnOf?: string;
+  returnItems?: ReturnedItem[];
+}
+
+type ReturnedItem = Pick<FiscalDocumentItem, 'originalItemNumber' | 'qty'>;
+
+/** Devolução que vai sair, com os itens da nota original que limitam o saldo. */
+interface ReturnRequest {
+  accessKey: string;
+  originals: ReturnSourceItem[];
+  items: ReturnedItem[];
+}
+
+function withBalance<T extends FiscalDocumentItem>(items: T[], returned: Map<number, number>): Array<T & { availableQty: number }> {
+  return items.map((it) => ({
+    ...it,
+    availableQty: Math.max(0, Math.round((it.qty - (returned.get(it.itemNumber) || 0)) * 10_000) / 10_000),
+  }));
+}
+
+function assertReturnBalance(originals: ReturnSourceItem[], items: ReturnedItem[]): void {
+  const requested = new Map<number, number>();
+  for (const it of items) {
+    const itemNumber = Number(it.originalItemNumber);
+    requested.set(itemNumber, (requested.get(itemNumber) || 0) + Number(it.qty));
+  }
+  for (const [itemNumber, qty] of requested) {
+    const original = originals.find((it) => it.itemNumber === itemNumber);
+    if (!original) {
+      throw new FiscalError(400, 'FISCAL_RETURN_ITEM_REQUIRED', 'Informe a qual item da nota original corresponde cada item devolvido.');
+    }
+    if (qty > original.availableQty + 0.00005) {
+      throw new FiscalError(
+        409,
+        'FISCAL_RETURN_EXCEEDS_BALANCE',
+        `${original.name}: restam ${original.availableQty} ${original.unit} para devolver desta nota.`,
+      );
+    }
+  }
 }
 
 /** Nota sem mais nada a responder: sai das consultas de prazo. */
@@ -260,14 +301,20 @@ const GIVE_UP_MS = 24 * 3_600_000;
 /** Se o servidor cair durante o envio de uma manifestação, a nota fica livre depois disso. */
 const MANIFEST_HOLD_MS = 2 * 60_000;
 
+/** Nota autorizada, cancelada ou denegada e faixa inutilizada: a loja guarda o XML. A recusada comum não foi registrada. */
+const isRegisteredAtSefaz = (doc: FiscalDocument) =>
+  ['authorized', 'canceled', 'inutilized'].includes(doc.status) || (doc.status === 'rejected' && Boolean(doc.xmlContent?.includes('<nfeProc')));
+
 const isReplaceable = (note: SentNote) => Date.now() - Date.parse(note.issuedAt) >= LOST_NOTE_MS;
 
 /** Há um envio em andamento ou uma nota que saiu e não teve resposta. */
 function isOpenEmission(lock: StoredEmissionLock | undefined): boolean {
   if (!lock) return false;
   if (lock.sentNotes?.length || (lock.transmitted && lock.state !== 'completed')) return true;
-  return lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) < IN_FLIGHT_MS;
+  return isInFlight(lock);
 }
+
+const isInFlight = (lock: StoredEmissionLock) => lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) < IN_FLIGHT_MS;
 
 /** Envio do serviço antigo que ficou no meio do caminho. */
 const isOldEmission = (lock: StoredEmissionLock | undefined) => Boolean(lock && lock.state !== 'completed' && !lock.sentNotes);
@@ -1212,24 +1259,50 @@ export class FiscalService {
       source = { kind: 'purchase', accessKey: key, ...parsed.party };
     }
 
-    const returns = await adminDb.collection(`stores/${storeId}/fiscalDocuments`).where('referenceAccessKey', '==', key).get();
-    const returned = new Map<number, number>();
-    for (const snap of returns.docs) {
+    const returned = await this.readReturnedQty(ctx, key, ignoreExternalRef, (query) => query.get());
+    return { ...source, items: withBalance(items, returned) };
+  }
+
+  /**
+   * Quanto de cada item já voltou, contando a devolução que está saindo agora. Ela para de contar quando termina,
+   * falha ou é recusada; se o servidor cair no meio, quando o prazo do envio vence.
+   */
+  private async readReturnedQty(
+    ctx: FiscalContext,
+    key: string,
+    ignoreExternalRef: string | undefined,
+    read: (query: FirebaseFirestore.Query) => Promise<FirebaseFirestore.QuerySnapshot>,
+  ): Promise<Map<number, number>> {
+    const [docs, locks] = await Promise.all([
+      read(adminDb.collection(`stores/${ctx.storeId}/fiscalDocuments`).where('referenceAccessKey', '==', key)),
+      read(adminDb.collection(`stores/${ctx.storeId}/fiscalEmissionLocks`).where('returnOf', '==', key)),
+    ]);
+    const environmentLabel = documentEnvironmentLabel(ctx.environment, ctx.isDemo);
+    const issued = docs.docs.filter((snap) => {
       const doc = snap.data() as FiscalDocument;
-      if (!doc.isReturn || doc.externalRef === ignoreExternalRef) continue;
-      if (doc.environment && doc.environment !== environmentLabel) continue;
-      if (!['authorized', 'processing', 'pending_contingency'].includes(doc.status)) continue;
-      for (const it of doc.items || []) {
-        if (it.originalItemNumber) returned.set(it.originalItemNumber, (returned.get(it.originalItemNumber) || 0) + it.qty);
-      }
+      return (
+        doc.isReturn &&
+        doc.externalRef !== ignoreExternalRef &&
+        (!doc.environment || doc.environment === environmentLabel) &&
+        ['authorized', 'processing', 'pending_contingency'].includes(doc.status)
+      );
+    });
+    const issuedIds = new Set(issued.map((snap) => snap.id));
+    const sending = locks.docs
+      .map((snap) => snap.data() as StoredEmissionLock)
+      .filter(
+        (lock) =>
+          lock.externalRef !== ignoreExternalRef &&
+          lock.environment === ctx.environment &&
+          !issuedIds.has(lock.docId) &&
+          // A que saiu e ficou sem resposta também conta, até a SEFAZ ter tido tempo de mostrá-la.
+          (isInFlight(lock) || lock.sentNotes?.some((note) => !isReplaceable(note))),
+      );
+    const returned = new Map<number, number>();
+    for (const it of [...issued.flatMap((snap) => (snap.data() as FiscalDocument).items || []), ...sending.flatMap((lock) => lock.returnItems || [])]) {
+      if (it.originalItemNumber) returned.set(it.originalItemNumber, (returned.get(it.originalItemNumber) || 0) + it.qty);
     }
-    return {
-      ...source,
-      items: items.map((it) => ({
-        ...it,
-        availableQty: Math.max(0, Math.round((it.qty - (returned.get(it.itemNumber) || 0)) * 10_000) / 10_000),
-      })),
-    };
+    return returned;
   }
 
   /** Notas emitidas antes de os itens serem guardados no documento. */
@@ -1277,24 +1350,7 @@ export class FiscalService {
       throw err;
     }
     if (source.items.length === 0) return [];
-    const requested = new Map<number, number>();
-    for (const it of items) {
-      const itemNumber = Number(it.originalItemNumber);
-      requested.set(itemNumber, (requested.get(itemNumber) || 0) + Number(it.qty));
-    }
-    for (const [itemNumber, qty] of requested) {
-      const original = source.items.find((it) => it.itemNumber === itemNumber);
-      if (!original) {
-        throw new FiscalError(400, 'FISCAL_RETURN_ITEM_REQUIRED', 'Informe a qual item da nota original corresponde cada item devolvido.');
-      }
-      if (qty > original.availableQty + 0.00005) {
-        throw new FiscalError(
-          409,
-          'FISCAL_RETURN_EXCEEDS_BALANCE',
-          `${original.name}: restam ${original.availableQty} ${original.unit} para devolver desta nota.`,
-        );
-      }
-    }
+    assertReturnBalance(source.items, items);
     return source.items;
   }
 
@@ -1552,7 +1608,11 @@ export class FiscalService {
         taxVersion: it.taxVersion,
       })),
     });
-    return { emission, payloadHash, content };
+    const returning: ReturnRequest | undefined =
+      referenceAccessKey && originals.length > 0
+        ? { accessKey: referenceAccessKey, originals, items: items.map(({ originalItemNumber, qty }) => stripUndefined({ originalItemNumber, qty })) }
+        : undefined;
+    return { emission, payloadHash, content, returning };
   }
 
   /** Tira o próximo número. Série e contador vêm da mesma leitura: a troca de série no meio da emissão não pode misturar os dois. */
@@ -1598,9 +1658,10 @@ export class FiscalService {
       orderId?: string;
       payloadHash: string;
       otherLockRef: FirebaseFirestore.DocumentReference;
+      returning?: ReturnRequest;
     },
   ): Promise<EmissionDecision> {
-    const { model, externalRef, orderId, payloadHash, otherLockRef } = params;
+    const { model, externalRef, orderId, payloadHash, otherLockRef, returning } = params;
     const settingsRef = adminDb.doc(`stores/${ctx.storeId}/settings/fiscal`);
 
     return adminDb.runTransaction(async (tx) => {
@@ -1627,6 +1688,8 @@ export class FiscalService {
       // Travas antigas não separavam os ambientes: a de um teste não vale para a venda real.
       const isTestLock = ctx.environment === 'producao' && !stored?.environment && doc?.environment === 'homologation';
       const lock = isTestLock ? undefined : stored;
+      // Outra devolução da mesma nota pode ter saído depois da conferência do saldo.
+      const returned = returning ? await this.readReturnedQty(ctx, returning.accessKey, externalRef, (query) => tx.get(query)) : null;
 
       const reserve = (canReuse: boolean, docId: string, attempt: number, previousDoc?: FiscalDocument) => {
         // A loja pode ter mudado depois da conferência. A nota que já saiu é concluída mesmo assim.
@@ -1644,6 +1707,7 @@ export class FiscalService {
             String(settings.uf || '').trim().toUpperCase() === String(ctx.settings.uf || '').trim().toUpperCase() &&
             String(store.cityUf || '') === String(ctx.storeData.cityUf || '');
           if (!isSameStore) throw storeChanged();
+          if (returning && returned) assertReturnBalance(withBalance(returning.originals, returned), returning.items);
         }
         // Com um envio ainda sem resposta, o número dele fica até se saber se outra nota vai mesmo sair.
         const isKept = lock && (canReuse || Boolean(lock.sentNotes?.length));
@@ -1664,6 +1728,7 @@ export class FiscalService {
           attemptCount: attempt,
           startedAtMs: Date.now(),
           sentNotes: lock?.sentNotes || [],
+          ...(returning ? { returnOf: returning.accessKey, returnItems: returning.items } : {}),
         };
         tx.set(lockRef, { ...next, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
         return {
@@ -1706,7 +1771,7 @@ export class FiscalService {
         return reserve(canReuse, doc.id, attempt, doc);
       }
 
-      if (lock.state === 'in_flight' && Date.now() - Number(lock.startedAtMs || 0) < IN_FLIGHT_MS) return { action: 'wait' as const };
+      if (isInFlight(lock)) return { action: 'wait' as const };
       // O número foi reservado na série daquela tentativa, mesmo que a loja tenha trocado de série depois.
       return reserve(!lock.needsNumber, lock.docId || newDocumentId(), attempt);
     });
@@ -1937,6 +2002,7 @@ export class FiscalService {
       orderId: input.isReturn ? undefined : input.orderOrSaleId,
       payloadHash,
       otherLockRef,
+      returning: built?.returning,
     });
     if (decision.action === 'return_existing') {
       // O servidor pode ter caído entre gravar a nota e ligá-la ao pedido.
@@ -2427,6 +2493,8 @@ export class FiscalService {
     correlationId: string,
   ): Promise<FiscalDocument> {
     const { ref, doc } = found;
+    // O servidor pode ter parado entre gravar o cancelamento e apagar o aviso.
+    await closeCancelNotice(adminDb, storeId, doc);
     if (!isValidNfeAccessKey(doc.accessKey) || doc.status === 'inutilized') return doc;
     const ctx = await this.loadStoreFiscalContext(storeId);
     if (ctx.isDemo || documentEnvironmentLabel(ctx.environment, false) !== doc.environment) return doc;
@@ -2487,11 +2555,7 @@ export class FiscalService {
 
   async downloadXml(storeId: string, idOrKey: string): Promise<FiscalBinaryPayload> {
     const doc = (await this.findDocumentRef(storeId, idOrKey))?.doc;
-    const hasLegalXml =
-      doc &&
-      (['authorized', 'canceled', 'inutilized'].includes(doc.status) ||
-        (doc.status === 'rejected' && Boolean(doc.xmlContent?.includes('<nfeProc'))));
-    if (!hasLegalXml) {
+    if (!doc || !isRegisteredAtSefaz(doc)) {
       throw new FiscalError(404, 'FISCAL_XML_UNAVAILABLE', 'XML disponível apenas para documentos autorizados, cancelados, denegados ou inutilizados.');
     }
     if (!doc.xmlContent) {
@@ -2512,9 +2576,7 @@ export class FiscalService {
 
   async downloadPdf(storeId: string, idOrKey: string): Promise<FiscalBinaryPayload> {
     const doc = (await this.findDocumentRef(storeId, idOrKey))?.doc;
-    // A NFC-e emitida sem conexão é entregue ao cliente antes da autorização.
-    const isPrintable = doc && (['authorized', 'canceled'].includes(doc.status) || doc.contingency === 9);
-    if (!isPrintable) throw new FiscalError(404, 'FISCAL_PDF_UNAVAILABLE', 'O DANFE só existe para notas autorizadas ou canceladas.');
+    if (!doc || !hasPrintableDanfe(doc)) throw new FiscalError(404, 'FISCAL_PDF_UNAVAILABLE', 'O DANFE só existe para notas autorizadas ou canceladas.');
     if (!doc.xmlContent?.includes('<infNFe')) {
       throw new FiscalError(
         404,
@@ -2559,6 +2621,7 @@ export class FiscalService {
     }
     const { ref, doc, ctx } = await this.requireAuthorizedDocument(input.storeId, input.idOrKey, 'O cancelamento');
     if (doc.status === 'canceled') {
+      await closeCancelNotice(adminDb, input.storeId, doc);
       throw new FiscalError(400, 'FISCAL_ALREADY_CANCELED', 'Este documento fiscal já se encontra cancelado.');
     }
     if (doc.status !== 'authorized') {
@@ -2617,9 +2680,7 @@ export class FiscalService {
       summary: `Nota #${doc.number} cancelada na SEFAZ. Motivo: ${reason}`,
     });
     await this.syncOrderNoteStatus(input.storeId, { ...doc, status: 'canceled' });
-    if (!doc.isReturn && doc.orderOrSaleId && !doc.orderOrSaleId.includes('/')) {
-      await cancelJobRef(adminDb, input.storeId, doc.orderOrSaleId).delete();
-    }
+    await closeCancelNotice(adminDb, input.storeId, { ...doc, status: 'canceled' });
     logStructured('info', 'fiscal.document.canceled', input.correlationId, { storeId: input.storeId, docId: doc.id });
     return {
       docId: doc.id,
@@ -2892,6 +2953,7 @@ export class FiscalService {
           totalBrl: 0,
           xmlContent: res.xml,
           danfeSummary: `Faixa ${input.startNumber}–${input.endNumber} inutilizada · ${reason}`,
+          friendlyError: res.protocol ? undefined : res.message,
           cancellationReason: reason,
           sefazCode: res.sefazCode || '102',
           issuedAt: nowIso,
@@ -3317,10 +3379,9 @@ export class FiscalService {
       lastDocSnap = pageSnap.docs[pageSnap.docs.length - 1];
     }
 
-    // Só o que a SEFAZ registrou: nota autorizada ou cancelada e faixa de números inutilizada. Nenhum XML é fabricado.
-    const isRegistered = (doc: FiscalDocument) => ['authorized', 'canceled', 'inutilized'].includes(doc.status);
-    const eligibleDocs = allMonthDocs.filter(isRegistered);
-    const skippedStatusDocs = allMonthDocs.filter((doc) => !isRegistered(doc));
+    // Nenhum XML é fabricado: só entra o que a SEFAZ registrou.
+    const eligibleDocs = allMonthDocs.filter(isRegisteredAtSefaz);
+    const skippedStatusDocs = allMonthDocs.filter((doc) => !isRegisteredAtSefaz(doc));
 
     const entries: Array<{ name: string; content: string | Buffer }> = [];
     const exportedDocs: FiscalDocument[] = [];
