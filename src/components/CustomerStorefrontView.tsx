@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import {
   createOrderViaServer,
+  updateMyStoreSubscription,
   updateOrderStatusViaServer,
 } from '../lib/apiClient.ts';
 import { useDynamicCheckout } from '../hooks/useDynamicCheckout.ts';
@@ -39,7 +40,8 @@ import { DynamicCheckoutModal } from './DynamicCheckoutModal.tsx';
 import { PAYMENT_METHOD_LABELS } from '../lib/paymentProvidersCatalog.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { maskEmail } from '../lib/masking.ts';
-import { resolveOnlineDiscountPercent, resolveStoreDiscounts } from '../lib/orderDomain.ts';
+import { currentCheckoutKey, renewCheckoutKey } from '../lib/checkoutKey.ts';
+import { orderTotals, resolveOnlineDiscountPercent, resolveStoreDiscounts, reviewCart } from '../lib/orderDomain.ts';
 import {
   clearGuestCartSnapshots,
   loadGuestCartSnapshots,
@@ -49,12 +51,13 @@ import { AddressFields, EMPTY_ADDRESS, formatAddress } from './AddressFields.tsx
 import { BrandLogo } from './BrandLogo.tsx';
 import { LIST_STEP, ShowMore } from './ShowMore.tsx';
 import { needsRecipe } from '../lib/controlledSale.ts';
-import { classifyError } from '../lib/errorHandling.ts';
+import { AppOperationalError, classifyError } from '../lib/errorHandling.ts';
 import {
   addDaysIsoDate,
   formatBRL,
   formatDateBR,
   formatKg,
+  lineTotalBrl,
   makeSafeId,
   textFilter,
   todayIsoDate,
@@ -101,6 +104,8 @@ interface CustomerStorefrontViewProps {
   variants: ProductVariant[];
   orders: StoreOrder[];
   subscriptions: RecurringSubscription[];
+  /** Se os pedidos e as recorrentes do cliente já chegaram. */
+  ownRecordsStatus?: 'loading' | 'ready' | 'failed';
   demoAnimals: CustomerAnimal[];
   actorUid: string;
   actorName: string;
@@ -129,6 +134,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   variants,
   orders,
   subscriptions,
+  ownRecordsStatus = 'ready',
   demoAnimals,
   actorUid,
   actorName,
@@ -157,7 +163,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   >({});
   const [qtyByProduct, setQtyByProduct] = useState<Record<string, number>>({});
 
-  const [cart, setCart] = useState<CartItem[]>([]);
+  const [chosenItems, setCart] = useState<CartItem[]>([]);
+  const { cart, changes: cartChanges } = useMemo(() => reviewCart(chosenItems, products, variants), [chosenItems, products, variants]);
   const [cartOpen, setCartOpen] = useState(false);
   const [fulfillmentType, setFulfillmentType] = useState<'entrega' | 'retirada'>('entrega');
   const [address, setAddress] = useState(() => (livePublicStore ? EMPTY_ADDRESS : DEMO_ADDRESS));
@@ -213,7 +220,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   const [isDocumentChecked, setIsDocumentChecked] = useState(false);
   const documentRef = useRef<HTMLInputElement>(null);
   const [copiedOrderPixId, setCopiedOrderPixId] = useState<string | null>(null);
-  const checkoutIdempKeyRef = useRef<string>(makeSafeId('idemp'));
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -343,7 +349,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
   const addToCart = (product: Product, variant: ProductVariant, qty: number) => {
     const safeQty = Math.max(variant.isBulk ? 0.5 : 1, qty);
-    checkoutIdempKeyRef.current = makeSafeId('idemp');
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.variant.id === variant.id);
       if (idx >= 0) {
@@ -357,7 +362,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   };
 
   const updateCartQty = (variantId: string, delta: number) => {
-    checkoutIdempKeyRef.current = makeSafeId('idemp');
     setCart((prev) =>
       prev
         .map((item) => {
@@ -370,10 +374,6 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   };
 
   const cartCount = cart.length;
-  const cartSubtotal = cart.reduce(
-    (sum, item) => sum + item.variant.salePrice * item.qty,
-    0,
-  );
   const onlineDiscountPercent = resolveOnlineDiscountPercent({
     isPix: paymentMethod === 'pix',
     isRecurring: makeRecurring,
@@ -382,8 +382,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
   });
   const { recurringDiscountPercent } = resolveStoreDiscounts(checkoutOptions);
   const recurringPercentLabel = `${String(recurringDiscountPercent).replace('.', ',')}%`;
-  const pixOrRecurringDiscount = Number(((cartSubtotal * onlineDiscountPercent) / 100).toFixed(2));
-  const cartTotal = Math.max(0, Number((cartSubtotal - pixOrRecurringDiscount).toFixed(2)));
+  const { subtotalBrl: cartSubtotal, discountBrl: pixOrRecurringDiscount, totalBrl: cartTotal } = orderTotals(
+    cart.map((item) => ({ qty: item.qty, unitPrice: item.variant.salePrice })),
+    onlineDiscountPercent,
+  );
 
   const checkoutReady = publicDemo || Boolean(checkoutOptions);
   const checkoutUnavailableText = checkoutOptionsFailed
@@ -518,8 +520,16 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
         paymentMethod,
         isRecurring: makeRecurring,
         frequencyDays: makeRecurring ? recurringDays : 0,
-        idempotencyKey: checkoutIdempKeyRef.current,
+        idempotencyKey: currentCheckoutKey(storeId),
+        expectedTotalBrl: cartTotal,
       });
+
+      if (result.idempotentReplay && result.order.status === 'cancelado') {
+        renewCheckoutKey(storeId);
+        setErrorBanner(`O pedido ${result.order.orderNumber} desta sacola foi cancelado. Para fazer um novo, confirme de novo.`);
+        await onRefresh();
+        return;
+      }
 
       let paySuffix = '';
       try {
@@ -548,7 +558,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
         paySuffix = ' Não foi possível iniciar o pagamento automaticamente — tente novamente em Meus Pedidos.';
       }
 
-      checkoutIdempKeyRef.current = makeSafeId('idemp');
+      renewCheckoutKey(storeId);
       if (persistGuestCart) clearGuestCartSnapshots(storeId);
       setCart([]);
       setCartOpen(false);
@@ -567,6 +577,16 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
           ? err.message
           : classified.userMessage,
       );
+      const code = err instanceof AppOperationalError ? err.code : undefined;
+      if (code === 'ORDER_ALREADY_PLACED') {
+        renewCheckoutKey(storeId);
+        setCartOpen(false);
+        setTrackedOrderId(null);
+        setSection('orders');
+      }
+      if (code === 'ORDER_ALREADY_PLACED' || code === 'TOTAL_CHANGED' || code === 'INSUFFICIENT_STOCK') {
+        await Promise.all([onRefresh(), reloadCheckoutOptions()]).catch(() => undefined);
+      }
     } finally {
       setSaving(false);
     }
@@ -689,7 +709,10 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     setErrorBanner(null);
     try {
       await updateOrderStatusViaServer(ord.id, storeId, 'cancelado');
-      setFeedback(`Pedido ${ord.orderNumber} cancelado e estoque estornado no servidor.`);
+      setFeedback(
+        `Pedido ${ord.orderNumber} cancelado.${ord.isRecurring ? ' A compra recorrente continua: se não quiser mais, cancele em Compra Recorrente.' : ''}`,
+      );
+      await onRefresh();
     } catch (err) {
       const classified = classifyError(err);
       setErrorBanner(classified.userMessage);
@@ -733,8 +756,8 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     sub: RecurringSubscription,
     updates: Partial<Pick<RecurringSubscription, 'status' | 'frequencyDays' | 'nextDeliveryDate'>>,
   ) => {
-    const canWriteFirestore = !publicDemo && (isPresenter || sub.customerUid === actorUid);
-    if (!canWriteFirestore) {
+    const canSave = livePublicStore || (!publicDemo && (isPresenter || sub.customerUid === actorUid));
+    if (!canSave) {
       setLocalSubOverrides((prev) => ({
         ...prev,
         [sub.id]: { ...prev[sub.id], ...updates },
@@ -762,12 +785,16 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
     setSaving(true);
     setErrorBanner(null);
     try {
-      const { saveSubscription } = await import('../lib/customerSubscription.ts');
-      await saveSubscription(storeId, sub.id, {
-        status: nextStatus,
-        frequencyDays: Math.round(nextFrequency),
-        nextDeliveryDate: nextDate,
-      });
+      if (livePublicStore) {
+        await updateMyStoreSubscription(storeId, sub.id, updates);
+      } else {
+        const { saveSubscription } = await import('../lib/customerSubscription.ts');
+        await saveSubscription(storeId, sub.id, {
+          status: nextStatus,
+          frequencyDays: Math.round(nextFrequency),
+          nextDeliveryDate: nextDate,
+        });
+      }
       setFeedback(`Assinatura de "${sub.productName}" atualizada.`);
       await onRefresh();
     } catch (err) {
@@ -1365,7 +1392,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
               </div>
             ) : displayedOrders.length === 0 ? (
               <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
-                Nenhum pedido registrado ainda. Adicione itens na aba Loja para fazer um pedido.
+                {ownRecordsStatus === 'ready'
+                  ? 'Nenhum pedido registrado ainda. Adicione itens na aba Loja para fazer um pedido.'
+                  : ownRecordsStatus === 'loading'
+                    ? 'Carregando seus pedidos...'
+                    : 'Seus pedidos não apareceram porque a consulta falhou. Confira antes de comprar de novo.'}
               </div>
             ) : (
               <div className="space-y-4">
@@ -1633,7 +1664,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                         <div className="text-xs text-[#4E5C2E] tabular-nums">
-                          Total pago:{' '}
+                          {ord.paymentStatus === 'paid' ? 'Total pago' : 'Total'}:{' '}
                           <strong className="text-sm text-[#2C3618]">
                             {formatBRL(ord.totalBrl)}
                           </strong>
@@ -1746,14 +1777,17 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
               </div>
             ) : mergedSubscriptions.length === 0 ? (
               <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
-                Nenhuma assinatura recorrente cadastrada ainda. Marque a opção &ldquo;Compra Recorrente&rdquo; na sacola para criar uma.
+                {ownRecordsStatus === 'ready'
+                  ? 'Nenhuma compra recorrente ainda. Marque a opção “Compra Recorrente” na sacola para criar uma.'
+                  : ownRecordsStatus === 'loading'
+                    ? 'Carregando suas compras recorrentes...'
+                    : 'Suas compras recorrentes não apareceram porque a consulta falhou.'}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 {mergedSubscriptions.map((sub) => {
                   const isPaused = sub.status === 'pausada';
-                  const discountedTotal =
-                    sub.unitPriceBrl * sub.quantity * (1 - sub.discountPercent / 100);
+                  const discountedTotal = orderTotals([{ qty: sub.quantity, unitPrice: sub.unitPriceBrl }], sub.discountPercent).totalBrl;
 
                   return (
                     <div
@@ -1764,7 +1798,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         <div className="flex items-start justify-between gap-3">
                           <div>
                             <p className="text-xs text-[#4E5C2E]">
-                              Pet: {sub.petName || primaryPet.name} ·{' '}
+                              {(sub.petName || !livePublicStore) && `Pet: ${sub.petName || primaryPet.name} · `}
                               {sub.paymentMethod === 'pix_automatico'
                                 ? 'Pix'
                                 : 'Cartão'}
@@ -1809,70 +1843,84 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#DFD6BE] pt-3">
-                        <select
-                          disabled={saving}
-                          value={sub.frequencyDays}
-                          onChange={(e) =>
-                            handleUpdateSubscription(sub, {
-                              frequencyDays: Number(e.target.value),
-                              nextDeliveryDate: addDaysIsoDate(
-                                todayIsoDate(),
-                                Number(e.target.value),
-                              ),
-                            })
-                          }
-                          aria-label="Frequência da assinatura"
-                          className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618]"
-                        >
-                          <option value={15}>A cada 15 dias</option>
-                          <option value={30}>A cada 30 dias</option>
-                          <option value={45}>A cada 45 dias</option>
-                          <option value={60}>A cada 60 dias</option>
-                        </select>
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
+                      {sub.status !== 'cancelada' && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#DFD6BE] pt-3">
+                          <select
                             disabled={saving}
-                            onClick={() =>
+                            value={sub.frequencyDays}
+                            onChange={(e) =>
                               handleUpdateSubscription(sub, {
-                                nextDeliveryDate: addDaysIsoDate(todayIsoDate(), 1),
-                                status: 'ativa',
+                                frequencyDays: Number(e.target.value),
+                                nextDeliveryDate: addDaysIsoDate(
+                                  todayIsoDate(),
+                                  Number(e.target.value),
+                                ),
                               })
                             }
-                            className="rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
+                            aria-label="Frequência da assinatura"
+                            className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-1.5 text-xs text-[#2C3618]"
                           >
-                            Quero antes
-                          </button>
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() =>
-                              handleUpdateSubscription(sub, {
-                                status: isPaused ? 'ativa' : 'pausada',
-                              })
-                            }
-                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap ${
-                              isPaused
-                                ? 'bg-[#3D4C20] text-[#FFFDF7]'
-                                : 'border border-[#B55835]/30 bg-[#F8E9DF] text-[#964427]'
-                            }`}
-                          >
-                            {isPaused ? (
-                              <>
-                                <PlayCircle className="h-3.5 w-3.5" />
-                                Retomar
-                              </>
-                            ) : (
-                              <>
-                                <PauseCircle className="h-3.5 w-3.5" />
-                                Pausar
-                              </>
-                            )}
-                          </button>
+                            <option value={15}>A cada 15 dias</option>
+                            <option value={30}>A cada 30 dias</option>
+                            <option value={45}>A cada 45 dias</option>
+                            <option value={60}>A cada 60 dias</option>
+                          </select>
+  
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                handleUpdateSubscription(sub, {
+                                  nextDeliveryDate: addDaysIsoDate(todayIsoDate(), 1),
+                                  status: 'ativa',
+                                })
+                              }
+                              className="rounded-lg border border-[#DFD6BE] px-2.5 py-1.5 text-xs font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer whitespace-nowrap"
+                            >
+                              Quero antes
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                handleUpdateSubscription(sub, {
+                                  status: isPaused ? 'ativa' : 'pausada',
+                                })
+                              }
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap ${
+                                isPaused
+                                  ? 'bg-[#3D4C20] text-[#FFFDF7]'
+                                  : 'border border-[#B55835]/30 bg-[#F8E9DF] text-[#964427]'
+                              }`}
+                            >
+                              {isPaused ? (
+                                <>
+                                  <PlayCircle className="h-3.5 w-3.5" />
+                                  Retomar
+                                </>
+                              ) : (
+                                <>
+                                  <PauseCircle className="h-3.5 w-3.5" />
+                                  Pausar
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => {
+                                if (window.confirm(`Cancelar a compra recorrente de "${sub.productName}"?`)) {
+                                  void handleUpdateSubscription(sub, { status: 'cancelada' });
+                                }
+                              }}
+                              className="rounded-lg border border-[#B55835]/30 px-2.5 py-1.5 text-xs font-medium text-[#964427] hover:bg-[#F8E9DF] cursor-pointer whitespace-nowrap"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1999,6 +2047,11 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
               </button>
             </div>
 
+            {cartChanges.length > 0 && (
+              <p role="status" className="border-b border-[#DFD6BE] bg-[#FBF1DC] px-5 py-2 text-xs text-[#8C5310]">
+                {cartChanges.join(' ')}
+              </p>
+            )}
             {cart.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
                 <ShoppingBag className="h-8 w-8 text-[#687745]" />
@@ -2035,6 +2088,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                                   item.variant.isBulk ? -0.5 : -1,
                                 )
                               }
+                              aria-label={`Diminuir a quantidade de ${item.product.name}`}
                               className="rounded border border-[#DFD6BE] bg-[#FFFDF7] px-2 py-0.5 text-xs cursor-pointer"
                             >
                               -
@@ -2050,6 +2104,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                                   item.variant.isBulk ? 0.5 : 1,
                                 )
                               }
+                              aria-label={`Aumentar a quantidade de ${item.product.name}`}
                               className="rounded border border-[#DFD6BE] bg-[#FFFDF7] px-2 py-0.5 text-xs cursor-pointer"
                             >
                               +
@@ -2059,7 +2114,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                         <div className="text-right shrink-0">
                           <p className="text-xs font-bold text-[#2C3618] tabular-nums">
-                            {formatBRL(item.variant.salePrice * item.qty)}
+                            {formatBRL(lineTotalBrl(item.qty, item.variant.salePrice))}
                           </p>
                           <button
                             type="button"
@@ -2277,7 +2332,7 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                       </div>
                     )}
                     <div className="flex justify-between text-sm font-bold text-[#2C3618] pt-1">
-                      <span>{publicDemo ? 'Total estimado' : 'Total validado no servidor'}</span>
+                      <span>{publicDemo ? 'Total estimado' : 'Total'}</span>
                       <span>{formatBRL(cartTotal)}</span>
                     </div>
                   </div>

@@ -71,7 +71,8 @@ export default defineConfig(() => {
                 networkTimeoutSeconds: 5,
                 expiration: {
                   maxEntries: 30,
-                  maxAgeSeconds: 60 * 60 * 24,
+                  // Só cobre uma queda de rede: preço e saldo de ontem não servem para comprar.
+                  maxAgeSeconds: 60 * 10,
                 },
                 cacheableResponse: {
                   statuses: [200],
