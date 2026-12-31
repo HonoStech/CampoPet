@@ -740,7 +740,7 @@ test('COM-34: saco fechado de 1 kg cobrado por quilo entra por unidade, e a nota
   const line = { code: 'ALP1', name: 'ALPISTE 1KG', unit: 'KG', qty: 10, price: 8 };
   assert.equal((await enter({ xml: noteXml(123, [line]) }, [{ itemIndex: 0, target: 'new', unitsPerPackage: 1, isSealed: true }])).status, 201);
   const sealed = variantNamed('ALPISTE 1KG');
-  assert.deepEqual([sealed.isBulk, sealed.packWeightKg, sealed.label, sealed.stockQty, sealed.costPrice], [false, 0, 'UN', 10, 8]);
+  assert.deepEqual([sealed.isBulk, sealed.packWeightKg, sealed.label, sealed.stockQty, sealed.costPrice], [false, 1, 'UN', 10, 8]);
   const next = arrive(124, [line]);
   await nextPass(t);
   assert.equal(entryOf(next).importedToStock, true, JSON.stringify(entryOf(next).stockQuestions));

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { needsRecipe, recipeLots } from '../lib/controlledSale.ts';
+import { refreshProblem } from '../lib/afterSave.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { formatDocument } from '../lib/fiscalIdentifiers.ts';
@@ -73,7 +74,8 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
   const [professionalRegistry, setProfessionalRegistry] = useState('');
 
   /** A venda no caixa já baixa o estoque: sem esta resposta, a receita baixaria de novo. */
-  const [soldAtCounter, setSoldAtCounter] = useState<boolean | null>(canAdjustStock ? null : true);
+  const unansweredSale = canAdjustStock ? null : true;
+  const [soldAtCounter, setSoldAtCounter] = useState<boolean | null>(unansweredSale);
   const isSold = soldAtCounter === true;
   /** Lotes do produto vendido, inclusive os zerados: as listas da loja só trazem lote com saldo. */
   const [soldLots, setSoldLots] = useState<ProductBatch[]>([]);
@@ -252,16 +254,16 @@ export const ControlledView: React.FC<ControlledViewProps> = ({
       setSipeagroNumber('');
       setRecipeNumber('');
       setContinuousUse(false);
-      setSoldAtCounter(null);
+      setSoldAtCounter(unansweredSale);
       setRecipeIssuedAt(todayIsoDate());
       setProfessionalName('');
       setProfessionalRegistry('');
+      const refreshNotice = await refreshProblem(onRefresh);
       setFeedback(
-        isSold
+        (isSold
           ? `Receita registrada no lote ${result.batchCode}. O estoque não mudou: a venda no caixa já deu a baixa.`
-          : `Retenção registrada e saldo do lote ${result.batchCode} atualizado.`,
+          : `Retenção registrada e saldo do lote ${result.batchCode} atualizado.`) + refreshNotice,
       );
-      await onRefresh();
     } catch (err) {
       if (err instanceof Error && (err.message.includes('Saldo insuficiente') || err.message.includes('vencido') || err.message.includes('não encontrado'))) {
         setErrorMsg(err.message);

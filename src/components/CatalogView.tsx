@@ -17,6 +17,7 @@ import {
 import { fetchStoreFiscalConfig } from '../lib/apiClient.ts';
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { nextPackagingCodes } from '../lib/packaging.ts';
 import { db } from '../lib/firebase.ts';
 import { resolveProductImage } from '../lib/imageAssets.ts';
 import { describeItemTaxes, percentLabel, productItemTaxes } from '../lib/itemTaxes.ts';
@@ -264,8 +265,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       setVariantForm({
         id: '',
         label: '',
-        sku: `${prod.sku}-V1`,
-        barcode: prod.gtin || '',
+        ...nextPackagingCodes(prod, variantsOf(prod)),
         packWeightKg: 1,
         isBulk: false,
         bulkSourceVariantId: '',
@@ -954,7 +954,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     </option>
                     {closedVariantsForBulk.map((cv) => (
                       <option key={cv.id} value={cv.id}>
-                        {cv.label} ({cv.packWeightKg} kg)
+                        {cv.label} ({cv.packWeightKg > 0 ? `${cv.packWeightKg} kg` : 'sem peso informado'})
                       </option>
                     ))}
                   </select>
