@@ -961,9 +961,8 @@ export async function startFiscalIntegrationHarness(): Promise<FiscalIntegration
     async verifyIdToken(token: string): Promise<DecodedIdToken> {
       const found = tokenMap.get(token);
       if (!found) {
-        const err = new Error('Token Firebase inválido ou expirado.');
-        (err as Error & { statusCode?: number }).statusCode = 401;
-        throw err;
+        // Como a biblioteca do Firebase: um código próprio, sem `statusCode`.
+        throw Object.assign(new Error('Decoding Firebase ID token failed.'), { code: 'auth/argument-error' });
       }
       return found;
     },

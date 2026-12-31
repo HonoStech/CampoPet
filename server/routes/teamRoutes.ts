@@ -2,22 +2,20 @@
 import type { Express, Response } from 'express';
 import { OrderValidationError } from '../../src/lib/orderDomain.ts';
 import { ROLES_WITH } from '../../src/lib/permissions.ts';
+import type { UserRole } from '../../src/types/domain.ts';
 import { verifyBearerToken } from '../firebaseAdmin.ts';
 import { newCorrelationId } from '../logger.ts';
 import { acceptInvite, inviteMember, setInvite, updateMember, type TeamActor } from '../storeTeam.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
-import { requireStoreAccess } from './storeAccess.ts';
+import { readSigningActor, requireStoreAccess } from './storeAccess.ts';
 
 export function registerTeamRoutes(app: Express, ctx: RouteContext): void {
   const base = '/api/stores/:storeId/team';
   async function openRequest(req: RequestWithCorrelation) {
     const storeId = String(req.params.storeId || '').trim();
     const { decoded, access } = await requireStoreAccess(ctx, req, storeId, ROLES_WITH.team, 'Só o proprietário e o gerente mudam a equipe.');
-    const actor: TeamActor = {
-      uid: decoded.uid,
-      email: decoded.email || '',
-      role: decoded.super_admin === true ? 'super_admin' : access.effectiveRole,
-    };
+    const { uid, email, role } = await readSigningActor(req, { decoded, access }, req.correlationId || '');
+    const actor: TeamActor = { uid, email, role: role as UserRole };
     return { store: access.store, actor, body: (req.body || {}) as Record<string, unknown> };
   }
 

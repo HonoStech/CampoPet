@@ -57,8 +57,13 @@ service cloud.firestore {
         || get(/databases/$(database)/documents/platformSettings/security).data.get('isSecondFactorRequired', false) != true;
     }
 
+    // O token vale ate 1 hora depois de o acesso ser tirado: o cadastro inativo recusa antes, como no servidor.
+    function isDeactivated() {
+      return hasUserDoc() && userDoc().active == false;
+    }
+
     function isSuperAdmin() {
-      return (hasSuperAdminClaim()
+      return ((hasSuperAdminClaim() && !isDeactivated())
         || (isVerifiedUser() && hasUserDoc() && userDoc().active == true && userDoc().role == 'super_admin'))
         && hasRequiredSecondFactor();
     }
@@ -785,7 +790,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (hasSuperAdminClaim() && isOwner(userId) && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
+          (hasSuperAdminClaim() && isOwner(userId) && existing().active == true && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
           (isSuperAdmin() && existing().role != 'super_admin' && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
           (isOwner(userId) && incoming().role == existing().role && incoming().storeId == existing().storeId && incoming().inviteId == existing().inviteId && incoming().active == existing().active && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );

@@ -1,52 +1,73 @@
 /**
- * Script administrativo para conceder ou revogar a custom claim `super_admin`
- * em um usuário do Firebase Auth via Admin SDK.
+ * Dá ou tira o acesso de administrador geral de uma conta.
  *
  * Uso:
  *   npx tsx scripts/set-super-admin.ts <UID> [--revoke]
+ *
+ * O acesso vem de dois lugares: a permissão no token (`super_admin`) e o cadastro `users/{uid}`.
+ * O script muda os dois. Ao tirar, também encerra as sessões da conta.
  *
  * Requisitos:
  *   - GOOGLE_APPLICATION_CREDENTIALS apontando para a service account (ou ADC).
  *   - Nunca commitar credenciais no repositório.
  */
-import { initializeApp, getApps, applicationDefault } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { pathToFileURL } from 'node:url';
+import type { Auth } from 'firebase-admin/auth';
+import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+
+type AuthAdmin = Pick<Auth, 'getUser' | 'setCustomUserClaims' | 'revokeRefreshTokens'>;
+
+export async function grantSuperAdmin(auth: AuthAdmin, db: Firestore, uid: string): Promise<void> {
+  const { customClaims } = await auth.getUser(uid);
+  await auth.setCustomUserClaims(uid, { ...customClaims, super_admin: true, role: 'super_admin' });
+  // Sem cadastro ainda, o sistema cria um na primeira entrada.
+  const profile = db.doc(`users/${uid}`);
+  if ((await profile.get()).exists) {
+    await profile.update({ role: 'super_admin', storeId: '', inviteId: '', active: true, updatedAt: FieldValue.serverTimestamp() });
+  }
+}
+
+/** Devolve `false`, sem mudar nada, quando a conta não é de administrador geral. */
+export async function revokeSuperAdmin(auth: AuthAdmin, db: Firestore, uid: string): Promise<boolean> {
+  const { customClaims = {} } = await auth.getUser(uid);
+  const profile = db.doc(`users/${uid}`);
+  const hasAdminProfile = (await profile.get()).data()?.role === 'super_admin';
+  const hasAdminClaim = customClaims.super_admin === true || customClaims.role === 'super_admin';
+  if (!hasAdminProfile && !hasAdminClaim) return false;
+
+  // Primeiro a permissão e as sessões: assim nenhum token novo sai com o acesso antigo.
+  const { super_admin: _claim, role, ...rest } = customClaims;
+  await auth.setCustomUserClaims(uid, role && role !== 'super_admin' ? { ...rest, role } : rest);
+  await auth.revokeRefreshTokens(uid);
+  if (hasAdminProfile) {
+    // Inativo: é por aqui que o servidor e as regras do banco recusam na hora o token que ainda não venceu.
+    await profile.update({ role: 'customer', storeId: '', active: false, updatedAt: FieldValue.serverTimestamp() });
+  }
+  return true;
+}
 
 async function main() {
   const args = process.argv.slice(2);
   const uid = (args.find((a) => !a.startsWith('--')) || '').trim();
-  const revoke = args.includes('--revoke');
+  if (!uid) throw new Error('informe a conta. Uso: npx tsx scripts/set-super-admin.ts <UID> [--revoke]');
 
-  if (!uid) {
-    console.error('Uso: npx tsx scripts/set-super-admin.ts <UID> [--revoke]');
-    process.exit(1);
+  const { adminAuth, adminDb } = await import('../server/firebaseAdmin.ts');
+  if (!args.includes('--revoke')) {
+    await grantSuperAdmin(adminAuth, adminDb, uid);
+    console.log(`A conta ${uid} agora é de administrador geral. Peça para a pessoa sair e entrar de novo.`);
+    return;
   }
-
-  if (!getApps().length) {
-    initializeApp({ credential: applicationDefault() });
+  if (!(await revokeSuperAdmin(adminAuth, adminDb, uid))) {
+    console.log(`A conta ${uid} não é de administrador geral. Nada mudou.`);
+    return;
   }
-
-  const auth = getAuth();
-  const user = await auth.getUser(uid);
-  const currentClaims = user.customClaims || {};
-
-  if (revoke) {
-    const { super_admin: _removed, ...rest } = currentClaims;
-    await auth.setCustomUserClaims(uid, rest);
-    console.log(`Claim super_admin revogada para UID=${uid} (${user.email || 'sem e-mail'}).`);
-  } else {
-    await auth.setCustomUserClaims(uid, {
-      ...currentClaims,
-      super_admin: true,
-      role: 'super_admin',
-    });
-    console.log(`Claim super_admin concedida para UID=${uid} (${user.email || 'sem e-mail'}).`);
-  }
-
-  console.log('Peça para o usuário sair e entrar novamente (ou forçar refresh do token).');
+  console.log(`A conta ${uid} perdeu o acesso de administrador geral, e as sessões dela foram encerradas.`);
+  console.log('O servidor e o banco já recusam a conta, mesmo com o painel aberto.');
 }
 
-main().catch((err) => {
-  console.error('Falha ao atualizar custom claim:', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error('Falha ao mudar o acesso:', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

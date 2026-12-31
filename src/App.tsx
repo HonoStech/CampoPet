@@ -12,7 +12,7 @@ import React, {
   type Ref,
   type SetStateAction,
 } from 'react';
-import { collection, doc, limit, orderBy, query } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import {
   ArrowLeft,
   BellRing,
@@ -48,6 +48,7 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { PrivacyProvider, PrivacyToggle, usePrivacyControl } from './components/Privacy.tsx';
 import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
 import { useOrdersListener } from './hooks/useOrdersListener.ts';
+import { usePlatformLists } from './hooks/usePlatformLists.ts';
 import { useStoreCatalogLoader } from './hooks/useStoreCatalogLoader.ts';
 import type { Account } from './lib/account.ts';
 import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
@@ -56,9 +57,9 @@ import { formatOfflineSnapshotTimestamp } from './lib/offlineWorkspaceFallback.t
 import { can, canOpenSection, homeSection, type StoreSection } from './lib/permissions.ts';
 import { describePlanNotice } from './lib/planNotice.ts';
 import { PLAN_CATALOG } from './lib/plans.ts';
+import { isStoreOpen } from './lib/storeStatus.ts';
 import {
   formatBRL,
-  sortNewestOrders,
 } from './lib/utils.ts';
 
 const BillingPlanView = lazy(() =>
@@ -149,10 +150,9 @@ import {
 import { classifyError } from './lib/errorHandling.ts';
 import { describeFiscalOutcome } from './lib/fiscalAutomation.ts';
 import { issueOrResumeOrderNote, type OrderNoteRecipient } from './lib/fiscalEmission.ts';
-import { db, handleFirestoreError, OperationType } from './lib/firebase.ts';
+import { db } from './lib/firebase.ts';
 import {
   trackedGetDoc,
-  trackedGetDocs,
 } from './lib/queryMetrics.ts';
 import {
   DEMO_STORE_ID,
@@ -162,10 +162,8 @@ import {
   type BillingCycle,
   type FeatureKey,
   type PlanId,
-  type StoreInvite,
   type StoreOrder,
   type StoreTenant,
-  type UserProfile,
   type UserRole,
 } from './types/domain.ts';
 
@@ -219,12 +217,10 @@ export default function App({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [isOpening, setOpening] = useState(true);
-  const [loadingSuperAdmin, setLoadingSuperAdmin] = useState(false);
   const [seeding, setSeeding] = useState(false);
 
   // Estado exclusivo do Administrador Geral (sem acesso fiscal)
-  const [storesList, setStoresList] = useState<StoreTenant[]>([]);
-  const [platformInvites, setPlatformInvites] = useState<StoreInvite[]>([]);
+  const platform = usePlatformLists();
 
   // Estado da Loja Demonstracao (Apresentacao, Preview Somente Leitura ou Cliente Demonstracao)
   const [demoMode, setDemoMode] = useState<
@@ -326,7 +322,6 @@ export default function App({
     customers,
     controlledRecords,
     usersList,
-    setUsersList,
     storeInvites,
     auditLogs,
     customerSubscriptions,
@@ -336,6 +331,7 @@ export default function App({
     financialEntries,
     stockTransfers,
     offlineSnapshotAt,
+    workspaceError,
     loadCustomerDemoData,
     loadSectionOnDemand,
     loadStoreWorkspaceData,
@@ -352,11 +348,10 @@ export default function App({
     isPlatformPanel ? 'plataforma' : activeStoreId,
   );
 
-  const loadingData = isOpening || loadingSuperAdmin || loadingWorkspaceData;
+  const loadingData = isOpening || platform.isLoading || loadingWorkspaceData;
 
   const {
     storeOrders,
-    extraStoreOrders,
     hasMoreOrders,
     loadingMoreOrders,
     orderPopupQueue,
@@ -375,45 +370,8 @@ export default function App({
     onActionError: setActionError,
   });
 
-  const loadSuperAdminData = useCallback(async ({ isUpdate = false } = {}) => {
-    // Atualizar não fecha a tela: a mensagem do que acabou de ser feito continua nela.
-    if (!isUpdate) setLoadingSuperAdmin(true);
-    try {
-      const [storesSnap, invitesSnap, usersSnap] = await Promise.all([
-        trackedGetDocs(query(collection(db, 'stores'), orderBy('name'), limit(50)), {
-          module: 'superAdmin',
-          logicalPath: 'stores',
-        }),
-        trackedGetDocs(query(collection(db, 'storeInvites'), limit(100)), {
-          module: 'superAdmin',
-          logicalPath: 'storeInvites',
-        }),
-        trackedGetDocs(query(collection(db, 'users'), orderBy('displayName'), limit(100)), {
-          module: 'superAdmin',
-          logicalPath: 'users',
-        }),
-      ]);
-
-      setStoresList(
-        storesSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as StoreTenant),
-      );
-      setPlatformInvites(
-        invitesSnap.docs
-          .map((d) => ({ id: d.id, ...d.data() }) as StoreInvite)
-          .sort((a, b) => a.email.localeCompare(b.email)),
-      );
-      setUsersList(
-        usersSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as UserProfile),
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'superAdminWorkspace');
-    } finally {
-      setLoadingSuperAdmin(false);
-    }
-  }, [setUsersList]);
-
   const openFirstScreen = useEffectEvent(async () => {
-    if (isSuperAdmin) return loadSuperAdminData();
+    if (isSuperAdmin) return platform.reload();
     if (userProfile.active && userProfile.storeId && realRole !== 'customer') {
       // A falha já foi registrada, e a tela de loja indisponível a explica.
       return loadStoreWorkspaceData(userProfile.storeId, realRole, { initialSection: section }).catch(() => undefined);
@@ -422,8 +380,7 @@ export default function App({
     const isDemoOpen = demo?.get('isDemo') === true && demo.get('status') !== 'suspended';
     setDemoAvailable(isDemoOpen);
     if (isDemoOpen && userProfile.active && realRole === 'customer' && userProfile.storeId === DEMO_STORE_ID) {
-      setDemoMode('customer_demo');
-      await loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid);
+      await openDemo(showCustomerDemo);
     }
   });
 
@@ -477,33 +434,50 @@ export default function App({
     }
   };
 
-  const handleOpenDemoPresenter = async () => {
-    if (!isSuperAdmin) return;
+  /** Se a demonstração não abre, a pessoa volta à tela de onde veio, com o motivo. */
+  const openDemo = async (open: () => Promise<void>) => {
     setOpeningDemo(true);
     setDemoNotice(null);
-    setSelectedBranchStoreId('');
+    setActionError(null);
     try {
-      const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
-      await ensureAndSeedDemoStore(
-        firebaseUser.uid,
-        userProfile.email,
-        userProfile.displayName,
-        false,
-      );
-      try {
-        await bootstrapDemoSaasViaServer(DEMO_STORE_ID, false);
-      } catch {
-        // Nao bloqueia abertura caso servidor ainda esteja aquecendo
-      }
+      await open();
+    } catch (err) {
+      setDemoMode('none');
       setSimulatedRole(null);
-      setDemoMode('presenter');
-      setSection('dashboard');
-      await loadStoreWorkspaceData(DEMO_STORE_ID, 'admin', {
-        allowSuperAdminDemo: true,
-      });
+      setCurrentStore(null);
+      setActionError(`A demonstração não abriu. ${classifyError(err).userMessage}`);
     } finally {
       setOpeningDemo(false);
     }
+  };
+
+  const prepareDemoStore = async () => {
+    const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
+    await ensureAndSeedDemoStore(firebaseUser.uid, userProfile.email, userProfile.displayName, false);
+  };
+
+  const showPresenterDemo = async () => {
+    setSelectedBranchStoreId('');
+    setSimulatedRole(null);
+    setDemoMode('presenter');
+    setSection('dashboard');
+    await loadStoreWorkspaceData(DEMO_STORE_ID, 'admin', { allowSuperAdminDemo: true });
+  };
+
+  const showCustomerDemo = async () => {
+    setSelectedBranchStoreId('');
+    setDemoMode('customer_demo');
+    await loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid);
+  };
+
+  const handleOpenDemoPresenter = async () => {
+    if (!isSuperAdmin) return;
+    await openDemo(async () => {
+      await prepareDemoStore();
+      // Nao bloqueia abertura caso servidor ainda esteja aquecendo
+      await bootstrapDemoSaasViaServer(DEMO_STORE_ID, false).catch(() => undefined);
+      await showPresenterDemo();
+    });
   };
 
   const handleResetDemoData = async () => {
@@ -515,7 +489,6 @@ export default function App({
     }
     setResettingDemo(true);
     setDemoNotice(null);
-    setSelectedBranchStoreId('');
     try {
       const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
       await ensureAndSeedDemoStore(
@@ -532,6 +505,8 @@ export default function App({
       if (demoMode === 'customer_demo') {
         await loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid, true);
       } else {
+        // Junto com a leitura: antes dela, a tela ficaria com a filial na memória e a matriz escolhida.
+        setSelectedBranchStoreId('');
         await loadStoreWorkspaceData(DEMO_STORE_ID, effectiveRole, {
           allowSuperAdminDemo: true,
           forceRefresh: true,
@@ -560,11 +535,9 @@ export default function App({
         planId === 'pro' || Number(addons?.addon_extra_store || 0) > 0;
       const targetStoreId =
         wantsMultiStore && selectedBranchStoreId ? selectedBranchStoreId : DEMO_STORE_ID;
-      if (!wantsMultiStore && selectedBranchStoreId) {
-        setSelectedBranchStoreId('');
-      }
       resetLoadedSections();
       await refreshOrgBilling(targetStoreId);
+      if (!wantsMultiStore) setSelectedBranchStoreId('');
       await loadStoreWorkspaceData(targetStoreId, effectiveRole, {
         allowSuperAdminDemo: true,
         forceRefresh: true,
@@ -594,17 +567,15 @@ export default function App({
     setSelectedBranchStoreId('');
     setCurrentStore(null);
     setDemoNotice(null);
-    await loadSuperAdminData();
+    await platform.reload();
   };
 
-  const handleOpenDemoReadonlyPreview = async () => {
-    setDemoMode('readonly_preview');
-    setSection('dashboard');
-    setDemoNotice(null);
-    await loadStoreWorkspaceData(DEMO_STORE_ID, 'cashier', {
-      readOnlyPreview: true,
+  const handleOpenDemoReadonlyPreview = () =>
+    openDemo(async () => {
+      setDemoMode('readonly_preview');
+      setSection('dashboard');
+      await loadStoreWorkspaceData(DEMO_STORE_ID, 'cashier', { readOnlyPreview: true });
     });
-  };
 
   const handleExitDemoReadonlyPreview = () => {
     setDemoMode('none');
@@ -613,47 +584,19 @@ export default function App({
   };
 
   const handleOpenCustomerDemo = async () => {
-    if (isSuperAdmin) {
-      setOpeningDemo(true);
-      setDemoNotice(null);
-      try {
-        const { ensureAndSeedDemoStore } = await import('./lib/seedData.ts');
-        await ensureAndSeedDemoStore(
-          firebaseUser.uid,
-          userProfile.email,
-          userProfile.displayName,
-          false,
-        );
-        setDemoMode('customer_demo');
-        await loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid);
-      } finally {
-        setOpeningDemo(false);
-      }
-      return;
-    }
-
-    if (!demoAvailable) return;
-    setDemoMode('customer_demo');
-    setDemoNotice(null);
-    await loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid);
-  };
-
-  const handleSwitchToMerchantFromCustomer = async () => {
-    if (!isSuperAdmin) return;
-    setSimulatedRole(null);
-    setDemoMode('presenter');
-    setSection('dashboard');
-    setDemoNotice(null);
-    await loadStoreWorkspaceData(DEMO_STORE_ID, 'admin', {
-      allowSuperAdminDemo: true,
+    if (!isSuperAdmin && !demoAvailable) return;
+    await openDemo(async () => {
+      if (isSuperAdmin) await prepareDemoStore();
+      await showCustomerDemo();
     });
   };
 
+  const handleSwitchToMerchantFromCustomer = async () => {
+    if (isSuperAdmin) await openDemo(showPresenterDemo);
+  };
+
   const handleSwitchToCustomerFromMerchant = async () => {
-    if (!isSuperAdmin) return;
-    setDemoMode('customer_demo');
-    setDemoNotice(null);
-    await loadCustomerDemoData(DEMO_STORE_ID, firebaseUser.uid);
+    if (isSuperAdmin) await openDemo(showCustomerDemo);
   };
 
   const handleExitCustomerDemo = async () => {
@@ -661,7 +604,7 @@ export default function App({
     setCurrentStore(null);
     setDemoNotice(null);
     if (isSuperAdmin) {
-      await loadSuperAdminData();
+      await platform.reload();
     }
   };
 
@@ -707,7 +650,17 @@ export default function App({
       readOnlyPreview: isDemoReadonly,
       forceRefresh: true,
       initialSection: homeId,
-    });
+      // O motivo da falha fica em `workspaceError`, com o botão para tentar de novo.
+    }).catch(() => undefined);
+  };
+
+  const retryWorkspace = () => {
+    invalidateStoreCatalogCache(activeStoreId);
+    void loadStoreWorkspaceData(activeStoreId, effectiveRole, {
+      allowSuperAdminDemo: isDemoPresenter,
+      readOnlyPreview: isDemoReadonly,
+      initialSection: section,
+    }).catch(() => undefined);
   };
 
   // A notificação pode ser de outra unidade da mesma empresa.
@@ -715,12 +668,22 @@ export default function App({
     if (!isDemoReadonly && orgBilling?.stores.some((store) => store.id === inboundRequest)) void handleSelectBranchStore(inboundRequest);
   }, [inboundRequest, orgBilling, isDemoReadonly]);
 
-  const combinedStoreOrders = React.useMemo(() => {
-    if (extraStoreOrders.length === 0) return storeOrders;
-    const map = new Map<string, StoreOrder>();
-    for (const o of [...storeOrders, ...extraStoreOrders]) map.set(o.id, o);
-    return sortNewestOrders(map.values());
-  }, [storeOrders, extraStoreOrders]);
+  const actionErrorBox = actionError && (
+    <div
+      role="alert"
+      className="flex items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+    >
+      <span>{actionError}</span>
+      <button
+        type="button"
+        onClick={() => setActionError(null)}
+        aria-label="Fechar aviso"
+        className="rounded p-1 hover:bg-[#964427]/10 cursor-pointer"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
 
   // Tela Cliente Demonstracao (Loja On-line, Pedidos, Compra Recorrente e Area do Pet)
   if (demoMode === 'customer_demo') {
@@ -855,7 +818,8 @@ export default function App({
               </div>
             </header>
 
-            <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
+            <main className="mx-auto w-full max-w-7xl flex-1 space-y-4 p-4 sm:p-6">
+              {actionErrorBox}
               {loadingData ? (
                 <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-8 text-center text-sm text-[#4E5C2E]">
                   Carregando cadastro de lojas...
@@ -869,11 +833,12 @@ export default function App({
                   }
                 >
                   <SuperAdminView
-                    stores={storesList}
-                    invites={platformInvites}
-                    usersList={usersList}
+                    stores={platform.stores}
+                    invites={platform.invites}
+                    usersList={platform.users}
+                    paging={platform}
                     actorUid={firebaseUser.uid}
-                    onRefresh={() => loadSuperAdminData({ isUpdate: true })}
+                    onRefresh={() => platform.reload({ isUpdate: true })}
                     onOpenDemoStore={handleOpenDemoPresenter}
                     onOpenCustomerDemo={handleOpenCustomerDemo}
                     openingDemo={openingDemo}
@@ -951,9 +916,12 @@ export default function App({
     );
   }
 
-  // Bloqueio caso a unidade esteja suspensa ou nao encontrada
-  if (!loadingData && (!currentStore || currentStore.status === 'suspended')) {
+  // Bloqueio caso a unidade esteja suspensa, nao encontrada ou não tenha carregado
+  if (!loadingData && !isStoreOpen(currentStore, activeStoreId)) {
     const isSuspended = currentStore?.status === 'suspended' || orgBilling?.isStoreSuspended;
+    const loadError = isSuspended ? null : workspaceError;
+    const homeStoreId = isDemoPresenter ? DEMO_STORE_ID : userProfile.storeId;
+    const blockButton = 'inline-flex items-center gap-2 rounded-lg border border-[#DFD6BE] px-4 py-2 text-sm font-medium text-[#2C3618] hover:bg-[#F1EBDB] cursor-pointer';
     // Suspensa por falta de pagamento, a loja paga por aqui e volta a funcionar.
     const canPayHere = isOwner && orgBilling !== null;
     return (
@@ -961,12 +929,13 @@ export default function App({
         <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#FAF6EC] p-6 dark:bg-[#141710]">
           <div className="w-full max-w-md rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-6 text-center">
             <h1 className="text-xl font-bold text-[#964427]">
-              {isSuspended ? 'Unidade temporariamente suspensa' : 'Unidade indisponível'}
+              {isSuspended ? 'Unidade temporariamente suspensa' : loadError ? 'Não foi possível abrir a loja' : 'Unidade indisponível'}
             </h1>
-            <p className="mt-2 text-sm text-[#4E5C2E]">
+            {loadError && <p role="alert" className="mt-2 text-sm text-[#4E5C2E]">{loadError}</p>}
+            {!loadError && <p className="mt-2 text-sm text-[#4E5C2E]">
               O acesso da loja vinculada à conta <strong>{userProfile.email}</strong> está indisponível no momento. Entre em contato com o CampoPet.
               {canPayHere && ' O plano continua à mão abaixo.'}
-            </p>
+            </p>}
             {orgBilling?.suspensionReason && (
               <p className="mt-3 whitespace-pre-line rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 text-left text-sm text-[#2C3618]">
                 <strong>Motivo:</strong> {orgBilling.suspensionReason}
@@ -974,16 +943,29 @@ export default function App({
             )}
             {/* A tela do plano, logo abaixo, já mostra os contatos. */}
             {!canPayHere && <SupportContact className="mt-3 text-sm text-[#2C3618]" />}
-            <button
-              type="button"
-              onClick={() => logOut()}
-              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#3D4C20] px-4 py-2 text-sm font-medium text-[#FFFDF7] cursor-pointer"
-            >
-              <LogOut className="h-4 w-4" />
-              Sair da conta
-            </button>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              {loadError && (
+                <button type="button" onClick={retryWorkspace} className="rounded-lg bg-[#3D4C20] px-4 py-2 text-sm font-medium text-[#FFFDF7] cursor-pointer">
+                  Tentar de novo
+                </button>
+              )}
+              {activeStoreId !== homeStoreId && !isDemoReadonly && (
+                <button type="button" onClick={() => void handleSelectBranchStore(homeStoreId)} className={blockButton}>
+                  Voltar para a minha loja
+                </button>
+              )}
+              {(isDemoPresenter || isDemoReadonly) && (
+                <button type="button" onClick={isDemoPresenter ? handleExitDemoPresenter : handleExitDemoReadonlyPreview} className={blockButton}>
+                  Sair da demonstração
+                </button>
+              )}
+              <button type="button" onClick={() => logOut()} className={blockButton}>
+                <LogOut className="h-4 w-4" />
+                Sair da conta
+              </button>
+            </div>
           </div>
-          {canPayHere && (
+          {canPayHere && !loadError && (
             <div className="w-full max-w-6xl">
               <Suspense fallback={null}>
                 <BillingPlanView
@@ -1007,7 +989,7 @@ export default function App({
   const currentPlanNotice = orgBilling && !currentStore?.isDemo && section !== 'billing' ? describePlanNotice(orgBilling.subscription) : null;
   const planNotice = currentPlanNotice?.isBlocked || can(effectiveRole, 'finance') ? currentPlanNotice : null;
 
-  const pendingOrdersCount = combinedStoreOrders.filter(
+  const pendingOrdersCount = storeOrders.filter(
     (o) => o.status === 'aguardando_pagamento',
   ).length;
 
@@ -1360,19 +1342,15 @@ export default function App({
           )}
 
           <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 space-y-6">
-            {actionError && (
+            {actionErrorBox}
+            {workspaceError && (
               <div
                 role="alert"
-                className="flex items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
               >
-                <span>{actionError}</span>
-                <button
-                  type="button"
-                  onClick={() => setActionError(null)}
-                  aria-label="Fechar aviso"
-                  className="rounded p-1 hover:bg-[#964427]/10 cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
+                <span>Parte dos dados desta loja não carregou. {workspaceError}</span>
+                <button type="button" onClick={retryWorkspace} className="font-semibold underline cursor-pointer">
+                  Tentar de novo
                 </button>
               </div>
             )}
@@ -1563,7 +1541,7 @@ export default function App({
                 {section === 'orders' && (
                   <OrdersView
                     storeId={activeStoreId}
-                    orders={combinedStoreOrders}
+                    orders={storeOrders}
                     canIssueFiscal={hasFiscalFeature}
                     readOnly={isDemoReadonly}
                     canUndoSale={can(effectiveRole, 'manageNotes')}

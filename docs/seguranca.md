@@ -110,6 +110,10 @@ Qualquer pessoa da equipe liga o código em Configurações > Segurança, e o ad
 abre o Console do Firebase > Authentication, escolhe a pessoa e remove o segundo fator. Confirme antes, por telefone, que é ela
 mesma.
 
+**Tirar o acesso de um administrador geral:** rode `npx tsx scripts/set-super-admin.ts <UID> --revoke`. O comando tira a permissão,
+encerra as sessões e desativa o cadastro. O servidor e as regras do banco recusam a conta na hora, mesmo com o painel aberto.
+Para isso, as regras publicadas precisam estar em dia (`npm run deploy:rules`).
+
 ### 4. Gestão de segredos
 
 - As chaves da plataforma ficam só nas variáveis do servidor. As das lojas ficam no cofre, cifradas com AES-256-GCM, e o

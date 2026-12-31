@@ -181,7 +181,7 @@ export function logHttpRequest(entry: {
   const line =
     `{"ts":"${new Date().toISOString()}","level":"${level}","event":"http.request",` +
     `"correlationId":"${entry.correlationId}","method":"${entry.method}",` +
-    `"path":"${safePath}","statusCode":${entry.statusCode},"durationMs":${entry.durationMs}}\n`;
+    `"path":${JSON.stringify(safePath)},"statusCode":${entry.statusCode},"durationMs":${entry.durationMs}}\n`;
   if (isError) {
     process.stderr.write(line);
   } else {

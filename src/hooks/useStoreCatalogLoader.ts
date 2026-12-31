@@ -76,6 +76,8 @@ export function useStoreCatalogLoader({
 
   /** Data da cópia deste aparelho que está na tela. Vazio quando os dados vieram do servidor. */
   const [offlineSnapshotAt, setOfflineSnapshotAt] = useState<string | null>(null);
+  /** Por que a loja escolhida não abriu, ou abriu incompleta. */
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const loadedSectionsRef = useRef<Set<string>>(new Set());
   const activeContextKeyRef = useRef<string>('');
   // Em uma ref, a resposta da cobrança não muda as funções de leitura, e a loja não é lida outra vez.
@@ -90,6 +92,28 @@ export function useStoreCatalogLoader({
 
   /** A resposta de uma loja que já não é a da tela não pode aparecer na outra. */
   const isActiveStore = (storeId: string) => activeContextKeyRef.current === storeId;
+
+  /** Ao trocar de loja, nada da anterior fica na memória: se a leitura falhar, a tela não mostra dados da outra. */
+  const clearStore = useCallback(() => {
+    setCurrentStore(null);
+    setMainSettings(null);
+    setNeedsSeed(false);
+    setCategories([]);
+    setProducts([]);
+    setVariants([]);
+    setBatches([]);
+    setMovements([]);
+    setCustomers([]);
+    setControlledRecords([]);
+    setUsersList([]);
+    setStoreInvites([]);
+    setAuditLogs([]);
+    setRegisterSessions([]);
+    setFiscalDocuments([]);
+    setFinancialEntries([]);
+    setStockTransfers([]);
+    setOfflineSnapshotAt(null);
+  }, []);
 
   const fetchCatalogBundleSingleFlight = useCallback(
     async (storeId: string, forceRefresh: boolean, moduleName: string) => {
@@ -419,12 +443,16 @@ export function useStoreCatalogLoader({
 
       // Atualizar a mesma loja não fecha a tela aberta: a mensagem, o cupom e o formulário continuam nela.
       const isUpdate = Boolean(options?.forceRefresh) && isActiveStore(storeId);
+      if (!isActiveStore(storeId)) clearStore();
       if (!isActiveStore(storeId) || options?.forceRefresh) {
         loadedSectionsRef.current.clear();
         activeContextKeyRef.current = storeId;
       }
 
       if (!isUpdate) setLoadingData(true);
+      setWorkspaceError(null);
+      // O estoque e os clientes na tela já são desta loja.
+      let isStoreShown = isUpdate;
       try {
         const bundle = await fetchCatalogBundleSingleFlight(
           storeId,
@@ -469,6 +497,7 @@ export function useStoreCatalogLoader({
         setBatches(loadedBatches);
         setCustomers(loadedCusts);
         setOfflineSnapshotAt(null);
+        isStoreShown = true;
 
         void saveOfflineStoreSnapshot({
           storeId,
@@ -512,12 +541,16 @@ export function useStoreCatalogLoader({
         }
         // A loja suspensa não deixa ler os dados dela. O plano vem do servidor, para quem administra pagar e voltar a usar.
         if (role === 'admin') await refreshOrgBilling(storeId);
+        if (!isActiveStore(storeId)) return;
+        // Sem os dados, o nome da loja nova não pode aparecer sobre um estoque vazio.
+        if (!isStoreShown) setCurrentStore(null);
+        if (!isUpdate) setWorkspaceError(classifyError(err).userMessage);
         handleFirestoreError(err, OperationType.LIST, `stores/${storeId}`);
       } finally {
         if (isActiveStore(storeId)) setLoadingData(false);
       }
     },
-    [fetchCatalogBundleSingleFlight, loadSectionOnDemand, refreshOrgBilling],
+    [clearStore, fetchCatalogBundleSingleFlight, loadSectionOnDemand, refreshOrgBilling],
   );
 
   return {
@@ -535,7 +568,6 @@ export function useStoreCatalogLoader({
     customers,
     controlledRecords,
     usersList,
-    setUsersList,
     storeInvites,
     auditLogs,
     customerSubscriptions,
@@ -545,6 +577,7 @@ export function useStoreCatalogLoader({
     financialEntries,
     stockTransfers,
     offlineSnapshotAt,
+    workspaceError,
     loadCustomerDemoData,
     loadSectionOnDemand,
     loadStoreWorkspaceData,
