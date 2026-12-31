@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  computeFiscalItemTotalCents,
   computeRegularRegimeIbsCbs,
   filterFiscalEligibleItems,
   getMonthlyXmlAvailability,
@@ -11,6 +10,7 @@ import {
   resolveOutboundSaleCfop,
   validateAndNormalizeFiscalTotals,
 } from '../fiscalAutomation.ts';
+import { lineTotalCents } from '../utils.ts';
 import { parseNfeSupplierXml } from '../nfeXmlParser.ts';
 import { buildZipBuffer, computeCrc32 } from '../../../server/zipBuilder.ts';
 
@@ -145,8 +145,8 @@ describe('Automação Fiscal — Itens Manuais (Sem NF), Download Mensal XML, CF
   });
 
   it('preserva até 10 casas decimais no preço unitário (evita rejeição 629) e 4 casas nas alíquotas IBS/CBS', () => {
-    assert.equal(computeFiscalItemTotalCents(1000, 0.00555), 555);
-    assert.equal(computeFiscalItemTotalCents(1.255, 19.99), 2509);
+    assert.equal(lineTotalCents(1000, 0.00555), 555);
+    assert.equal(lineTotalCents(1.255, 19.99), 2509);
     const rate = computeRegularRegimeIbsCbs({
       taxRegime: 'regime_regular',
       itemNetCents: 100_00,
