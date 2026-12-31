@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { updateStoreFiscalConfig, type FiscalConfigPayload } from '../../lib/apiClient.ts';
 import { TAX_REGIME_LABELS, type FiscalEnvironment, type SanitizedFiscalConfigDTO, type TaxRegime } from '../../types/domain.ts';
 import { formatCnpj } from '../../lib/fiscalIdentifiers.ts';
+import { simplesRatesToSave } from '../../lib/fiscalScreens.ts';
 import { lookupCep } from '../../lib/utils.ts';
 import { CityPicker } from '../CityPicker.tsx';
 import { CARD, FIELD, LABEL, PRIMARY, TEXT, TITLE, WARNING, type FiscalConfigPanelProps } from './panel.ts';
@@ -32,8 +33,7 @@ function changesOf(form: CompanyForm, opened: CompanyForm): FiscalConfigPayload 
   const changed = <T extends object, K extends keyof T>(now: T, before: T, fields: K[]) =>
     Object.fromEntries(fields.filter((field) => now[field] !== before[field]).map((field) => [field, now[field]])) as Partial<Pick<T, K>>;
   const address = changed(form.address, opened.address, Object.keys(form.address) as Array<keyof CompanyForm['address']>);
-  const hasSimplesRates = form.taxRegime === 'simples_nacional' && Boolean(form.simplesIbs || form.simplesCbs);
-  const isRateChanged = form.simplesIbs !== opened.simplesIbs || form.simplesCbs !== opened.simplesCbs;
+  const { rates } = simplesRatesToSave(form, opened);
   return {
     ...changed(form, opened, [
       'environment', 'razaoSocial', 'nomeFantasia', 'stateRegistration', 'municipalRegistration', 'phone',
@@ -42,9 +42,7 @@ function changesOf(form: CompanyForm, opened: CompanyForm): FiscalConfigPayload 
     ...(form.cnpj ? { cnpj: form.cnpj } : {}),
     ...(Object.keys(address).length > 0 ? { address } : {}),
     ...(form.city.code !== opened.city.code || form.city.uf !== opened.city.uf ? { uf: form.city.uf, cityCode: form.city.code } : {}),
-    ...(hasSimplesRates && isRateChanged
-      ? { simplesRates: { ibs: Number(form.simplesIbs.replace(',', '.')), cbs: Number(form.simplesCbs.replace(',', '.')) } }
-      : {}),
+    ...(rates ? { simplesRates: rates } : {}),
   };
 }
 
@@ -125,6 +123,8 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
       return;
     }
     void run(async () => {
+      const { problem } = simplesRatesToSave(form, opened);
+      if (problem) return { problem };
       const { config: saved } = await updateStoreFiscalConfig(storeId, changesOf(form, opened));
       // O servidor pode ter avançado a numeração enquanto o formulário estava aberto.
       setForm(toForm(saved));
@@ -135,6 +135,16 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
       return `Cadastro fiscal salvo (${saved.environment === 'producao' ? 'produção' : 'homologação'}).${paused}`;
     });
   };
+
+  if (!isOwner) {
+    return (
+      <section className={`${CARD} space-y-2`}>
+        <h2 className={TITLE}>Dados da empresa</h2>
+        <p className={TEXT}>Só o proprietário da loja muda os dados da empresa, a numeração e o ambiente da SEFAZ.</p>
+        {config.missingFields.length > 0 && <p className={TEXT}>Para emitir, falta preencher: {config.missingFields.join(', ')}.</p>}
+      </section>
+    );
+  }
 
   return (
     <form onSubmit={handleSubmit} className={`${CARD} space-y-4`}>
@@ -237,13 +247,8 @@ export const FiscalCompanyPanel: React.FC<FiscalCompanyPanelProps> = ({ storeId,
           className={FIELD}
         >
           <option value="homologacao">Homologação (teste, sem valor fiscal)</option>
-          <option value="producao" disabled={!isOwner && config.environment !== 'producao'}>
-            Produção (com valor fiscal)
-          </option>
+          <option value="producao">Produção (com valor fiscal)</option>
         </select>
-        {!isOwner && config.environment !== 'producao' && (
-          <span className="mt-1 block text-[11px] font-normal">Só o proprietário da loja passa para produção.</span>
-        )}
       </label>
 
       <button type="submit" disabled={busy} className={PRIMARY}>

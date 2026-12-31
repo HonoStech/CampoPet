@@ -331,19 +331,32 @@ export class SefazGateway implements FiscalGateway {
         `A SEFAZ de ${this.uf} desligou a inutilização em novembro de 2026. Números não usados não precisam mais ser informados.`,
       );
     }
-    const done = await this.call((api) =>
-      api.inutilizar({
-        cnpj: this.cnpj,
-        uf: this.uf,
-        ano: Number(getCalendarDateSaoPaulo().slice(0, 4)),
-        serie: Number(range.serie),
-        numeroInicial: range.startNumber,
-        numeroFinal: range.endNumber,
-        justificativa: eventText(range.reason),
-        modelo: range.model,
-      }),
-    );
-    return { protocol: done.nProt || '', sefazCode: done.cStat, message: done.xMotivo, xml: done.xmlProtocolado || '' };
+    try {
+      const done = await this.call((api) =>
+        api.inutilizar({
+          cnpj: this.cnpj,
+          uf: this.uf,
+          ano: Number(getCalendarDateSaoPaulo().slice(0, 4)),
+          serie: Number(range.serie),
+          numeroInicial: range.startNumber,
+          numeroFinal: range.endNumber,
+          justificativa: eventText(range.reason),
+          modelo: range.model,
+        }),
+      );
+      return { protocol: done.nProt || '', sefazCode: done.cStat, message: done.xMotivo, xml: done.xmlProtocolado || '' };
+    } catch (err) {
+      // 563: a mesma faixa já foi inutilizada, e só a resposta se perdeu. A SEFAZ não repete o protocolo.
+      if (err instanceof SefazRejection && err.sefazCode === '563') {
+        return {
+          protocol: '',
+          sefazCode: '563',
+          message: 'A SEFAZ já tinha esta faixa como inutilizada. O protocolo não voltou na resposta: consulte-o no portal da SEFAZ.',
+          xml: '',
+        };
+      }
+      throw err;
+    }
   }
 
   searchInbound(lastNsu: string): Promise<InboundPage> {

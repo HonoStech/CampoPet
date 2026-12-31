@@ -98,6 +98,17 @@ export async function closeJobOf(
     const isMine = claimId === undefined ? job.status !== 'running' : job.claimId === claimId;
     if (isMine || doc.environment !== 'homologation') tx.delete(ref);
   });
+  await closeCancelNotice(db, sale.storeId, doc);
+}
+
+/** Nota cancelada: o aviso para cancelar esta nota acabou, por onde quer que o cancelamento tenha chegado. */
+export async function closeCancelNotice(db: Firestore, storeId: string, doc: FiscalDocument): Promise<void> {
+  if (doc.status !== 'canceled' || doc.isReturn || !doc.orderOrSaleId || doc.orderOrSaleId.includes('/')) return;
+  const ref = cancelJobRef(db, storeId, doc.orderOrSaleId);
+  await db.runTransaction(async (tx) => {
+    const job = (await tx.get(ref)).data() as FiscalJob | undefined;
+    if (job?.fiscalDocId === doc.id) tx.delete(ref);
+  });
 }
 
 /**

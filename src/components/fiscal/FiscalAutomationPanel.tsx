@@ -106,15 +106,17 @@ export const FiscalAutomationPanel: React.FC<FiscalAutomationPanelProps> = ({ st
         {!isOwner && <p className={TEXT}>Só o proprietário da loja liga a emissão automática. O gerente pode voltar para a manual.</p>}
       </section>
 
-      <section className={`${CARD} space-y-3`}>
-        <h2 className={TITLE}>Pausar o envio</h2>
-        <p className={TEXT}>
-          Use se notas estiverem saindo com erro. Vendas e pedidos continuam normais e as notas esperam em Pendências. Vale para os dois modos.
-        </p>
-        <button type="button" disabled={busy} onClick={togglePause} className={config.emissionPaused ? PRIMARY : DANGER}>
-          {config.emissionPaused ? 'Retomar o envio' : 'Pausar o envio de notas'}
-        </button>
-      </section>
+      {isOwner && (
+        <section className={`${CARD} space-y-3`}>
+          <h2 className={TITLE}>Pausar o envio</h2>
+          <p className={TEXT}>
+            Use se notas estiverem saindo com erro. Vendas e pedidos continuam normais e as notas esperam em Pendências. Vale para os dois modos.
+          </p>
+          <button type="button" disabled={busy} onClick={togglePause} className={config.emissionPaused ? PRIMARY : DANGER}>
+            {config.emissionPaused ? 'Retomar o envio' : 'Pausar o envio de notas'}
+          </button>
+        </section>
+      )}
 
       {term && <AutomationTermModal term={term} busy={busy} errorMsg={errorMsg} onAccept={accept} onClose={() => setTerm(null)} />}
     </div>
