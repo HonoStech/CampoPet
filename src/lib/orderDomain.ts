@@ -9,7 +9,7 @@ import type {
 import { needsRecipe } from './controlledSale.ts';
 import { roundQty3 } from './fefoEngine.ts';
 import { can } from './permissions.ts';
-import { roundBrl } from './utils.ts';
+import { lineTotalBrl, roundBrl } from './utils.ts';
 
 export interface RequestedOrderItemInput {
   variantId: string;
@@ -193,7 +193,7 @@ export function normalizeAndValidateOrderItems(
     }
 
     const serverUnitPrice = roundBrl(variant.salePrice);
-    subtotalBrl = roundBrl(subtotalBrl + roundBrl(serverUnitPrice * qty));
+    subtotalBrl = roundBrl(subtotalBrl + lineTotalBrl(qty, serverUnitPrice));
 
     lineItems.push({
       variantId,

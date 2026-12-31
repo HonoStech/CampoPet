@@ -1,5 +1,5 @@
 import { officialIbsCbsRates } from './ibsCbsRates.ts';
-import { formatBRL, roundBrl, todayIsoDate } from './utils.ts';
+import { formatBRL, lineTotalBrl, lineTotalCents, roundBrl, todayIsoDate } from './utils.ts';
 import type { FiscalDocument, InboundAcceptanceMode, StoreNotification, TaxRegime } from '../types/domain.ts';
 
 const IBGE_UF_BY_CODE: Record<string, string> = {
@@ -128,7 +128,7 @@ export function filterFiscalEligibleItems<
   }
 
   const clampedDiscount = Math.min(50, Math.max(0, Number(discountPercent) || 0));
-  const fiscalSubtotalBrl = roundBrl(fiscalItems.reduce((acc, item) => acc + item.qty * item.unitPrice, 0));
+  const fiscalSubtotalBrl = roundBrl(fiscalItems.reduce((acc, item) => acc + lineTotalBrl(item.qty, item.unitPrice), 0));
   const fiscalDiscountBrl = roundBrl((fiscalSubtotalBrl * clampedDiscount) / 100);
   const fiscalTotalBrl = Math.max(0, roundBrl(fiscalSubtotalBrl - fiscalDiscountBrl));
 
@@ -154,23 +154,6 @@ export function toCents(amountBrl: number): number {
 
 export function fromCents(cents: number): number {
   return Math.round(cents) / 100;
-}
-
-/**
- * Calcula o valor total de um item em centavos com precisão para quantidades fracionadas
- * (ex.: venda a granel em kg com até 4 casas decimais).
- */
-export function computeFiscalItemTotalCents(qty: number, unitPrice: number): number {
-  const q = Number(qty);
-  const p = Number(unitPrice);
-  if (!Number.isFinite(q) || !Number.isFinite(p)) return 0;
-  const sign = q < 0 !== p < 0 ? -1 : 1;
-  const qScaled = BigInt(Math.round((Math.abs(q) + Number.EPSILON) * 10_000));
-  const [intPart, fracPart = ''] = Math.abs(p).toFixed(10).split('.');
-  const pScaled = BigInt(intPart) * 10_000_000_000n + BigInt(fracPart.padEnd(10, '0').slice(0, 10));
-  // (q * 10^4) * (p * 10^10) = total * 10^14 -> divide por 10^12 para centavos (arredondamento metade para cima)
-  const cents = Number((qScaled * pScaled + 500_000_000_000n) / 1_000_000_000_000n);
-  return sign < 0 ? -cents : cents;
 }
 
 /** Divide um valor entre os itens na proporção do total de cada um, sem perder centavos. Itens sem preço dividem por igual. */
@@ -253,7 +236,7 @@ export function validateAndNormalizeFiscalTotals(params: {
       (err as Error & { code?: string }).code = 'FISCAL_INVALID_ITEM_PRICE';
       throw err;
     }
-    const lineCents = computeFiscalItemTotalCents(qty, unitPrice);
+    const lineCents = lineTotalCents(qty, unitPrice);
     const itemDiscCents = Math.max(0, toCents(item.discountBrl || 0));
     if (itemDiscCents > lineCents) {
       const err = new Error(`Desconto do item #${i + 1} excede o valor total do item.`);
@@ -657,7 +640,7 @@ export function apportionFiscalAdjustments(params: {
   let allCents = 0;
   let fiscalCents = 0;
   for (const it of params.allItems) {
-    const cents = computeFiscalItemTotalCents(Number(it.qty), Number(it.unitPrice));
+    const cents = lineTotalCents(Number(it.qty), Number(it.unitPrice));
     allCents += cents;
     if (!it.excludeFromFiscal) fiscalCents += cents;
   }

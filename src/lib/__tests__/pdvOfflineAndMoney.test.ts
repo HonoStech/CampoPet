@@ -11,8 +11,16 @@ import {
   wasSaleRefused,
   type OutboxTransactionRecord,
 } from '../offlineDb.ts';
-import { parseBrlInput, sortNewestOrders } from '../utils.ts';
+import { lineTotalBrl, parseBrlInput, sortNewestOrders } from '../utils.ts';
 import type { PdvSalePayload, StoreOrder } from '../../types/domain.ts';
+
+test('o item a granel tem o mesmo valor no carrinho, na venda gravada e na nota', () => {
+  // Meio centavo exato: a conta com vírgula flutuante dava 5,08 na venda e 5,09 na nota.
+  assert.equal(lineTotalBrl(1.13, 4.5), 5.09);
+  assert.equal(lineTotalBrl(0.69, 4.5), 3.11);
+  assert.equal(lineTotalBrl(0.335, 10.1), 3.38);
+  assert.equal(lineTotalBrl(3, 19.9), 59.7);
+});
 
 test('parseBrlInput entende o formato brasileiro e recusa texto inválido', () => {
   const cases: Array<[string, number | null]> = [

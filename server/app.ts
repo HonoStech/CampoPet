@@ -20,7 +20,7 @@ import {
 import { maskApiKey } from '../src/lib/masking.ts';
 import { can } from '../src/lib/permissions.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
-import { addDaysIsoDate, formatBRL, formatDateBR, formatQty, isRealIsoDate, roundBrl, sortNewestOrders, todayIsoDate } from '../src/lib/utils.ts';
+import { addDaysIsoDate, formatBRL, formatDateBR, formatQty, isRealIsoDate, lineTotalBrl, roundBrl, sortNewestOrders, todayIsoDate } from '../src/lib/utils.ts';
 import type {
   AddonId,
   BillingCycle,
@@ -1819,7 +1819,7 @@ export function createApiApp(): express.Express {
           const paidPrice = isOfflineReplay ? parseMoneyInput(items.find((item) => String(item.variantId).trim() === vid)?.unitPrice) : null;
           const unitPrice = paidPrice !== null && paidPrice > 0 ? paidPrice : priceNow;
           if (unitPrice !== priceNow) reviews.push(`${name}: cobrado ${formatBRL(unitPrice)}, e o preço no sistema é ${formatBRL(priceNow)}.`);
-          subtotalBrl = roundBrl(subtotalBrl + roundBrl(unitPrice * qty));
+          subtotalBrl = roundBrl(subtotalBrl + lineTotalBrl(qty, unitPrice));
           lineItems.push({
             variantId: vid,
             productId: v.productId,

@@ -5,7 +5,7 @@ import { useFiscalEmission } from '../hooks/useFiscalEmission.ts';
 import { AppOperationalError } from '../lib/errorHandling.ts';
 import { describeFiscalOutcome, toCents } from '../lib/fiscalAutomation.ts';
 import { isValidCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
-import { formatBRL } from '../lib/utils.ts';
+import { formatBRL, lineTotalCents } from '../lib/utils.ts';
 import type { FiscalDocument, FiscalReturnSource } from '../types/domain.ts';
 import { AddressFields, EMPTY_ADDRESS } from './AddressFields.tsx';
 import UnresolvedEmissionNotice from './UnresolvedEmissionNotice.tsx';
@@ -61,7 +61,7 @@ export const ReturnNoteModal: React.FC<ReturnNoteModalProps> = ({ storeId, noteI
       const qty = parseQty(quantities[item.itemNumber] || '');
       // O desconto da nota original volta na mesma proporção.
       const discountCents = item.discountBrl ? Math.round((toCents(item.discountBrl) * qty) / item.qty) : 0;
-      return { item, qty, discountCents, totalCents: toCents(item.unitPrice * qty) - discountCents };
+      return { item, qty, discountCents, totalCents: lineTotalCents(qty, item.unitPrice) - discountCents };
     })
     .filter((line) => line.qty > 0);
   const totalCents = lines.reduce((sum, line) => sum + line.totalCents, 0);

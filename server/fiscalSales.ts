@@ -2,7 +2,7 @@
 import { FieldValue, type Transaction } from 'firebase-admin/firestore';
 import { filterFiscalEligibleItems } from '../src/lib/fiscalAutomation.ts';
 import { parseOrderLineItems } from '../src/lib/orderDomain.ts';
-import { formatBRL } from '../src/lib/utils.ts';
+import { formatBRL, lineTotalBrl } from '../src/lib/utils.ts';
 import type { FiscalDocument, FiscalIssueTriggers, FiscalJobTrigger, OrderStatus, StoreOrder } from '../src/types/domain.ts';
 import { readTriggers } from './fiscalConsent.ts';
 import { automationScope, isIssueAutomatic, loadFiscalContext } from './fiscalContext.ts';
@@ -97,7 +97,7 @@ export function queueSaleIssue(tx: Transaction, input: SaleIssueInput): { isQueu
   const split = filterFiscalEligibleItems(parseOrderLineItems(order.itemsPayload));
   const excluded = split.excludedManualItems;
   if (excluded.length > 0) {
-    const excludedBrl = excluded.reduce((sum, it) => sum + it.qty * it.unitPrice, 0);
+    const excludedBrl = excluded.reduce((sum, it) => sum + lineTotalBrl(it.qty, it.unitPrice), 0);
     tx.set(adminDb.doc(`stores/${storeId}/auditLogs/${makeServerId('audit')}`), {
       action: 'SALE_ITEMS_WITHOUT_INVOICE',
       entityType: 'order',

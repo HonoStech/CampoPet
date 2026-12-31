@@ -74,6 +74,25 @@ export function roundBrl(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+/**
+ * Valor de um item em centavos, com conta exata para o granel (até 4 casas no peso). Carrinho, sacola, servidor e nota
+ * fiscal usam esta conta: com o arredondamento de cada um, o total da tela saía diferente do gravado.
+ */
+export function lineTotalCents(qty: number, unitPrice: number): number {
+  const q = Number(qty);
+  const p = Number(unitPrice);
+  if (!Number.isFinite(q) || !Number.isFinite(p)) return 0;
+  const sign = q < 0 !== p < 0 ? -1 : 1;
+  const qScaled = BigInt(Math.round((Math.abs(q) + Number.EPSILON) * 10_000));
+  const [intPart, fracPart = ''] = Math.abs(p).toFixed(10).split('.');
+  const pScaled = BigInt(intPart) * 10_000_000_000n + BigInt(fracPart.padEnd(10, '0').slice(0, 10));
+  // (q * 10^4) * (p * 10^10) = total * 10^14 -> divide por 10^12 para centavos (arredondamento metade para cima)
+  const cents = Number((qScaled * pScaled + 500_000_000_000n) / 1_000_000_000_000n);
+  return sign < 0 ? -cents : cents;
+}
+
+export const lineTotalBrl = (qty: number, unitPrice: number): number => lineTotalCents(qty, unitPrice) / 100;
+
 export function addDaysIsoDate(baseIso: string, days: number): string {
   const [y, m, d] = baseIso.slice(0, 10).split('-').map(Number);
   const date = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
