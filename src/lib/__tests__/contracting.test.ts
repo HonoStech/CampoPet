@@ -14,11 +14,12 @@ import {
   sumAddonPrices,
   worksInAStore,
   type PlanSelection,
+  paymentMethodFor,
 } from '../contracting.ts';
 import { isTrialExpired } from '../entitlements.ts';
 import { parseLegalText } from '../legalText.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../plans.ts';
-import { describePlanNotice } from '../planNotice.ts';
+import { canPayAnotherWay, describePlanNotice } from '../planNotice.ts';
 
 const subscription = (patch: Partial<OrganizationSubscription>) =>
   ({
@@ -33,6 +34,11 @@ const subscription = (patch: Partial<OrganizationSubscription>) =>
 const noticeAt = (iso: string, patch: Partial<OrganizationSubscription> = {}) => describePlanNotice(subscription(patch), Date.parse(iso));
 
 describe('Escolha do plano e valor cobrado', () => {
+  it('o mensal é pago pelo cliente e o anual é cobrança automática', () => {
+    assert.equal(paymentMethodFor('monthly'), 'checkout_pro');
+    assert.equal(paymentMethodFor('annual'), 'cartao_recorrente');
+  });
+
   it('a escolha sobrevive à URL e descarta o que não existe', () => {
     const choice: PlanSelection = { planId: 'essential', billingCycle: 'annual', addons: { addon_extra_register: 2 } };
     assert.deepEqual(decodeSelection(encodeSelection(choice)), choice);
@@ -133,8 +139,33 @@ describe('Aviso sobre o plano', () => {
     // R$ 110,00 é o preço contratado: o aviso não usa o do catálogo, que pode ter mudado.
     const annual = { ...card, billingCycle: 'annual' as const, monthlyRecurringBrl: 110 };
     assert.equal(noticeAt('2027-02-20T12:00:00Z', annual), null);
-    assert.match(String(noticeAt('2027-03-01T12:00:00Z', annual)?.text), /31\/03\/2027, o cartão será cobrado em R\$\s1\.320,00/);
+    assert.match(String(noticeAt('2027-03-01T12:00:00Z', annual)?.text), /31\/03\/2027, o plano anual será renovado com uma cobrança automática de R\$\s1\.320,00/);
     assert.match(String(noticeAt('2027-03-28T12:00:00Z', { ...annual, recurrenceStatus: 'cancelled' })?.text), /não renova sozinho/);
+  });
+
+  it('o anual avisa pela data da cobrança, que pode ser antes do vencimento', () => {
+    const annual = { mpPreapprovalId: 'pre_1', billingCycle: 'annual' as const, monthlyRecurringBrl: 110, nextChargeOn: '2027-03-19' };
+    assert.equal(noticeAt('2027-02-16T12:00:00Z', annual), null);
+    assert.match(String(noticeAt('2027-02-17T12:00:00Z', annual)?.text), /Em 19\/03\/2027, o plano anual será renovado/, '30 dias antes');
+    assert.match(String(noticeAt('2027-03-21T12:00:00Z', annual)?.text), /marcada para 19\/03\/2027.*ainda não foi confirmada/);
+  });
+
+  it('renovação recusada: explica, diz até quando a loja funciona e oferece outro pagamento', () => {
+    const declined = { mpPreapprovalId: 'pre_1', billingCycle: 'annual' as const, nextChargeOn: '2027-03-31', renewalDeclinedAt: '2027-03-31' };
+    const text = (iso: string, patch: Partial<OrganizationSubscription> = declined) => noticeAt(iso, patch);
+    for (const iso of ['2027-03-31T18:00:00Z', '2027-04-02T12:00:00Z', '2027-04-08T12:00:00Z']) {
+      assert.match(String(text(iso)?.text), /não conseguiu cobrar a renovação.*Pagar com outro cartão/, iso);
+    }
+    assert.match(String(text('2027-04-02T12:00:00Z')?.text), /funciona até 05\/04\/2027/);
+    assert.equal(text('2027-04-08T12:00:00Z')?.isBlocked, true);
+    assert.match(String(text('2027-04-02T12:00:00Z', { ...declined, recurrenceStatus: 'cancelled' })?.text), /Renove antes disso/);
+
+    const canPay = (iso: string, patch: Partial<OrganizationSubscription>) => canPayAnotherWay(subscription({ expirationEnforced: true, currentPeriodEnd: '2027-03-31', ...patch }), Date.parse(iso));
+    const inTime = { mpPreapprovalId: 'pre_1', billingCycle: 'annual' as const };
+    assert.deepEqual(
+      [canPay('2027-03-31T18:00:00Z', declined), canPay('2027-04-02T12:00:00Z', inTime), canPay('2027-03-20T12:00:00Z', inTime), canPay('2027-04-02T12:00:00Z', { ...declined, recurrenceStatus: 'cancelled' })],
+      [true, true, false, false],
+    );
   });
 
   it('o bloqueio diz o motivo', () => {

@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2027-01-v5';
+export const TERMS_VERSION = '2027-01-v6';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -51,8 +51,8 @@ export const TERMS_TEXT = `# Termos de Uso e Contrato de Assinatura do CampoPet
 - Valor por mês: {{valor_mensal}}
 - Total cobrado agora: {{valor_cobrado}}
 Leia com atenção. Estes pontos limitam direitos ou geram cobrança:
-- **O pagamento único vale por um período e não renova sozinho (cláusula 4).**
-- **No cartão com cobrança automática, o valor se repete até você cancelar (cláusula 4).**
+- **O plano mensal é pago por você, um mês por vez, e não renova sozinho (cláusula 4).**
+- **O plano anual é cobrado sozinho a cada 12 meses, até você cancelar (cláusula 4).**
 - **Se o plano vencer, você tem 5 dias de tolerância. Depois, as funções são bloqueadas (cláusula 5).**
 - **Você pode desistir em até 7 dias e receber tudo de volta (cláusula 7).**
 - **Depois dos 7 dias, o plano mensal não devolve o mês em curso. O plano anual devolve os meses inteiros não usados (cláusula 8).**
@@ -93,10 +93,10 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 ## 4. Preço e pagamento
 4.1. O valor por mês é {{valor_mensal}}. O total cobrado agora é {{valor_cobrado}}. Os impostos do nosso serviço já estão no preço. O desconto do período anual vale para o plano; os adicionais são cobrados pelo preço mensal vezes 12.
 4.2. O pagamento é processado pelo Mercado Pago. Nós não recebemos nem guardamos o número do seu cartão.
-4.3. **Pagamento único. É feito na página do Mercado Pago (Checkout Pro). Um adicional contratado no meio do período é pago por Pix. Você paga uma vez pelo período contratado. Não há renovação automática. Para continuar, você faz um novo pagamento até o vencimento.** Na página do Mercado Pago, você escolhe entre os meios que aparecem lá, como Pix, cartão, boleto ou saldo.
-4.4. **Cartão com cobrança automática. Só existe se você escolher e autorizar essa forma. O valor é cobrado no começo de cada período, mensal ou anual, até você cancelar. Você pode cancelar quando quiser (cláusula 8).** No plano anual, avisamos na tela pelo menos 30 dias antes da renovação.
+4.3. **Plano mensal: pagamento feito por você a cada mês, na página do Mercado Pago (Checkout Pro). Não há cobrança automática. Para continuar, você faz um novo pagamento até o vencimento.** Na página do Mercado Pago, você escolhe entre os meios que aparecem lá, como Pix, cartão, boleto ou saldo. Nos dois planos, um adicional contratado no meio do período é pago por Pix.
+4.4. **Plano anual: cobrança automática, que você autoriza na página do Mercado Pago. O valor dos 12 meses é cobrado de uma vez, logo depois da autorização, e de novo a cada 12 meses, até você cancelar. Você pode cancelar quando quiser (cláusula 8).** A cobrança sai do cartão que você cadastrar lá, ou de outro meio que o Mercado Pago oferecer e você escolher, como o saldo da conta. Avisamos na tela pelo menos 30 dias antes da renovação. Quem autorizou a cobrança automática mensal em um contrato anterior continua com ela até cancelar ou mudar de contrato.
 4.5. O parcelamento, quando aparecer, é oferecido pelo Mercado Pago ou pelo banco. Os juros, se houver, são cobrados por eles e aparecem na tela antes de você confirmar.
-4.6. O plano é liberado quando o Mercado Pago confirma o pagamento. Pagamento em análise ainda não libera o plano. O link de pagamento vale por 3 dias. O Pix ou o boleto gerado nele pode ser pago até a data que aparece nele. Se nada for pago até lá, o pedido perde o efeito e você não deve nada.
+4.6. O plano é liberado quando o Mercado Pago confirma o pagamento. Pagamento em análise ainda não libera o plano. No plano anual, só autorizar a cobrança também não libera: a primeira cobrança precisa ser aprovada. Se ela for recusada, o Mercado Pago pode tentar de novo por até 10 dias. O link de pagamento vale por 3 dias. O Pix ou o boleto gerado nele pode ser pago até a data que aparece nele. Se nada for pago até lá, o pedido perde o efeito e você não deve nada.
 4.7. Emitimos a nota fiscal do nosso serviço com os dados informados na contratação.
 4.8. Se houver cobrança repetida ou a mais, devolvemos o valor. Se recebermos o pagamento e não pudermos liberar o plano, devolvemos tudo. Você também tem os direitos que a lei prevê para cobrança indevida.
 ## 5. Vigência, vencimento e bloqueio
@@ -123,7 +123,7 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 7.8. As notas fiscais que a loja já emitiu continuam válidas. A cópia dos seus dados segue a cláusula 21.
 ## 8. Cancelamento depois dos 7 dias
 8.1. Você pode cancelar quando quiser, sem multa, na tela Meu Plano & Uso ou por {{prestador_contato}}.
-8.2. No pagamento único, basta não renovar. Não haverá nova cobrança.
+8.2. No plano mensal pago por você, basta não renovar. Não haverá nova cobrança.
 8.3. Na cobrança automática, o cancelamento impede as próximas cobranças.
 8.4. **Plano mensal: você usa o sistema até o fim do período pago. Não há devolução do mês em curso.**
 8.5. **Plano anual: você pode escolher usar até o fim dos 12 meses ou encerrar antes. Se encerrar antes, devolvemos os meses inteiros ainda não usados. A conta é: total pago, dividido por 12, vezes os meses inteiros que faltam.** Nesse caso, o acesso vai até o fim do mês em curso. Exemplo: quem cancela durante o 5º mês recebe de volta 7 meses.
@@ -138,8 +138,8 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 9.6. Se a devolução atrasar por nossa causa, corrigimos o valor pelo IPCA e pagamos os juros previstos em lei.
 ## 10. Reajuste
 10.1. O preço não muda durante o período já pago.
-10.2. **No pagamento único, cada renovação é uma compra nova, pelo preço da data dela. Se o preço mudou, a tela mostra o novo valor e pede um novo aceite antes de você pagar.** Se você não concordar, basta não renovar. Não há multa.
-10.3. **No cartão com cobrança automática, o valor continua o que você autorizou. Ele só muda se você contratar ou desligar um adicional, ou se aceitar um novo contrato.**
+10.2. **No plano mensal pago por você, cada renovação é uma compra nova, pelo preço da data dela. Se o preço mudou, a tela mostra o novo valor e pede um novo aceite antes de você pagar.** Se você não concordar, basta não renovar. Não há multa.
+10.3. **Na cobrança automática, o valor continua o que você autorizou. Ele só muda se você contratar ou desligar um adicional, ou se aceitar um novo contrato.**
 ## 11. Mudança de plano e adicionais
 11.1. Você pode mudar de plano ou de período quando quiser. A tela mostra o valor antes de você pagar.
 11.2. **A mudança começa um período novo na confirmação do pagamento, e o valor cobrado é o valor cheio do novo plano. Os dias já pagos que faltavam no plano anterior não são devolvidos em dinheiro: eles viram dias a mais no novo plano, na proporção dos preços.** Exemplo: 10 dias de um plano de R$ 100 por mês viram 5 dias de um plano de R$ 200 por mês.

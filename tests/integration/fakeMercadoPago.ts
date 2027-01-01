@@ -10,6 +10,8 @@ interface FakePayment {
   transaction_amount: number;
   transaction_amount_refunded: number;
   payment_type_id: string;
+  /** Sem ela, o pagamento é de agora. */
+  date_created?: string;
   order?: { id: string };
 }
 
@@ -21,10 +23,19 @@ interface FakePreference {
   isClosed: boolean;
 }
 
+interface FakePreapproval {
+  id: string;
+  status: string;
+  external_reference: string;
+  auto_recurring: { transaction_amount: number };
+  /** O que o sistema mandou ao criar. */
+  body?: Record<string, unknown>;
+}
+
 export class FakeMercadoPago {
   readonly preferences: FakePreference[] = [];
   readonly payments = new Map<string, FakePayment>();
-  readonly preapprovals = new Map<string, { id: string; status: string; external_reference: string; auto_recurring: { transaction_amount: number } }>();
+  readonly preapprovals = new Map<string, FakePreapproval>();
   readonly refunds: Array<{ paymentId: string; amountBrl: number; key: string; isCounted?: boolean }> = [];
   /** Sem saldo na conta, o Mercado Pago recusa a devolução. A recusa fica presa à chave do pedido. */
   hasBalance = true;
@@ -103,6 +114,7 @@ export class FakeMercadoPago {
         status: 'pending',
         external_reference: String(body.external_reference),
         auto_recurring: body.auto_recurring as { transaction_amount: number },
+        body,
       };
       this.preapprovals.set(created.id, created);
       return { status: 201, body: { ...created, init_point: `https://www.mercadopago.com.br/subscriptions/checkout?preapproval_id=${created.id}` } };
@@ -111,7 +123,7 @@ export class FakeMercadoPago {
     if (!saved) return { status: 404, body: {} };
     if (method !== 'PUT') return { body: saved };
     // Recorrência cancelada não aceita mais nenhuma mudança.
-    if (saved.status === 'cancelled') return { status: 400, body: { error: 'bad_request' } };
+    if (saved.status === 'cancelled' || saved.status === 'canceled') return { status: 400, body: { error: 'bad_request' } };
     Object.assign(saved, body, body.auto_recurring ? { auto_recurring: { ...saved.auto_recurring, ...(body.auto_recurring as object) } } : {});
     return { body: saved };
   }
@@ -140,14 +152,24 @@ export class FakeMercadoPago {
     return { status: 201, body: { id: this.refunds.length, status: 'approved' } };
   }
 
-  /** O comprador pagou o link da referência. */
+  /** A cobrança automática mais nova da referência. */
+  preapprovalOf(reference: string): FakePreapproval {
+    const found = [...this.preapprovals.values()].filter((p) => p.external_reference === reference).at(-1);
+    if (!found) throw new Error(`Sem cobrança automática para ${reference}`);
+    return found;
+  }
+
+  /** O comprador pagou o link da referência, ou o Mercado Pago cobrou a recorrência dela. */
   pay(reference: string, extra: Partial<FakePayment> = {}): FakePayment {
     const preference = this.preferences.find((p) => p.reference === reference);
     const payment: FakePayment = {
       id: String((this.nextId += 1)),
       status: 'approved',
       external_reference: reference,
-      transaction_amount: preference?.amountBrl ?? 0,
+      transaction_amount:
+        preference?.amountBrl ??
+        [...this.preapprovals.values()].filter((p) => p.external_reference === reference).at(-1)?.auto_recurring.transaction_amount ??
+        0,
       transaction_amount_refunded: 0,
       payment_type_id: 'bank_transfer',
       ...extra,

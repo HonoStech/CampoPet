@@ -6,7 +6,7 @@ import { addDaysIso, addMonthsIso, daysBetweenIso, isoToday, nextBusinessDay, un
 import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
-import { cancelRecurrence, MercadoPagoError, readPaidAndReturned, refundPayment } from './mercadoPagoSaas.ts';
+import { cancelRecurrence, MercadoPagoError, readPaidAndReturned, refundPayment, REFUND_LIMIT_DAYS } from './mercadoPagoSaas.ts';
 import { boughtAddons, currentPurchases, isSimulatedInvoice, recentInvoices } from './paidPurchases.ts';
 import { PaymentError } from './paymentAdapters.ts';
 import {
@@ -143,11 +143,27 @@ export async function refundInvoice(invoice: BillingInvoice, correlationId: stri
   return isOver(now?.status);
 }
 
-/** Devolve pelo Mercado Pago o valor de uma pendência e a encerra. */
+const isPastRefundLimit = (invoice: Pick<BillingInvoice, 'paidAt'> | undefined) =>
+  Boolean(invoice?.paidAt) && isoToday() > addDaysIso(String(invoice?.paidAt), REFUND_LIMIT_DAYS);
+
+const PAY_BY_HAND = `O pagamento tem mais de ${REFUND_LIMIT_DAYS} dias, e o Mercado Pago não devolve mais. Devolva por Pix ou transferência e marque a pendência como resolvida.`;
+
+/** Devolve pelo Mercado Pago o valor de uma pendência e a encerra. Se não der, a pendência continua aberta. */
 export async function refundIssue(issue: BillingIssue, correlationId: string): Promise<void> {
   if (issue.kind === 'dispute' || !issue.chargeId) {
     throw new PaymentError(409, 'NOTHING_TO_REFUND', 'Esta pendência não se resolve com devolução.');
   }
+  try {
+    await refundThroughMercadoPago(issue, correlationId);
+  } catch (err) {
+    const isRefused = (err instanceof MercadoPagoError && err.refused) || (err instanceof PaymentError && err.code === 'REFUND_PENDING');
+    if (!isRefused || !issue.organizationId || !issue.invoiceId) throw err;
+    const invoice = (await orgDoc(issue.organizationId, `invoices/${issue.invoiceId}`).get()).data() as BillingInvoice | undefined;
+    throw isPastRefundLimit(invoice) ? new PaymentError(409, 'REFUND_TOO_OLD', PAY_BY_HAND) : err;
+  }
+}
+
+async function refundThroughMercadoPago(issue: BillingIssue, correlationId: string): Promise<void> {
   if (issue.kind === 'refund_due' && issue.organizationId && issue.invoiceId) {
     const invoice = (await orgDoc(issue.organizationId, `invoices/${issue.invoiceId}`).get()).data() as BillingInvoice | undefined;
     if (invoice && (await refundInvoice({ ...invoice, id: issue.invoiceId }, correlationId))) return;
@@ -155,8 +171,9 @@ export async function refundIssue(issue: BillingIssue, correlationId: string): P
   }
   if (issue.kind === 'annual_end') await refundUnusedMonths(issue, correlationId);
   else {
-    await refundWhole(issue.chargeId, correlationId);
-    await processSaasWebhook({ eventType: 'payment', resourceId: issue.chargeId, correlationId });
+    const chargeId = String(issue.chargeId);
+    await refundWhole(chargeId, correlationId);
+    await processSaasWebhook({ eventType: 'payment', resourceId: chargeId, correlationId });
   }
   await closeIssue(issue.id);
 }
@@ -218,8 +235,11 @@ async function readSubscription(organizationId: string): Promise<OrganizationSub
   return sub;
 }
 
-/** Para a cobrança automática no cartão. O período já pago continua valendo até o fim. */
-export async function stopAutomaticCharge(organizationId: string, correlationId: string): Promise<void> {
+/**
+ * Para a cobrança automática no cartão. O período já pago continua valendo até o fim. Devolve o novo vencimento quando o
+ * Mercado Pago já tinha cobrado a renovação.
+ */
+export async function stopAutomaticCharge(organizationId: string, correlationId: string): Promise<{ renewedUntil?: string }> {
   const { mpPreapprovalId, ...sub } = await readSubscription(organizationId);
   if (!mpPreapprovalId || !hasActiveRecurrence({ ...sub, mpPreapprovalId })) {
     throw new PaymentError(409, 'NO_AUTOMATIC_CHARGE', 'Não há cobrança automática ativa nesta assinatura.');
@@ -235,6 +255,8 @@ export async function stopAutomaticCharge(organizationId: string, correlationId:
     }
   });
   invalidateOrganizationEntitlementCache(organizationId);
+  const { currentPeriodEnd } = await readSubscription(organizationId);
+  return currentPeriodEnd > sub.currentPeriodEnd ? { renewedUntil: currentPeriodEnd } : {};
 }
 
 interface AnnualEnd {
@@ -331,7 +353,7 @@ export async function requestAnnualEnd(
           invoiceId: invoice.id,
           chargeId: invoice.paidBy?.[0] || invoice.mpPaymentId,
           amountBrl,
-          detail: `${item} a pedido em ${br(isoToday())}: devolver ${monthsLabel(months)} em até 10 dias.`,
+          detail: `${item} a pedido em ${br(isoToday())}: devolver ${monthsLabel(months)} em até 10 dias.${isPastRefundLimit(invoice) ? ` ${PAY_BY_HAND}` : ''}`,
         }),
       );
       // Devolvida inteira, contando o que já voltou antes, a fatura tiraria o período outra vez quando o Mercado Pago confirmasse.

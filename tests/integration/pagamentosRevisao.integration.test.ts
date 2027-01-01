@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test, { after, before, beforeEach, type TestContext } from 'node:test';
+import { FieldValue } from 'firebase-admin/firestore';
 import { FakeMercadoPago, signedNotice } from './fakeMercadoPago.ts';
 import {
   startFiscalIntegrationHarness,
@@ -123,15 +124,33 @@ async function contract(selection: PlanSelection = ESSENTIAL, extra: { company?:
 const notice = (type: string, id: string, data: Json = {}) =>
   h.request('POST', '/api/webhooks/mercadopago', { headers: signedNotice(SECRET, id), body: { type, data: { id, ...data } } });
 
+/** O comprador paga: no plano anual, autoriza a cobrança automática antes, e o Mercado Pago cobra em seguida. */
+async function payFirst(invoiceId: string) {
+  const recurrence = [...mp.preapprovals.values()].find((p) => p.external_reference === invoiceId);
+  if (recurrence) {
+    recurrence.status = 'authorized';
+    assert.equal((await notice('subscription_preapproval', recurrence.id)).status, 200);
+  }
+  const payment = mp.pay(invoiceId);
+  const answer = await notice('payment', payment.id);
+  assert.equal(answer.status, 200, answer.text);
+  return payment;
+}
+
+/** Plano anual comprado antes da cobrança automática: 12 meses pagos de uma vez, que vão até o fim sem renovar sozinhos. */
+async function payOnce(organizationId: string, invoiceId: string) {
+  const none = FieldValue.delete();
+  await h.db.doc(`organizations/${organizationId}/invoices/${invoiceId}`).update({ paymentMethod: 'checkout_pro', mpPreapprovalId: none, cardAuthorizedAt: none });
+  await h.db.doc(`organizations/${organizationId}/subscriptions/current`).update({ mpPreapprovalId: none });
+}
+
 /** Contrata, paga e devolve os dados da loja criada. */
 async function contractAndPay(selection: PlanSelection = ESSENTIAL, company: Json = {}) {
   const res = await contract(selection, { company });
   assert.equal(res.status, 200, res.text);
   const contractId = String(res.json?.contractId);
   const saved = (await read(`contracts/${contractId}`)) as Json;
-  const payment = mp.pay(String(saved.invoiceId));
-  const answer = await notice('payment', payment.id);
-  assert.equal(answer.status, 200, answer.text);
+  const payment = await payFirst(String(saved.invoiceId));
   const { organizationId, storeId, invoiceId } = saved as { organizationId: string; storeId: string; invoiceId: string };
   return { contractId, organizationId, storeId, invoiceId, payment };
 }
@@ -143,8 +162,7 @@ const ANNUAL: PlanSelection = { ...ESSENTIAL, billingCycle: 'annual' };
 
 /** Abre um pedido na loja que já existe, com o aceite quando o termo é novo. */
 async function order(storeId: string, selection: PlanSelection, extra: Json = {}, token = visitor) {
-  const method = extra.paymentMethod === 'cartao_recorrente' ? '&method=cartao_recorrente' : '';
-  const asked = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(selection)}${method}`, { token });
+  const asked = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(selection)}`, { token });
   const terms = asked.json?.terms as Terms | null;
   const res = await post('/api/billing/checkout', token, {
     storeId,
@@ -160,9 +178,7 @@ async function order(storeId: string, selection: PlanSelection, extra: Json = {}
 
 async function orderAndPay(storeId: string, selection: PlanSelection) {
   const invoice = await order(storeId, selection);
-  const payment = mp.pay(invoice.id);
-  assert.equal((await notice('payment', payment.id)).status, 200);
-  return { ...invoice, payment };
+  return { ...invoice, payment: await payFirst(invoice.id) };
 }
 
 /** Compra um módulo por Pix. O pagamento já sai aprovado, mas o aviso dele fica para o teste mandar. */
@@ -189,7 +205,8 @@ async function planOf(organizationId: string) {
 test('PAG-01: renovar antes do vencimento com um adicional novo pede para contratar o adicional primeiro', async (t) => {
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
-  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  await payOnce(organizationId, invoiceId);
   at(t, '2027-02-10T15:00:00Z');
   const renewal = { ...ANNUAL, addons: FISCAL };
   const terms = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(renewal)}`, { token: visitor });
@@ -209,6 +226,7 @@ test('PAG-02: renovar sem um adicional já pago devolve os dias dele no plano', 
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
   const { organizationId, storeId, invoiceId } = await contractAndPay({ ...ANNUAL, addons: FISCAL });
+  await payOnce(organizationId, invoiceId);
   at(t, '2027-02-10T15:00:00Z');
   await orderAndPay(storeId, ANNUAL);
   // 356 dias de R$ 89,90 num plano de R$ 63,60 por mês são 503 dias, mais o ano da renovação.
@@ -221,7 +239,8 @@ test('PAG-02: renovar sem um adicional já pago devolve os dias dele no plano', 
 test('PAG-03: comprar um adicional cancela a renovação que ficou em aberto sem ele', async (t) => {
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
-  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  await payOnce(organizationId, invoiceId);
   const renewal = await order(storeId, ANNUAL);
   const addon = await buyAddon(storeId, 'addon_fiscal');
   assert.equal((await notice('payment', addon.payment.id)).status, 200);
@@ -256,7 +275,8 @@ test('PAG-04: Pix do adicional pago depois da renovação ou da troca de plano v
 test('PAG-05: desistir do adicional não tira o que a renovação já pagou por ele', async (t) => {
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
-  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  await payOnce(organizationId, invoiceId);
   const addon = await buyAddon(storeId, 'addon_fiscal');
   await notice('payment', addon.payment.id);
   at(t, '2027-02-02T15:00:00Z');

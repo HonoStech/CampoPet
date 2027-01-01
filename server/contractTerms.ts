@@ -1,6 +1,6 @@
 /** Termos de uso e anexo de dados preenchidos com o plano escolhido e com os dados de quem presta o serviço. */
 import crypto from 'node:crypto';
-import { quotePlan, type PlanPaymentMethod, type PlanSelection } from '../src/lib/contracting.ts';
+import { paymentMethodFor, quotePlan, type PlanSelection } from '../src/lib/contracting.ts';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { formatCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
@@ -27,7 +27,7 @@ function limitLines(selection: PlanSelection): string[] {
   ];
 }
 
-export function buildContractTerms(selection: PlanSelection, paymentMethod: PlanPaymentMethod, provider: ContractProvider): ContractTerms {
+export function buildContractTerms(selection: PlanSelection, provider: ContractProvider): ContractTerms {
   const quote = quotePlan(selection);
   const quotas = computeEffectiveQuotas({ ...selection, status: 'active' });
   const isAnnual = selection.billingCycle === 'annual';
@@ -68,8 +68,8 @@ export function buildContractTerms(selection: PlanSelection, paymentMethod: Plan
     'Li e aceito o Anexo de Segurança e Proteção de Dados. Entendo que a loja decide sobre os dados dos clientes dela e que o CampoPet trata esses dados por ordem da loja.',
     'Li os pontos em destaque: forma de cobrança, bloqueio depois de 5 dias de atraso, cancelamento, notas que o sistema não emite e limite de responsabilidade. Sei que a loja responde pelos dados fiscais, pelo certificado A1 e pela conferência com o contador.',
     'Tenho 18 anos ou mais e poderes para contratar em nome da empresa informada acima.',
-    ...(paymentMethod === 'cartao_recorrente'
-      ? [`Autorizo a cobrança automática de ${values.valor_cobrado} no meu cartão a cada período, ${values.ciclo}, até eu cancelar.`]
+    ...(paymentMethodFor(selection.billingCycle) === 'cartao_recorrente'
+      ? [`Autorizo a cobrança automática de ${values.valor_cobrado} a cada 12 meses, no cartão ou em outro meio que eu escolher na página do Mercado Pago, até eu cancelar.`]
       : []),
   ];
   const hash = crypto.createHash('sha256').update([TERMS_VERSION, text, annex, ...confirmations].join('\n')).digest('hex');
@@ -88,7 +88,7 @@ export function buildAddonTerms({ def, amountBrl, daysLeft }: AddonOrder, subscr
     `- Depois, são ${monthly} por mês, somados ao plano em cada renovação.${
       subscription.billingCycle === 'annual' ? ` No plano anual, são ${brl(def.monthlyPriceBrl * 12)} por ano.` : ''
     }`,
-    ...(isCardCharged ? ['- O novo valor entra na próxima cobrança do cartão.'] : []),
+    ...(isCardCharged ? ['- O novo valor entra na próxima cobrança automática.'] : []),
     '- O adicional é liberado quando o pagamento é confirmado. Se você não pagar, nada muda e você não deve nada.',
     '- Você pode desistir em até 7 dias depois de pagar e receber este valor de volta.',
     ...(subscription.contractId ? [`- Vale também o contrato do plano, número ${subscription.contractId}.`] : []),

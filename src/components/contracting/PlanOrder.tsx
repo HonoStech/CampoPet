@@ -1,6 +1,6 @@
 import React from 'react';
 import { Minus, Plus } from 'lucide-react';
-import { quotePlan, sanitizeAddons, type PlanPaymentMethod, type PlanSelection } from '../../lib/contracting.ts';
+import { paymentMethodFor, quotePlan, sanitizeAddons, type PlanSelection } from '../../lib/contracting.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../../lib/plans.ts';
 import { formatBRL } from '../../lib/utils.ts';
 import type { AddonId, PlanId } from '../../types/domain.ts';
@@ -65,7 +65,7 @@ export const PlanOrder: React.FC<PlanOrderProps> = ({ selection, onChange }) => 
               <span>
                 <span className="font-semibold">{cycle === 'annual' ? 'Anual' : 'Mensal'}</span>
                 <span className={`block text-xs ${SOFT_TEXT}`}>
-                  {cycle === 'annual' ? 'Paga 12 meses de uma vez. O plano sai cerca de 2 meses mais barato. Os adicionais não têm desconto.' : 'Paga um mês por vez.'}
+                  {cycle === 'annual' ? 'Cobrança automática de 12 meses por vez, renovada todo ano até você cancelar. O plano sai cerca de 2 meses mais barato. Os adicionais não têm desconto.' : 'Você paga um mês por vez, com Pix, cartão, boleto ou saldo. Nada é cobrado sozinho.'}
                 </span>
               </span>
             </label>
@@ -128,7 +128,7 @@ export const PlanOrder: React.FC<PlanOrderProps> = ({ selection, onChange }) => 
 };
 
 /** Quanto será cobrado, por quanto tempo vale e se renova. A conta é a mesma que o servidor cobra. */
-export const OrderTotal: React.FC<{ selection: PlanSelection; paymentMethod: PlanPaymentMethod }> = ({ selection, paymentMethod }) => {
+export const OrderTotal: React.FC<{ selection: PlanSelection }> = ({ selection }) => {
   const { lines, months, chargeBrl } = quotePlan(selection);
   const period = months === 12 ? '12 meses' : '1 mês';
   return (
@@ -146,9 +146,9 @@ export const OrderTotal: React.FC<{ selection: PlanSelection; paymentMethod: Pla
         <span className="shrink-0 tabular-nums">{formatBRL(chargeBrl)}</span>
       </p>
       <p className="text-xs font-semibold">
-        {paymentMethod === 'checkout_pro'
+        {paymentMethodFor(selection.billingCycle) === 'checkout_pro'
           ? `Pagamento único: vale por ${period} e não renova sozinho.`
-          : `O cartão é cobrado em ${formatBRL(chargeBrl)} a cada ${months === 12 ? '12 meses' : 'mês'}, até você cancelar.`}
+          : `Cobrança automática de ${formatBRL(chargeBrl)} a cada ${period}, no cartão ou em outro meio que você escolher no Mercado Pago, até você cancelar.`}
       </p>
       <p className={`text-xs ${SOFT_TEXT}`}>Você pode desistir em até 7 dias e receber tudo de volta.</p>
     </div>

@@ -1,7 +1,7 @@
 /** Contratação pelo site e troca de plano: confere o aceite, guarda a prova e abre a cobrança no Mercado Pago. */
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
-import { quotePlan, worksInAStore, type PlanPaymentMethod, type PlanSelection } from '../src/lib/contracting.ts';
+import { paymentMethodFor, quotePlan, worksInAStore, type PlanSelection } from '../src/lib/contracting.ts';
 import { computeEffectiveQuotas } from '../src/lib/entitlements.ts';
 import { isValidCnpj, normalizeCnpj } from '../src/lib/fiscalIdentifiers.ts';
 import { PLAN_CATALOG } from '../src/lib/plans.ts';
@@ -38,7 +38,7 @@ import {
   writeInvoice,
   type CheckoutMode,
 } from './saasBilling.ts';
-import { closeCharge, hasActiveRecurrence } from './saasSettlement.ts';
+import { closeCharge, hasActiveRecurrence, isEarlyRenewal } from './saasSettlement.ts';
 import { makeServerId } from './serverIds.ts';
 import { countSeats, readTeam } from './storeTeam.ts';
 
@@ -97,7 +97,8 @@ interface OpenRequest {
   lockId: string;
   signer: Signer;
   selection: PlanSelection;
-  paymentMethod: PlanPaymentMethod;
+  /** E-mail da conta do Mercado Pago que vai autorizar a cobrança automática. */
+  payerEmail: string;
   organizationId: string;
   storeId: string;
   company: ContractCompany;
@@ -134,18 +135,22 @@ async function readOpenCharge(lockId: string): Promise<{ lock: OpenLock; invoice
 
 const opened = (contractId: string | undefined, invoice: BillingInvoice): OpenedCharge => ({
   contractId,
-  invoice,
+  // Cobrança automática já autorizada não tem mais o que pagar no link.
+  invoice: invoice.cardAuthorizedAt ? { ...invoice, checkoutUrl: undefined } : invoice,
   checkoutMode: isSimulatedInvoice(invoice) ? 'sandbox_simulation' : 'mercadopago_live',
 });
 
 async function openCharge(request: OpenRequest): Promise<OpenedCharge> {
-  const { selection, paymentMethod, company, signer, accepted, organizationId, storeId } = request;
+  const { selection, company, signer, accepted, organizationId, storeId } = request;
+  // A forma de pagamento vem do período escolhido, nunca do que a tela mandou.
+  const paymentMethod = paymentMethodFor(selection.billingCycle);
   const requestHash = crypto
     .createHash('sha256')
     .update(
       JSON.stringify([
         selection,
         paymentMethod,
+        ...(paymentMethod === 'cartao_recorrente' ? [request.payerEmail] : []),
         company,
         // Outra pessoa, ou outro nome digitado, é outro aceite: a prova precisa dizer quem aceitou.
         accepted ? [accepted.terms.hash, signer.uid, accepted.declaredName, accepted.jobTitle] : request.currentContractId || '',
@@ -154,7 +159,10 @@ async function openCharge(request: OpenRequest): Promise<OpenedCharge> {
     .digest('hex');
   const canReuse = (open: Awaited<ReturnType<typeof readOpenCharge>>) =>
     open?.lock.requestHash === requestHash &&
-    (!open.invoice.checkoutExpiresAt || Date.parse(open.invoice.checkoutExpiresAt) - Date.now() > MIN_LINK_MS);
+    // Com o cartão já autorizado, um link novo criaria uma segunda cobrança. Recusada a cobrança, outro cartão pede outro link.
+    (open.invoice.cardAuthorizedAt
+      ? open.invoice.lastAttempt?.status !== 'rejected'
+      : !open.invoice.checkoutExpiresAt || Date.parse(open.invoice.checkoutExpiresAt) - Date.now() > MIN_LINK_MS);
 
   // Dois cliques, ou a pessoa que fechou a aba e voltou: o pedido é o mesmo, então o link também é.
   const before = await readOpenCharge(request.lockId);
@@ -164,8 +172,7 @@ async function openCharge(request: OpenRequest): Promise<OpenedCharge> {
   const invoice = await createPlanCharge({
     organizationId,
     selection,
-    paymentMethod,
-    payerEmail: signer.email,
+    payerEmail: request.payerEmail,
     contractId,
     // A loja nova volta para o acompanhamento do pedido; quem já usa o sistema volta para a tela do plano.
     returnUrl: `${request.returnOrigin}/?contratacao=${accepted?.kind === 'new_store' ? contractId : 'plano'}`,
@@ -247,6 +254,16 @@ const cnpjUnavailable = () =>
     'Não dá para seguir com este CNPJ pelo site. Se a loja já usa o CampoPet, peça um convite a quem administra. Se não usa, fale com a gente.',
   );
 
+/** O Mercado Pago liga a cobrança automática ao e-mail da conta de quem paga, que pode não ser o e-mail de entrada. */
+function readPayerEmail(raw: unknown, signer: Signer, selection: PlanSelection): string {
+  const typed = String(raw ?? '').trim().toLowerCase();
+  if (!typed || paymentMethodFor(selection.billingCycle) !== 'cartao_recorrente') return signer.email;
+  if (typed.length > 254 || !/^[^\s@<>"(),;:]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(typed)) {
+    throw new PaymentError(422, 'INVALID_PAYER_EMAIL', 'Confira o e-mail da conta do Mercado Pago.');
+  }
+  return typed;
+}
+
 function readCompany(raw: unknown, signer: Signer): ContractCompany {
   const value = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof ContractCompany, unknown>>;
   const legalName = oneLine(value.legalName, 120);
@@ -276,15 +293,17 @@ export async function contractNewStore(params: {
   signer: Signer;
   selection: PlanSelection;
   company: unknown;
+  payerEmail?: unknown;
   acceptance: AcceptanceInput;
   returnOrigin: string;
 }): Promise<OpenedCharge> {
   const { signer, selection } = params;
   const provider = await requireOpenContracting();
   const { simulated } = assertBillingConfigured();
-  const terms = buildContractTerms(selection, 'checkout_pro', provider);
+  const terms = buildContractTerms(selection, provider);
   const accepted = { kind: 'new_store' as const, terms, ...readAcceptance(terms, params.acceptance) };
   const company = readCompany(params.company, signer);
+  const payerEmail = readPayerEmail(params.payerEmail, signer, selection);
 
   const profile = (await adminDb.doc(`users/${signer.uid}`).get()).data() as Partial<UserProfile> | undefined;
   if (worksInAStore(profile)) {
@@ -302,7 +321,7 @@ export async function contractNewStore(params: {
     lockId: signer.uid,
     signer,
     selection,
-    paymentMethod: 'checkout_pro',
+    payerEmail,
     organizationId: makeServerId('org'),
     storeId: makeServerId('loja'),
     company,
@@ -358,17 +377,36 @@ async function requireProviderToCharge(): Promise<ContractProvider> {
   );
 }
 
+/** Com a cobrança automática ativa, pagar de novo o mesmo plano anual cobraria duas vezes, mesmo depois de uma recusa: o Mercado Pago ainda tenta. */
+function assertNotRenewedByItself(subscription: OrganizationSubscription, selection: PlanSelection): void {
+  if (selection.billingCycle !== 'annual' || !hasActiveRecurrence(subscription)) return;
+  const { status, planId, billingCycle } = subscription;
+  if (status !== 'active' || planId !== selection.planId || billingCycle !== selection.billingCycle) return;
+  if (subscription.renewalDeclinedAt || !isEarlyRenewal(subscription, selection.planId, selection.billingCycle)) {
+    throw new PaymentError(
+      409,
+      'OLD_RECURRENCE_ACTIVE',
+      'O Mercado Pago ainda pode cobrar o cartão antigo. Para não pagar duas vezes, use "Pagar com outro cartão" em Meu Plano & Uso, que cancela a cobrança antiga antes.',
+    );
+  }
+  throw new PaymentError(
+    409,
+    'RENEWS_BY_ITSELF',
+    'Este plano já se renova sozinho, na cobrança automática. Não precisa pagar de novo.',
+  );
+}
+
 /** Termo que a loja precisa aceitar antes de pagar; nulo quando já aceitou o mesmo texto e na demonstração. */
 export async function termsToAccept(
   subscription: OrganizationSubscription,
   store: StoreTenant,
   selection: PlanSelection,
-  paymentMethod: PlanPaymentMethod,
 ): Promise<ContractTerms | null> {
   if (store.isDemo) return null;
+  assertNotRenewedByItself(subscription, selection);
   await assertUsageFits(subscription, store, selection);
   assertNoNewAddonOnRenewal(subscription, selection);
-  const terms = buildContractTerms(selection, paymentMethod, await requireProviderToCharge());
+  const terms = buildContractTerms(selection, await requireProviderToCharge());
   return (await hasAcceptedSameTerms(subscription, terms.hash)) ? null : terms;
 }
 
@@ -396,19 +434,19 @@ export async function contractForStore(params: {
   organizationName: string;
   subscription: OrganizationSubscription;
   selection: PlanSelection;
-  paymentMethod: PlanPaymentMethod;
+  payerEmail?: unknown;
   acceptance: AcceptanceInput;
   returnOrigin: string;
 }): Promise<OpenedCharge> {
-  const { store, subscription, selection, paymentMethod, signer } = params;
+  const { store, subscription, selection, signer } = params;
   const { simulated } = assertBillingConfigured(store);
-  const terms = await termsToAccept(subscription, store, selection, paymentMethod);
+  const terms = await termsToAccept(subscription, store, selection);
   const accepted = terms ? { kind: 'plan_change' as const, terms, ...readAcceptance(terms, params.acceptance) } : undefined;
   return openCharge({
     lockId: subscription.organizationId,
     signer,
     selection,
-    paymentMethod,
+    payerEmail: readPayerEmail(params.payerEmail, signer, selection),
     organizationId: subscription.organizationId,
     storeId: store.id,
     company: await companyOf(store, params.organizationName),
@@ -527,9 +565,11 @@ export async function viewContract(contract: ServiceContract, correlationId: str
     payment: {
       status: invoice.status,
       amountBrl: invoice.amountBrl,
-      checkoutUrl: invoice.status === 'pending' ? invoice.checkoutUrl : undefined,
+      // Com a cobrança automática já autorizada, abrir o link de novo não paga nada.
+      checkoutUrl: invoice.status === 'pending' && !invoice.cardAuthorizedAt ? invoice.checkoutUrl : undefined,
       checkoutExpiresAt: invoice.checkoutExpiresAt,
       lastAttempt: invoice.lastAttempt,
+      cardAuthorizedAt: invoice.cardAuthorizedAt,
       isSimulated: isSimulatedInvoice(invoice),
     },
     hasPendingInvite: (invite?.data() as { active?: boolean } | undefined)?.active === true,

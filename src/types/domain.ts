@@ -144,6 +144,10 @@ export interface OrganizationSubscription {
   mpLastPaymentId?: string;
   /** Situação da recorrência no cartão quando o Mercado Pago avisa que ela parou. */
   recurrenceStatus?: 'paused' | 'cancelled';
+  /** Dia da próxima cobrança automática, contado da última cobrança. Registro antigo não tem: vale o vencimento. */
+  nextChargeOn?: string;
+  /** Dia em que a renovação automática foi recusada. Sai quando uma cobrança dá certo. */
+  renewalDeclinedAt?: string;
   /** Recorrências de planos anteriores que ainda precisam ser canceladas no Mercado Pago. */
   preapprovalsToCancel?: string[];
   /** Um adicional entrou ou saiu, e o valor cobrado no cartão ainda não foi atualizado no Mercado Pago. */
@@ -227,10 +231,12 @@ export interface BillingInvoice {
   qrCode?: string;
   qrCodeBase64?: string;
   checkoutUrl?: string;
-  /** Prazo do link do Checkout Pro. */
+  /** Prazo do link de pagamento. */
   checkoutExpiresAt?: string;
   /** Última tentativa ainda não aprovada, com a situação informada pelo Mercado Pago. */
   lastAttempt?: { status: string; method?: string; at: string };
+  /** Quando o cliente autorizou a cobrança automática. O plano só é liberado depois da primeira cobrança aprovada. */
+  cardAuthorizedAt?: string;
   /** Sequência de renovações a que o período pago pertence. */
   chainId?: string;
   /** Valor devolvido de cada pagamento, pelo número dele. */
@@ -325,7 +331,7 @@ export interface ServiceContract {
   /** new_store cria a empresa quando o pagamento é confirmado; plan_change é de uma loja que já usa o sistema. */
   kind: 'new_store' | 'plan_change';
   status: 'awaiting_payment' | 'active' | 'replaced' | 'canceled';
-  closedReason?: 'refunded' | 'charged_back' | 'cnpj_in_use' | 'gave_up' | 'withdrawal' | 'expired' | 'replaced';
+  closedReason?: 'refunded' | 'charged_back' | 'cnpj_in_use' | 'gave_up' | 'withdrawal' | 'expired' | 'replaced' | 'recurrence_canceled';
   closedAt?: string;
   activatedAt?: string;
   uid: string;
@@ -383,7 +389,7 @@ export interface ContractAcceptance {
 /** Contrato e pagamento como a tela de acompanhamento mostra. */
 export interface ContractView {
   contract: ServiceContract;
-  payment: Pick<BillingInvoice, 'status' | 'amountBrl' | 'checkoutUrl' | 'checkoutExpiresAt' | 'lastAttempt'> & { isSimulated: boolean };
+  payment: Pick<BillingInvoice, 'status' | 'amountBrl' | 'checkoutUrl' | 'checkoutExpiresAt' | 'lastAttempt' | 'cardAuthorizedAt'> & { isSimulated: boolean };
   /** A conta ainda está ligada a outra loja: o convite de administrador espera o desligamento. */
   hasPendingInvite: boolean;
 }

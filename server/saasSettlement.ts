@@ -28,7 +28,16 @@ import { readPendingStore, writeNewStore } from './contractProvisioning.ts';
 import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
-import { cancelPayment, cancelRecurrence, closeCheckoutPreference, findPayments, getMpSaasConfig, requestMercadoPago } from './mercadoPagoSaas.ts';
+import {
+  CARD_RETRY_DAYS,
+  cancelPayment,
+  cancelRecurrence,
+  closeCheckoutPreference,
+  findPayments,
+  getMpSaasConfig,
+  isCanceledStatus,
+  requestMercadoPago,
+} from './mercadoPagoSaas.ts';
 import { currentPurchases, isSimulatedInvoice, recentInvoices, renewedAddonDays, withoutDroppedAddons } from './paidPurchases.ts';
 
 type Tx = FirebaseFirestore.Transaction;
@@ -137,6 +146,31 @@ export async function closeLatePayments(invoice: BillingInvoice, correlationId: 
 
 const LATE_PAYMENT_CHECK_MS = 3 * 60_000;
 
+/**
+ * Guarda na assinatura o dia da próxima cobrança automática e marca a conferência para o dia seguinte, ao meio-dia de
+ * Greenwich. O Mercado Pago cobra contando da última cobrança, não do vencimento da loja. Se o aviso da renovação se
+ * perder, o relógio do servidor acha o pagamento.
+ */
+function watchNextCharge(
+  tx: Tx,
+  organizationId: string,
+  invoice: Pick<BillingInvoice, 'id' | 'mpPreapprovalId'>,
+  billingCycle: BillingCycle,
+  /** Dia em que esta cobrança estava marcada. Paga com atraso, a próxima conta dele: avisar cedo não quebra o prazo do contrato. */
+  dueOn?: string,
+): void {
+  if (!isLivePreapproval(invoice.mpPreapprovalId)) return;
+  const today = isoToday();
+  const oneCycleAfter = (from: string) => addMonthsIso(from, billingCycle === 'annual' ? 12 : 1);
+  const nextChargeOn = oneCycleAfter(dueOn && dueOn <= today && oneCycleAfter(dueOn) > today ? dueOn : today);
+  tx.set(refsOf(organizationId).subscription, { nextChargeOn }, { merge: true });
+  tx.set(
+    adminDb.doc(`billingCharges/${invoice.id}`),
+    { organizationId, nextCheckAt: Date.parse(`${addDaysIso(nextChargeOn, 1)}T12:00:00Z`) },
+    { merge: true },
+  );
+}
+
 /** Encerra a fatura na transação e marca a segunda conferência no Mercado Pago. */
 export function writeCanceledInvoice(tx: Tx, invoice: BillingInvoice): void {
   tx.update(refsOf(invoice.organizationId).invoices.doc(invoice.id), { status: 'canceled', updatedAt: FieldValue.serverTimestamp() });
@@ -175,16 +209,18 @@ interface MercadoPagoCharge {
   transaction_amount?: number;
   transaction_amount_refunded?: number;
   payment_type_id?: string;
+  date_created?: string;
   auto_recurring?: { transaction_amount?: number };
   payment?: { id?: string | number; status?: string };
   order?: { id?: string | number };
 }
 
-type ChargeState = 'paid' | 'refunded' | 'charged_back' | 'disputed' | 'stopped' | 'waiting';
+type ChargeState = 'paid' | 'authorized' | 'refunded' | 'charged_back' | 'disputed' | 'stopped' | 'waiting';
 
 function readChargeState(data: MercadoPagoCharge, isPreapproval: boolean): ChargeState {
   const status = data.payment?.status || data.status;
-  if (isPreapproval) return status === 'authorized' ? 'paid' : status === 'cancelled' || status === 'paused' ? 'stopped' : 'waiting';
+  // Cartão autorizado ainda não é dinheiro recebido: a primeira cobrança sai depois e pode ser recusada.
+  if (isPreapproval) return status === 'authorized' ? 'authorized' : isCanceledStatus(status) || status === 'paused' ? 'stopped' : 'waiting';
   if (status === 'approved') return 'paid';
   if (status === 'refunded') return 'refunded';
   if (status === 'charged_back') {
@@ -243,7 +279,7 @@ export async function processSaasWebhook(params: {
   const amountBrl = Number(data.transaction_amount ?? data.auto_recurring?.transaction_amount);
   const reference = String(data.external_reference || '');
   // A mesma cobrança do cartão chega em dois avisos ("payment" e "authorized_payment"): vale o número do pagamento.
-  const chargeId = isPreapproval ? undefined : String(data.payment?.id || resourceId);
+  const chargeId = String(data.payment?.id || resourceId);
   const target = await findInvoice(reference);
   if (!target) {
     // A conta do Mercado Pago pode vender outras coisas: só interessa o que tem referência de fatura daqui.
@@ -254,8 +290,20 @@ export async function processSaasWebhook(params: {
   }
 
   const { organizationId, invoiceId } = target;
+  if (state === 'authorized') {
+    const isUseless = await noteAuthorization({ ...target, preapprovalId: resourceId });
+    // Autorizada depois que o pedido terminou: sem cancelar, o cartão seria cobrado por nada.
+    if (isUseless) await cancelRecurrence(resourceId, correlationId);
+    await syncRecurrences(organizationId, correlationId);
+    return { approved: false, organizationId, reason: isUseless ? 'invoice_canceled' : 'card_authorized' };
+  }
   if (state === 'stopped') {
-    const result = await stopRecurrence({ ...target, preapprovalId: resourceId, status: data.status as 'cancelled' | 'paused' });
+    // Quem paga e cancela logo depois pagou o período: a cobrança aprovada conta antes do cancelamento.
+    for (const payment of await findPayments(reference, correlationId)) {
+      if (payment.status === 'approved') await processSaasWebhook({ eventType: 'payment', resourceId: payment.id, correlationId });
+    }
+    const status = data.status === 'paused' ? 'paused' : 'cancelled';
+    const result = await stopRecurrence({ ...target, preapprovalId: resourceId, status });
     await syncRecurrences(organizationId, correlationId);
     return result;
   }
@@ -269,26 +317,23 @@ export async function processSaasWebhook(params: {
   const seen = `${state}:${returnedBrl}`;
   const eventDocId = `saas_${path}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   const eventRef = adminDb.doc(`billingWebhooks/${eventDocId}`);
-  if (!isPreapproval) {
-    const last = (await eventRef.get()).data() as { seen?: string } | undefined;
-    // Evento gravado antes desta versão não tem `seen`: era sempre um pagamento aprovado.
-    if (last && (last.seen ?? 'paid:0') === seen) return { duplicate: true };
-  }
+  const last = (await eventRef.get()).data() as { seen?: string } | undefined;
+  // Evento gravado antes desta versão não tem `seen`: era sempre um pagamento aprovado.
+  if (last && (last.seen ?? 'paid:0') === seen) return { duplicate: true };
 
   let reason: string | undefined;
-  if (state === 'disputed' && chargeId) {
+  if (state === 'disputed') {
     reason = 'disputed';
     const detail = 'O cliente contestou o pagamento no cartão. Responda no painel do Mercado Pago e anexe o contrato aceito.';
     await openIssue({ kind: 'dispute', ...target, chargeId, amountBrl, detail });
   }
   if (state === 'paid') {
-    const paid = { ...target, preapprovalId: isPreapproval ? resourceId : undefined };
-    let result = await settleInvoice({ ...paid, chargeIds: chargeId ? [chargeId] : [], paidBrl: amountBrl });
+    let result = await settleInvoice({ ...target, chargeIds: [chargeId], paidBrl: amountBrl });
     if (result.reason === 'amount_mismatch') {
       const parts = await approvedPaymentsOfOrder(data, correlationId);
       if (parts.length > 1) {
         const paidBrl = Math.round(parts.reduce((sum, part) => sum + part.amountBrl, 0) * 100) / 100;
-        result = await settleInvoice({ ...paid, chargeIds: parts.map((part) => part.id), paidBrl });
+        result = await settleInvoice({ ...target, chargeIds: parts.map((part) => part.id), paidBrl });
         if (result.reason !== 'amount_mismatch') await Promise.all(parts.map((part) => closeIssue(issueRef('amount_mismatch', part.id).id)));
       }
     }
@@ -298,15 +343,14 @@ export async function processSaasWebhook(params: {
       return { approved: false, reason, organizationId };
     }
     if (reason === 'invoice_not_found') return { ignored: true, reason };
-    if (isPreapproval) await clearRecurrenceStop(organizationId, resourceId);
     await Promise.all((result.replacedInvoices || []).map((invoice) => closeCharge(invoice, correlationId)));
   }
-  if (chargeId && returnedBrl > 0) {
+  if (returnedBrl > 0) {
     const returned = await returnPayment({ ...target, chargeId, returnedBrl, isChargeback: state === 'charged_back' });
     if (returned === 'invoice_not_found') return { ignored: true, reason: returned };
     reason = returned;
   }
-  if (chargeId && state !== 'disputed') await closeIssue(issueRef('dispute', chargeId).id);
+  if (state !== 'disputed') await closeIssue(issueRef('dispute', chargeId).id);
 
   // Se falhar, o erro faz o Mercado Pago reenviar o aviso; a cobrança já contada não conta de novo.
   await syncRecurrences(organizationId, correlationId);
@@ -338,21 +382,40 @@ async function approvedPaymentsOfOrder(data: MercadoPagoCharge, correlationId: s
     .map((p) => ({ id: String(p.id), amountBrl: Number(p.transaction_amount || 0) }));
 }
 
-/** Guarda a situação da tentativa para a tela dizer se o pagamento está em análise, aguardando ou foi recusado. */
+/**
+ * Guarda a situação da tentativa para a tela dizer se o pagamento está em análise, aguardando ou foi recusado.
+ * Na fatura já paga, a recusa é da renovação automática: fica na assinatura até uma cobrança dar certo.
+ */
 async function noteAttempt(organizationId: string, invoiceId: string, data: MercadoPagoCharge): Promise<void> {
-  const ref = refsOf(organizationId).invoices.doc(invoiceId);
+  const refs = refsOf(organizationId);
+  const ref = refs.invoices.doc(invoiceId);
+  const status = String(data.payment?.status || data.status || 'pending').slice(0, 40);
+  const triedAtMs = data.date_created ? Date.parse(data.date_created) : Number.NaN;
+  const triedOn = Number.isFinite(triedAtMs) ? isoToday(new Date(triedAtMs)) : isoToday();
   await adminDb.runTransaction(async (tx) => {
-    const invoice = (await tx.get(ref)).data() as BillingInvoice | undefined;
+    const [invoiceSnap, subSnap] = await Promise.all([tx.get(ref), tx.get(refs.subscription)]);
+    const invoice = invoiceSnap.data() as BillingInvoice | undefined;
+    const sub = subSnap.data() as OrganizationSubscription | undefined;
+    if (invoice?.status === 'paid') {
+      if (status !== 'rejected' && status !== 'recycling') return;
+      if (sub?.status !== 'active' || sub.mpPreapprovalId !== invoice.mpPreapprovalId || !hasActiveRecurrence(sub)) return;
+      // Recusa de antes da data marcada é da cobrança anterior, avisada com atraso. O dia a menos cobre o fuso.
+      const dueOn = sub.nextChargeOn || addDaysIso(sub.currentPeriodEnd, -daysWithoutCharge(sub));
+      if (triedOn < addDaysIso(dueOn, -1)) return;
+      tx.update(refs.subscription, { renewalDeclinedAt: triedOn, updatedAt: FieldValue.serverTimestamp() });
+      return;
+    }
     if (invoice?.status !== 'pending') return;
     tx.update(ref, {
       lastAttempt: {
-        status: String(data.payment?.status || data.status || 'pending').slice(0, 40),
+        status,
         ...(data.payment_type_id ? { method: String(data.payment_type_id).slice(0, 40) } : {}),
         at: new Date().toISOString(),
       },
       updatedAt: FieldValue.serverTimestamp(),
     });
   });
+  invalidateOrganizationEntitlementCache(organizationId);
 }
 
 async function stopRecurrence(params: {
@@ -370,10 +433,18 @@ async function stopRecurrence(params: {
       tx.get(refs.stores),
     ]);
     const sub = subSnap.data() as OrganizationSubscription | undefined;
-    if (sub?.mpPreapprovalId !== preapprovalId) return false;
+    const invoice = { ...(invoiceSnap.data() as BillingInvoice), id: params.invoiceId, organizationId };
+    if (sub?.mpPreapprovalId !== preapprovalId) {
+      // Cancelada antes do primeiro pagamento: o link não serve mais, e o pedido termina.
+      if (status === 'cancelled' && invoice.status === 'pending' && !invoice.chainId && invoice.mpPreapprovalId === preapprovalId) {
+        const unpaid = await findUnpaidContracts(tx, [invoice]);
+        writeCanceledInvoice(tx, invoice);
+        for (const contractId of unpaid) closeContract(tx, contractId, 'recurrence_canceled');
+      }
+      return false;
+    }
     tx.update(refs.subscription, { recurrenceStatus: status, updatedAt: FieldValue.serverTimestamp() });
-    const invoice = { ...(invoiceSnap.data() as BillingInvoice), id: params.invoiceId };
-    // Cartão autorizado que nunca chegou a pagar: o período liberado na autorização termina junto.
+    // Contratação antiga, liberada na autorização, que nunca chegou a pagar: o período termina junto.
     if (status === 'cancelled' && invoice.status === 'pending' && invoice.chainId && invoice.chainId === sub.chainId) {
       tx.update(refs.invoices.doc(params.invoiceId), { status: 'failed', updatedAt: FieldValue.serverTimestamp() });
       undoPeriod(tx, refs, invoice, sub, stores, 'expired');
@@ -384,13 +455,47 @@ async function stopRecurrence(params: {
   return { approved: false, organizationId, ...(isCurrent ? { reason: `recurrence_${status}` } : {}) };
 }
 
-/** Recorrência que tinha parado e voltou a ser autorizada no Mercado Pago. */
-async function clearRecurrenceStop(organizationId: string, preapprovalId: string): Promise<void> {
-  const subRef = refsOf(organizationId).subscription;
-  const sub = (await subRef.get()).data() as OrganizationSubscription | undefined;
-  if (!sub?.recurrenceStatus || sub.mpPreapprovalId !== preapprovalId) return;
-  await subRef.update({ recurrenceStatus: FieldValue.delete() });
+/**
+ * O comprador autorizou a cobrança automática. Nada é liberado aqui: só a primeira cobrança aprovada ativa o plano.
+ * Devolve `true` quando o pedido já terminou e a autorização precisa ser cancelada.
+ */
+async function noteAuthorization(params: { organizationId: string; invoiceId: string; preapprovalId: string }): Promise<boolean> {
+  const { organizationId, invoiceId, preapprovalId } = params;
+  const refs = refsOf(organizationId);
+  const invoiceRef = refs.invoices.doc(invoiceId);
+  const chargeRef = adminDb.doc(`billingCharges/${invoiceId}`);
+  const isUseless = await adminDb.runTransaction(async (tx) => {
+    const [invoiceSnap, subSnap, chargeSnap] = await Promise.all([tx.get(invoiceRef), tx.get(refs.subscription), tx.get(chargeRef)]);
+    const invoice = invoiceSnap.data() as BillingInvoice | undefined;
+    const sub = subSnap.data() as OrganizationSubscription | undefined;
+    if (!invoice) return false;
+    if (sub?.mpPreapprovalId === preapprovalId) {
+      // A recorrência em vigor tinha parado e voltou.
+      if (sub.recurrenceStatus && sub.status === 'active' && !(sub.preapprovalsToCancel || []).includes(preapprovalId)) {
+        tx.update(refs.subscription, { recurrenceStatus: FieldValue.delete() });
+      }
+      // Recorrência de antes desta conferência existir: entra nela agora.
+      if (invoice.status === 'paid' && !chargeSnap.data()?.nextCheckAt) {
+        const nextCheckAt = Date.parse(`${addDaysIso(sub.currentPeriodEnd, 1)}T12:00:00Z`);
+        tx.set(chargeRef, { organizationId, nextCheckAt }, { merge: true });
+      }
+      return false;
+    }
+    if (invoice.status !== 'pending') return invoice.status !== 'paid';
+    if (invoice.cardAuthorizedAt) return false;
+    const at = new Date().toISOString();
+    tx.update(invoiceRef, {
+      cardAuthorizedAt: at,
+      // A recusa da primeira cobrança pode ter avisado antes da autorização: ela continua valendo na tela.
+      ...(invoice.lastAttempt ? {} : { lastAttempt: { status: 'authorized', at } }),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    // O Mercado Pago tenta de novo a cobrança recusada: o pedido espera até a última tentativa.
+    tx.set(chargeRef, { organizationId, closesAt: Date.now() + (CARD_RETRY_DAYS + 1) * 86_400_000 }, { merge: true });
+    return false;
+  });
   invalidateOrganizationEntitlementCache(organizationId);
+  return isUseless;
 }
 
 interface SettlementResult {
@@ -407,15 +512,14 @@ interface SettlementResult {
 export async function settleInvoice(params: {
   organizationId: string;
   invoiceId: string;
-  /** Números dos pagamentos. A autorização da recorrência no cartão ainda não tem nenhum. */
+  /** Números dos pagamentos aprovados. */
   chargeIds: string[];
-  preapprovalId?: string;
   paidBrl: number;
 }): Promise<SettlementResult> {
   const { organizationId, invoiceId, chargeIds } = params;
   const refs = refsOf(organizationId);
   const invoiceRef = refs.invoices.doc(invoiceId);
-  const mainCharge = chargeIds[0] as string | undefined;
+  const mainCharge = chargeIds[0];
 
   const result = await adminDb.runTransaction(async (tx): Promise<SettlementResult> => {
     const [invoiceSnap, subSnap, stores, pending, recent] = await Promise.all([
@@ -429,14 +533,20 @@ export async function settleInvoice(params: {
     const invoice = { ...(invoiceSnap.data() as BillingInvoice), id: invoiceId };
     const sub = subSnap.data() as OrganizationSubscription | undefined;
     const signup = invoice.contractId ? await readPendingStore(tx, invoice.contractId) : null;
-    const others = invoice.kind === 'addon' ? openRenewals(pending, sub) : differentPurchases(pending, invoice);
+    const isRenewal = invoice.status === 'paid' && Boolean(invoice.mpPreapprovalId) && sub?.mpPreapprovalId === invoice.mpPreapprovalId;
+    const others =
+      isRenewal && sub?.billingCycle === 'annual'
+        ? openPlanOrders(pending)
+        : isRenewal || invoice.kind === 'addon'
+          ? openRenewals(pending, sub)
+          : differentPurchases(pending, invoice);
     const unpaidContracts = await findUnpaidContracts(tx, others);
 
     // Fatura paga antes desta versão não tem `chargeIds`: o pagamento dela é o `mpPaymentId`.
     const counted = invoice.chargeIds || (invoice.status === 'paid' && invoice.mpPaymentId ? [invoice.mpPaymentId] : []);
-    if (mainCharge && chargeIds.every((id) => counted.includes(id))) return { reason: 'charge_already_counted' };
+    if (chargeIds.every((id) => counted.includes(id))) return { reason: 'charge_already_counted' };
     // O aviso da devolução chegou antes do aviso da aprovação.
-    if (mainCharge && Number(invoice.refunds?.[mainCharge] || 0) + 0.009 >= params.paidBrl) return { reason: 'charge_returned' };
+    if (Number(invoice.refunds?.[mainCharge] || 0) + 0.009 >= params.paidBrl) return { reason: 'charge_returned' };
 
     const isRecurring = Boolean(invoice.mpPreapprovalId);
     const isCurrentRecurrence = isRecurring && sub?.mpPreapprovalId === invoice.mpPreapprovalId;
@@ -449,9 +559,10 @@ export async function settleInvoice(params: {
     const markCounted = { chargeIds: [...new Set([...counted, ...chargeIds])], updatedAt: FieldValue.serverTimestamp() };
     const markPaid = { ...markCounted, status: 'paid', paidAt: today, paidAtMs: Date.now(), mpPaymentId: mainCharge, paidBy: chargeIds };
     const stopThisRecurrence = () => {
-      if (isLivePreapproval(invoice.mpPreapprovalId) && sub) {
-        tx.update(refs.subscription, { preapprovalsToCancel: FieldValue.arrayUnion(invoice.mpPreapprovalId) });
-      }
+      if (!isLivePreapproval(invoice.mpPreapprovalId)) return;
+      if (sub) tx.update(refs.subscription, { preapprovalsToCancel: FieldValue.arrayUnion(invoice.mpPreapprovalId) });
+      // Loja que não chegou a existir não tem assinatura: a conferência da fatura cancela e insiste se falhar.
+      else tx.set(adminDb.doc(`billingCharges/${invoiceId}`), { organizationId, nextCheckAt: Date.now() }, { merge: true });
     };
     const askRefund = (invoiceToRefund: string, detail: string) =>
       tx.set(
@@ -507,14 +618,13 @@ export async function settleInvoice(params: {
     // Contratação encerrada antes do pagamento, ou CNPJ que ganhou outra loja enquanto o cliente pagava.
     if (invoice.status === 'canceled' || signup?.cnpjInUse) {
       stopThisRecurrence();
-      if (!mainCharge) return { reason: 'invoice_canceled' };
       if (signup) closeContract(tx, signup.contract.id, signup.cnpjInUse ? 'cnpj_in_use' : 'expired');
       return refundThis(
         signup?.cnpjInUse ? 'O CNPJ ganhou outra loja enquanto o cliente pagava.' : 'Pagamento de um pedido que já estava encerrado.',
       );
     }
     if (invoice.kind === 'addon') {
-      if (!sub || !mainCharge) return { reason: 'invoice_not_found' };
+      if (!sub) return { reason: 'invoice_not_found' };
       if (invoice.status !== 'pending') return oweRefund();
       const bought = Object.entries(sanitizeAddons(invoice.addons)) as Array<[AddonId, number]>;
       // Dois códigos Pix do mesmo adicional, os dois pagos: o segundo não acrescenta nada.
@@ -528,9 +638,9 @@ export async function settleInvoice(params: {
       return cancelOthers();
     }
     if (invoice.status === 'pending' && isCurrentRecurrence) {
-      // A autorização do cartão já liberou o plano; a primeira cobrança só quita a fatura.
-      if (!mainCharge) return { reason: 'already_active' };
+      // Contratação antiga: a autorização do cartão já liberou o plano, e a primeira cobrança só quita a fatura.
       tx.update(invoiceRef, markPaid);
+      watchNextCharge(tx, organizationId, invoice, invoice.billingCycle);
       return { reason: 'first_charge_of_active_plan' };
     }
     if (invoice.status === 'pending' || invoice.status === 'failed') {
@@ -551,16 +661,17 @@ export async function settleInvoice(params: {
           invoiceId,
           contractId: invoice.contractId,
           chargeIds,
-          ...(isRecurring || params.preapprovalId ? { mpPreapprovalId: invoice.mpPreapprovalId || params.preapprovalId } : {}),
+          ...(isRecurring ? { mpPreapprovalId: invoice.mpPreapprovalId } : {}),
         },
         base,
         stores,
       );
       for (const { id, convertedAddons } of converted) tx.update(refs.invoices.doc(id), { convertedAddons });
       if (signup) writeNewStore(tx, signup, next);
-      return cancelOthers();
+      const closed = cancelOthers();
+      watchNextCharge(tx, organizationId, invoice, invoice.billingCycle);
+      return closed;
     }
-    if (!mainCharge) return { reason: 'already_active' };
     if (invoice.status !== 'paid') return oweRefund();
 
     // Até esta versão, a autorização do cartão já marcava a fatura como paga.
@@ -587,6 +698,8 @@ export async function settleInvoice(params: {
       sub,
       stores,
     );
+    // Cancelada antes de o pagamento chegar, a cobrança automática não volta.
+    if (sub.recurrenceStatus !== 'cancelled') watchNextCharge(tx, organizationId, invoice, sub.billingCycle, sub.nextChargeOn);
     const renewalId = `${invoice.id}-${mainCharge}`;
     tx.set(
       refs.invoices.doc(renewalId),
@@ -613,7 +726,8 @@ export async function settleInvoice(params: {
         createdAt: FieldValue.serverTimestamp(),
       }),
     );
-    return {};
+    // O plano acabou de ser renovado: pagar também o pedido em aberto seria cobrar duas vezes.
+    return cancelOthers();
   });
   invalidateOrganizationEntitlementCache(organizationId);
   return result;
@@ -647,11 +761,14 @@ function writeAddons(
   return { next, removed };
 }
 
+/** Pedidos de plano em aberto. Os 12 meses que o cartão acabou de pagar fecham todos eles, também os de outro plano. */
+function openPlanOrders(pending: FirebaseFirestore.QuerySnapshot): BillingInvoice[] {
+  return pending.docs.map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id })).filter((i) => i.kind !== 'addon' && !i.chainId);
+}
+
 /** Renovações do plano de agora que ficaram em aberto. */
 function openRenewals(pending: FirebaseFirestore.QuerySnapshot, sub: OrganizationSubscription | undefined): BillingInvoice[] {
-  return pending.docs
-    .map((doc) => ({ ...(doc.data() as BillingInvoice), id: doc.id }))
-    .filter((i) => i.kind !== 'addon' && !i.chainId && i.planId === sub?.planId && i.billingCycle === sub.billingCycle);
+  return openPlanOrders(pending).filter((i) => i.planId === sub?.planId && i.billingCycle === sub.billingCycle);
 }
 
 /** Contratações diferentes que ficaram em aberto: pagas depois, trocariam o plano que a loja acabou de escolher. */
@@ -952,7 +1069,11 @@ function writeActivation(
       ...(carriedDays > 0 ? {} : { carriedDays: FieldValue.delete() }),
       ...(renewed ? {} : { addonDays: FieldValue.delete(), previousPeriodEnd: FieldValue.delete() }),
       replaced: replaced || FieldValue.delete(),
-      recurrenceStatus: FieldValue.delete(),
+      // Pagamento atrasado de uma cobrança automática já cancelada renova o período, mas não a religa.
+      recurrenceStatus: params.automaticRenewal && existing?.recurrenceStatus === 'cancelled' ? 'cancelled' : FieldValue.delete(),
+      // A cobrança automática grava a data nova logo depois, na mesma transação.
+      nextChargeOn: FieldValue.delete(),
+      renewalDeclinedAt: FieldValue.delete(),
       endRequest: FieldValue.delete(),
       endedReason: FieldValue.delete(),
       // Cartão novo, ou nenhum: o valor que faltava acertar era do cartão anterior.
@@ -972,9 +1093,7 @@ function writeActivation(
       // Na renovação, a fatura da contratação só guarda o número da cobrança: a renovação tem fatura própria.
       ...(params.automaticRenewal
         ? {}
-        : paymentId
-          ? { status: 'paid', paidAt: today, paidAtMs: Date.now(), chainId, mpPaymentId: paymentId, paidBy: params.chargeIds }
-          : { chainId, lastAttempt: { status: 'authorized', at: new Date().toISOString() } }),
+        : { status: 'paid', paidAt: today, paidAtMs: Date.now(), chainId, mpPaymentId: paymentId, paidBy: params.chargeIds }),
       updatedAt: FieldValue.serverTimestamp(),
     });
   }

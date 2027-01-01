@@ -14,6 +14,16 @@ export type AddonPrices = Partial<Record<AddonId, number>>;
 /** Checkout Pro paga um período por vez; no cartão recorrente, o Mercado Pago cobra sozinho a cada período. */
 export type PlanPaymentMethod = Extract<BillingInvoice['paymentMethod'], 'checkout_pro' | 'cartao_recorrente'>;
 
+/** O plano mensal é pago pelo cliente a cada mês, no Checkout Pro. O anual é cobrado sozinho, na recorrência do cartão. */
+export const paymentMethodFor = (billingCycle: BillingCycle): PlanPaymentMethod =>
+  billingCycle === 'annual' ? 'cartao_recorrente' : 'checkout_pro';
+
+/** Situação do pedido com a cobrança automática já autorizada no Mercado Pago, antes do primeiro pagamento. */
+export const describeAuthorizedCharge = (lastStatus: string | undefined): string =>
+  lastStatus === 'rejected'
+    ? 'A primeira cobrança não foi aprovada, e nada foi cobrado. O Mercado Pago tenta de novo por até 10 dias. Para usar outro cartão, faça outro pedido.'
+    : 'Cobrança automática autorizada. Falta o Mercado Pago confirmar a primeira cobrança, o que pode levar 1 hora. O plano é liberado em seguida.';
+
 export interface PlanSelection {
   planId: PlanId;
   billingCycle: BillingCycle;
