@@ -28,7 +28,7 @@ Data: 30/12/2026. **Documento interno.** As partes 3 a 9 têm textos prontos par
 
 | Área | O que faz | Limite que o vendedor precisa saber |
 |---|---|---|
-| Balcão (PDV) | Venda por atalho de teclado ou código de barras; desconto de até 30%; dinheiro com troco, Pix, débito, crédito e fiado; abertura, sangria, suprimento e fechamento com valor contado e esperado | A venda no cartão é registrada; não há integração com maquininha |
+| Balcão (PDV) | Venda por atalho de teclado ou código de barras; desconto de até 30% (o caixa dá até 5%); dinheiro com troco, Pix, débito, crédito e fiado; abertura, sangria, suprimento e fechamento com valor contado e esperado | A venda no cartão é registrada; não há integração com maquininha |
 | Sem internet | A venda fica guardada no aparelho e é enviada quando a conexão volta | O caixa precisa estar aberto antes. Sem internet não gera QR do Pix nem emite nota |
 | Granel | "Abrir saco" passa o saldo para quilos, pelo lote que vence primeiro; venda por peso | Peso digitado em todos os planos. Balança ligada ao computador e etiqueta EAN-13 só no Essential e no Pro. O granel não guarda o lote de origem |
 | Lotes e validade | Aviso de vencidos e de até 30 dias; lote vencido não sai pelo caixa; botão "Baixar vencido" | Depende de a loja cadastrar o lote e a validade |
