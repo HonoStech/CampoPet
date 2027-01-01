@@ -375,11 +375,10 @@ export function createPublicCatalogCache<T>(options?: {
   const jitterRatio = options?.jitterRatio ?? 0.2;
   const maxEntries = options?.maxEntries ?? 250;
 
-  const entries = new Map<string, { value: T; expiresAt: number; version: number }>();
+  const entries = new Map<string, { value: T; expiresAt: number }>();
+  // A consulta em curso de cada loja. Uma mudança tira a consulta daqui, e só quem continua aqui ao terminar é guardado.
   const inFlight = new Map<string, Promise<T>>();
-  const versions = new Map<string, number>();
 
-  const nextVersion = (storeId: string) => versions.get(storeId) ?? 0;
   const computeTtl = (overrideMs?: number) => {
     const base = overrideMs ?? baseTtlMs;
     const spread = base * jitterRatio;
@@ -409,32 +408,24 @@ export function createPublicCatalogCache<T>(options?: {
         return { value, cacheStatus: 'COALESCED' };
       }
 
-      const startVersion = nextVersion(storeId);
-      const flightRef: { current: Promise<T> | null } = { current: null };
-      const promise = (async () => {
+      const isCurrent = (): boolean => inFlight.get(storeId) === promise;
+      const promise: Promise<T> = (async () => {
+        await Promise.resolve(); // Deixa a consulta entrar em `inFlight` antes de começar.
         try {
           const loaded = await loader();
-          // Only store if no write invalidated this store while loading.
-          if (nextVersion(storeId) === startVersion) {
+          if (isCurrent()) {
             if (entries.size >= maxEntries && !entries.has(storeId)) {
               const oldest = entries.keys().next().value;
               if (oldest !== undefined) entries.delete(oldest);
             }
             const customTtl = loadOptions?.resolveTtlMs?.(loaded);
-            entries.set(storeId, {
-              value: loaded,
-              expiresAt: Date.now() + computeTtl(customTtl),
-              version: startVersion,
-            });
+            entries.set(storeId, { value: loaded, expiresAt: Date.now() + computeTtl(customTtl) });
           }
           return loaded;
         } finally {
-          if (flightRef.current && inFlight.get(storeId) === flightRef.current) {
-            inFlight.delete(storeId);
-          }
+          if (isCurrent()) inFlight.delete(storeId);
         }
       })();
-      flightRef.current = promise;
 
       inFlight.set(storeId, promise);
       const value = await promise;
@@ -444,20 +435,9 @@ export function createPublicCatalogCache<T>(options?: {
       if (!storeId) {
         entries.clear();
         inFlight.clear();
-        versions.clear();
         return;
       }
       entries.delete(storeId);
-      if (inFlight.has(storeId)) {
-        versions.set(storeId, nextVersion(storeId) + 1);
-      } else {
-        versions.delete(storeId);
-      }
-      if (versions.size > maxEntries * 2) {
-        for (const k of versions.keys()) {
-          if (!inFlight.has(k)) versions.delete(k);
-        }
-      }
       inFlight.delete(storeId);
     },
     size() {

@@ -191,7 +191,9 @@ service cloud.firestore {
           'contactPhone', 'maxUsers', 'cnpj', 'stateRegistration', 'taxRegime',
           'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt',
           'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber',
-          'isDemo', 'suspensionReason', 'createdByUid', 'createdAt', 'updatedAt'
+          'isDemo', 'suspensionReason', 'createdByUid', 'createdAt', 'updatedAt',
+          // Sobra de um servico desligado: loja antiga ainda guarda, e ninguem cria nem muda (ver match /stores).
+          'notaasCompanyId'
         ])
         && (!('id' in d) || isValidId(d.id))
         && (!('organizationId' in d) || strRange(d.organizationId, 0, 128))
@@ -218,6 +220,21 @@ service cloud.firestore {
         && strRange(d.createdByUid, 1, 128)
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
+    }
+
+    // A loja modelo ja nasce com dados fiscais ficticios (src/lib/seedData.ts), sempre sem certificado.
+    function isNewDemoStore(storeId) {
+      return storeId == 'demo_campopet'
+        && incoming().get('isDemo', false) == true
+        && incoming().get('hasA1Certificate', false) == false;
+    }
+
+    // A loja modelo antiga recebe a marca de demonstracao e a empresa que faltam. Nada alem disso.
+    function isDemoStoreRepair(storeId) {
+      return storeId == 'demo_campopet'
+        && incoming().get('isDemo', false) == true
+        && (incoming().get('organizationId', '') == existing().get('organizationId', '')
+          || (existing().get('organizationId', '') == '' && incoming().get('organizationId', '') == 'org_demo_campopet'));
     }
 
     function isValidStoreInvite(d) {
@@ -815,7 +832,8 @@ service cloud.firestore {
         && isSuperAdmin()
         && isValidStoreTenant(incoming())
         && (!('id' in incoming()) || incoming().id == storeId)
-        && !incoming().keys().hasAny(['cnpj', 'stateRegistration', 'taxRegime', 'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt', 'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber'])
+        && !incoming().keys().hasAny(['a1CertSubject', 'a1CertExpiresAt', 'notaasCompanyId'])
+        && (isNewDemoStore(storeId) || !incoming().keys().hasAny(['cnpj', 'stateRegistration', 'taxRegime', 'hasA1Certificate', 'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber']))
         && (incoming().get('isDemo', false) == false || storeId == 'demo_campopet')
         && incoming().createdByUid == request.auth.uid
         && incoming().createdAt == request.time
@@ -823,7 +841,9 @@ service cloud.firestore {
       allow update: if isValidId(storeId)
         && isSuperAdmin()
         && isValidStoreTenant(incoming())
-        && !incoming().diff(existing()).affectedKeys().hasAny(['id', 'organizationId', 'isDemo', 'cnpj', 'stateRegistration', 'taxRegime', 'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt', 'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber'])
+        && (!incoming().diff(existing()).affectedKeys().hasAny(['organizationId', 'isDemo']) || isDemoStoreRepair(storeId))
+        && (!('notaasCompanyId' in incoming()) || !incoming().diff(existing()).affectedKeys().hasAny(['notaasCompanyId']))
+        && !incoming().diff(existing()).affectedKeys().hasAny(['id', 'cnpj', 'stateRegistration', 'taxRegime', 'hasA1Certificate', 'a1CertSubject', 'a1CertExpiresAt', 'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber'])
         && (incoming().get('isDemo', false) == false || storeId == 'demo_campopet')
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
@@ -1059,7 +1079,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(storeId) && isValidId(customerId)
           && isValidCustomer(incoming())
-          && !incoming().diff(existing()).affectedKeys().hasAny(['totalSpent', 'orderCount', 'avgTicket', 'creditBalance'])
+          && (isDemoStore(storeId) || !incoming().diff(existing()).affectedKeys().hasAny(['totalSpent', 'orderCount', 'avgTicket', 'creditBalance']))
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && isStoreManagerOrAdmin(storeId);

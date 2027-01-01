@@ -10,7 +10,9 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   collection,
+  connectFirestoreEmulator,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -18,11 +20,17 @@ import {
   serverTimestamp,
   Timestamp,
   setDoc,
+  terminate,
   updateDoc,
   where,
   writeBatch,
+  type Firestore,
 } from 'firebase/firestore';
-import { STAFF_ROLES } from '../src/types/domain.ts';
+import { initializeApp as initializeAppOfSystem } from 'firebase/app';
+import { deleteApp, initializeApp, type App } from 'firebase-admin/app';
+import { getFirestore as getAdminFirestore, type Firestore as AdminFirestore } from 'firebase-admin/firestore';
+import firebaseConfig from '../firebase-applet-config.json' with { type: 'json' };
+import { DEMO_STORE_ID, STAFF_ROLES } from '../src/types/domain.ts';
 
 const PROJECT_ID = 'campopet-rules-test';
 let testEnv: RulesTestEnvironment;
@@ -1016,5 +1024,145 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     // stores: super_admin não muta organizationId nem grava cnpj em loja.
     await assertFails(updateDoc(doc(superDb, 'stores', 'org_matriz'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
     await assertFails(updateDoc(doc(superDb, 'stores', 'org_matriz'), { cnpj: '11.222.333/0001-81', updatedAt: serverTimestamp() }));
+  });
+
+  describe('LOJA MODELO: as telas de abrir e restaurar a demonstração, com os dados que elas gravam de verdade', () => {
+    const host = process.env.FIRESTORE_EMULATOR_HOST?.split(':')[0] || '127.0.0.1';
+    const port = Number(process.env.FIRESTORE_EMULATOR_HOST?.split(':')[1] || 8080);
+    const demoPath = `stores/${DEMO_STORE_ID}`;
+    let demoEnv: RulesTestEnvironment;
+    let admin: App;
+    let adminDb: AdminFirestore;
+    let appDb: Firestore;
+    let openDemo: (forceReset?: boolean) => Promise<void>;
+
+    before(async () => {
+      demoEnv = await initializeTestEnvironment({
+        projectId: firebaseConfig.projectId,
+        firestore: { rules: fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8'), host, port },
+      });
+      // Sem isto, o acesso do servidor procuraria o banco de verdade.
+      process.env.FIRESTORE_EMULATOR_HOST ??= `${host}:${port}`;
+      admin = initializeApp({ projectId: firebaseConfig.projectId }, 'loja-modelo');
+      adminDb = getAdminFirestore(admin, firebaseConfig.firestoreDatabaseId);
+      await adminDb.recursiveDelete(adminDb.doc(demoPath));
+
+      // O sistema só abre o próprio aplicativo quando não há nenhum, e este teste já abriu outros.
+      initializeAppOfSystem(firebaseConfig);
+      // O banco do próprio sistema, ligado ao simulador antes de qualquer leitura.
+      ({ db: appDb } = await import('../src/lib/firebase.ts'));
+      connectFirestoreEmulator(appDb, host, port, {
+        mockUserToken: { sub: 'super_1', email: 'superadmin@campopet.example', email_verified: true, super_admin: true },
+      });
+      const { ensureAndSeedDemoStore } = await import('../src/lib/seedData.ts');
+      openDemo = (forceReset = false) => ensureAndSeedDemoStore('super_1', 'superadmin@campopet.example', 'Admin Geral', forceReset);
+    });
+
+    after(async () => {
+      if (appDb) await terminate(appDb);
+      if (admin) await deleteApp(admin);
+      if (demoEnv) await demoEnv.cleanup();
+    });
+
+    it('banco novo: cria a loja modelo; outra loja não nasce com dados fiscais', async () => {
+      await openDemo();
+      const demo = (await adminDb.doc(demoPath).get()).data()!;
+      assert.equal(demo.cnpj, '12.345.678/0001-90');
+      assert.equal(demo.isDemo, true);
+      assert.equal((await adminDb.collection(`${demoPath}/customers`).get()).size, 3);
+
+      const stamps = { createdByUid: 'super_1', createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+      await assertFails(setDoc(doc(appDb, 'stores', 'loja_comum'), { ...demo, ...stamps, isDemo: false }));
+      await assertFails(setDoc(doc(appDb, 'stores', 'loja_comum'), { ...demo, ...stamps }));
+
+      // Nem a loja modelo nasce como loja comum, ou com certificado.
+      await adminDb.doc(demoPath).delete();
+      const demoDoc = doc(appDb, 'stores', DEMO_STORE_ID);
+      await assertFails(setDoc(demoDoc, { ...demo, ...stamps, isDemo: false }));
+      await assertFails(setDoc(demoDoc, { ...demo, ...stamps, hasA1Certificate: true }));
+      await assertFails(setDoc(demoDoc, { ...demo, ...stamps, a1CertSubject: 'Empresa' }));
+      await assertSucceeds(setDoc(demoDoc, { ...demo, ...stamps }));
+    });
+
+    it('conserta a loja modelo antiga, sem a marca de demonstração ou sem a empresa', async () => {
+      const demoDoc = adminDb.doc(demoPath);
+      const original = (await demoDoc.get()).data()!;
+      const without = (...keys: string[]) => Object.fromEntries(Object.entries(original).filter(([key]) => !keys.includes(key)));
+      const olds = [
+        without('isDemo', 'organizationId'),
+        without('isDemo'),
+        without('organizationId'),
+        { ...original, isDemo: false },
+        { ...original, organizationId: '' },
+      ];
+      for (const old of olds) {
+        await demoDoc.set(old);
+        await openDemo();
+        const fixed = (await demoDoc.get()).data()!;
+        assert.equal(fixed.isDemo, true);
+        assert.equal(fixed.organizationId, 'org_demo_campopet');
+      }
+
+      // Fora do conserto, a marca e a empresa continuam travadas.
+      const change = (storeId: string, data: Record<string, unknown>) =>
+        updateDoc(doc(appDb, 'stores', storeId), { ...data, updatedAt: serverTimestamp() });
+      await assertFails(change(DEMO_STORE_ID, { isDemo: false }));
+      await assertFails(change(DEMO_STORE_ID, { isDemo: deleteField() }));
+      await assertFails(change(DEMO_STORE_ID, { organizationId: 'org_alheia' }));
+      await assertFails(change(DEMO_STORE_ID, { organizationId: deleteField() }));
+      await assertFails(change(DEMO_STORE_ID, { cnpj: '' }));
+      await demoDoc.set(without('organizationId'));
+      await assertFails(change(DEMO_STORE_ID, { organizationId: 'org_alheia' }));
+      await demoDoc.set(original);
+
+      // E uma loja comum não vira demonstração.
+      await adminDb.doc('stores/loja_comum').set(without('isDemo', 'organizationId'));
+      await assertFails(change('loja_comum', { isDemo: true }));
+      await assertFails(change('loja_comum', { organizationId: 'org_demo_campopet' }));
+    });
+
+    it('restaura os dados depois de vendas e fiado, sem parar no meio', async () => {
+      const customer = adminDb.doc(`${demoPath}/customers/cust_joao_fazenda`);
+      const logs = adminDb.collection(`${demoPath}/auditLogs`).where('action', '==', 'SEED_DEMO');
+      const fresh = (await customer.get()).data()!;
+      const logsBefore = (await logs.get()).size;
+      await customer.update({ totalSpent: 5000, orderCount: 12, avgTicket: 416.67, creditBalance: 660 });
+      await openDemo(true);
+      const restored = (await customer.get()).data()!;
+      for (const key of ['totalSpent', 'orderCount', 'avgTicket', 'creditBalance']) assert.equal(restored[key], fresh[key], key);
+      // O registro é o último passo da restauração.
+      assert.equal((await logs.get()).size, logsBefore + 1);
+    });
+  });
+
+  it('CAMPO ANTIGO: a loja que ainda guarda notaasCompanyId pode ser editada, mas ninguém cria nem muda o campo', async () => {
+    const superDb = testEnv
+      .authenticatedContext('super_1', { email: 'superadmin@campopet.example', email_verified: true, super_admin: true })
+      .firestore();
+    const base = {
+      name: 'Loja Antiga', cityUf: 'Franca / SP', status: 'active', plan: 'starter', ownerName: 'Bruno', ownerEmail: 'bruno@antiga.com',
+      contactPhone: '', maxUsers: 5, createdByUid: 'super_1',
+    };
+    const now = new Date();
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'stores', 'antiga'), { ...base, notaasCompanyId: 'emp_1', createdAt: now, updatedAt: now });
+      await setDoc(doc(ctx.firestore(), 'stores', 'limpa'), { ...base, createdAt: now, updatedAt: now });
+    });
+    const change = (id: string, data: Record<string, unknown>) =>
+      updateDoc(doc(superDb, 'stores', id), { ...data, updatedAt: serverTimestamp() });
+
+    await assertSucceeds(change('antiga', { name: 'Loja Antiga Nova' }));
+    await assertSucceeds(change('antiga', { status: 'suspended', suspensionReason: 'Motivo e prazo para corrigir.' }));
+    await assertSucceeds(change('antiga', { status: 'active', suspensionReason: '' }));
+    for (const value of ['emp_2', '', null]) {
+      await assertFails(change('antiga', { notaasCompanyId: value }));
+      await assertFails(change('limpa', { notaasCompanyId: value }));
+    }
+    await assertSucceeds(change('antiga', { notaasCompanyId: deleteField() }));
+    await assertFails(change('antiga', { notaasCompanyId: 'emp_1' }));
+
+    const created = { ...base, createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+    await assertFails(setDoc(doc(superDb, 'stores', 'nova_com_campo'), { ...created, notaasCompanyId: 'emp_1' }));
+    await assertSucceeds(setDoc(doc(superDb, 'stores', 'nova_sem_campo'), created));
   });
 });

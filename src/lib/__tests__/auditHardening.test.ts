@@ -257,3 +257,55 @@ test('server createPublicCatalogCache coalesces concurrent requests and honors i
   assert.equal(negHit.cacheStatus, 'HIT');
   assert.equal(negHit.value.notFound, true);
 });
+
+test('catálogo público: consulta iniciada antes de duas mudanças seguidas não fica guardada', async () => {
+  // A última mudança pode vir com a loja ou sem ela (limpa tudo), em qualquer ordem.
+  const sequences: Array<Array<string | undefined>> = [
+    ['loja_1', 'loja_1'],
+    ['loja_1', undefined],
+    [undefined, 'loja_1'],
+    [undefined, undefined],
+    [undefined],
+  ];
+  for (const sequence of sequences) {
+    const cache = createPublicCatalogCache<string>();
+    let finishOld = (_value: string) => {};
+    const old = cache.getOrLoad('loja_1', () => new Promise<string>((resolve) => { finishOld = resolve; }));
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const storeId of sequence) cache.invalidate(storeId);
+    finishOld('preço antigo');
+    await old;
+    assert.equal(cache.size(), 0, `guardou o antigo depois de ${JSON.stringify(sequence)}`);
+    const next = await cache.getOrLoad('loja_1', async () => 'preço novo');
+    assert.deepEqual(next, { value: 'preço novo', cacheStatus: 'MISS' });
+  }
+});
+
+test('catálogo público: a consulta antiga que termina por último não troca a nova nem derruba a que está em curso', async () => {
+  const cache = createPublicCatalogCache<string>();
+  const finish: Array<(value: string) => void> = [];
+  const load = () => cache.getOrLoad('loja_1', () => new Promise<string>((resolve) => { finish.push(resolve); }));
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  const first = load();
+  await tick();
+  cache.invalidate('loja_1');
+  cache.invalidate('loja_1');
+  const second = load();
+  await tick();
+  finish[0]('antigo');
+  await first;
+  const joined = load();
+  await tick();
+  assert.equal(finish.length, 2, 'a terceira consulta aproveita a segunda');
+  finish[1]('novo');
+  assert.equal((await second).value, 'novo');
+  assert.deepEqual(await joined, { value: 'novo', cacheStatus: 'COALESCED' });
+  assert.deepEqual(await load(), { value: 'novo', cacheStatus: 'HIT' });
+});
+
+test('catálogo público: consulta que falha não fica presa', async () => {
+  const cache = createPublicCatalogCache<string>();
+  await assert.rejects(cache.getOrLoad('loja_1', async () => { throw new Error('banco fora do ar'); }), /banco fora/);
+  assert.equal((await cache.getOrLoad('loja_1', async () => 'voltou')).value, 'voltou');
+});
