@@ -48,8 +48,9 @@ function skipTime(t: TestContext, ms: number) {
   t.mock.timers.reset();
   t.mock.timers.enable({ apis: ['Date'], now });
 }
-const nextPass = async (t: TestContext) => {
+const nextPass = async (t: TestContext, beforeSearch: () => unknown = () => undefined) => {
   skipTime(t, 61 * 60_000);
+  beforeSearch();
   await runClock();
 };
 
@@ -395,8 +396,8 @@ test('COM-28: cobrado por quilo e vendido em saco: a loja responde uma vez, e as
   const first = await enter({ xml: noteXml(94, [line]) }, [{ itemIndex: 0, target: 'saco', unitsPerPackage: 10 / 150 }]);
   assert.equal(first.status, 201, first.text);
   assert.deepEqual([read('productVariants/saco').stockQty, read('productVariants/saco').costPrice], [10, 150]);
-  arrive(95, [{ ...line, qty: 300 }]);
-  await nextPass(t);
+  // A nota chega depois do salto no relógio: perto da meia-noite ela ficaria com a data de ontem, antes da primeira busca.
+  await nextPass(t, () => arrive(95, [{ ...line, qty: 300 }]));
   assert.deepEqual([read('productVariants/saco').stockQty, read('productVariants/saco').costPrice], [30, 150]);
 });
 
@@ -721,8 +722,8 @@ test('COM-32: o mesmo código em duas embalagens na mesma nota: as duas resposta
   const bale = { ...box, unit: 'FD', price: 144 };
   const answers = [12, 48].map((unitsPerPackage, itemIndex) => ({ itemIndex, target: 'sache', unitsPerPackage }));
   assert.equal((await enter({ xml: noteXml(120, [box, bale]) }, answers)).status, 201);
-  const next = arrive(121, [box, bale]);
-  await nextPass(t);
+  await nextPass(t, () => arrive(121, [box, bale]));
+  const next = keyOf(121);
   assert.equal(entryOf(next).importedToStock, true, JSON.stringify(entryOf(next).stockQuestions));
   assert.equal(read('productVariants/sache').stockQty, 120);
 });
@@ -741,8 +742,8 @@ test('COM-34: saco fechado de 1 kg cobrado por quilo entra por unidade, e a nota
   assert.equal((await enter({ xml: noteXml(123, [line]) }, [{ itemIndex: 0, target: 'new', unitsPerPackage: 1, isSealed: true }])).status, 201);
   const sealed = variantNamed('ALPISTE 1KG');
   assert.deepEqual([sealed.isBulk, sealed.packWeightKg, sealed.label, sealed.stockQty, sealed.costPrice], [false, 1, 'UN', 10, 8]);
-  const next = arrive(124, [line]);
-  await nextPass(t);
+  await nextPass(t, () => arrive(124, [line]));
+  const next = keyOf(124);
   assert.equal(entryOf(next).importedToStock, true, JSON.stringify(entryOf(next).stockQuestions));
   assert.equal(variantNamed('ALPISTE 1KG').stockQty, 20);
 });
