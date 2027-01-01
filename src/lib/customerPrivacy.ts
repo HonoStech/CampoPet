@@ -27,3 +27,9 @@ export function anonymizeWarning({ name, creditBalance }: Pick<Customer, 'name' 
   const debt = creditBalance > 0 ? `\n\nAtenção: há fiado em aberto de ${formatBRL(creditBalance)}. Sem os dados, será difícil cobrar.` : '';
   return `Anonimizar ${name}?${debt}\n\nNome, documento, contato, endereço, animais e propriedades serão apagados do cadastro. Não dá para desfazer.\n\nVendas, contas e notas já registradas ficam guardadas como estão.`;
 }
+
+/** O Firestore aceita até 500 gravações de uma vez. */
+export const MAX_BATCH_DELETES = 400;
+
+export const inParts = <T>(items: T[], size: number): T[][] =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));

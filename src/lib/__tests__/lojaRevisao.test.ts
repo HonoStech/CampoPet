@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { currentCheckoutKey, renewCheckoutKey } from '../checkoutKey.ts';
 import { copyText } from '../copyText.ts';
+import { latestOnly } from '../latestOnly.ts';
 import { normalizeAndValidateOrderItems, onlineStock, orderTotals, reviewCart } from '../orderDomain.ts';
 import type { Product, ProductVariant } from '../../types/domain.ts';
 
@@ -78,4 +79,13 @@ test('LOJ-24: só diz que copiou quando copiou', async (t) => {
   t.mock.restoreAll();
   setup(false, false);
   assert.equal(await copyText('link'), false);
+});
+
+test('LOJ-30: a resposta atrasada não apaga os pedidos mais novos da tela', () => {
+  const start = latestOnly();
+  const isFirst = start();
+  assert.equal(isFirst(), true);
+  const isSecond = start();
+  assert.deepEqual([isFirst(), isSecond()], [false, true]);
+  assert.equal(latestOnly()()(), true, 'outra tela conta separado');
 });

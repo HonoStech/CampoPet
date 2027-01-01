@@ -7,6 +7,7 @@ import {
   fetchPublicStoreCatalog,
 } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { latestOnly } from '../lib/latestOnly.ts';
 import type { PublicCatalogPayload } from '../lib/storeLink.ts';
 import type { RecurringSubscription, StoreOrder, UserProfile } from '../types/domain.ts';
 import { BrandLogo } from './BrandLogo.tsx';
@@ -48,8 +49,7 @@ export const PublicStorefrontShell: React.FC<PublicStorefrontShellProps> = ({
   const [own, setOwn] = useState<OwnRecords | null>(null);
   // Ao trocar de conta, os pedidos da anterior somem na hora.
   const mine = own?.uid === uid ? own : null;
-  const currentUid = useRef(uid);
-  currentUid.current = uid;
+  const startOwnLoad = useRef(latestOnly()).current;
 
   const loadCatalog = useCallback(async (fresh = false) => {
     setLoading(true);
@@ -69,18 +69,19 @@ export const PublicStorefrontShell: React.FC<PublicStorefrontShellProps> = ({
   }, [storeId]);
 
   const loadOwn = useCallback(async () => {
+    const isLatest = startOwnLoad();
     if (!uid) return;
     const patch = (changes: Partial<OwnRecords>) =>
       setOwn((prev) => ({ ...(prev?.uid === uid ? prev : { uid, orders: [], subscriptions: [], status: 'loading' }), ...changes }));
     patch({});
     const [orders, subscriptions] = await Promise.allSettled([fetchMyStoreOrders(storeId), fetchMyStoreSubscriptions(storeId)]);
-    if (currentUid.current !== uid) return;
+    if (!isLatest()) return;
     patch({
       ...(orders.status === 'fulfilled' ? { orders: orders.value.orders } : {}),
       ...(subscriptions.status === 'fulfilled' ? { subscriptions: subscriptions.value.subscriptions } : {}),
       status: orders.status === 'fulfilled' && subscriptions.status === 'fulfilled' ? 'ready' : 'failed',
     });
-  }, [uid, storeId]);
+  }, [uid, storeId, startOwnLoad]);
 
   useEffect(() => {
     void loadCatalog();

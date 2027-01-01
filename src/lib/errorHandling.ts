@@ -169,3 +169,9 @@ export function describeSignInError(error: unknown): string {
   const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code || '') : '';
   return SIGN_IN_ERRORS[code] || (error instanceof Error ? error.message : 'Não foi possível entrar com o Google agora.');
 }
+
+/** Usa o texto próprio da tela só quando a falha é de permissão. As outras falhas mostram o motivo delas. */
+export function messageOrDenied(error: unknown, deniedMessage: string): string {
+  const { category, userMessage } = classifyError(error);
+  return category === 'permission' ? deniedMessage : userMessage;
+}
