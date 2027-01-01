@@ -1,10 +1,13 @@
 import type { ProductVariant } from '../types/domain.ts';
+import { MAX_DISCOUNT_PERCENT } from './permissions.ts';
 import { lineTotalBrl, roundBrl } from './utils.ts';
+
+export const clampDiscount = (percent: number, max = MAX_DISCOUNT_PERCENT) => Math.max(0, Math.min(max, Number(percent) || 0));
 
 /** Totais do cupom, com a mesma conta que o servidor grava. */
 export function cartTotals(lines: Array<{ qty: number; unitPrice: number }>, discountPercent: number) {
   const subtotalBrl = lines.reduce((sum, line) => roundBrl(sum + lineTotalBrl(line.qty, line.unitPrice)), 0);
-  const percent = Math.max(0, Math.min(30, Number(discountPercent || 0)));
+  const percent = clampDiscount(discountPercent);
   const discountBrl = roundBrl(subtotalBrl * (percent / 100));
   return { subtotalBrl, discountBrl, totalBrl: roundBrl(Math.max(0, subtotalBrl - discountBrl)) };
 }

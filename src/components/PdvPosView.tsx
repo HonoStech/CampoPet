@@ -73,7 +73,8 @@ import {
   type ScaleStabilityState,
   type ScaleTransport,
 } from '../lib/scaleEngine.ts';
-import { cartTotals, repriceCart } from '../lib/pdvCart.ts';
+import { cartTotals, clampDiscount, repriceCart } from '../lib/pdvCart.ts';
+import { MAX_DISCOUNT_PERCENT } from '../lib/permissions.ts';
 import { refreshProblem } from '../lib/afterSave.ts';
 import { describeBatchExpiry, formatBRL, formatKg, formatQty, lineTotalBrl, makeSafeId, parseBrlInput, roundBrl, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
@@ -117,6 +118,8 @@ interface PdvPosViewProps {
   readOnly?: boolean;
   isDemoPresenter?: boolean;
   publicDemo?: boolean;
+  /** Maior desconto que o cargo de quem vende pode dar. */
+  maxDiscountPercent?: number;
   onEntitlementError: (err: ApiEntitlementError) => void;
   /** Falta para quem não cuida do plano. */
   onNavigateToBilling?: () => void;
@@ -145,6 +148,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   actorName,
   readOnly,
   isDemoPresenter,
+  maxDiscountPercent = MAX_DISCOUNT_PERCENT,
   publicDemo = false,
   onEntitlementError,
   onNavigateToBilling,
@@ -1018,7 +1022,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       customerName: selectedCustomer?.name || 'Consumidor Final',
       customerDocument: typedDocument || selectedCustomer?.document || undefined,
       paymentMethod,
-      discountPercent: Math.max(0, Math.min(30, Number(discountPercent || 0))),
+      discountPercent: clampDiscount(discountPercent, maxDiscountPercent),
       issueFiscalDoc: effectiveOnline ? fiscalMode : 'none',
       items: cart.map((l) => ({ variantId: l.variant.id, qty: l.qty, unitPrice: l.unitPrice })),
       createdOfflineAt: !effectiveOnline ? new Date().toISOString() : undefined,
@@ -2529,18 +2533,16 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
 
               <div>
                 <label className="block text-[11px] font-semibold text-[#4E5C2E] dark:text-[#B4BEA3]">
-                  Desconto % (máx. 30%)
+                  Desconto % (máx. {maxDiscountPercent}%)
                 </label>
                 <input
                   ref={discountInputRef}
                   type="number"
                   min={0}
-                  max={30}
+                  max={maxDiscountPercent}
                   step="0.5"
                   value={discountPercent}
-                  onChange={(e) =>
-                    setDiscountPercent(Math.max(0, Math.min(30, Number(e.target.value) || 0)))
-                  }
+                  onChange={(e) => setDiscountPercent(clampDiscount(Number(e.target.value), maxDiscountPercent))}
                   className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-2.5 py-2 text-xs tabular-nums text-[#2C3618] dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
                 />
               </div>

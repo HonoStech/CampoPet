@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { UserRole } from '../../types/domain.ts';
-import { can, canOpenSection, homeSection, rolesManagedBy, ROLES_WITH } from '../permissions.ts';
+import { can, canOpenSection, homeSection, maxDiscountPercent, rolesManagedBy, ROLES_WITH } from '../permissions.ts';
 import type { Permission, StoreSection } from '../permissions.ts';
 import { isMaskedValue, maskAddress } from '../masking.ts';
 
@@ -17,6 +17,11 @@ test('CARGO-01: cada cargo tem exatamente as permissões pedidas pelo dono do si
   assert.deepEqual(allowed('stockist'), ['receiveNotes', 'viewStock']);
   assert.deepEqual(allowed('customer'), []);
   assert.equal(can(null, 'viewStock'), false);
+});
+
+test('CARGO-19: o custo do produto é só do dono, e o caixa dá até 5% de desconto', () => {
+  assert.deepEqual(ROLES.filter((role) => can(role, 'editCost')), ['admin']);
+  assert.deepEqual(ROLES.slice(0, 3).map(maxDiscountPercent), [30, 30, 5]);
 });
 
 test('CARGO-02: cada cargo abre só as suas seções, e a primeira tela é uma delas', () => {
