@@ -3157,7 +3157,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
             <SaleReceipt receipt={receipt} storeTitle={storeTitle} storeCnpj={storeCnpj} storeCityUf={storeCityUf} />
 
             {receipt.fiscalDoc && (
-              <p className="mt-3 text-[11px] text-gray-700">Entregue ao cliente o DANFE: é ele que traz o QR Code da nota. Este comprovante não o substitui.</p>
+              <p className="mt-3 text-[11px] text-gray-700">Entregue ao cliente o DANFE{receipt.fiscalDoc.model === '65' && ', que traz o QR Code da nota'}. Este comprovante não o substitui.</p>
             )}
             <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-gray-200 pt-3">
               {receipt.fiscalDoc && receipt.fiscalDoc.environment !== 'simulator' && (

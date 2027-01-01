@@ -27,6 +27,7 @@ import {
   type GovService,
 } from '../support/fakeGov.ts';
 import forge from 'node-forge';
+import QRCode from 'qrcode';
 import { createTestPfx } from '../support/testCertificate.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encryptSecret } from '../../server/secretVault.ts';
@@ -34,9 +35,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { allocateByWeight } from '../../src/lib/fiscalAutomation.ts';
 import { splitIbsRate } from '../../server/sefaz/nfeMapper.ts';
 import { preparePrintableXml } from '../../server/sefaz/danfe.ts';
+import { buildQrCodeUrl } from '../../server/sefaz/nfeXml.ts';
 import { readA1Certificate } from '../../server/sefaz/certificate.ts';
 import { isOrdinaryPurchase, readDistributedDocuments } from '../../server/sefaz/inboundXml.ts';
 import { getSvcUrl } from '@brasil-fiscal/nfe';
@@ -562,6 +565,35 @@ test('FIS-29: sem conexão a NFC-e sai em contingência e depois é transmitida 
   assert.equal(h.gov.lastNote.match(/<DigestValue>([^<]+)/)?.[1], String(doc.xmlContent).match(/<DigestValue>([^<]+)/)?.[1]);
   assert.match(h.gov.lastNote, /<tpEmis>9<.*<dhCont>.*<xJust>/s);
   assert.equal(readXmlTag(readXmlBlock(h.gov.lastNote, 'infNFeSupl'), 'qrCode').split('|').length, 8, 'QR Code assinado da contingência');
+});
+
+test('FIS-97: o QR Code do cupom sai nítido, com a nota autorizada e em contingência', async () => {
+  const check = async (clientTransactionId: string, emissionType: string) => {
+    const doc = docOf(await nfce({ clientTransactionId, customerDocument: VALID_CPF }));
+    assert.equal(readXmlTag(String(doc.xmlContent), 'tpEmis'), emissionType);
+    const file = await h.request('GET', `${API}/documents/${String(doc.id)}/pdf`, { token: admin });
+    const width = Number(file.buffer.toString('latin1').match(/\/Subtype \/Image[^>]*?\/Width (\d+)/)?.[1]);
+    // A norma pede correção de erro M; em volta, 4 quadradinhos em branco de cada lado.
+    const modules = QRCode.create(readXmlTag(String(doc.xmlContent), 'qrCode'), { errorCorrectionLevel: 'M' }).modules.size + 8;
+    assert.equal(width % modules, 0, `cada quadradinho tem um número inteiro de pontos (${width}/${modules})`);
+    assert.ok(width / modules >= 4, `quadradinho grande o bastante para a câmera (${width}/${modules})`);
+    const printed = [...file.buffer.toString('latin1').matchAll(/\/FlateDecode\n>>\nstream\n([^]*?)\nendstream/g)]
+      .map(([, body]) => inflateSync(Buffer.from(body, 'latin1')).toString('latin1').match(/([\d.]+) 0 0 -[\d.]+ [\d.]+ [\d.]+ cm\s+\/I/)?.[1])
+      .find(Boolean);
+    assert.ok(Number(printed) >= 180, `largura impressa, em pontos de 1/72 de polegada: ${printed}`);
+  };
+  await check('fis97a', '1');
+  goOffline(['autorizacao', 'consulta', 'status']);
+  await check('fis97b', '9');
+});
+
+test('FIS-98: o QR Code usa o endereço atual do RN, de RR e do RJ', () => {
+  const address = (uf: string, environment: string) => buildQrCodeUrl(`<tpAmb>${environment}</tpAmb><tpEmis>1</tpEmis>`, 'chave', uf, '');
+  assert.equal(address('RN', '1'), 'https://nfce.sefaz.rn.gov.br/consultarNFCe.aspx?p=chave|3|1');
+  assert.equal(address('RN', '2'), 'https://hom.nfce.sefaz.rn.gov.br/consultarNFCe.aspx?p=chave|3|2');
+  assert.equal(address('RR', '1'), 'https://www.sefaz.rr.gov.br/nfce/servlet/qrcode?p=chave|3|1');
+  assert.equal(address('RJ', '2'), 'https://consultadfe.fazenda.rj.gov.br/consultaNFCe/QRCode?p=chave|3|2');
+  assert.match(address('SP', '1'), /^https:\/\/www\.nfce\.fazenda\.sp\.gov\.br\/qrcode\?p=/);
 });
 
 test('FIS-33: NF-e usa a SEFAZ virtual de contingência só quando ela está ativa', async () => {

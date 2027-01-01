@@ -1,5 +1,6 @@
 /** PDF da nota (DANFE da NF-e e cupom da NFC-e), montado a partir do XML guardado. */
 import { GerarCupomUseCase, GerarDanfeUseCase } from '@brasil-fiscal/nfe';
+import QRCode from 'qrcode';
 
 /** Avisos obrigatórios e ajustes de impressão que a biblioteca não trata. Entram só na cópia usada para o PDF: o XML guardado não muda. */
 export function preparePrintableXml(xml: string, isCanceled: boolean): string {
@@ -33,7 +34,18 @@ export function preparePrintableXml(xml: string, isCanceled: boolean): string {
   return printable.replace('</pag>', `</pag><infAdic><infCpl>${text}</infCpl></infAdic>`);
 }
 
+type CouponGenerator = { qrCode(doc: PDFKit.PDFDocument, data: { qrCodeUrl?: string }, y: number): Promise<number> };
+
 export function renderDanfe(xml: string, isCanceled = false): Promise<Buffer> {
   const printable = preparePrintableXml(xml, isCanceled);
-  return /<mod>65<\/mod>/.test(xml) ? new GerarCupomUseCase().execute(printable) : new GerarDanfeUseCase().execute(printable);
+  if (!/<mod>65<\/mod>/.test(xml)) return new GerarDanfeUseCase().execute(printable);
+  const coupon = new GerarCupomUseCase();
+  // A biblioteca desenha o QR Code com 150 pontos de imagem: o da contingência, que leva a assinatura, sai borrado, e parte dos leitores não lê.
+  (coupon as unknown as { generator: CouponGenerator }).generator.qrCode = async (doc, { qrCodeUrl }, y) => {
+    if (!qrCodeUrl) return y;
+    const image = await QRCode.toBuffer(qrCodeUrl, { errorCorrectionLevel: 'M', margin: 4, scale: 8 });
+    doc.image(image, (doc.page.width - 190) / 2, y, { width: 190 });
+    return y + 194;
+  };
+  return coupon.execute(printable);
 }

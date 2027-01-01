@@ -98,10 +98,18 @@ function replaceAccessKey(
   };
 }
 
+/** Endereços que a biblioteca ainda traz antigos (rejeição 395). Fonte e data em docs/fiscal-fontes.md. */
+const CURRENT_QR_CODE_URLS: Record<string, string> = {
+  RN1: 'https://nfce.sefaz.rn.gov.br/consultarNFCe.aspx',
+  RN2: 'https://hom.nfce.sefaz.rn.gov.br/consultarNFCe.aspx',
+  RR1: 'https://www.sefaz.rr.gov.br/nfce/servlet/qrcode',
+  RJ2: 'https://consultadfe.fazenda.rj.gov.br/consultaNFCe/QRCode',
+};
+
 /** QR Code versão 3 (NT 2025.001): dispensa o CSC; sem conexão, leva a assinatura do certificado da loja. */
 export function buildQrCodeUrl(xml: string, accessKey: string, uf: string, privateKeyPem: string): string {
   const environment = readTag(xml, 'tpAmb');
-  const url = getNFCeQRCodeUrl(uf, environment === '1' ? 'producao' : 'homologacao');
+  const url = CURRENT_QR_CODE_URLS[uf + environment] || getNFCeQRCodeUrl(uf, environment === '1' ? 'producao' : 'homologacao');
   const base = `${accessKey}|3|${environment}`;
   if (readTag(xml, 'tpEmis') !== '9') return `${url}?p=${base}`;
   const recipient = xml.match(/<dest>.*?<\/dest>/s)?.[0] || '';
