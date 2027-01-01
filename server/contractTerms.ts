@@ -66,7 +66,7 @@ export function buildContractTerms(selection: PlanSelection, provider: ContractP
   const confirmations = [
     `Li e aceito os Termos de Uso e Contrato de Assinatura. Contrato o plano ${values.plano}, período ${values.ciclo}, com total de ${values.valor_cobrado} cobrado agora.`,
     'Li e aceito o Anexo de Segurança e Proteção de Dados. Entendo que a loja decide sobre os dados dos clientes dela e que o CampoPet trata esses dados por ordem da loja.',
-    'Li os pontos em destaque: forma de cobrança, bloqueio depois de 5 dias de atraso, cancelamento, notas que o sistema não emite e limite de responsabilidade. Sei que a loja responde pelos dados fiscais, pelo certificado A1 e pela conferência com o contador.',
+    'Li os pontos em destaque: forma de cobrança, bloqueio depois de 5 dias úteis de atraso no mensal e de 15 no anual, cancelamento, notas que o sistema não emite e limite de responsabilidade. Sei que a loja responde pelos dados fiscais, pelo certificado A1 e pela conferência com o contador.',
     'Tenho 18 anos ou mais e poderes para contratar em nome da empresa informada acima.',
     ...(paymentMethodFor(selection.billingCycle) === 'cartao_recorrente'
       ? [`Autorizo a cobrança automática de ${values.valor_cobrado} a cada 12 meses, no cartão ou em outro meio que eu escolher na página do Mercado Pago, até eu cancelar.`]

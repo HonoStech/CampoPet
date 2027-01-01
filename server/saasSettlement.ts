@@ -4,6 +4,7 @@
  */
 import { FieldValue } from 'firebase-admin/firestore';
 import {
+  CARD_RETRY_DAYS,
   changeAddonUnits,
   priceAddons,
   recurringChargeBrl,
@@ -11,7 +12,7 @@ import {
   type AddonPrices,
   type SelectedAddons,
 } from '../src/lib/contracting.ts';
-import { calculateRecurringMonthlyBrl, computeEffectiveQuotas } from '../src/lib/entitlements.ts';
+import { calculateRecurringMonthlyBrl, computeEffectiveQuotas, getSubscriptionPeriodState } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG } from '../src/lib/plans.ts';
 import type {
   AddonId,
@@ -29,7 +30,6 @@ import { invalidateOrganizationEntitlementCache } from './entitlementGuard.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
 import {
-  CARD_RETRY_DAYS,
   cancelPayment,
   cancelRecurrence,
   closeCheckoutPreference,
@@ -85,6 +85,7 @@ function isAddonLate(invoice: BillingInvoice, sub: OrganizationSubscription): bo
   return (
     now.chainId !== invoice.addonFor.chainId ||
     now.periodEnd !== invoice.addonFor.periodEnd ||
+    getSubscriptionPeriodState(sub) !== 'current' ||
     (!hasActiveRecurrence(sub) && sub.currentPeriodEnd < isoToday())
   );
 }

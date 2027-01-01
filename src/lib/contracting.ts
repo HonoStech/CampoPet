@@ -7,6 +7,9 @@ import { calculateRecurringMonthlyBrl } from './entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from './plans.ts';
 import { roundBrl } from './utils.ts';
 
+/** Por quantos dias o Mercado Pago tenta de novo a cobrança automática recusada. */
+export const CARD_RETRY_DAYS = 10;
+
 export type SelectedAddons = Partial<Record<AddonId, number>>;
 /** Preço mensal de cada adicional, somando as unidades. */
 export type AddonPrices = Partial<Record<AddonId, number>>;

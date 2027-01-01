@@ -2,7 +2,7 @@
  * Testes de integração da cobrança da assinatura CampoPet (Mercado Pago da plataforma).
  */
 import assert from 'node:assert/strict';
-import test, { after, before, beforeEach } from 'node:test';
+import test, { after, before, beforeEach, type TestContext } from 'node:test';
 import {
   startFiscalIntegrationHarness,
   SYNTHETIC_ORG_1,
@@ -348,18 +348,47 @@ const payByPix = async (id: number, extra: Record<string, unknown> = {}) => {
   return invoice;
 };
 
-test('SAAS-14: plano pago vence, tem 5 dias de tolerância e depois bloqueia até renovar', async () => {
+test('SAAS-14: plano pago vence, tem 5 dias úteis de tolerância e depois bloqueia até renovar', async () => {
   await payByPix(9101);
   assert.equal((await usePaidFeature()).status, 201);
   await patchSubscription({ currentPeriodEnd: brDate(-3) });
   assert.equal((await usePaidFeature()).status, 201, 'dentro da tolerância');
-  await patchSubscription({ currentPeriodEnd: brDate(-7) });
+  await patchSubscription({ currentPeriodEnd: brDate(-15) });
   const blocked = await usePaidFeature();
   assert.equal(blocked.status, 403, blocked.text);
   assert.equal(blocked.json?.error, 'SUBSCRIPTION_INACTIVE');
   await payByPix(9102);
   assert.equal((await usePaidFeature()).status, 201, 'renovação libera na hora');
   assert.ok(String((await subscription()).currentPeriodEnd) > brDate(26));
+});
+
+/** Uso de um recurso do plano no último segundo da tolerância e no segundo seguinte, com o relógio do servidor em cada hora. */
+async function useAroundLastDay(t: TestContext, lastDay: string) {
+  const end = Date.parse(`${lastDay}T23:59:59-03:00`);
+  const answers = [];
+  for (const now of [end, end + 1_000]) {
+    t.mock.timers.reset();
+    t.mock.timers.enable({ apis: ['Date'], now });
+    invalidateOrganizationEntitlementCache();
+    const res = await usePaidFeature();
+    answers.push(res.status === 201 ? 'funciona' : res.json?.error);
+  }
+  t.mock.timers.reset();
+  return answers;
+}
+
+test('SAAS-29: o servidor bloqueia o mensal depois de 5 dias úteis e o anual depois de 15', async (t) => {
+  await payByPix(9127);
+  const cases: [Record<string, unknown>, string][] = [
+    [{ billingCycle: 'monthly', currentPeriodEnd: '2027-03-31' }, '2027-04-07'],
+    [{ billingCycle: 'monthly', currentPeriodEnd: '2026-12-30' }, '2027-01-07'],
+    [{ billingCycle: 'annual', currentPeriodEnd: '2027-03-31' }, '2027-04-22'],
+    [{ billingCycle: 'annual', currentPeriodEnd: '2027-03-31', mpPreapprovalId: 'pre_anual', nextChargeOn: '2027-03-19' }, '2027-04-22'],
+  ];
+  for (const [data, lastDay] of cases) {
+    await patchSubscription(data);
+    assert.deepEqual(await useAroundLastDay(t, lastDay), ['funciona', 'SUBSCRIPTION_INACTIVE'], JSON.stringify(data));
+  }
 });
 
 test('SAAS-15: plano antigo sem pagamento registrado não é bloqueado na atualização', async () => {

@@ -38,3 +38,8 @@ export function takeClearCopyMark(): boolean {
   if (isMarked) write(CLEAR_COPY_MARK, null);
   return isMarked;
 }
+
+/** Último aviso do plano anual que a pessoa fechou neste navegador. A etapa seguinte tem outra chave e aparece de novo. */
+const closedNoticeMark = (organizationId: string) => `campopet_plan_notice_${organizationId}`;
+export const readClosedPlanNotice = (organizationId: string): string | null => read(closedNoticeMark(organizationId));
+export const closePlanNotice = (organizationId: string, key: string): void => write(closedNoticeMark(organizationId), key);

@@ -128,9 +128,9 @@ describe('Aviso sobre o plano', () => {
     assert.match(String(noticeAt('2027-03-28T12:00:00Z')?.text), /vence em 31\/03\/2027 e não renova sozinho/);
     const grace = noticeAt('2027-04-02T12:00:00Z');
     assert.equal(grace?.isBlocked, false);
-    assert.match(String(grace?.text), /funciona até 05\/04\/2027/);
-    assert.equal(noticeAt('2027-04-06T02:59:00Z')?.isBlocked, false, 'o quinto dia ainda vale');
-    assert.equal(noticeAt('2027-04-06T03:00:00Z')?.isBlocked, true);
+    assert.match(String(grace?.text), /funciona até 07\/04\/2027/);
+    assert.equal(noticeAt('2027-04-08T02:59:00Z')?.isBlocked, false, 'o quinto dia útil ainda vale');
+    assert.equal(noticeAt('2027-04-08T03:00:00Z')?.isBlocked, true);
   });
 
   it('no cartão, só o plano anual avisa, 30 dias antes e com o valor', () => {
@@ -153,11 +153,11 @@ describe('Aviso sobre o plano', () => {
   it('renovação recusada: explica, diz até quando a loja funciona e oferece outro pagamento', () => {
     const declined = { mpPreapprovalId: 'pre_1', billingCycle: 'annual' as const, nextChargeOn: '2027-03-31', renewalDeclinedAt: '2027-03-31' };
     const text = (iso: string, patch: Partial<OrganizationSubscription> = declined) => noticeAt(iso, patch);
-    for (const iso of ['2027-03-31T18:00:00Z', '2027-04-02T12:00:00Z', '2027-04-08T12:00:00Z']) {
+    for (const iso of ['2027-03-31T18:00:00Z', '2027-04-02T12:00:00Z', '2027-04-23T12:00:00Z']) {
       assert.match(String(text(iso)?.text), /não conseguiu cobrar a renovação.*Pagar com outro cartão/, iso);
     }
-    assert.match(String(text('2027-04-02T12:00:00Z')?.text), /funciona até 05\/04\/2027/);
-    assert.equal(text('2027-04-08T12:00:00Z')?.isBlocked, true);
+    assert.match(String(text('2027-04-02T12:00:00Z')?.text), /funciona até 22\/04\/2027/);
+    assert.equal(text('2027-04-23T12:00:00Z')?.isBlocked, true);
     assert.match(String(text('2027-04-02T12:00:00Z', { ...declined, recurrenceStatus: 'cancelled' })?.text), /Renove antes disso/);
 
     const canPay = (iso: string, patch: Partial<OrganizationSubscription>) => canPayAnotherWay(subscription({ expirationEnforced: true, currentPeriodEnd: '2027-03-31', ...patch }), Date.parse(iso));

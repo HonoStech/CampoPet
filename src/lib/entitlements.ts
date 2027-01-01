@@ -1,5 +1,6 @@
+import { addBusinessDays } from './businessDays.ts';
 import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_UNLOCKED_PLAN } from './plans.ts';
-import { roundBrl } from './utils.ts';
+import { addDaysIsoDate, roundBrl } from './utils.ts';
 import type {
   AddonId,
   FeatureKey,
@@ -51,8 +52,17 @@ export function getTrialDaysRemaining(sub: PlanSituation, nowMs = Date.now()): n
   return Math.max(0, Math.ceil((endsMs - nowMs) / DAY_MS));
 }
 
-/** Dias de uso liberados depois do vencimento, para a loja não parar por um atraso curto. */
-export const SUBSCRIPTION_GRACE_DAYS = 5;
+/** Dias úteis que a loja tem para pagar depois do vencimento, com o sistema funcionando. */
+const GRACE_BUSINESS_DAYS = { monthly: 5, annual: 15 };
+/** Plano anual encerrado a pedido da loja: dias corridos, porque não há pagamento a esperar. */
+const ENDED_GRACE_DAYS = 5;
+
+/** Último dia em que o plano vencido ainda funciona. Conta do vencimento, não da cobrança automática. */
+export function lastGraceDay(sub: PlanSituation): string {
+  const endsOn = sub.currentPeriodEnd.slice(0, 10);
+  if (sub.endRequest) return addDaysIsoDate(endsOn, ENDED_GRACE_DAYS);
+  return addBusinessDays(endsOn, GRACE_BUSINESS_DAYS[sub.billingCycle === 'annual' ? 'annual' : 'monthly']);
+}
 
 export type SubscriptionPeriodState = 'current' | 'grace' | 'expired';
 
@@ -66,7 +76,7 @@ export function getSubscriptionPeriodState(
   if (!sub.expirationEnforced || (sub.status !== 'active' && sub.status !== 'past_due')) return 'current';
   const endsMs = endOfPeriodMs(sub);
   if (!Number.isFinite(endsMs) || nowMs <= endsMs) return 'current';
-  return nowMs <= endsMs + SUBSCRIPTION_GRACE_DAYS * DAY_MS ? 'grace' : 'expired';
+  return nowMs <= endOfDayMs(lastGraceDay(sub)) ? 'grace' : 'expired';
 }
 
 /** Dias inteiros até o vencimento; negativo quando já venceu. */

@@ -44,6 +44,7 @@ import { BrandLogo } from './components/BrandLogo.tsx';
 import type { StockTab } from './components/StockView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { SupportContact } from './components/contracting/SupportContact.tsx';
+import { PlanNoticeBar } from './components/PlanNoticeBar.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { PrivacyProvider, PrivacyToggle, usePrivacyControl } from './components/Privacy.tsx';
 import { UpgradePromptModal } from './components/UpgradePromptModal.tsx';
@@ -1355,22 +1356,8 @@ export default function App({
                 </button>
               </div>
             )}
-            {planNotice && (
-              <div
-                role="alert"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#964427]/35 bg-[#F8E9DF] px-4 py-3 text-xs text-[#964427] dark:border-[#964427]/55 dark:bg-[#2F1D17] dark:text-[#F0997B]"
-              >
-                <span className="min-w-0 flex-1">{planNotice.text}</span>
-                {openBilling && (
-                  <button
-                    type="button"
-                    onClick={openBilling}
-                    className="rounded-lg bg-[#964427] px-3 py-1.5 font-semibold text-[#FFFDF7] hover:bg-[#7D381F] cursor-pointer"
-                  >
-                    Abrir Meu Plano
-                  </button>
-                )}
-              </div>
+            {planNotice && orgBilling && (
+              <PlanNoticeBar notice={planNotice} organizationId={orgBilling.organization.id} onOpenBilling={openBilling} />
             )}
             {hasFiscalFeature && !isDemoReadonly && can(effectiveRole, 'sell') && activeStoreId && (
               <Suspense fallback={null}>

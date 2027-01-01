@@ -37,6 +37,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - Nota do Simples a partir de 01/03/2027: leva IBS e CBS (`gIBSSN` e `gCBSSN`). O DAS já reparte IBS em 2027 e 2028 (LC 214/2025, Anexo XVIII).
 - Curva ABC: só no plano Pro (`advanced_reports`), no estoque e na tela de várias lojas. A sugestão de compra é de todos os planos.
 - Cobrança do plano: o mensal é pago pelo cliente no Checkout Pro, e o anual é cobrança automática a cada 12 meses (`paymentMethodFor`, em `src/lib/contracting.ts`). O servidor decide pelo período e ignora a forma que a tela mandar. Cobrança autorizada não libera o plano: só a primeira aprovada.
+- Vencimento do plano: o mensal avisa a partir de 10 dias antes e tem 5 dias úteis de tolerância; o anual avisa a 30, 15, 10 e 5 dias e no dia, e tem 15 dias úteis. Depois, bloqueia (`src/lib/planNotice.ts`, `lastGraceDay` em `src/lib/entitlements.ts`). Anual encerrado a pedido da loja: 5 dias corridos. Teste grátis: sem tolerância.
 - Módulo fiscal avulso: R$ 89,90 por mês (`src/lib/plans.ts`).
 - Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).
