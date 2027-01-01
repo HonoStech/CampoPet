@@ -9,6 +9,21 @@ O período escolhido define a forma de pagamento, e quem decide é o servidor (`
 
 Autorizar não libera o plano: só a primeira cobrança aprovada libera. O Mercado Pago cobra 12 meses depois da última cobrança, e esse dia pode ser antes do vencimento da loja. O aviso de 30 dias e **Meu Plano & Uso** mostram o dia da cobrança (`nextChargeOn`). Quem já tinha a cobrança automática mensal, ou o anual pago de uma vez, segue com o que aceitou até o fim, até cancelar ou até contratar de novo.
 
+## Vencimento, tolerância e bloqueio
+
+| Plano | Aviso na tela | Tolerância depois do vencimento |
+| --- | --- | --- |
+| Mensal | A partir de 10 dias antes, até o pagamento | 5 dias úteis |
+| Anual | A partir de 30 dias antes, e de novo a 15, 10 e 5 dias e no dia. Dá para fechar, e ele volta na etapa seguinte. Depois do vencimento, não fecha | 15 dias úteis |
+
+- A loja funciona até o fim do último dia de tolerância, no horário de Brasília. Depois disso, a tela e o servidor bloqueiam.
+- Dia útil é de segunda a sexta, sem feriado nacional (`src/lib/businessDays.ts`). Carnaval, Corpus Christi e feriado local contam como dia útil.
+- No anual com cobrança automática, o aviso conta do dia da cobrança, e a tolerância conta do vencimento.
+- A cobrança automática mensal antiga não avisa antes, porque se paga sozinha. O anual encerrado a pedido da loja tem 5 dias corridos, e o teste grátis não tem tolerância.
+- O aviso de vencimento aparece para quem cuida do financeiro da loja. O de bloqueio aparece para toda a equipe. O sistema não envia e-mail.
+
+## Abertura da contratação
+
 A contratação nasce fechada. Enquanto está fechada:
 
 - a página de planos mostra o formulário de contato;
@@ -70,6 +85,7 @@ O sistema não envia e-mail. Estes avisos são feitos por você, pelo contato qu
 | O CNPJ ganhou outra loja durante o pagamento | Não cria a loja, e a devolução espera a confirmação do administrador geral |
 | A pessoa desiste em 7 dias | Encerra o plano e pede a devolução ao Mercado Pago na hora. Sem saldo, tenta de novo a cada hora |
 | O Pix de um adicional é pago depois que o plano foi renovado, trocado ou venceu | Não libera o adicional, e a devolução espera a confirmação do administrador geral |
+| A loja pede um adicional com o plano vencido ou a renovação recusada | Não vende: pede para pagar o plano primeiro |
 | A loja renova antes do vencimento sem um adicional que já pagou | Os dias já pagos do adicional viram dias a mais do plano |
 | A loja quer renovar antes do vencimento com um adicional que ainda não tem | Pede para contratar o adicional antes, pagando só os dias que faltam |
 | Alguém contesta no cartão | Avisa o administrador geral. O acesso só cai se o banco devolver o valor |

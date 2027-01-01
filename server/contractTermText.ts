@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2027-01-v6';
+export const TERMS_VERSION = '2027-01-v7';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -53,7 +53,7 @@ export const TERMS_TEXT = `# Termos de Uso e Contrato de Assinatura do CampoPet
 Leia com atenção. Estes pontos limitam direitos ou geram cobrança:
 - **O plano mensal é pago por você, um mês por vez, e não renova sozinho (cláusula 4).**
 - **O plano anual é cobrado sozinho a cada 12 meses, até você cancelar (cláusula 4).**
-- **Se o plano vencer, você tem 5 dias de tolerância. Depois, as funções são bloqueadas (cláusula 5).**
+- **Se o plano vencer, você tem 5 dias úteis de tolerância no mensal e 15 dias úteis no anual. Depois, as funções são bloqueadas (cláusula 5).**
 - **Você pode desistir em até 7 dias e receber tudo de volta (cláusula 7).**
 - **Depois dos 7 dias, o plano mensal não devolve o mês em curso. O plano anual devolve os meses inteiros não usados (cláusula 8).**
 - **Mudar de plano começa um período novo. Os dias já pagos do plano anterior viram dias do novo (cláusula 11).**
@@ -94,7 +94,7 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 4.1. O valor por mês é {{valor_mensal}}. O total cobrado agora é {{valor_cobrado}}. Os impostos do nosso serviço já estão no preço. O desconto do período anual vale para o plano; os adicionais são cobrados pelo preço mensal vezes 12.
 4.2. O pagamento é processado pelo Mercado Pago. Nós não recebemos nem guardamos o número do seu cartão.
 4.3. **Plano mensal: pagamento feito por você a cada mês, na página do Mercado Pago (Checkout Pro). Não há cobrança automática. Para continuar, você faz um novo pagamento até o vencimento.** Na página do Mercado Pago, você escolhe entre os meios que aparecem lá, como Pix, cartão, boleto ou saldo. Nos dois planos, um adicional contratado no meio do período é pago por Pix.
-4.4. **Plano anual: cobrança automática, que você autoriza na página do Mercado Pago. O valor dos 12 meses é cobrado de uma vez, logo depois da autorização, e de novo a cada 12 meses, até você cancelar. Você pode cancelar quando quiser (cláusula 8).** A cobrança sai do cartão que você cadastrar lá, ou de outro meio que o Mercado Pago oferecer e você escolher, como o saldo da conta. Avisamos na tela pelo menos 30 dias antes da renovação. Quem autorizou a cobrança automática mensal em um contrato anterior continua com ela até cancelar ou mudar de contrato.
+4.4. **Plano anual: cobrança automática, que você autoriza na página do Mercado Pago. O valor dos 12 meses é cobrado de uma vez, logo depois da autorização, e de novo a cada 12 meses, até você cancelar. Você pode cancelar quando quiser (cláusula 8).** A cobrança sai do cartão que você cadastrar lá, ou de outro meio que o Mercado Pago oferecer e você escolher, como o saldo da conta. Avisamos na tela 30 dias antes da renovação, e de novo quando faltam 15, 10 e 5 dias. Quem autorizou a cobrança automática mensal em um contrato anterior continua com ela até cancelar ou mudar de contrato.
 4.5. O parcelamento, quando aparecer, é oferecido pelo Mercado Pago ou pelo banco. Os juros, se houver, são cobrados por eles e aparecem na tela antes de você confirmar.
 4.6. O plano é liberado quando o Mercado Pago confirma o pagamento. Pagamento em análise ainda não libera o plano. No plano anual, só autorizar a cobrança também não libera: a primeira cobrança precisa ser aprovada. Se ela for recusada, o Mercado Pago pode tentar de novo por até 10 dias. O link de pagamento vale por 3 dias. O Pix ou o boleto gerado nele pode ser pago até a data que aparece nele. Se nada for pago até lá, o pedido perde o efeito e você não deve nada.
 4.7. Emitimos a nota fiscal do nosso serviço com os dados informados na contratação.
@@ -102,8 +102,8 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 ## 5. Vigência, vencimento e bloqueio
 5.1. O período começa na confirmação do pagamento. Ele dura 1 mês no plano mensal e 12 meses no plano anual.
 5.2. Se você renovar o mesmo plano e o mesmo período antes do vencimento, o novo período é somado ao atual. Você não perde dias. Se pagar depois do vencimento, o novo período começa no dia do pagamento.
-5.3. A data de vencimento aparece na tela Meu Plano & Uso.
-5.4. **Depois do vencimento, você tem 5 dias de tolerância, com o sistema funcionando. Depois desses 5 dias, as funções do plano são bloqueadas. Isso inclui abrir caixa, registrar venda no caixa e emitir notas.**
+5.3. A data de vencimento aparece na tela Meu Plano & Uso. Quem administra a loja também vê um aviso no sistema. No plano mensal pago por você, ele aparece a partir de 10 dias antes do vencimento. No plano anual, ele aparece a partir de 30 dias antes do vencimento ou da cobrança automática, e de novo quando faltam 15, 10 e 5 dias e no próprio dia.
+5.4. **Depois do vencimento, você tem uma tolerância para pagar, com o sistema funcionando: de 5 dias úteis no plano mensal e de 15 dias úteis no plano anual. Depois desse prazo, as funções do plano são bloqueadas. Isso inclui abrir caixa, registrar venda no caixa e emitir notas.** Dia útil é de segunda a sexta-feira, sem contar feriado nacional. A contagem começa no primeiro dia útil depois do vencimento, e o último dia vale até o fim. Se você encerrou o plano anual antes do fim (cláusula 8), a tolerância é de 5 dias corridos.
 5.5. O bloqueio não apaga os seus dados. O acesso volta quando o novo pagamento é confirmado. Os prazos de guarda estão na cláusula 21.
 5.6. Não cobramos multa nem juros pelo atraso. Também não cobramos os dias em que o sistema ficou bloqueado.
 5.7. Mesmo com o plano bloqueado, os documentos fiscais e os dados continuam sendo seus, e o XML e o PDF das notas continuam disponíveis para baixar. Se a tela não deixar, peça por {{prestador_contato}}. Entregamos sem custo em até 5 dias úteis.
@@ -111,7 +111,7 @@ g) cadastro inicial, migração de dados, treinamento e visita técnica, salvo a
 6.1. Quando oferecido, o teste grátis dura 20 dias e vale uma vez por empresa.
 6.2. No teste valem os recursos e os limites do plano Essential.
 6.3. O teste não pede cartão e não vira cobrança sozinho.
-6.4. **Ao fim do teste, as funções são bloqueadas sem os 5 dias de tolerância, até você contratar um plano.** Os dados cadastrados continuam lá se você contratar.
+6.4. **Ao fim do teste, as funções são bloqueadas sem tolerância, até você contratar um plano.** Os dados cadastrados continuam lá se você contratar.
 ## 7. Desistência em até 7 dias
 7.1. **Você pode desistir da compra em até 7 dias corridos. Não precisa dar motivo e não paga multa. Isso vale também para empresas e mesmo que você já tenha usado o sistema.**
 7.2. O prazo conta a partir do dia seguinte à confirmação do pagamento. Se o último dia cair em fim de semana ou feriado, vale até o próximo dia útil.
@@ -235,7 +235,7 @@ g) cadastrar dados pessoais sem motivo permitido em lei.
 20.5. Dúvidas e pedidos sobre dados pessoais: {{encarregado}}.
 ## 21. Fim do contrato e devolução dos dados
 21.1. O contrato termina:
-a) quando o período acaba, os 5 dias de tolerância passam e não há renovação;
+a) quando o período acaba, a tolerância da cláusula 5.4 passa e não há renovação;
 b) por desistência ou cancelamento;
 c) por descumprimento grave de uma das partes, se não for corrigido em 15 dias depois do aviso;
 d) se encerrarmos o CampoPet, com aviso de 90 dias e devolução do que não foi usado.

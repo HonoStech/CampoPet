@@ -107,7 +107,7 @@ const read = async (path: string) => (await h.db.doc(path).get()).data() as Json
 const readAll = async (path: string) => (await h.db.collection(path).get()).docs.map((d) => ({ id: d.id, ...(d.data() as Json) }) as Json);
 const openIssues = async () => (await readAll('billingIssues')).filter((i) => i.isOpen);
 
-interface Terms { hash: string; text: string; annex: string; confirmations: string[] }
+interface Terms { hash: string; version: string; text: string; annex: string; confirmations: string[] }
 
 async function acceptanceOf(terms: Terms): Promise<Json> {
   return { termHash: terms.hash, confirmations: terms.confirmations.map(() => true), declaredName: 'Marina Prado', jobTitle: 'Sócia' };
@@ -1752,6 +1752,19 @@ test('CTR-72: o termo diz a verdade sobre as duas formas, e o anual pede a autor
   assert.doesNotMatch(monthly.confirmations.join(), /cobrança automática/);
 });
 
+test('CTR-81: o termo diz quando o aviso aparece e quantos dias úteis a loja tem para pagar', async () => {
+  await openContracting();
+  const { text, confirmations, version } = await publicTerms(ESSENTIAL);
+  assert.equal(version, '2027-01-v7', 'mudou o texto, muda a versão');
+  const clause = (number: string) => text.split('\n').find((line) => line.startsWith(`${number}. `)) || '';
+  assert.match(clause('5.3'), /10 dias antes.*30 dias antes.*15, 10 e 5 dias/);
+  assert.match(clause('5.4'), /5 dias úteis no plano mensal e de 15 dias úteis no plano anual.*bloqueadas/);
+  assert.match(clause('6.4'), /sem tolerância/);
+  assert.match(text, /- \*\*Se o plano vencer, você tem 5 dias úteis de tolerância no mensal e 15 dias úteis no anual/);
+  assert.match(confirmations.join(), /bloqueio depois de 5 dias úteis de atraso no mensal e de 15 no anual/);
+  assert.doesNotMatch(text + confirmations.join(), /5 dias de (tolerância|atraso)/);
+});
+
 // ---------------------------------------------------------------------------- Renovação automática: data e recusa
 
 /** Loja no plano anual desde 01/02/2027, com a cobrança automática ativa. */
@@ -1861,7 +1874,9 @@ test('CTR-77: o cartão antigo já tinha sido cobrado: cancelar conta o pagament
   assert.equal(res.json?.renewedUntil, '2029-02-01', res.text);
   assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, 'cancelled');
   at(t, '2029-01-10T18:00:00Z');
-  assert.equal(await noticeNow(organizationId), 'undefined', 'cancelada, não anuncia cobrança');
+  const text = await noticeNow(organizationId);
+  assert.match(text, /vence em 01\/02\/2029 e não renova sozinho/);
+  assert.doesNotMatch(text, /cobrança automática/, 'cancelada, não anuncia cobrança');
 });
 
 test('CTR-78: a nova tentativa no cartão antigo deu certo: o pedido em aberto fecha, e só um é cobrado', async (t) => {
@@ -1900,4 +1915,41 @@ test('CTR-80: a mensalidade automática antiga não fecha o pedido de troca para
   const annual = await order(storeId, ANNUAL);
   await notice('payment', mp.pay(invoice.id, { transaction_amount: invoice.amountBrl }).id);
   assert.equal((await invoiceOf(organizationId, annual.id)).status, 'pending');
+});
+
+test('CTR-82: com o plano vencido ou a renovação recusada, o adicional espera o pagamento do plano', async (t) => {
+  const { organizationId, storeId, invoiceId, recurrence } = await annualStore(t);
+  const ask = () => post('/api/billing/addons', visitor, { storeId, addonId: 'addon_extra_register', delta: 1 });
+  at(t, '2028-02-01T15:00:00Z');
+  assert.equal((await ask()).status, 200, 'no dia do vencimento, ainda em dia');
+  const late = await buyAddon(storeId, 'addon_extra_register');
+
+  await declineRenewal(invoiceId);
+  for (const day of ['2028-02-01T18:00:00Z', '2028-02-03T18:00:00Z', '2028-03-20T18:00:00Z']) {
+    at(t, day);
+    const refused = await ask();
+    assert.deepEqual([refused.status, refused.json?.error], [409, 'ADDON_PLAN_UNPAID'], `${day} ${refused.text}`);
+    assert.match(refused.text, /Pague o plano primeiro/);
+  }
+
+  // O Pix pedido antes do vencimento e pago depois também não entra: o cartão pode renovar pelo valor antigo.
+  at(t, '2028-02-03T18:00:00Z');
+  const amount = recurrence.auto_recurring.transaction_amount;
+  assert.equal((await notice('payment', late.payment.id)).status, 200);
+  assert.deepEqual([(await subscriptionOf(organizationId)).addons, recurrence.auto_recurring.transaction_amount], [{}, amount]);
+  assert.deepEqual((await openIssues()).map((i) => [i.kind, i.chargeId]), [['refund_due', late.payment.id]]);
+
+  await notice('payment', mp.pay(invoiceId, { payment_type_id: 'credit_card' }).id);
+  assert.equal((await ask()).status, 200, 'pago o plano, volta a contratar');
+});
+
+test('CTR-83: assinatura antiga no cartão, com a data parada e sem vencimento exigido, ainda contrata adicional por um mês', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  await payByCard(storeId);
+  await h.db.doc(`organizations/${organizationId}/subscriptions/current`).update({ currentPeriodEnd: '2027-01-10', expirationEnforced: false });
+  const res = await post('/api/billing/addons', visitor, { storeId, addonId: 'addon_extra_register', delta: 1 });
+  assert.equal(res.status, 200, res.text);
+  assert.equal((res.json?.terms as { amountBrl: number }).amountBrl, 49.9);
 });

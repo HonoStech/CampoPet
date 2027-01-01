@@ -10,8 +10,6 @@ const DAY_MS = 86_400_000;
 export const CHECKOUT_LINK_DAYS = 3;
 /** Vencimento do Pix e do boleto gerados no link: quem gera no último dia ainda tem 3 dias, como o Mercado Pago recomenda. */
 export const CHECKOUT_DUE_DAYS = 6;
-/** Por quantos dias o Mercado Pago tenta de novo a cobrança automática recusada. */
-export const CARD_RETRY_DAYS = 10;
 /** Depois deste prazo, contado da aprovação, o Mercado Pago não devolve mais o pagamento. */
 export const REFUND_LIMIT_DAYS = 180;
 

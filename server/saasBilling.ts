@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { changeAddonUnits, paymentMethodFor, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
-import { getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
+import { getDaysUntilPeriodEnd, getSubscriptionPeriodState } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
 import type { AddonDefinition, AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
 import { isoToday, unusedWholeMonths } from './brDates.ts';
@@ -315,7 +315,7 @@ export async function cancelPendingInvoice(
 
 /** Plano pago em curso: só ele aceita um adicional cobrado pelos dias que faltam. */
 function daysLeftInPaidPeriod(subscription: OrganizationSubscription): number {
-  // Com cartão ativo, o vencimento gravado pode estar parado: cobra um mês e o cartão segue com o novo valor.
+  // Assinatura antiga no cartão, sem vencimento exigido, pode ter a data parada: cobra um mês e o cartão segue com o novo valor.
   const recurring = hasActiveRecurrence(subscription);
   if (subscription.status !== 'active' || !(recurring || subscription.expirationEnforced === true)) return 0;
   const days = getDaysUntilPeriodEnd(subscription) + 1;
@@ -428,6 +428,15 @@ export function priceAddonOrder({ subscription, addonId }: AddonRequest): AddonO
   }
   if (unitsOf(subscription, def) >= maxUnits(def)) {
     throw new PaymentError(409, 'ADDON_LIMIT_REACHED', 'Este módulo já está no limite da assinatura.');
+  }
+  // Com a renovação em aberto, o cartão ainda pode ser cobrado pelo valor antigo e renovar o período com o adicional de graça.
+  const isRenewalDeclined = hasActiveRecurrence(subscription) && Boolean(subscription.renewalDeclinedAt);
+  if (isRenewalDeclined || getSubscriptionPeriodState(subscription) !== 'current') {
+    throw new PaymentError(
+      409,
+      'ADDON_PLAN_UNPAID',
+      'A renovação do plano ainda não foi paga. Pague o plano primeiro, em Meu Plano & Uso, e depois contrate o módulo.',
+    );
   }
   const daysLeft = daysLeftInPaidPeriod(subscription);
   if (daysLeft < 1) {
