@@ -1514,7 +1514,9 @@ export class FiscalService {
         }
       } else {
         // Devolução de compra: o XML do fornecedor já traz <vUnCom> sem IBS/CBS e define se incluiu na base do ICMS.
+        // O processo judicial da loja vale só para as próprias vendas e nunca deve sair em devolução ao fornecedor.
         pricesExcludeIbsCbs = true;
+        icmsBaseProcessNumber = undefined;
         const snap = await adminDb
           .collection(`stores/${input.storeId}/fiscalInbound`)
           .where('accessKey', '==', referenceAccessKey)
@@ -1523,7 +1525,6 @@ export class FiscalService {
         const xml = snap.empty ? '' : String((snap.docs[0].data() as InboundDfeDocument).xmlContent || '');
         if (xml) {
           excludeIbsCbsFromIcmsBase = didSupplierExcludeIbsCbsFromIcmsBase(xml);
-          if (!excludeIbsCbsFromIcmsBase) icmsBaseProcessNumber = undefined;
         }
       }
     }
@@ -3352,13 +3353,18 @@ export class FiscalService {
       throw err;
     }
 
-    // F23: paginação completa sem truncar em 500 documentos
+    // F23: paginação completa sem truncar em 500 documentos, mas limitada à competência (margem de 1 dia pelo fuso de São Paulo)
+    const [targetYear, targetMonthNum] = availability.targetMonth.split('-').map(Number);
+    const rangeStartIso = new Date(Date.UTC(targetYear, targetMonthNum - 1, 1) - 86_400_000).toISOString();
+    const rangeEndIso = new Date(Date.UTC(targetYear, targetMonthNum, 1) + 86_400_000).toISOString();
     const PAGE_SIZE = 300;
     const allMonthDocs: FiscalDocument[] = [];
     let lastDocSnap: FirebaseFirestore.QueryDocumentSnapshot | null = null;
     while (true) {
       let q = adminDb
         .collection(`stores/${storeId}/fiscalDocuments`)
+        .where('issuedAt', '>=', rangeStartIso)
+        .where('issuedAt', '<', rangeEndIso)
         .orderBy('issuedAt', 'desc')
         .limit(PAGE_SIZE);
       if (lastDocSnap) {

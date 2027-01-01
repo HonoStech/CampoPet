@@ -78,9 +78,12 @@ function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 // As gravações ouvem `onabort`: sem espaço no aparelho o navegador só cancela, sem disparar `onerror`. Erro também cancela.
 function openOfflineDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) return cachedDbPromise;
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -95,9 +98,25 @@ function openOfflineDb(): Promise<IDBDatabase> {
         outbox.createIndex('status', 'status', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+    req.onsuccess = () => {
+      const db = req.result;
+      const reset = () => {
+        if (cachedDbPromise === promise) cachedDbPromise = null;
+      };
+      db.onclose = reset;
+      db.onversionchange = () => {
+        reset();
+        db.close();
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (cachedDbPromise === promise) cachedDbPromise = null;
+      reject(req.error || new Error('IndexedDB open failed'));
+    };
   });
+  cachedDbPromise = promise;
+  return promise;
 }
 
 export async function saveOfflineStoreSnapshot(
@@ -113,7 +132,6 @@ export async function saveOfflineStoreSnapshot(
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
     });
-    db.close();
   } catch {
     // Graceful degradation to memory snapshot
   }
@@ -132,7 +150,6 @@ export async function getOfflineStoreSnapshot(
       req.onsuccess = () => resolve(req.result as OfflineStoreSnapshot | undefined);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     return record || inMem || null;
   } catch {
     return inMem || null;
@@ -151,7 +168,6 @@ export async function clearOfflineSnapshots(): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
     });
-    db.close();
   } catch {
     // Sem acesso ao banco do navegador, também não há cópia para ler.
   }
@@ -172,7 +188,6 @@ export async function enqueueOfflineTransaction(
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
     });
-    db.close();
     unsavedSales.delete(record.clientTransactionId);
     return true;
   } catch {
@@ -196,7 +211,6 @@ export async function listOfflineOutbox(
       req.onsuccess = () => resolve((req.result || []) as OutboxTransactionRecord[]);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     const unsaved = memorySales(storeId).filter((r) => unsavedSales.has(r.clientTransactionId));
     return [...rows, ...unsaved].sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   } catch {
@@ -231,7 +245,6 @@ export async function updateOfflineOutboxRecord(
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
     });
-    db.close();
     return isListed;
   } catch {
     // A mudança não coube no aparelho, mas a venda está lá e precisa ser enviada.
@@ -254,7 +267,6 @@ export async function discardRefusedSale(clientTransactionId: string): Promise<v
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error);
   });
-  db.close();
 }
 
 export async function clearSyncedOutbox(storeId: string): Promise<void> {
@@ -265,20 +277,23 @@ export async function clearSyncedOutbox(storeId: string): Promise<void> {
   }
   if (!hasIndexedDb()) return;
   try {
-    const rows = await listOfflineOutbox(storeId);
     const db = await openOfflineDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(OUTBOX_STORE, 'readwrite');
-      const store = tx.objectStore(OUTBOX_STORE);
-      for (const r of rows) {
-        if (r.status === 'synced') {
-          store.delete(r.clientTransactionId);
+      const req = tx.objectStore(OUTBOX_STORE).index('storeId').openCursor(IDBKeyRange.only(storeId));
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const rec = cursor.value as OutboxTransactionRecord;
+        if (rec.status === 'synced') {
+          cursor.delete();
         }
-      }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
     });
-    db.close();
   } catch {
     // ignore
   }

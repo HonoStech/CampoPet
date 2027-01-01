@@ -947,4 +947,74 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await setProfile({ role: 'customer', active: true });
     await assertSucceeds(updateDoc(doc(db, 'users', 'ex_super'), { role: 'super_admin', active: true, updatedAt: serverTimestamp() }));
   });
+
+  it('AUDITORIA 2027: subscriptions, platformLeads, productVariants (manager) e customers financeiros', async () => {
+    const now = new Date();
+    const asUser = (uid: string, claims: Record<string, unknown> = {}) =>
+      testEnv.authenticatedContext(uid, { email: `${uid}@x.com`, email_verified: true, ...claims }).firestore();
+    const baseVariant = (overrides: Record<string, unknown> = {}) => ({
+      productId: 'p_aud', productName: 'Ração Auditoria', label: '15 kg', sku: 'AUD-15', barcode: '',
+      packWeightKg: 15, isBulk: false, bulkSourceVariantId: '', costPrice: 0, salePrice: 100, marginPercent: 0,
+      stockQty: 0, minStock: 1, reservedQty: 0, active: true, createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+      ...overrides,
+    });
+    const baseCustomer = (overrides: Record<string, unknown> = {}) => ({
+      name: 'Cliente Teste', personType: 'PF', document: '', stateRegistration: '', whatsapp: '11999990000', email: '',
+      cep: '', street: '', number: '', complement: '', neighborhood: '', city: '', state: '', ruralReference: '',
+      marketingConsent: false, consentDate: '', consentOrigin: '', totalSpent: 0, orderCount: 0, avgTicket: 0,
+      lastPurchaseAt: '', creditLimit: 0, creditBalance: 0, notes: '', anonymized: false,
+      createdAt: serverTimestamp(), updatedAt: serverTimestamp(), ...overrides,
+    });
+    const baseSub = (overrides: Record<string, unknown> = {}) => ({
+      customerUid: 'cliente', customerName: 'Ana Prado', petName: 'Rex', variantId: 'v_aud_1', productName: 'Ração',
+      variantLabel: '15 kg', quantity: 1, unitPriceBrl: 100, discountPercent: 5, frequencyDays: 30, status: 'ativa',
+      paymentMethod: 'pix_automatico', nextDeliveryDate: '2027-02-10', isDemoShowcase: false,
+      createdAt: serverTimestamp(), updatedAt: serverTimestamp(), ...overrides,
+    });
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'stores', 'org_matriz', 'products', 'p_aud'), { name: 'Ração Auditoria', active: true });
+      await setDoc(doc(db, 'stores', 'org_matriz', 'productVariants', 'v_aud_1'), { ...baseVariant(), createdAt: now, updatedAt: now });
+      await setDoc(doc(db, 'stores', 'org_matriz', 'productVariants', 'v_aud_2'), { ...baseVariant({ sku: 'AUD-20', salePrice: 200 }), createdAt: now, updatedAt: now });
+      await setDoc(doc(db, 'platformLeads', 'lead_aud_1'), { name: 'Lead Teste', status: 'novo', createdAt: now, updatedAt: now });
+    });
+
+    const caixa = asUser('caixa');
+    const gerencia = asUser('gerencia');
+    const cliente = asUser('cliente');
+    const intruso = asUser('intruso');
+    const superDb = asUser('super_1', { super_admin: true });
+
+    // platformLeads: super_admin lista, usuário comum não.
+    await assertSucceeds(getDocs(collection(superDb, 'platformLeads')));
+    await assertFails(getDocs(collection(intruso, 'platformLeads')));
+
+    // productVariants: gerente não cria com manualEntry ou excludeFromFiscal ativos.
+    await assertFails(setDoc(doc(gerencia, 'stores', 'org_matriz', 'productVariants', 'v_mgr_bad1'), baseVariant({ sku: 'M1', manualEntry: true })));
+    await assertFails(setDoc(doc(gerencia, 'stores', 'org_matriz', 'productVariants', 'v_mgr_bad2'), baseVariant({ sku: 'M2', excludeFromFiscal: true })));
+    await assertSucceeds(setDoc(doc(gerencia, 'stores', 'org_matriz', 'productVariants', 'v_mgr_ok'), baseVariant({ sku: 'M3' })));
+
+    // customers: gerente não cria com saldo financeiro > 0 nem altera creditBalance no update.
+    await assertFails(setDoc(doc(gerencia, 'stores', 'org_matriz', 'customers', 'c_bad'), baseCustomer({ creditBalance: 50 })));
+    await assertSucceeds(setDoc(doc(gerencia, 'stores', 'org_matriz', 'customers', 'c_ok'), baseCustomer()));
+    await assertFails(updateDoc(doc(gerencia, 'stores', 'org_matriz', 'customers', 'c_ok'), { creditBalance: 99, updatedAt: serverTimestamp() }));
+
+    // subscriptions: caixa não cria com desconto > 5% ou preço diferente da variante, nem troca variantId/preço no update; cancelada não reativa.
+    await assertFails(setDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_bad_disc'), baseSub({ discountPercent: 10 })));
+    await assertFails(setDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_bad_price'), baseSub({ unitPriceBrl: 1 })));
+    await assertSucceeds(setDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_ok'), baseSub()));
+    await assertFails(updateDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { unitPriceBrl: 50, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { discountPercent: 20, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { variantId: 'v_aud_2', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(caixa, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { quantity: 5, updatedAt: serverTimestamp() }));
+    await assertSucceeds(updateDoc(doc(cliente, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { nextDeliveryDate: '2027-02-20', updatedAt: serverTimestamp() }));
+    await assertSucceeds(updateDoc(doc(cliente, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { status: 'cancelada', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(gerencia, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { status: 'ativa', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(gerencia, 'stores', 'org_matriz', 'subscriptions', 's_ok'), { unitPriceBrl: 90, updatedAt: serverTimestamp() }));
+
+    // stores: super_admin não muta organizationId nem grava cnpj em loja.
+    await assertFails(updateDoc(doc(superDb, 'stores', 'org_matriz'), { organizationId: 'org_2', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(superDb, 'stores', 'org_matriz'), { cnpj: '11.222.333/0001-81', updatedAt: serverTimestamp() }));
+  });
 });

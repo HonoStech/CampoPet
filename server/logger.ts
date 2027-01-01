@@ -177,11 +177,17 @@ export function logHttpRequest(entry: {
     if (HTTP_OK_SAMPLE_RATE < 1 && Math.random() > HTTP_OK_SAMPLE_RATE) return;
   }
   const level: LogLevel = isError ? 'error' : isClientError || isSlow ? 'warn' : 'info';
-  const safePath = entry.path.length > 160 ? entry.path.slice(0, 160) : entry.path;
-  const line =
-    `{"ts":"${new Date().toISOString()}","level":"${level}","event":"http.request",` +
-    `"correlationId":"${entry.correlationId}","method":"${entry.method}",` +
-    `"path":${JSON.stringify(safePath)},"statusCode":${entry.statusCode},"durationMs":${entry.durationMs}}\n`;
+  const safePath = redactInlineString(entry.path.length > 160 ? entry.path.slice(0, 160) : entry.path);
+  const line = `${JSON.stringify({
+    ts: new Date().toISOString(),
+    level,
+    event: 'http.request',
+    correlationId: entry.correlationId,
+    method: entry.method,
+    path: safePath,
+    statusCode: entry.statusCode,
+    durationMs: entry.durationMs,
+  })}\n`;
   if (isError) {
     process.stderr.write(line);
   } else {

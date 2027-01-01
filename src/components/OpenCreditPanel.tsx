@@ -7,7 +7,7 @@ import type { OpenCredit, SettlePayment } from '../types/domain.ts';
 import { CARD, FIELD, LABEL, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
 import { SettleEntryDialog } from './SettleEntryDialog.tsx';
 
-/** O que o caixa vê do financeiro: o fiado em aberto, com o nome já mascarado pelo servidor, para dar baixa. */
+/** O que o caixa vê do financeiro: o fiado em aberto, com o nome completo do cliente, para dar baixa. */
 export function OpenCreditPanel({ storeId }: { storeId: string }) {
   const [query, setQuery] = useState('');
   const [list, setList] = useState<{ entries: OpenCredit[]; total: number } | null>(null);

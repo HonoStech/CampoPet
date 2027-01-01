@@ -32,8 +32,8 @@ export function verifySaasMercadoPagoWebhookSignature(options: {
   secret?: string;
 }): boolean {
   const secret = (options.secret || getMpSaasConfig().webhookSecret || '').trim();
-  // Sem segredo configurado, a confirmação depende só da consulta à API oficial.
-  if (!secret) return true;
+  // Em produção, sem segredo configurado o aviso é recusado (fail-closed).
+  if (!secret) return process.env.NODE_ENV !== 'production';
   return verifyMercadoPagoSignature({ ...options, secret });
 }
 

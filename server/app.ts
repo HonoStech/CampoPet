@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const gzipAsync = promisify(zlib.gzip);
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -627,7 +630,8 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const paymentId = String(body.data?.payment_id || '').trim();
+      const rawPaymentId = String(body.data?.payment_id || '').trim();
+      const paymentId = /^\d{1,30}$/.test(rawPaymentId) ? rawPaymentId : '';
       const result = await processSaasWebhook(
         isChargeback ? { eventType: 'payment', resourceId: paymentId || resourceId, correlationId } : { eventType, resourceId, correlationId },
       );
@@ -2881,7 +2885,7 @@ export function createApiApp(): express.Express {
             variants,
           });
           const jsonBuf = Buffer.from(JSON.stringify({ ok: true, ...payload }), 'utf8');
-          const gzipBuf = zlib.gzipSync(jsonBuf, { level: 4 });
+          const gzipBuf = await gzipAsync(jsonBuf, { level: 4 });
           const etag = `"cp-${crypto.createHash('sha1').update(jsonBuf).digest('hex').slice(0, 16)}"`;
 
           return {
