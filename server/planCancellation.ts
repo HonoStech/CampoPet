@@ -246,7 +246,8 @@ export async function stopAutomaticCharge(
   seenPeriodEnd?: string,
 ): Promise<{ renewedUntil?: string; isRecurrenceKept?: boolean }> {
   const { mpPreapprovalId, ...sub } = await readSubscription(organizationId);
-  if (seenPeriodEnd && sub.currentPeriodEnd > seenPeriodEnd) return { renewedUntil: sub.currentPeriodEnd, isRecurrenceKept: true };
+  // Remover um adicional também adia o vencimento: com a recusa ainda gravada, a renovação não foi paga.
+  if (seenPeriodEnd && !sub.renewalDeclinedAt && sub.currentPeriodEnd > seenPeriodEnd) return { renewedUntil: sub.currentPeriodEnd, isRecurrenceKept: true };
   if (!mpPreapprovalId || !hasActiveRecurrence({ ...sub, mpPreapprovalId })) {
     throw new PaymentError(409, 'NO_AUTOMATIC_CHARGE', 'Não há cobrança automática ativa nesta assinatura.');
   }
