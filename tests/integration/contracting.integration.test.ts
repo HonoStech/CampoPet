@@ -20,7 +20,7 @@ import { forgetContractingSettings } from '../../server/contractingSettings.ts';
 import { invalidateOrganizationEntitlementCache } from '../../server/entitlementGuard.ts';
 import { encodeSelection, quotePlan, type PlanSelection } from '../../src/lib/contracting.ts';
 import { computeCnpjCheckDigits, formatCnpj } from '../../src/lib/fiscalIdentifiers.ts';
-import { FEATURE_TERMS } from '../../server/contractTermText.ts';
+import { FEATURE_TERMS, TERMS_TEXT } from '../../server/contractTermText.ts';
 import { computeEffectiveQuotas } from '../../src/lib/entitlements.ts';
 import { ADDON_CATALOG } from '../../src/lib/plans.ts';
 import type { ContractAcceptance, OrganizationSubscription, StoreTenant } from '../../src/types/domain.ts';
@@ -1427,4 +1427,12 @@ test('CTR-53: com a contratação fechada, a loja não compra módulo; desligar 
   }
   assert.equal((await readAll(`organizations/${organizationId}/invoices`)).length, before, 'nenhuma cobrança nova');
   assert.equal((await change(-1)).status, 200);
+});
+
+test('CTR-54: o termo manda a loja pedir ao contador que verifique a comunicação com a SEFAZ', async () => {
+  const clause = TERMS_TEXT.split('\n').find((line) => line.startsWith('13.12.')) || '';
+  assert.match(clause, /deve pedir ao contador que verifique a comunicação com a SEFAZ/);
+  assert.match(clause, /Testar conexão com a SEFAZ/, 'aponta o botão que existe no Hub Fiscal');
+  assert.match(clause, /QR Code/);
+  assert.match(clause, /não tira a nossa obrigação de corrigir/, 'a loja não assume falha do sistema');
 });

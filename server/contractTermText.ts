@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2026-12-v4';
+export const TERMS_VERSION = '2027-01-v5';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -58,7 +58,7 @@ Leia com atenção. Estes pontos limitam direitos ou geram cobrança:
 - **Depois dos 7 dias, o plano mensal não devolve o mês em curso. O plano anual devolve os meses inteiros não usados (cláusula 8).**
 - **Mudar de plano começa um período novo. Os dias já pagos do plano anterior viram dias do novo (cláusula 11).**
 - **Ao atingir o limite mensal de notas, a emissão para (cláusula 2).**
-- **Os dados fiscais são da loja e devem ser conferidos com o contador (cláusula 13).**
+- **Os dados fiscais são da loja e devem ser conferidos com o contador, que também verifica a comunicação com a SEFAZ (cláusula 13).**
 - **Há notas que o sistema não emite (cláusula 14).**
 - **Nossa responsabilidade tem um limite em dinheiro, com exceções (cláusula 17).**
 ## 1. Quem são as partes
@@ -171,6 +171,7 @@ f) se suspeitar de vazamento, peça à certificadora para cancelar o certificado
 13.9. **Guarde também uma cópia dos arquivos XML fora do sistema. O dever de guardar é da loja, pelo prazo da lei. Em regra, são pelo menos 5 anos.**
 13.10. Nos produtos controlados, cabe à loja conferir a receita, preencher o registro e enviar os relatórios aos órgãos. O sistema não envia esses relatórios.
 13.11. Na loja virtual, cabe à loja responder por produtos, preços, estoque, entrega, troca e atendimento aos clientes dela. O dinheiro das vendas vai direto para a conta da loja na empresa de pagamento que ela contratou. Nós não recebemos esse dinheiro.
+13.12. **Antes da primeira nota com valor fiscal, a loja deve pedir ao contador que verifique a comunicação com a SEFAZ.** O contador confere o credenciamento da loja, o resultado do botão "Testar conexão com a SEFAZ", no Hub Fiscal, e uma nota emitida no ambiente de testes: ela precisa ser autorizada, e o QR Code da NFC-e precisa abrir a consulta no site da SEFAZ. **Se trocar o certificado, o CNPJ, o estado ou o regime de impostos, a loja deve pedir nova verificação.** Nesse caso, bastam o credenciamento, o botão e a conferência da primeira nota emitida depois da troca. Essa verificação não tira a nossa obrigação de corrigir as falhas do sistema (cláusula 15.3).
 ## 14. Limites do serviço fiscal
 14.1. A emissão de notas depende do plano, do certificado A1 válido e do credenciamento da loja nos órgãos do Fisco.
 14.2. **Hoje o sistema não faz:**
