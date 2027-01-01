@@ -672,7 +672,7 @@ export class PaymentOrchestrator {
       ...(payerDocument ? { payerDocument } : {}),
       description: `Pedido ${orderNumber} — ${runtime.storeName}`,
       webhookUrl: buildWebhookUrl(input.originUrl, runtime.providerId, input.storeId),
-      returnUrl: `${input.originUrl.replace(/\/+$/, '')}/?loja=${encodeURIComponent(input.storeId)}&pedido=${encodeURIComponent(order.id)}`,
+      returnUrl: `${(process.env.APP_URL || input.originUrl || 'http://localhost:3000').replace(/\/+$/, '')}/?loja=${encodeURIComponent(input.storeId)}&pedido=${encodeURIComponent(order.id)}`,
     });
 
     const intentDoc: StoredPaymentIntent = {
@@ -782,7 +782,7 @@ export class PaymentOrchestrator {
       ...(payerDocument && isValidCpfOrCnpj(payerDocument) ? { payerDocument } : {}),
       description: `Venda PDV ${reference} — ${runtime.storeName}`,
       webhookUrl: buildWebhookUrl(input.originUrl, runtime.providerId, input.storeId),
-      returnUrl: input.originUrl,
+      returnUrl: (process.env.APP_URL || input.originUrl || 'http://localhost:3000').replace(/\/+$/, ''),
     });
 
     const intentDoc: StoredPaymentIntent = {

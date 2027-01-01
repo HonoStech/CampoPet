@@ -7,11 +7,12 @@ import { parseStoreIdFromUrl } from '../src/lib/storeLink.ts';
 const resolvedPages = new Map<string, string | null>();
 
 export function sendPage(res: Response, distDir: string, name = 'index.html'): void {
+  const isProd = process.env.NODE_ENV === 'production';
   const key = `${distDir}::${name}`;
-  let file = resolvedPages.get(key);
+  let file = isProd ? resolvedPages.get(key) : undefined;
   if (file === undefined) {
     file = [name, 'index.html'].map((page) => path.join(distDir, page)).find((page) => fs.existsSync(page)) ?? null;
-    if (file || process.env.NODE_ENV === 'production') {
+    if (isProd) {
       resolvedPages.set(key, file);
     }
   }
