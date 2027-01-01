@@ -115,6 +115,26 @@ test('EST-05: apagar os dados de um cliente sai em partes e leva o que foi cadas
   assert.deepEqual([sizes, stored], [[400, 400, 201, 1], []]);
 });
 
+test('EST-07: o cadastro é anonimizado junto com a última parte, para uma falha não deixar o cliente só com o nome', async () => {
+  const eraseWith = async (count: number, failAt = 0) => {
+    const stored = Array.from({ length: count }, (_, i) => ({ id: `a${i}` }));
+    const customer = { isAnonymized: false };
+    let batches = 0;
+    const run = eraseAll(async () => stored.slice(0, MAX_BATCH_DELETES), async (part, isLast) => {
+      batches += 1;
+      if (batches === failAt) throw new Error('sem conexão');
+      stored.splice(0, part.length);
+      if (isLast) customer.isAnonymized = true;
+    });
+    await (failAt ? assert.rejects(run) : run);
+    return [stored.length, customer.isAnonymized, batches];
+  };
+  assert.deepEqual(await eraseWith(3, 1), [3, false, 1], 'falhou: nada saiu, nem o cadastro nem os animais');
+  assert.deepEqual(await eraseWith(3), [0, true, 1], 'cadastro comum: tudo de uma vez');
+  assert.deepEqual(await eraseWith(0), [0, true, 1], 'sem animais, o cadastro também é anonimizado');
+  assert.deepEqual(await eraseWith(MAX_BATCH_DELETES), [0, true, 2]);
+});
+
 test('EST-06: se a exclusão parar no meio, a tela não mostra mais o que já foi apagado', async () => {
   const stored = Array.from({ length: 500 }, (_, i) => ({ id: `a${i}` }));
   let shown = [...stored];
