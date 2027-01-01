@@ -16,3 +16,11 @@ export function closingNote(actorName: string, unsentSales: OutboxTransactionRec
   if (unsentSales.length === 0) return checkedBy;
   return `Fechado com ${unsentSales.length} ${unsentSales.length === 1 ? 'venda não enviada' : 'vendas não enviadas'} (${formatBRL(unsentCashBrl(unsentSales))} em dinheiro). ${checkedBy}`;
 }
+
+/** Quem pede enquanto outro envio está em andamento espera o mesmo envio, em vez de seguir sem ele. */
+export function joinRun(running: { current: Promise<void> | null }, run: () => Promise<void>): Promise<void> {
+  running.current ??= run().finally(() => {
+    running.current = null;
+  });
+  return running.current;
+}
