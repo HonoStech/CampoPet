@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { refreshProblem } from '../lib/afterSave.ts';
-import { anonymizedCustomer, anonymizeWarning, inParts, MAX_BATCH_DELETES } from '../lib/customerPrivacy.ts';
+import { anonymizedCustomer, anonymizeWarning, eraseAll, MAX_BATCH_DELETES, withoutErased } from '../lib/customerPrivacy.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { formatDocument } from '../lib/fiscalIdentifiers.ts';
@@ -496,25 +496,21 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     setDetailError(null);
     try {
       const customerRef = doc(db, 'stores', storeId, 'customers', c.id);
-      const lists = await Promise.all(
-        ['animals', 'ruralProperties'].map((name) =>
-          trackedGetDocs(query(collection(customerRef, name)), { module: 'CustomersView', logicalPath: `stores/{storeId}/customers/{id}/${name}` }),
-        ),
-      );
-      const refs = lists.flatMap(({ docs }) => docs.map(({ ref }) => ref));
       // O cadastro muda por último: se uma parte falhar, dá para repetir.
-      for (const part of inParts(refs, MAX_BATCH_DELETES)) {
-        const deletes = writeBatch(db);
-        for (const ref of part) deletes.delete(ref);
-        await deletes.commit();
+      for (const name of ['animals', 'ruralProperties']) {
+        await eraseAll(
+          async () =>
+            (await trackedGetDocs(query(collection(customerRef, name), limit(MAX_BATCH_DELETES)), { module: 'CustomersView', logicalPath: `stores/{storeId}/customers/{id}/${name}` })).docs,
+          async (docs) => {
+            const batch = writeBatch(db);
+            for (const { ref } of docs) batch.delete(ref);
+            await batch.commit();
+            setAnimals((prev) => withoutErased(prev, docs));
+            setProperties((prev) => withoutErased(prev, docs));
+          },
+        );
       }
-      const batch = writeBatch(db);
-      batch.update(customerRef, { ...anonymizedCustomer(c.id), updatedAt: serverTimestamp() });
-      await batch.commit();
-      if (selectedIdRef.current === c.id) {
-        setAnimals([]);
-        setProperties([]);
-      }
+      await updateDoc(customerRef, { ...anonymizedCustomer(c.id), updatedAt: serverTimestamp() });
       setNotice(`Dados pessoais do cliente apagados do cadastro.${await refreshProblem(onRefresh)}`);
     } catch (err) {
       setDetailError(classifyError(err).userMessage);

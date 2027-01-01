@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { ArrowLeft, RefreshCw, Store } from 'lucide-react';
 import {
@@ -49,7 +49,7 @@ export const PublicStorefrontShell: React.FC<PublicStorefrontShellProps> = ({
   const [own, setOwn] = useState<OwnRecords | null>(null);
   // Ao trocar de conta, os pedidos da anterior somem na hora.
   const mine = own?.uid === uid ? own : null;
-  const startOwnLoad = useRef(latestOnly()).current;
+  const [startOwnLoad] = useState(latestOnly);
 
   const loadCatalog = useCallback(async (fresh = false) => {
     setLoading(true);
