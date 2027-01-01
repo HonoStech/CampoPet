@@ -21,6 +21,8 @@ export function CloseRegisterForm({ session, unsentSales, isBusy, onClose }: Clo
   const saleIds = unsentSales.map((sale) => sale.clientTransactionId);
   // A confirmação vale só para as vendas que estavam na tela.
   const key = saleIds.join(' ');
+  // Sem venda parada, a confirmação antiga perde a validade: se a mesma venda voltar, a pergunta volta.
+  if (!key && acceptedKey) setAcceptedKey('');
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -38,7 +40,7 @@ export function CloseRegisterForm({ session, unsentSales, isBusy, onClose }: Clo
       <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 text-xs dark:border-[#323A27] dark:bg-[#141710]">
         <p className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">Esperado em dinheiro: {formatBRL(session.expectedCashBrl)}</p>
         <p className="mt-1 text-[#4E5C2E] dark:text-[#B4BEA3]">
-          Total vendido no turno: {formatBRL(session.totalSalesBrl)} ({session.salesCount} vendas)
+          Total vendido no turno: {formatBRL(session.totalSalesBrl)} ({countLabel(session.salesCount, 'venda', 'vendas')})
         </p>
       </div>
       {unsentSales.length > 0 && (
@@ -46,7 +48,7 @@ export function CloseRegisterForm({ session, unsentSales, isBusy, onClose }: Clo
           <p className="font-semibold">
             {countLabel(unsentSales.length, 'venda deste caixa ainda não foi enviada', 'vendas deste caixa ainda não foram enviadas')}: {formatBRL(unsentCashBrl(unsentSales))} em dinheiro.
           </p>
-          <p>Envie antes de fechar, em “Vendas a enviar”. Se fechar agora, esse dinheiro aparece como sobra, e as vendas entram no próximo caixa.</p>
+          <p>O caixa continua aberto. Envie antes de fechar, em “Vendas a enviar”. Se fechar agora, esse dinheiro aparece como sobra, e as vendas entram no próximo caixa.</p>
           <label className="flex items-start gap-2">
             <input type="checkbox" required checked={acceptedKey === key} onChange={(e) => setAcceptedKey(e.target.checked ? key : '')} className="mt-0.5" />
             Quero fechar assim mesmo. Isso fica anotado no caixa.
