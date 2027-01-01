@@ -41,7 +41,7 @@ test('CXR-17: o fechamento com venda sem enviar fica escrito no caixa, mesmo com
 });
 
 test('CXR-18: o fechamento espera o envio que já está em andamento, sem começar outro', async () => {
-  const running: { current: Promise<void> | null } = { current: null };
+  const running: Parameters<typeof joinRun>[0] = { current: null };
   let finish = () => {};
   let runs = 0;
   const send = () => {
@@ -65,4 +65,22 @@ test('CXR-18: o fechamento espera o envio que já está em andamento, sem começ
 test('CXR-19: uma venda só aparece no singular', () => {
   assert.match(form([], 1), /\(1 venda\)/);
   assert.match(form([]), /\(3 vendas\)/);
+});
+
+test('CXR-20: o envio pedido depois de abrir o caixa não se perde no que começou antes', async () => {
+  const running: Parameters<typeof joinRun>[0] = { current: null };
+  const steps: string[] = [];
+  let finish = () => {};
+  const beforeOpening = () => {
+    steps.push('sem caixa');
+    return new Promise<void>((_, reject) => (finish = () => reject(new Error('falhou'))));
+  };
+  const afterOpening = async () => void steps.push('com caixa');
+  const first = assert.rejects(joinRun(running, beforeOpening));
+  const second = joinRun(running, afterOpening);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(steps, ['sem caixa'], 'um envio de cada vez');
+  finish();
+  await Promise.all([first, second]);
+  assert.deepEqual(steps, ['sem caixa', 'com caixa']);
 });

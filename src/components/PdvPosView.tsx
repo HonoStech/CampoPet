@@ -376,7 +376,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     if (problem) setFeedback((shown) => (shown ?? '') + problem);
   }, [onRefresh]);
 
-  const outboxSyncRef = useRef<Promise<void> | null>(null);
+  const outboxSyncRef = useRef<Parameters<typeof joinRun>[0]['current']>(null);
   const sendOutbox = useCallback(async () => {
     if (!storeId || readOnly || publicDemo || !navigator.onLine || simulatedOffline) return;
     let syncedCount = 0;
