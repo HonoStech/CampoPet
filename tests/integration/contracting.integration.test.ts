@@ -1891,6 +1891,16 @@ test('CTR-84: tela desatualizada: "pagar de outro jeito" não cancela nem cobra 
   assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, undefined);
 });
 
+test('CTR-85: vencimento adiado sem pagar a renovação (adicional removido) não impede "pagar de outro jeito"', async (t) => {
+  const { organizationId, storeId, invoiceId } = await annualStore(t);
+  at(t, '2028-02-01T18:00:00Z');
+  await declineRenewal(invoiceId);
+  // A tela mostrava um vencimento anterior ao gravado, e a recusa continua: não houve renovação paga.
+  const res = await post('/api/billing/cancel-recurrence', visitor, { storeId, seenPeriodEnd: '2028-01-31' });
+  assert.equal(res.json?.isRecurrenceKept, undefined, res.text);
+  assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, 'cancelled');
+});
+
 test('CTR-78: a nova tentativa no cartão antigo deu certo: o pedido em aberto fecha, e só um é cobrado', async (t) => {
   const { organizationId, storeId, invoiceId } = await annualStore(t);
   at(t, '2028-02-03T18:00:00Z');
