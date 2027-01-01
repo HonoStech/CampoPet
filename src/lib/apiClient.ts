@@ -488,8 +488,11 @@ export function withdrawPurchaseViaServer(storeId: string, invoiceId: string): P
 }
 
 /** `renewedUntil` vem quando o Mercado Pago já tinha cobrado a renovação. */
-export function stopAutomaticChargeViaServer(storeId: string): Promise<{ ok: boolean; renewedUntil?: string }> {
-  return apiFetch('/api/billing/cancel-recurrence', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId } });
+export function stopAutomaticChargeViaServer(
+  storeId: string,
+  seenPeriodEnd?: string,
+): Promise<{ ok: boolean; renewedUntil?: string; isRecurrenceKept?: boolean }> {
+  return apiFetch('/api/billing/cancel-recurrence', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId, seenPeriodEnd } });
 }
 
 /** Encerra o plano anual. Com `preview`, só mostra até quando vai o acesso e quanto volta. */

@@ -261,8 +261,9 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   });
 
   route('post', '/api/billing/cancel-recurrence', async (req, correlationId) => {
-    const { organization } = await requireOwner(req, correlationId, String(bodyOf(req).storeId || ''));
-    return stopAutomaticCharge(organization.id, correlationId);
+    const { storeId, seenPeriodEnd } = bodyOf(req);
+    const { organization } = await requireOwner(req, correlationId, String(storeId || ''));
+    return stopAutomaticCharge(organization.id, correlationId, typeof seenPeriodEnd === 'string' ? seenPeriodEnd : undefined);
   });
 
   route('post', '/api/billing/end-annual', async (req, correlationId) => {

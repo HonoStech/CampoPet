@@ -1879,6 +1879,18 @@ test('CTR-77: o cartão antigo já tinha sido cobrado: cancelar conta o pagament
   assert.doesNotMatch(text, /cobrança automática/, 'cancelada, não anuncia cobrança');
 });
 
+test('CTR-84: tela desatualizada: "pagar de outro jeito" não cancela nem cobra de novo o plano que já renovou', async (t) => {
+  const { organizationId, storeId, invoiceId } = await annualStore(t);
+  at(t, '2028-02-01T18:00:00Z');
+  await declineRenewal(invoiceId);
+  const seenPeriodEnd = (await subscriptionOf(organizationId)).currentPeriodEnd;
+  await notice('payment', mp.pay(invoiceId, { payment_type_id: 'credit_card' }).id);
+
+  const res = await post('/api/billing/cancel-recurrence', visitor, { storeId, seenPeriodEnd });
+  assert.deepEqual([res.json?.renewedUntil, res.json?.isRecurrenceKept], ['2029-02-01', true], res.text);
+  assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, undefined);
+});
+
 test('CTR-78: a nova tentativa no cartão antigo deu certo: o pedido em aberto fecha, e só um é cobrado', async (t) => {
   const { organizationId, storeId, invoiceId } = await annualStore(t);
   at(t, '2028-02-03T18:00:00Z');

@@ -237,10 +237,16 @@ async function readSubscription(organizationId: string): Promise<OrganizationSub
 
 /**
  * Para a cobrança automática no cartão. O período já pago continua valendo até o fim. Devolve o novo vencimento quando o
- * Mercado Pago já tinha cobrado a renovação.
+ * Mercado Pago já tinha cobrado a renovação. Com `seenPeriodEnd` (o vencimento que a tela mostrava ao pedir para pagar de
+ * outro jeito), a cobrança que já renovou continua ligada: não há o que pagar de novo.
  */
-export async function stopAutomaticCharge(organizationId: string, correlationId: string): Promise<{ renewedUntil?: string }> {
+export async function stopAutomaticCharge(
+  organizationId: string,
+  correlationId: string,
+  seenPeriodEnd?: string,
+): Promise<{ renewedUntil?: string; isRecurrenceKept?: boolean }> {
   const { mpPreapprovalId, ...sub } = await readSubscription(organizationId);
+  if (seenPeriodEnd && sub.currentPeriodEnd > seenPeriodEnd) return { renewedUntil: sub.currentPeriodEnd, isRecurrenceKept: true };
   if (!mpPreapprovalId || !hasActiveRecurrence({ ...sub, mpPreapprovalId })) {
     throw new PaymentError(409, 'NO_AUTOMATIC_CHARGE', 'Não há cobrança automática ativa nesta assinatura.');
   }
