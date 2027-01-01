@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ProductBatch, ProductVariant } from '../../types/domain.ts';
 import { refreshProblem } from '../afterSave.ts';
-import { anonymizedCustomer, anonymizeWarning, inParts, MAX_BATCH_DELETES } from '../customerPrivacy.ts';
+import { anonymizedCustomer, anonymizeWarning, eraseAll, MAX_BATCH_DELETES, withoutErased } from '../customerPrivacy.ts';
 import { messageOrDenied } from '../errorHandling.ts';
 import { bagOpeningProblem } from '../fefoEngine.ts';
 import { expiredStockCostBrl, isCountable, nextPackagingCodes } from '../packaging.ts';
@@ -104,10 +104,25 @@ test('EST-04: a falha ao salvar a validade só fala em permissão quando é isso
   assert.match(messageOrDenied(new Error('Failed to fetch'), denied), /conexão/);
 });
 
-test('EST-05: apagar os dados de um cliente com muitos registros cabe no limite de gravações do banco', () => {
-  const ids = Array.from({ length: 1001 }, (_, i) => i);
-  const parts = inParts(ids, MAX_BATCH_DELETES);
-  assert.deepEqual(parts.map((part) => part.length), [400, 400, 201]);
-  assert.deepEqual(parts.flat(), ids);
-  assert.deepEqual(inParts([], MAX_BATCH_DELETES), []);
+test('EST-05: apagar os dados de um cliente sai em partes e leva o que foi cadastrado no meio do caminho', async () => {
+  const stored = Array.from({ length: 1001 }, (_, i) => ({ id: `a${i}` }));
+  const sizes: number[] = [];
+  await eraseAll(async () => stored.slice(0, MAX_BATCH_DELETES), async (part) => {
+    sizes.push(part.length);
+    stored.splice(0, part.length);
+    if (sizes.length === 3) stored.push({ id: 'novo' });
+  });
+  assert.deepEqual([sizes, stored], [[400, 400, 201, 1], []]);
+});
+
+test('EST-06: se a exclusão parar no meio, a tela não mostra mais o que já foi apagado', async () => {
+  const stored = Array.from({ length: 500 }, (_, i) => ({ id: `a${i}` }));
+  let shown = [...stored];
+  await assert.rejects(eraseAll(async () => stored.slice(0, MAX_BATCH_DELETES), async (part) => {
+    if (part.length < MAX_BATCH_DELETES) throw new Error('sem conexão');
+    stored.splice(0, part.length);
+    shown = withoutErased(shown, part);
+  }));
+  assert.deepEqual(shown, stored);
+  assert.equal(shown.length, 100);
 });

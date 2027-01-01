@@ -31,5 +31,13 @@ export function anonymizeWarning({ name, creditBalance }: Pick<Customer, 'name' 
 /** O Firestore aceita até 500 gravações de uma vez. */
 export const MAX_BATCH_DELETES = 400;
 
-export const inParts = <T>(items: T[], size: number): T[][] =>
-  Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
+/** Apaga em partes e lê de novo até não sobrar nada: o que outra pessoa cadastrar no meio do caminho também sai. */
+export async function eraseAll<T>(readPart: () => Promise<T[]>, erasePart: (part: T[]) => Promise<void>): Promise<void> {
+  for (let part = await readPart(); part.length > 0; part = await readPart()) await erasePart(part);
+}
+
+/** Tira da tela o que já saiu do banco. */
+export function withoutErased<T extends { id: string }>(items: T[], erased: Array<{ id: string }>): T[] {
+  const ids = new Set(erased.map(({ id }) => id));
+  return items.filter(({ id }) => !ids.has(id));
+}
