@@ -27,7 +27,7 @@ import {
 import { invalidateStoreCatalogCache } from '../lib/catalogCache.ts';
 import { bagOpeningProblem, isLotSellable, roundQty3 } from '../lib/fefoEngine.ts';
 import { refreshProblem } from '../lib/afterSave.ts';
-import { classifyError } from '../lib/errorHandling.ts';
+import { classifyError, messageOrDenied } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { trackedRunTransaction } from '../lib/queryMetrics.ts';
 import { isCountable } from '../lib/packaging.ts';
@@ -928,8 +928,8 @@ export const StockView: React.FC<StockViewProps> = ({
       setExpiryEdit(null);
       setFeedback(`Validade do lote ${b.batchCode} registrada: ${formatDateBR(expiresAt)}.`);
       await refreshList();
-    } catch {
-      setErrorMsg('Não foi possível salvar a validade. Só o dono da loja pode alterá-la.');
+    } catch (err) {
+      setErrorMsg(messageOrDenied(err, 'Não foi possível salvar a validade. Só o dono da loja pode alterá-la.'));
     } finally {
       setSaving(false);
     }

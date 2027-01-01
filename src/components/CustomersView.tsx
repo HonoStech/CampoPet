@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { refreshProblem } from '../lib/afterSave.ts';
-import { anonymizedCustomer, anonymizeWarning } from '../lib/customerPrivacy.ts';
+import { anonymizedCustomer, anonymizeWarning, inParts, MAX_BATCH_DELETES } from '../lib/customerPrivacy.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { db } from '../lib/firebase.ts';
 import { formatDocument } from '../lib/fiscalIdentifiers.ts';
@@ -501,8 +501,14 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           trackedGetDocs(query(collection(customerRef, name)), { module: 'CustomersView', logicalPath: `stores/{storeId}/customers/{id}/${name}` }),
         ),
       );
+      const refs = lists.flatMap(({ docs }) => docs.map(({ ref }) => ref));
+      // O cadastro muda por último: se uma parte falhar, dá para repetir.
+      for (const part of inParts(refs, MAX_BATCH_DELETES)) {
+        const deletes = writeBatch(db);
+        for (const ref of part) deletes.delete(ref);
+        await deletes.commit();
+      }
       const batch = writeBatch(db);
-      for (const { docs } of lists) for (const { ref } of docs) batch.delete(ref);
       batch.update(customerRef, { ...anonymizedCustomer(c.id), updatedAt: serverTimestamp() });
       await batch.commit();
       if (selectedIdRef.current === c.id) {

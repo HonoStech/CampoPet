@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ProductBatch, ProductVariant } from '../../types/domain.ts';
 import { refreshProblem } from '../afterSave.ts';
-import { anonymizedCustomer, anonymizeWarning } from '../customerPrivacy.ts';
+import { anonymizedCustomer, anonymizeWarning, inParts, MAX_BATCH_DELETES } from '../customerPrivacy.ts';
+import { messageOrDenied } from '../errorHandling.ts';
 import { bagOpeningProblem } from '../fefoEngine.ts';
 import { expiredStockCostBrl, isCountable, nextPackagingCodes } from '../packaging.ts';
 import { PUBLIC_DEMO_VARIANTS } from '../publicDemoFixtures.ts';
@@ -95,4 +96,18 @@ test('a lista que não atualiza depois de salvar não vira erro do salvamento', 
 test('o botão que testa a etiqueta na demonstração acha um produto a granel dela', () => {
   assert.deepEqual(read(sampleScaleLabel(PUBLIC_DEMO_VARIANTS) ?? '', PUBLIC_DEMO_VARIANTS), ['var_racao_granel', 2.5, false]);
   assert.equal(sampleScaleLabel([variant('SEM-CODIGO')]), null);
+});
+
+test('EST-04: a falha ao salvar a validade só fala em permissão quando é isso mesmo', () => {
+  const denied = 'Só o dono da loja pode alterá-la.';
+  assert.equal(messageOrDenied({ code: 'permission-denied' }, denied), denied);
+  assert.match(messageOrDenied(new Error('Failed to fetch'), denied), /conexão/);
+});
+
+test('EST-05: apagar os dados de um cliente com muitos registros cabe no limite de gravações do banco', () => {
+  const ids = Array.from({ length: 1001 }, (_, i) => i);
+  const parts = inParts(ids, MAX_BATCH_DELETES);
+  assert.deepEqual(parts.map((part) => part.length), [400, 400, 201]);
+  assert.deepEqual(parts.flat(), ids);
+  assert.deepEqual(inParts([], MAX_BATCH_DELETES), []);
 });
