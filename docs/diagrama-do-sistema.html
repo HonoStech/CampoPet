@@ -173,10 +173,10 @@ td s{display:inline-block;width:16px;height:2px;background:light-dark(#a9ae93,#5
 </div></section>
 
 <footer class="band top"><div class="in">
-  <h2>Situação em 30/12/2026</h2>
+  <h2>Situação em 01/01/2027</h2>
   <div class="num">
     <div><b>117</b><span>rotas no servidor</span></div>
-    <div><b>826</b><span>testes automáticos passando</span></div>
+    <div><b>835</b><span>testes automáticos passando</span></div>
     <div><b>28</b><span>testes das regras do banco passando</span></div>
     <div><b>1,7 s</b><span>para o link da loja ficar pronto no celular, contra 5,2 s antes. A entrada leva 1,6 s, contra 4,6 s (medido em 29/12, celular simulado, internet de 1,6 Mb/s)</span></div>
   </div>
@@ -199,7 +199,8 @@ const flows=[
   ['Servidor','Calcula o total e separa o estoque.','sis'],
   ['Banco da loja','Recebe o pagamento e avisa o sistema.','ext'],
   ['Servidor','Confere o valor e marca o pedido como pago.','sis'],
-  ['Loja','Prepara, entrega e emite a nota.']]],
+  ['Loja','Prepara, entrega e emite a nota.']],
+  'Sem pagamento em 2 dias, o pedido é cancelado e os produtos voltam ao estoque. O boleto espera mais 3 dias pelo banco.'],
  ['Fiado, da venda ao recebimento','O caixa recebe a conta sem abrir o financeiro.',[
   ['Caixa','Escolhe o cliente e vende no fiado.'],
   ['Servidor','Confere o limite do cliente e abre a conta a receber.','sis'],
@@ -228,6 +229,8 @@ const perm=[
  ['Fiado',1,1,'só baixa',0],
  ['Financeiro e clientes',1,1,0,0],
  ['Cadastrar produto e mudar preço',1,1,0,0],
+ ['Mudar o custo do produto',1,0,0,0],
+ ['Dar desconto na venda','até 30%','até 30%','até 5%',0],
  ['Cancelar, corrigir e devolver nota',1,1,0,0],
  ['Registrar venda com receita',1,1,0,0],
  ['Cuidar da equipe',1,'caixa e estoque',0,0],
