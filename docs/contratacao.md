@@ -1,6 +1,13 @@
 # Contratação pelo site
 
-A loja nova escolhe o plano, preenche os dados da empresa, aceita os termos e paga no Checkout Pro do Mercado Pago. A loja só é criada depois que o pagamento é confirmado. Quem já usa o sistema contrata, renova, desiste e cancela em **Meu Plano & Uso**.
+A loja nova escolhe o plano, preenche os dados da empresa, aceita os termos e paga no Mercado Pago. A loja só é criada depois que o primeiro pagamento é aprovado. Quem já usa o sistema contrata, renova, desiste e cancela em **Meu Plano & Uso**.
+
+O período escolhido define a forma de pagamento, e quem decide é o servidor (`paymentMethodFor`, em `src/lib/contracting.ts`):
+
+- **Mensal**: o cliente paga cada mês no Checkout Pro. Nada é cobrado sozinho.
+- **Anual**: cobrança automática do Mercado Pago (`/preapproval`), com o valor dos 12 meses cobrado de uma vez e de novo a cada 12 meses. O cliente informa o e-mail da conta do Mercado Pago e autoriza a cobrança na página deles. Lá ele pode escolher outro meio além do cartão, como o saldo da conta: esse tipo de assinatura não aceita só cartão.
+
+Autorizar não libera o plano: só a primeira cobrança aprovada libera. O Mercado Pago cobra 12 meses depois da última cobrança, e esse dia pode ser antes do vencimento da loja. O aviso de 30 dias e **Meu Plano & Uso** mostram o dia da cobrança (`nextChargeOn`). Quem já tinha a cobrança automática mensal, ou o anual pago de uma vez, segue com o que aceitou até o fim, até cancelar ou até contratar de novo.
 
 A contratação nasce fechada. Enquanto está fechada:
 
@@ -15,7 +22,7 @@ A contratação nasce fechada. Enquanto está fechada:
 4. **Login do Google**: no console do Firebase, em *Authentication*, autorize o domínio do site. Sem isso ninguém consegue entrar para contratar.
 5. **No sistema**: entre como administrador geral e abra a aba **Contratação e cobrança**. Preencha os dados da empresa que presta o serviço, leia o contrato, marque as confirmações e abra a contratação. O sistema não abre enquanto faltar um item.
 
-Antes de divulgar, contrate o plano mais barato de verdade, com outra conta e um CNPJ seu que ainda não tenha loja no sistema, confira se a loja foi criada e desista em **Meu Plano & Uso**: o valor volta. É a única forma de provar o caminho inteiro com o Mercado Pago real.
+Antes de divulgar, contrate de verdade o plano mais barato no mensal e, depois, no anual, com outra conta e um CNPJ seu que ainda não tenha loja no sistema, confira se a loja foi criada e desista em **Meu Plano & Uso**: o valor volta. No anual, confira também no painel do Mercado Pago se a assinatura ficou cancelada. É a única forma de provar o caminho inteiro com o Mercado Pago real.
 
 Peça a um advogado que leia os termos antes de abrir. O texto está em `server/contractTermText.ts`. Ao mudar uma palavra, mude também `TERMS_VERSION`: quem já aceitou continua com a cópia que aceitou, e a próxima compra pede um aceite novo.
 
@@ -24,8 +31,8 @@ Peça a um advogado que leia os termos antes de abrir. O texto está em `server/
 Os preços dos planos e dos adicionais ficam em `src/lib/plans.ts`. O valor novo vale para quem contratar depois da publicação. Quem já contratou:
 
 - paga o valor combinado até o fim do período, mesmo que mude os adicionais no meio dele;
-- no pagamento único, vê o valor novo ao renovar e aceita os termos de novo antes de pagar;
-- no cartão com cobrança automática, continua no valor autorizado até trocar um adicional ou aceitar um contrato novo.
+- no plano mensal, vê o valor novo ao renovar e aceita os termos de novo antes de pagar;
+- na cobrança automática do anual, continua no valor autorizado até trocar um adicional ou aceitar um contrato novo.
 
 ## O que fica gravado
 
@@ -54,6 +61,11 @@ O sistema não envia e-mail. Estes avisos são feitos por você, pelo contato qu
 | Situação | O que o sistema faz |
 | --- | --- |
 | O aviso do Mercado Pago não chega | Confere os pagamentos em aberto a cada 10 minutos |
+| O cliente autoriza o anual e a primeira cobrança é recusada | Não libera o plano. O Mercado Pago tenta de novo por até 10 dias. Depois, o servidor fecha o pedido e cancela a cobrança automática |
+| A cobrança da renovação anual é recusada | A tela avisa, e o Mercado Pago tenta de novo por até 10 dias. Em **Pagar com outro cartão**, o sistema cancela a cobrança antiga no Mercado Pago e só então abre o pedido novo |
+| O cartão antigo é cobrado com um pedido de plano em aberto | O plano anual é renovado, e o pedido em aberto fecha, para a loja não pagar duas vezes |
+| O aviso da renovação anual não chega | No dia seguinte ao da cobrança, o servidor procura o pagamento no Mercado Pago, e repete todo dia até achar |
+| O Mercado Pago recusa uma devolução com mais de 180 dias | É o prazo deles. A pendência continua aberta, com o aviso para você devolver por Pix ou transferência |
 | O link vence sem pagamento | Fecha o pedido. Um pagamento atrasado vira uma devolução para o administrador geral confirmar |
 | O CNPJ ganhou outra loja durante o pagamento | Não cria a loja, e a devolução espera a confirmação do administrador geral |
 | A pessoa desiste em 7 dias | Encerra o plano e pede a devolução ao Mercado Pago na hora. Sem saldo, tenta de novo a cada hora |

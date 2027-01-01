@@ -10,6 +10,7 @@ import {
   SYNTHETIC_TOKENS,
   type FiscalIntegrationHarness,
 } from './harness.ts';
+import { FieldValue } from 'firebase-admin/firestore';
 import { signedNotice } from './fakeMercadoPago.ts';
 import { installProviderStub, type ProviderStub } from './providerStub.ts';
 import { forgetContractingSettings } from '../../server/contractingSettings.ts';
@@ -95,7 +96,7 @@ function mpPayment(body: Record<string, unknown>, status = 200) {
 /** Lê o termo do plano pedido, aceita quando ele é novo e abre a cobrança. */
 async function checkout(extra: Record<string, unknown> = {}) {
   const body = { storeId: SYNTHETIC_STORE_1, targetPlanId: 'pro', billingCycle: 'monthly', paymentMethod: 'checkout_pro', ...extra };
-  const plan = encodeSelection({ planId: body.targetPlanId as PlanId, billingCycle: 'monthly', addons: sanitizeAddons(extra.addons, body.targetPlanId as PlanId) });
+  const plan = encodeSelection({ planId: body.targetPlanId as PlanId, billingCycle: body.billingCycle as 'monthly' | 'annual', addons: sanitizeAddons(extra.addons, body.targetPlanId as PlanId) });
   const asked = await h.request('GET', `/api/billing/terms?storeId=${SYNTHETIC_STORE_1}&plan=${plan}&method=${body.paymentMethod}`, { token: admin });
   const terms = asked.json?.terms as { hash: string; confirmations: string[] } | null | undefined;
   const acceptance = terms ? { termHash: terms.hash, confirmations: terms.confirmations.map(() => true), declaredName: 'Dona da Loja', jobTitle: 'Sócia' } : {};
@@ -310,6 +311,7 @@ function mpCard(id: string, answers: Record<string, Record<string, unknown>> = {
       return { status: 201, body: { id, init_point: 'https://www.mercadopago.com.br/subscriptions/checkout?x=1' } };
     }
     if (c.method === 'PUT') return { status: putStatus, body: { ...c.body } };
+    if (c.url.includes('/v1/payments/search')) return { status: 200, body: { results: [] } };
     const hit = Object.entries(answers).find(([path]) => c.url.endsWith(path));
     return hit ? { status: 200, body: hit[1] } : undefined;
   };
@@ -318,17 +320,23 @@ function mpCard(id: string, answers: Record<string, Record<string, unknown>> = {
 const event = (type: string, id: string | number) =>
   h.request('POST', '/api/webhooks/mercadopago', { headers: signedNotice(SECRET, String(id)), body: { type, data: { id } } });
 
+/**
+ * Cobrança automática de antes de o plano mensal ser pago só pelo cliente: a autorização já liberava o plano, e a fatura
+ * ficava em aberto até a primeira cobrança. O site não cria mais, mas quem já tem continua.
+ */
 async function subscribeByCard(preapprovalId: string, planId = 'pro') {
-  mpCard(preapprovalId);
-  stub.calls = [];
-  const res = await checkout({ targetPlanId: planId, paymentMethod: 'cartao_recorrente' });
-  assert.equal(res.status, 200, res.text);
-  const invoice = res.json?.invoice as { id: string; amountBrl: number };
-  const reference = (stub.calls[0].body as { external_reference: string }).external_reference;
+  const { invoice, reference } = await createLiveInvoice({ targetPlanId: planId });
+  const saved = h.db.doc(`organizations/${SYNTHETIC_ORG_1}/invoices/${invoice.id}`);
+  await saved.update({ paymentMethod: 'cartao_recorrente', mpPreapprovalId: preapprovalId });
+  const charge = { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl };
+  mpCard(preapprovalId, { '/v1/payments/1': charge });
+  assert.equal((await webhook(1)).status, 200);
+  const none = FieldValue.delete();
+  await saved.update({ status: 'pending', paidAt: none, paidAtMs: none, mpPaymentId: none, paidBy: none, chargeIds: none });
+  await h.db.doc('billingWebhooks/saas_v1_payments_1').delete();
   const authorized = { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: invoice.amountBrl } };
   mpCard(preapprovalId, { [`/preapproval/${preapprovalId}`]: authorized });
   stub.calls = [];
-  assert.equal((await event('subscription_preapproval', preapprovalId)).status, 200);
   return { invoice, reference };
 }
 
@@ -434,18 +442,18 @@ test('SAAS-19: trocar de plano cancela a recorrência antiga e repete se o Merca
   await subscribeByCard('pre_old', 'starter');
   mpCard('pre_new');
   stub.calls = [];
-  const res = await checkout({ targetPlanId: 'pro', paymentMethod: 'cartao_recorrente' });
+  const res = await checkout({ targetPlanId: 'pro', billingCycle: 'annual' });
   const invoice = res.json?.invoice as { amountBrl: number };
   const reference = (stub.calls[0].body as { external_reference: string }).external_reference;
   const answers = {
-    '/preapproval/pre_new': { status: 'authorized', external_reference: reference, auto_recurring: { transaction_amount: invoice.amountBrl } },
+    '/v1/payments/9119': { status: 'approved', external_reference: reference, transaction_amount: invoice.amountBrl },
   };
   mpCard('pre_new', answers, 500);
-  assert.equal((await event('subscription_preapproval', 'pre_new')).status, 500, 'pede reenvio');
+  assert.equal((await event('payment', 9119)).status, 500, 'pede reenvio');
   assert.deepEqual([(await subscription()).planId, (await subscription()).preapprovalsToCancel], ['pro', ['pre_old']]);
   mpCard('pre_new', answers);
   stub.calls = [];
-  assert.equal((await event('subscription_preapproval', 'pre_new')).status, 200);
+  assert.equal((await event('payment', 9119)).status, 200);
   const puts = stub.calls.filter((c) => c.method === 'PUT');
   assert.deepEqual(puts.map((c) => [c.url, c.body]), [['https://api.mercadopago.com/preapproval/pre_old', { status: 'cancelled' }]]);
   const sub = await subscription();
@@ -540,7 +548,7 @@ test('SAAS-24: renovação, adicional e aviso repetido não reativam loja suspen
 
   await suspend();
   const replay = await event('subscription_preapproval', 'pre_card_24');
-  assert.deepEqual([replay.status, replay.json?.reason], [200, 'already_active'], replay.text);
+  assert.deepEqual([replay.status, replay.json?.reason], [200, 'card_authorized'], replay.text);
   assert.equal((await event('payment', 9124)).status, 200);
   assert.equal(await store(), 'suspended', 'o aviso repetido não muda a loja');
 

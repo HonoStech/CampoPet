@@ -22,6 +22,7 @@ import { encodeSelection, quotePlan, type PlanSelection } from '../../src/lib/co
 import { computeCnpjCheckDigits, formatCnpj } from '../../src/lib/fiscalIdentifiers.ts';
 import { FEATURE_TERMS, TERMS_TEXT } from '../../server/contractTermText.ts';
 import { computeEffectiveQuotas } from '../../src/lib/entitlements.ts';
+import { describePlanNotice } from '../../src/lib/planNotice.ts';
 import { ADDON_CATALOG } from '../../src/lib/plans.ts';
 import type { ContractAcceptance, OrganizationSubscription, StoreTenant } from '../../src/types/domain.ts';
 
@@ -135,15 +136,33 @@ const notice = (type: string, id: string, data: Json = {}) =>
 const view = async (contractId: string, token = visitor) =>
   (await h.request('GET', `/api/contracts/${contractId}`, { token })).json?.view as { contract: Json; payment: Json; hasPendingInvite: boolean };
 
+/** O comprador paga: no plano anual, autoriza a cobrança automática antes, e o Mercado Pago cobra em seguida. */
+async function payFirst(invoiceId: string) {
+  const recurrence = [...mp.preapprovals.values()].find((p) => p.external_reference === invoiceId);
+  if (recurrence) {
+    recurrence.status = 'authorized';
+    assert.equal((await notice('subscription_preapproval', recurrence.id)).status, 200);
+  }
+  const payment = mp.pay(invoiceId);
+  const answer = await notice('payment', payment.id);
+  assert.equal(answer.status, 200, answer.text);
+  return payment;
+}
+
+/** Plano anual comprado antes da cobrança automática: 12 meses pagos de uma vez, que vão até o fim sem renovar sozinhos. */
+async function payOnce(organizationId: string, invoiceId: string) {
+  const none = FieldValue.delete();
+  await h.db.doc(`organizations/${organizationId}/invoices/${invoiceId}`).update({ paymentMethod: 'checkout_pro', mpPreapprovalId: none, cardAuthorizedAt: none });
+  await h.db.doc(`organizations/${organizationId}/subscriptions/current`).update({ mpPreapprovalId: none });
+}
+
 /** Contrata, paga e devolve os dados da loja criada. */
 async function contractAndPay(selection: PlanSelection = ESSENTIAL, company: Json = {}) {
   const res = await contract(selection, { company });
   assert.equal(res.status, 200, res.text);
   const contractId = String(res.json?.contractId);
   const saved = (await read(`contracts/${contractId}`)) as Json;
-  const payment = mp.pay(String(saved.invoiceId));
-  const answer = await notice('payment', payment.id);
-  assert.equal(answer.status, 200, answer.text);
+  const payment = await payFirst(String(saved.invoiceId));
   const { organizationId, storeId, invoiceId } = saved as { organizationId: string; storeId: string; invoiceId: string };
   return { contractId, organizationId, storeId, invoiceId, payment };
 }
@@ -401,26 +420,29 @@ test('CTR-10: loja que já existe aceita o termo do plano novo uma vez e renova 
   await openContracting();
   const admin = SYNTHETIC_TOKENS.adminS1;
   const annual: PlanSelection = { ...ESSENTIAL, billingCycle: 'annual' };
-  const ask = async (method = 'checkout_pro') =>
-    (await h.request('GET', `/api/billing/terms?storeId=${SYNTHETIC_STORE_1}&plan=${encodeSelection(annual)}&method=${method}`, { token: admin })).json;
+  const ask = async (selection = annual) =>
+    (await h.request('GET', `/api/billing/terms?storeId=${SYNTHETIC_STORE_1}&plan=${encodeSelection(selection)}`, { token: admin })).json;
   const order = (extra: Json = {}) =>
     post('/api/billing/checkout', admin, { storeId: SYNTHETIC_STORE_1, targetPlanId: 'essential', billingCycle: 'annual', addons: {}, ...extra });
 
   assert.equal((await order()).json?.error, 'TERMS_CHANGED', 'sem ler o termo não paga');
   assert.equal((await post('/api/billing/checkout', SYNTHETIC_TOKENS.managerS1, { storeId: SYNTHETIC_STORE_1 })).status, 403);
   const terms = (await ask())?.terms as Terms;
-  assert.equal(((await ask('cartao_recorrente'))?.terms as Terms).confirmations.length, terms.confirmations.length + 1, 'o cartão pede a autorização da cobrança');
+  assert.equal(terms.confirmations.length, ((await ask({ ...ESSENTIAL, planId: 'pro' }))?.terms as Terms).confirmations.length + 1, 'o anual pede a autorização da cobrança');
 
   const first = await order(await acceptanceOf(terms));
   assert.equal(first.status, 200, first.text);
   const invoice = first.json?.invoice as { id: string; amountBrl: number };
   assert.equal(invoice.amountBrl, quotePlan(annual).chargeBrl);
-  const sent = mp.preferences.at(-1)?.body as { back_urls: { success: string } };
-  assert.equal(sent.back_urls.success, 'https://app.campopet.test/?contratacao=plano', 'quem já tem loja volta para Meu Plano');
+  assert.equal(mp.preapprovalOf(invoice.id).body?.back_url, 'https://app.campopet.test/?contratacao=plano', 'quem já tem loja volta para Meu Plano');
   await notice('payment', mp.pay(invoice.id).id);
   const sub = await subscriptionOf(SYNTHETIC_ORG_1);
   assert.deepEqual([sub.planId, sub.billingCycle, sub.contractId], ['essential', 'annual', first.json?.contractId]);
 
+  // Com a cobrança automática ligada, não há o que renovar. Parada, o cliente renova sem aceitar de novo.
+  assert.equal((await ask())?.error, 'RENEWS_BY_ITSELF');
+  assert.equal((await order()).json?.error, 'RENEWS_BY_ITSELF', 'o servidor recusa também sem passar pelo termo');
+  assert.equal((await post('/api/billing/cancel-recurrence', admin, { storeId: SYNTHETIC_STORE_1 })).status, 200);
   assert.equal((await ask())?.terms, null, 'o mesmo texto já foi aceito');
   const renewal = await order();
   assert.equal(renewal.status, 200, renewal.text);
@@ -529,20 +551,7 @@ test('CTR-14: desistir da troca de plano devolve a loja ao plano que ela já tin
 test('CTR-15: cartão com cobrança automática: cancelar para as próximas cobranças e mantém o período pago', async () => {
   await openContracting();
   const { organizationId, storeId } = await contractAndPay();
-  const card = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(ESSENTIAL)}&method=cartao_recorrente`, { token: visitor });
-  const order = await post('/api/billing/checkout', visitor, {
-    storeId,
-    targetPlanId: 'essential',
-    billingCycle: 'monthly',
-    paymentMethod: 'cartao_recorrente',
-    ...(await acceptanceOf(card.json?.terms as Terms)),
-  });
-  assert.equal(order.status, 200, order.text);
-  const invoice = order.json?.invoice as { id: string; amountBrl: number; mpPreapprovalId: string };
-  const recurrence = mp.preapprovals.get(invoice.mpPreapprovalId)!;
-  recurrence.status = 'authorized';
-  await notice('subscription_preapproval', recurrence.id);
-  await notice('payment', mp.pay(invoice.id, { transaction_amount: invoice.amountBrl, payment_type_id: 'credit_card' }).id);
+  const { recurrence } = await payByCard(storeId);
   const active = await subscriptionOf(organizationId);
 
   assert.equal((await post('/api/billing/cancel-recurrence', visitor, { storeId })).status, 200);
@@ -760,8 +769,7 @@ const ANNUAL_PRO: PlanSelection = { ...PRO, billingCycle: 'annual' };
 
 /** Abre um pedido na loja que já existe, com o aceite quando o termo é novo. */
 async function order(storeId: string, selection: PlanSelection, extra: Json = {}, token = visitor) {
-  const method = extra.paymentMethod === 'cartao_recorrente' ? '&method=cartao_recorrente' : '';
-  const asked = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(selection)}${method}`, { token });
+  const asked = await h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(selection)}`, { token });
   const terms = asked.json?.terms as Terms | null;
   const res = await post('/api/billing/checkout', token, {
     storeId,
@@ -777,17 +785,18 @@ async function order(storeId: string, selection: PlanSelection, extra: Json = {}
 
 async function orderAndPay(storeId: string, selection: PlanSelection) {
   const invoice = await order(storeId, selection);
-  const payment = mp.pay(invoice.id);
-  assert.equal((await notice('payment', payment.id)).status, 200);
-  return { ...invoice, payment };
+  return { ...invoice, payment: await payFirst(invoice.id) };
 }
 
-/** Passa a loja para o cartão com cobrança automática. */
+/** Loja com cobrança automática todo mês, de antes de o plano mensal ser pago só pelo cliente. O site não cria mais. */
 async function payByCard(storeId: string, selection: PlanSelection = ESSENTIAL) {
-  const invoice = await order(storeId, selection, { paymentMethod: 'cartao_recorrente' });
-  const recurrence = mp.preapprovals.get(String(invoice.mpPreapprovalId))!;
-  recurrence.status = 'authorized';
-  assert.equal((await notice('subscription_preapproval', recurrence.id)).status, 200);
+  const invoice = await order(storeId, selection);
+  const organizationId = String((await read(`stores/${storeId}`))?.organizationId);
+  const recurrence = { id: `pre_${invoice.id}`, status: 'authorized', external_reference: invoice.id, auto_recurring: { transaction_amount: invoice.amountBrl } };
+  mp.preapprovals.set(recurrence.id, recurrence);
+  await h.db
+    .doc(`organizations/${organizationId}/invoices/${invoice.id}`)
+    .update({ paymentMethod: 'cartao_recorrente', mpPreapprovalId: recurrence.id });
   const payment = mp.pay(invoice.id, { transaction_amount: invoice.amountBrl, payment_type_id: 'credit_card' });
   assert.equal((await notice('payment', payment.id)).status, 200);
   return { invoice, recurrence, payment };
@@ -907,6 +916,7 @@ test('CTR-28: plano anual renovado adiantado: os 23 meses sem uso voltam das dua
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
   const first = await contractAndPay(ANNUAL);
+  await payOnce(first.organizationId, first.invoiceId);
   const renewal = await orderAndPay(first.storeId, ANNUAL);
   assert.equal((await subscriptionOf(first.organizationId)).currentPeriodEnd, '2029-02-01');
   at(t, '2027-02-20T15:00:00Z');
@@ -1188,7 +1198,8 @@ test('CTR-40: adicional desligado e comprado de novo por outro preço: só a uni
 test('CTR-41: adicional que passou para a renovação e foi desligado não volta de nenhuma das compras', async (t) => {
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
-  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  await payOnce(organizationId, invoiceId);
   await switchAddon(storeId, 1);
   at(t, '2027-02-01T18:00:00Z');
   await orderAndPay(storeId, { ...ANNUAL, addons: { addon_extra_register: 1 } });
@@ -1225,7 +1236,8 @@ test('CTR-42: contestada a compra de um caixa já desligado, o caixa comprado de
 test('CTR-43: desistir da compra que o fim do anual já tirou não corta o mês que continua pago', async (t) => {
   await openContracting();
   at(t, '2027-02-01T15:00:00Z');
-  const { organizationId, storeId } = await contractAndPay(ANNUAL);
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  await payOnce(organizationId, invoiceId);
   at(t, '2027-02-01T18:00:00Z');
   const renewal = await orderAndPay(storeId, ANNUAL);
   at(t, '2027-02-02T15:00:00Z');
@@ -1385,10 +1397,9 @@ test('CTR-51: dois cliques ao mesmo tempo abrem um só pedido, na loja nova e na
   assert.equal((await readAll('contracts')).length, 1);
   assert.equal(mp.preferences.filter((p) => !p.isClosed).length, 1);
 
-  const before = mp.preferences.length;
   const [first, second] = await Promise.all([order(SYNTHETIC_STORE_1, ANNUAL_PRO, {}, SYNTHETIC_TOKENS.adminS1), order(SYNTHETIC_STORE_1, ANNUAL_PRO, {}, SYNTHETIC_TOKENS.adminS1)]);
   assert.equal(first.id, second.id);
-  assert.equal(mp.preferences.slice(before).filter((p) => !p.isClosed).length, 1);
+  assert.equal([...mp.preapprovals.values()].filter((p) => p.status === 'pending').length, 1);
   assert.equal((await readAll(`organizations/${SYNTHETIC_ORG_1}/invoices`)).filter((i) => i.status === 'pending').length, 1);
 });
 
@@ -1435,4 +1446,458 @@ test('CTR-54: o termo manda a loja pedir ao contador que verifique a comunicaç�
   assert.match(clause, /Testar conexão com a SEFAZ/, 'aponta o botão que existe no Hub Fiscal');
   assert.match(clause, /QR Code/);
   assert.match(clause, /não tira a nossa obrigação de corrigir/, 'a loja não assume falha do sistema');
+});
+
+// ---------------------------------------------------------------------------- Mensal pago pelo cliente, anual com cobrança automática
+
+const savedContract = async (res: { json?: Json | null }) =>
+  (await read(`contracts/${String(res.json?.contractId)}`)) as Json & { invoiceId: string; organizationId: string; storeId: string };
+const invoiceOf = async (organizationId: string, id: string) => (await read(`organizations/${organizationId}/invoices/${id}`)) as Json;
+/** O cliente autorizou a cobrança automática na página do Mercado Pago. */
+async function authorize(invoiceId: string) {
+  const recurrence = mp.preapprovalOf(invoiceId);
+  recurrence.status = 'authorized';
+  return { recurrence, answer: await notice('subscription_preapproval', recurrence.id) };
+}
+const isGone = (status: string) => status === 'cancelled' || status === 'canceled';
+
+test('CTR-55: o servidor escolhe a forma pelo período: mensal no Checkout Pro, anual na cobrança automática', async () => {
+  await openContracting();
+  const admin = SYNTHETIC_TOKENS.adminS1;
+  // A tela não escolhe: a forma que ela mandar é ignorada.
+  const monthly = await order(SYNTHETIC_STORE_1, PRO, { paymentMethod: 'cartao_recorrente' }, admin);
+  assert.deepEqual([mp.preapprovals.size, mp.preferences.length], [0, 1]);
+  assert.equal((await invoiceOf(SYNTHETIC_ORG_1, monthly.id)).paymentMethod, 'checkout_pro');
+  const annual = await order(SYNTHETIC_STORE_1, ANNUAL_PRO, { paymentMethod: 'checkout_pro' }, admin);
+  assert.deepEqual([mp.preapprovals.size, mp.preferences.length], [1, 1]);
+  assert.equal((await invoiceOf(SYNTHETIC_ORG_1, annual.id)).paymentMethod, 'cartao_recorrente');
+
+  const res = await contract(ANNUAL);
+  assert.equal(res.status, 200, res.text);
+  assert.match(String(res.json?.checkoutUrl), /subscriptions\/checkout/);
+  const { body } = mp.preapprovalOf((await savedContract(res)).invoiceId);
+  assert.equal(body?.status, 'pending', 'sem plano cadastrado, o comprador escolhe o meio na página do Mercado Pago');
+  assert.deepEqual(body?.auto_recurring, {
+    ...(body?.auto_recurring as Json),
+    frequency: 12,
+    frequency_type: 'months',
+    transaction_amount: quotePlan(ANNUAL).chargeBrl,
+    currency_id: 'BRL',
+  });
+  assert.match(String(body?.back_url), /^https:\/\/app\.campopet\.test\/\?contratacao=/);
+  assert.equal(mp.preferences.length, 1, 'o anual não cria link de pagamento único');
+});
+
+test('CTR-56: no anual, autorizar não cria a loja; a primeira cobrança aprovada cria, uma vez só', async () => {
+  await openContracting();
+  const res = await contract(ANNUAL);
+  const { invoiceId, organizationId, storeId } = await savedContract(res);
+  const contractId = String(res.json?.contractId);
+  const { recurrence, answer } = await authorize(invoiceId);
+  assert.deepEqual([answer.status, answer.json?.reason], [200, 'card_authorized'], answer.text);
+  assert.equal(await read(`stores/${storeId}`), undefined, 'nada foi pago ainda');
+  const waiting = (await view(contractId)).payment;
+  assert.deepEqual([waiting.status, waiting.checkoutUrl], ['pending', undefined], 'o link usado some');
+  assert.ok(waiting.cardAuthorizedAt);
+
+  const payment = mp.pay(invoiceId, { payment_type_id: 'credit_card' });
+  await Promise.all([notice('payment', payment.id), notice('payment', payment.id)]);
+  await notice('subscription_preapproval', recurrence.id);
+  assert.equal(((await read(`stores/${storeId}`)) as Json).status, 'active');
+  assert.equal((await readAll('stores')).length, 3);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.status, sub.billingCycle, sub.mpPreapprovalId, sub.contractId], ['active', 'annual', recurrence.id, contractId]);
+  const days = (Date.parse(String(sub.currentPeriodEnd)) - Date.now()) / 86_400_000;
+  assert.ok(days > 362 && days < 367, `12 meses, e não 24: ${days}`);
+  assert.equal(recurrence.status, 'authorized');
+  assert.deepEqual(await openIssues(), []);
+});
+
+test('CTR-57: primeira cobrança recusada não libera nada e fecha depois das tentativas, cancelando a cobrança automática', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const res = await contract(ANNUAL);
+  const contractId = String(res.json?.contractId);
+  const { invoiceId, storeId } = await savedContract(res);
+  const { recurrence } = await authorize(invoiceId);
+  await notice('payment', mp.pay(invoiceId, { status: 'rejected', payment_type_id: 'credit_card' }).id);
+  assert.equal(((await view(contractId)).payment.lastAttempt as Json).status, 'rejected');
+  assert.equal(await read(`stores/${storeId}`), undefined);
+
+  at(t, '2027-02-08T15:00:00Z');
+  await billingClock();
+  assert.equal((await savedContract(res)).status, 'awaiting_payment', 'o Mercado Pago ainda pode tentar de novo');
+  assert.equal(recurrence.status, 'authorized');
+  at(t, '2027-02-13T15:00:00Z');
+  await billingClock();
+  const closed = await savedContract(res);
+  assert.deepEqual([closed.status, closed.closedReason], ['canceled', 'expired']);
+  assert.ok(isGone(recurrence.status), 'sem cancelar, o cartão seria cobrado por um pedido encerrado');
+});
+
+test('CTR-58: link do anual abandonado fecha em 3 dias, e autorização atrasada é cancelada', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const res = await contract(ANNUAL);
+  const { invoiceId, storeId } = await savedContract(res);
+  const recurrence = mp.preapprovalOf(invoiceId);
+  at(t, '2027-02-04T16:00:00Z');
+  await billingClock();
+  assert.deepEqual([(await savedContract(res)).status, (await savedContract(res)).closedReason], ['canceled', 'expired']);
+  assert.ok(isGone(recurrence.status));
+
+  // O cancelamento não chegou a tempo: a autorização de um pedido encerrado não pode seguir cobrando.
+  const late = await authorize(invoiceId);
+  assert.equal(late.answer.json?.reason, 'invoice_canceled');
+  assert.ok(isGone(recurrence.status));
+  assert.equal(await read(`stores/${storeId}`), undefined);
+});
+
+test('CTR-59: o Mercado Pago escreve "cancelled" ou "canceled", e o pedido anual sem pagamento termina nos dois', async () => {
+  await openContracting();
+  for (const status of ['cancelled', 'canceled']) {
+    visitorUid = `uid_novo_${crypto.randomBytes(4).toString('hex')}`;
+    visitor = h.addAccount({ uid: visitorUid, email: `${visitorUid}@gmail.test`, name: 'Marina Prado' });
+    const res = await contract(ANNUAL);
+    const { invoiceId } = await savedContract(res);
+    const { recurrence } = await authorize(invoiceId);
+    recurrence.status = status;
+    assert.equal((await notice('subscription_preapproval', recurrence.id)).status, 200);
+    const closed = await savedContract(res);
+    assert.deepEqual([closed.status, closed.closedReason], ['canceled', 'recurrence_canceled'], status);
+  }
+});
+
+test('CTR-60: quem paga o anual e cancela a cobrança logo depois fica com os 12 meses, mesmo sem o aviso do pagamento', async () => {
+  await openContracting();
+  const res = await contract(ANNUAL);
+  const { invoiceId, organizationId, storeId } = await savedContract(res);
+  const { recurrence } = await authorize(invoiceId);
+  mp.pay(invoiceId, { payment_type_id: 'credit_card' });
+  recurrence.status = 'canceled';
+  assert.equal((await notice('subscription_preapproval', recurrence.id)).status, 200);
+  assert.ok(await read(`stores/${storeId}`));
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.status, sub.recurrenceStatus], ['active', 'cancelled']);
+});
+
+test('CTR-61: CNPJ que ganhou outra loja durante o pagamento do anual: devolve e para a cobrança automática', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const res = await contract(ANNUAL);
+  const { invoiceId, storeId } = await savedContract(res);
+  const { recurrence } = await authorize(invoiceId);
+  await h.db.doc('stores/outra').set({ name: 'Outra', cnpj: formatCnpj(NEW_CNPJ), status: 'active', organizationId: 'org_outra' });
+  const payment = mp.pay(invoiceId);
+  assert.equal((await notice('payment', payment.id)).json?.reason, 'refund_required');
+  assert.equal(await read(`stores/${storeId}`), undefined);
+  assert.deepEqual((await openIssues()).map((i) => [i.kind, i.amountBrl]), [['refund_due', payment.transaction_amount]]);
+  at(t, '2027-02-01T15:11:00Z');
+  await billingClock();
+  assert.ok(isGone(recurrence.status));
+});
+
+test('CTR-62: e-mail da conta do Mercado Pago: sugere o do login, aceita outro no anual e confere no servidor', async () => {
+  await openContracting();
+  const terms = await publicTerms(ANNUAL);
+  const send = async (selection: PlanSelection, payerEmail?: unknown) =>
+    post('/api/contracts', visitor, {
+      ...selection,
+      company: COMPANY,
+      ...(await acceptanceOf(selection === ANNUAL ? terms : await publicTerms(selection))),
+      payerEmail,
+    });
+  for (const bad of ['sem-arroba', 'a@b', 'a b@c.com', 12, `${'a'.repeat(250)}@c.com`]) {
+    const res = await send(ANNUAL, bad);
+    assert.deepEqual([res.status, res.json?.error], [422, 'INVALID_PAYER_EMAIL'], String(bad));
+  }
+  assert.equal(mp.preapprovals.size, 0);
+  const own = await send(ANNUAL);
+  assert.equal(mp.preapprovalOf((await savedContract(own)).invoiceId).body?.payer_email, `${visitorUid}@gmail.test`);
+  const other = await send(ANNUAL, ' Loja.MP@example.test ');
+  assert.equal(other.status, 200, other.text);
+  assert.equal(String(mp.preapprovalOf((await savedContract(other)).invoiceId).body?.payer_email).toLowerCase(), 'loja.mp@example.test');
+  assert.ok(isGone(mp.preapprovalOf((await readAll('contracts')).find((c) => c.id === own.json?.contractId)?.invoiceId as string).status), 'trocar o e-mail encerra o link antigo');
+  assert.equal((await send(ESSENTIAL, 'sem-arroba')).status, 200, 'no mensal o campo não existe');
+});
+
+test('CTR-63: desistir do anual em 7 dias devolve tudo e cancela a cobrança automática', async () => {
+  await openContracting();
+  const { organizationId, storeId, invoiceId, payment } = await contractAndPay(ANNUAL);
+  const res = await withdraw(storeId, invoiceId);
+  assert.deepEqual([res.status, res.json?.isRefunded], [200, true], res.text);
+  assert.deepEqual(mp.refunds.map((r) => [r.paymentId, r.amountBrl]), [[payment.id, payment.transaction_amount]]);
+  assert.ok(isGone(mp.preapprovalOf(invoiceId).status));
+  assert.equal((await subscriptionOf(organizationId)).status, 'canceled');
+});
+
+test('CTR-64: encerrar o anual no meio cancela a cobrança automática e devolve os meses sem uso', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { storeId, invoiceId } = await contractAndPay(ANNUAL);
+  at(t, '2027-06-10T15:00:00Z');
+  const res = await endAnnual(storeId);
+  assert.equal((res.json?.endRequest as Json).monthsToRefund, 7, res.text);
+  assert.ok(isGone(mp.preapprovalOf(invoiceId).status));
+});
+
+test('CTR-65: adicional no anual entra na próxima cobrança automática pelo preço de 12 meses', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { storeId, invoiceId } = await contractAndPay(ANNUAL);
+  const recurrence = mp.preapprovalOf(invoiceId);
+  const plan = recurrence.auto_recurring.transaction_amount;
+  const addon = await buyAddon(storeId, 'addon_extra_register');
+  assert.equal((await notice('payment', addon.payment.id)).status, 200);
+  assert.equal(recurrence.auto_recurring.transaction_amount, cents(plan + 49.9 * 12));
+  await switchAddon(storeId, -1);
+  assert.equal(recurrence.auto_recurring.transaction_amount, plan);
+});
+
+test('CTR-66: renovação anual sem aviso: o servidor procura a cobrança no dia seguinte e repete até achar', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, invoiceId } = await contractAndPay(ANNUAL);
+  const end = async () => (await subscriptionOf(organizationId)).currentPeriodEnd;
+  at(t, '2028-02-02T13:00:00Z');
+  await billingClock();
+  assert.equal(await end(), '2028-02-01', 'a cobrança ainda não saiu');
+  mp.pay(invoiceId, { payment_type_id: 'credit_card' });
+  at(t, '2028-02-03T14:00:00Z');
+  await billingClock();
+  assert.equal(await end(), '2029-02-03', 'vencido, o período novo começa no dia em que o pagamento foi achado');
+  at(t, '2028-02-05T14:00:00Z');
+  await billingClock();
+  assert.equal(await end(), '2029-02-03', 'a mesma cobrança não renova duas vezes');
+  // No ano seguinte a conferência volta sozinha.
+  mp.pay(invoiceId, { payment_type_id: 'credit_card' });
+  at(t, '2029-02-04T14:00:00Z');
+  await billingClock();
+  assert.equal(await end(), '2030-02-04');
+});
+
+test('CTR-67: cobrança automática cancelada no Mercado Pago sem aviso aparece na conferência da renovação', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, invoiceId } = await contractAndPay(ANNUAL);
+  mp.preapprovalOf(invoiceId).status = 'canceled';
+  at(t, '2028-02-02T13:00:00Z');
+  await billingClock();
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.recurrenceStatus, sub.currentPeriodEnd], ['cancelled', '2028-02-01']);
+  assert.equal((await read(`billingCharges/${invoiceId}`))?.nextCheckAt, undefined, 'não há mais o que esperar');
+});
+
+test('CTR-68: quem já tem a cobrança automática mensal segue com ela; só muda quando paga outro contrato', async () => {
+  await openContracting();
+  const { organizationId, storeId } = await contractAndPay();
+  const { recurrence, invoice } = await payByCard(storeId);
+  const before = await subscriptionOf(organizationId);
+  await notice('payment', mp.pay(invoice.id, { transaction_amount: invoice.amountBrl }).id);
+  const renewed = await subscriptionOf(organizationId);
+  assert.ok(String(renewed.currentPeriodEnd) > String(before.currentPeriodEnd), 'a mensalidade automática continua valendo');
+
+  const annual = await order(storeId, ANNUAL);
+  assert.equal(recurrence.status, 'authorized', 'abrir o pedido não cancela o que o cliente autorizou');
+  await authorize(annual.id);
+  assert.equal(recurrence.status, 'authorized', 'autorizar também não');
+  await notice('payment', mp.pay(annual.id).id);
+  assert.ok(isGone(recurrence.status), 'pago o anual, o mensal para: sem isso seriam duas cobranças');
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.billingCycle, sub.mpPreapprovalId], ['annual', mp.preapprovalOf(annual.id).id]);
+});
+
+test('CTR-69: anual pago de uma vez vai até o fim sem cobrança; a renovação passa a ser automática', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  await payOnce(organizationId, invoiceId);
+  at(t, '2028-01-20T15:00:00Z');
+  const renewal = await orderAndPay(storeId, ANNUAL);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.currentPeriodEnd, sub.mpPreapprovalId], ['2029-02-01', mp.preapprovalOf(renewal.id).id]);
+});
+
+test('CTR-70: sem https no endereço do sistema, o anual não abre a cobrança e diz o motivo', async () => {
+  const { createPlanCharge } = await import('../../server/saasBilling.ts');
+  const open = (returnUrl: string) =>
+    createPlanCharge({ organizationId: SYNTHETIC_ORG_1, selection: ANNUAL, payerEmail: 'loja@example.test', returnUrl, simulated: false, correlationId: 'corr' });
+  await assert.rejects(open('http://app.campopet.test/'), { code: 'BILLING_RETURN_URL_NOT_HTTPS' });
+  assert.equal(mp.preapprovals.size, 0);
+  assert.equal((await open('https://app.campopet.test/')).status, 'pending');
+});
+
+test('CTR-71: devolução recusada depois de 180 dias fica aberta e diz ao administrador para devolver por fora', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { storeId } = await contractAndPay(ANNUAL);
+  at(t, '2027-09-10T15:00:00Z');
+  assert.equal((await endAnnual(storeId)).status, 200);
+  const [issue] = await openIssues();
+  assert.match(String(issue.detail), /180 dias/);
+  mp.hasBalance = false;
+  const res = await post(`/api/super-admin/billing-issues/${String(issue.id)}/refund`, superAdmin, {});
+  assert.deepEqual([res.status, res.json?.error], [409, 'REFUND_TOO_OLD'], res.text);
+  assert.match(res.text, /Pix ou transferência/);
+  assert.equal((await openIssues()).length, 1, 'a pendência não some');
+});
+
+test('CTR-72: o termo diz a verdade sobre as duas formas, e o anual pede a autorização da cobrança', async () => {
+  await openContracting();
+  const [monthly, annual] = [await publicTerms(ESSENTIAL), await publicTerms(ANNUAL)];
+  assert.match(annual.text, /só autorizar a cobrança também não libera/);
+  assert.match(annual.text, /ou de outro meio que o Mercado Pago oferecer/);
+  assert.match(annual.confirmations.at(-1)!, /a cada 12 meses.*até eu cancelar/);
+  assert.equal(annual.confirmations.length, monthly.confirmations.length + 1);
+  assert.doesNotMatch(monthly.confirmations.join(), /cobrança automática/);
+});
+
+// ---------------------------------------------------------------------------- Renovação automática: data e recusa
+
+/** Loja no plano anual desde 01/02/2027, com a cobrança automática ativa. */
+async function annualStore(t: TestContext) {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const store = await contractAndPay(ANNUAL);
+  return { ...store, recurrence: mp.preapprovalOf(store.invoiceId) };
+}
+const declineRenewal = (invoiceId: string) =>
+  notice('payment', mp.pay(invoiceId, { status: 'rejected', payment_type_id: 'credit_card' }).id);
+const stopRecurrenceOf = (storeId: string) => post('/api/billing/cancel-recurrence', visitor, { storeId });
+const noticeNow = async (organizationId: string) =>
+  String(describePlanNotice((await subscriptionOf(organizationId)) as unknown as OrganizationSubscription)?.text);
+
+test('CTR-73: o aviso de 30 dias conta da cobrança do Mercado Pago, e não do vencimento da loja', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId, invoiceId } = await contractAndPay(ANNUAL);
+  assert.equal((await subscriptionOf(organizationId)).nextChargeOn, '2028-02-01');
+  await payOnce(organizationId, invoiceId);
+  at(t, '2028-01-20T15:00:00Z');
+  const renewal = await orderAndPay(storeId, ANNUAL);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.nextChargeOn, sub.currentPeriodEnd], ['2029-01-20', '2029-02-01']);
+  at(t, '2028-12-21T15:00:00Z');
+  assert.match(await noticeNow(organizationId), /Em 20\/01\/2029, o plano anual será renovado/);
+
+  // Cobrada com atraso, a seguinte continua contando do dia marcado.
+  at(t, '2029-01-26T15:00:00Z');
+  await notice('payment', mp.pay(renewal.id, { payment_type_id: 'credit_card' }).id);
+  assert.equal((await subscriptionOf(organizationId)).nextChargeOn, '2030-01-20');
+
+  // O plano mensal é pago pelo cliente: não sobra data de cobrança automática.
+  await orderAndPay(storeId, PRO);
+  assert.equal((await subscriptionOf(organizationId)).nextChargeOn, undefined);
+});
+
+test('CTR-74: do mensal para o anual no meio do mês, os dias trazidos não adiam a data da cobrança', async (t) => {
+  await openContracting();
+  at(t, '2027-02-01T15:00:00Z');
+  const { organizationId, storeId } = await contractAndPay();
+  at(t, '2027-02-10T15:00:00Z');
+  await orderAndPay(storeId, ANNUAL);
+  const sub = await subscriptionOf(organizationId);
+  assert.equal(sub.nextChargeOn, '2028-02-10');
+  assert.ok(String(sub.currentPeriodEnd) > '2028-02-20', 'a loja vale mais dias');
+});
+
+test('CTR-75: renovação anual recusada aparece na tela e some quando a nova tentativa dá certo', async (t) => {
+  const { organizationId, invoiceId } = await annualStore(t);
+  // Recusa atrasada, da primeira cobrança: não é da renovação.
+  await declineRenewal(invoiceId);
+  assert.equal((await subscriptionOf(organizationId)).renewalDeclinedAt, undefined);
+  at(t, '2028-02-01T18:00:00Z');
+  const first = mp.pay(invoiceId, { status: 'rejected', date_created: '2027-02-01T14:00:00.000-04:00' });
+  await notice('payment', first.id);
+  assert.equal((await subscriptionOf(organizationId)).renewalDeclinedAt, undefined, 'achada agora, mas é do ano passado');
+
+  await declineRenewal(invoiceId);
+  const declined = await subscriptionOf(organizationId);
+  assert.deepEqual([declined.renewalDeclinedAt, declined.currentPeriodEnd], ['2028-02-01', '2028-02-01']);
+  assert.match(await noticeNow(organizationId), /não conseguiu cobrar a renovação.*Pagar com outro cartão/);
+  assert.equal((await invoiceOf(organizationId, invoiceId)).status, 'paid', 'a compra do ano passado continua paga');
+
+  at(t, '2028-02-04T18:00:00Z');
+  await notice('payment', mp.pay(invoiceId, { payment_type_id: 'credit_card' }).id);
+  const renewed = await subscriptionOf(organizationId);
+  assert.deepEqual([renewed.renewalDeclinedAt, renewed.nextChargeOn], [undefined, '2029-02-01']);
+  await declineRenewal(invoiceId);
+  assert.equal((await subscriptionOf(organizationId)).renewalDeclinedAt, undefined, 'aviso atrasado da recusa não volta');
+});
+
+test('CTR-76: outro cartão só depois de o Mercado Pago confirmar o cancelamento do antigo', async (t) => {
+  const { organizationId, storeId, invoiceId, recurrence } = await annualStore(t);
+  const ask = () => h.request('GET', `/api/billing/terms?storeId=${storeId}&plan=${encodeSelection(ANNUAL)}`, { token: visitor });
+  at(t, '2028-02-01T18:00:00Z');
+  await declineRenewal(invoiceId);
+  for (const day of ['2028-02-01T19:00:00Z', '2028-02-03T18:00:00Z', '2028-02-09T18:00:00Z']) {
+    at(t, day);
+    assert.deepEqual([(await ask()).json?.error, mp.preapprovals.size], ['OLD_RECURRENCE_ACTIVE', 1], day);
+    const direct = await post('/api/billing/checkout', visitor, { storeId, targetPlanId: 'essential', billingCycle: 'annual', addons: {} });
+    assert.equal(direct.json?.error, 'OLD_RECURRENCE_ACTIVE', day);
+  }
+
+  mp.broken = /^PUT \/preapproval/;
+  assert.notEqual((await stopRecurrenceOf(storeId)).status, 200);
+  assert.equal((await ask()).json?.error, 'OLD_RECURRENCE_ACTIVE', 'sem a confirmação, continua fechado');
+  mp.broken = null;
+  const stopped = await stopRecurrenceOf(storeId);
+  assert.deepEqual([stopped.status, stopped.json?.renewedUntil, isGone(recurrence.status)], [200, undefined, true]);
+
+  const renewal = await orderAndPay(storeId, ANNUAL);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual(
+    [sub.mpPreapprovalId, sub.currentPeriodEnd, sub.renewalDeclinedAt, sub.nextChargeOn],
+    [mp.preapprovalOf(renewal.id).id, '2029-02-09', undefined, '2029-02-09'],
+  );
+});
+
+test('CTR-77: o cartão antigo já tinha sido cobrado: cancelar conta o pagamento e diz que o plano renovou', async (t) => {
+  const { organizationId, storeId, invoiceId } = await annualStore(t);
+  at(t, '2028-02-01T18:00:00Z');
+  await declineRenewal(invoiceId);
+  mp.pay(invoiceId, { payment_type_id: 'credit_card' });
+  const res = await stopRecurrenceOf(storeId);
+  assert.equal(res.json?.renewedUntil, '2029-02-01', res.text);
+  assert.equal((await subscriptionOf(organizationId)).recurrenceStatus, 'cancelled');
+  at(t, '2029-01-10T18:00:00Z');
+  assert.equal(await noticeNow(organizationId), 'undefined', 'cancelada, não anuncia cobrança');
+});
+
+test('CTR-78: a nova tentativa no cartão antigo deu certo: o pedido em aberto fecha, e só um é cobrado', async (t) => {
+  const { organizationId, storeId, invoiceId } = await annualStore(t);
+  at(t, '2028-02-03T18:00:00Z');
+  await declineRenewal(invoiceId);
+  const pro = await order(storeId, ANNUAL_PRO);
+  const { recurrence: newCard } = await authorize(pro.id);
+  await notice('payment', mp.pay(invoiceId, { payment_type_id: 'credit_card' }).id);
+
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.planId, sub.nextChargeOn], ['essential', '2029-02-01']);
+  assert.equal((await invoiceOf(organizationId, pro.id)).status, 'canceled');
+  assert.ok(isGone(newCard.status), 'o cartão novo não é cobrado');
+  assert.equal((await read(`contracts/${pro.contractId}`))?.status, 'canceled');
+  assert.deepEqual(await openIssues(), []);
+});
+
+test('CTR-79: pagamento atrasado do cartão já cancelado renova, fecha o pedido igual e não religa a cobrança', async (t) => {
+  const { organizationId, storeId, invoiceId } = await annualStore(t);
+  at(t, '2028-02-03T18:00:00Z');
+  await declineRenewal(invoiceId);
+  await stopRecurrenceOf(storeId);
+  const again = await order(storeId, ANNUAL);
+  await notice('payment', mp.pay(invoiceId, { payment_type_id: 'credit_card' }).id);
+  const sub = await subscriptionOf(organizationId);
+  assert.deepEqual([sub.currentPeriodEnd, sub.recurrenceStatus, sub.nextChargeOn], ['2029-02-03', 'cancelled', undefined]);
+  assert.equal((await invoiceOf(organizationId, again.id)).status, 'canceled');
+  assert.ok(isGone(mp.preapprovalOf(again.id).status));
+});
+
+test('CTR-80: a mensalidade automática antiga não fecha o pedido de troca para o anual', async () => {
+  await openContracting();
+  const { organizationId, storeId } = await contractAndPay();
+  const { invoice } = await payByCard(storeId);
+  const annual = await order(storeId, ANNUAL);
+  await notice('payment', mp.pay(invoice.id, { transaction_amount: invoice.amountBrl }).id);
+  assert.equal((await invoiceOf(organizationId, annual.id)).status, 'pending');
 });

@@ -1,7 +1,7 @@
 /** Cobranças do plano: contratação, troca de plano e adicionais. O pagamento confirmado é aplicado em `saasSettlement.ts`. */
 import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
-import { changeAddonUnits, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
+import { changeAddonUnits, paymentMethodFor, priceAddons, quotePlan, sanitizeAddons, type PlanSelection } from '../src/lib/contracting.ts';
 import { getDaysUntilPeriodEnd } from '../src/lib/entitlements.ts';
 import { ADDON_CATALOG, PLAN_CATALOG } from '../src/lib/plans.ts';
 import type { AddonDefinition, AddonId, BillingInvoice, OrganizationSubscription, StoreTenant } from '../src/types/domain.ts';
@@ -97,7 +97,6 @@ export function writeInvoice(writer: Writer, invoice: BillingInvoice): void {
 export async function createPlanCharge(params: {
   organizationId: string;
   selection: PlanSelection;
-  paymentMethod: 'checkout_pro' | 'cartao_recorrente';
   payerEmail: string;
   contractId?: string;
   /** Página do sistema que recebe o comprador depois do pagamento. */
@@ -105,7 +104,8 @@ export async function createPlanCharge(params: {
   simulated: boolean;
   correlationId: string;
 }): Promise<BillingInvoice> {
-  const { organizationId, selection, paymentMethod, simulated } = params;
+  const { organizationId, selection, simulated } = params;
+  const paymentMethod = paymentMethodFor(selection.billingCycle);
   const quote = quotePlan(selection);
   const isAnnual = selection.billingCycle === 'annual';
   const invoiceId = newInvoiceId();
@@ -127,10 +127,10 @@ export async function createPlanCharge(params: {
       ...charge,
       items: quote.lines.map((line, i) => ({
         id: i === 0 ? selection.planId : `adicional-${i}`,
-        title: `CampoPet · ${line.label} (${isAnnual ? '12 meses' : '1 mês'})`,
+        title: `CampoPet · ${line.label} (1 mês)`,
         amountBrl: line.amountBrl,
       })),
-      maxInstallments: isAnnual ? 12 : 1,
+      maxInstallments: 1,
     });
   }
 
@@ -189,13 +189,46 @@ export async function refreshPendingInvoice(invoice: BillingInvoice, correlation
   if (lastLookupMs.size > 5000) lastLookupMs.clear();
   lastLookupMs.set(invoice.id, now);
 
-  if (invoice.mpPreapprovalId && !invoice.chainId) {
-    await processSaasWebhook({ eventType: 'subscription_preapproval', resourceId: invoice.mpPreapprovalId, correlationId });
-  }
-  if (!invoice.reference) return;
-  for (const payment of (await findPayments(invoice.reference, correlationId)).slice(0, 5)) {
+  await askMercadoPago(invoice, correlationId);
+}
+
+/** Lê no Mercado Pago os pagamentos da fatura e a situação da cobrança automática dela. */
+async function askMercadoPago(invoice: BillingInvoice, correlationId: string): Promise<void> {
+  // Cobranças criadas antes do Checkout Pro levam a empresa e a fatura na própria referência.
+  const reference = invoice.reference || (invoice.mpPreapprovalId ? `${invoice.organizationId}::${invoice.id}` : '');
+  // O aprovado primeiro. Os outros, do mais antigo para o mais novo: a recusa de ontem não aparece no lugar da situação de hoje.
+  const found = reference ? (await findPayments(reference, correlationId)).slice(0, 5).reverse() : [];
+  const isApproved = (payment: { status: string }) => payment.status === 'approved';
+  for (const payment of [...found.filter(isApproved), ...found.filter((p) => !isApproved(p))]) {
     await processSaasWebhook({ eventType: 'payment', resourceId: payment.id, correlationId });
   }
+  if (invoice.mpPreapprovalId) {
+    await processSaasWebhook({ eventType: 'subscription_preapproval', resourceId: invoice.mpPreapprovalId, correlationId });
+  }
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Renovação automática: no dia seguinte ao da cobrança, procura o pagamento cujo aviso se perdeu, e repete uma vez por dia
+ * até ele aparecer ou a cobrança automática parar. Devolve `false` quando não há mais o que esperar.
+ */
+async function checkAutomaticRenewal(invoice: BillingInvoice, correlationId: string): Promise<boolean> {
+  const isWaiting = async () => {
+    const sub = (await adminDb.doc(`organizations/${invoice.organizationId}/subscriptions/current`).get()).data() as
+      | OrganizationSubscription
+      | undefined;
+    return sub?.status === 'active' && sub.mpPreapprovalId === invoice.mpPreapprovalId && hasActiveRecurrence(sub);
+  };
+  if (!(await isWaiting())) return false;
+  await askMercadoPago(invoice, correlationId);
+  return isWaiting();
+}
+
+/** Até quando a fatura em aberto espera: o prazo do link ou, com o cartão autorizado, as novas tentativas de cobrança. */
+function waitsUntil(invoice: BillingInvoice, closesAt: number): number {
+  const isLinkOnly = Boolean(invoice.mpPreapprovalId) && !invoice.cardAuthorizedAt && !invoice.chainId;
+  return isLinkOnly && invoice.checkoutExpiresAt ? Date.parse(invoice.checkoutExpiresAt) : closesAt;
 }
 
 /** Confere as faturas em aberto da empresa, para quem volta do pagamento ver o plano liberado sem esperar o aviso. */
@@ -216,7 +249,7 @@ export async function checkOpenCharges(correlationId: string, limit = 5): Promis
   const now = Date.now();
   const due = await adminDb.collection('billingCharges').where('nextCheckAt', '<=', now).orderBy('nextCheckAt').limit(limit).get();
   for (const doc of due.docs) {
-    const { organizationId, closesAt, hasRefundPending } = doc.data() as { organizationId: string; closesAt: number; hasRefundPending?: boolean };
+    const { organizationId, hasRefundPending, ...saved } = doc.data() as { organizationId: string; closesAt: number; hasRefundPending?: boolean };
     const ref = invoiceRef(organizationId, doc.id);
     const read = async () => ({ ...((await ref.get()).data() as BillingInvoice), id: doc.id });
     // Marca a próxima antes de consultar: se o Mercado Pago falhar, esta fatura não segura as outras.
@@ -224,17 +257,26 @@ export async function checkOpenCharges(correlationId: string, limit = 5): Promis
     await doc.ref.update({ nextCheckAt });
     try {
       if (hasRefundPending) {
-        if (!(await refundInvoice(await read(), correlationId)) && now < closesAt) continue;
+        if (!(await refundInvoice(await read(), correlationId)) && now < saved.closesAt) continue;
       } else {
         await refreshPendingInvoice(await read(), correlationId);
         const invoice = await read();
-        if (invoice.status === 'pending' && now < closesAt) continue;
+        // A autorização do cartão, achada agora, muda o prazo.
+        const closesAt = Number((await doc.ref.get()).data()?.closesAt ?? saved.closesAt);
+        if (invoice.status === 'pending' && now < waitsUntil(invoice, closesAt)) continue;
         if (invoice.status === 'pending' && !invoice.chainId) {
           // O pedido encerrado marca a própria conferência, para daqui a pouco.
           await cancelPendingInvoice(invoice, 'expired', correlationId);
           continue;
         }
-        if (invoice.status === 'canceled') await closeLatePayments(invoice, correlationId);
+        if (invoice.status === 'canceled' || invoice.status === 'refund_required') await closeLatePayments(invoice, correlationId);
+        if (invoice.status === 'paid' && (await checkAutomaticRenewal(invoice, correlationId))) {
+          await adminDb.runTransaction(async (tx) => {
+            // A renovação achada agora já marcou a conferência do próximo ano.
+            if ((await tx.get(doc.ref)).data()?.nextCheckAt === nextCheckAt) tx.update(doc.ref, { nextCheckAt: now + DAY_MS });
+          });
+          continue;
+        }
       }
       await syncRecurrences(organizationId, correlationId);
       await adminDb.runTransaction(async (tx) => {

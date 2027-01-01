@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Clock, Download, XCircle } from 'lucide-react';
 import { confirmSandboxContractViaServer, downloadContractBlob, fetchContract, giveUpContractViaServer } from '../../lib/apiClient.ts';
+import { describeAuthorizedCharge } from '../../lib/contracting.ts';
 import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
 import { PLAN_CATALOG } from '../../lib/plans.ts';
 import { formatBRL, formatDateTimeBR } from '../../lib/utils.ts';
@@ -21,6 +22,7 @@ const CLOSED_TEXT: Record<NonNullable<ServiceContract['closedReason']>, string> 
   expired: 'O prazo para pagar terminou. Se nada foi pago, você não deve nada. Se pagou depois do prazo, o valor será devolvido.',
   gave_up: 'Você desistiu deste pedido. Nada foi cobrado.',
   replaced: 'Você abriu outro pedido depois deste.',
+  recurrence_canceled: 'A cobrança automática foi cancelada no Mercado Pago antes do primeiro pagamento. Nada foi cobrado.',
   cnpj_in_use: 'Este CNPJ ganhou outra loja no CampoPet enquanto você pagava. O valor pago será devolvido pelo mesmo meio de pagamento.',
   withdrawal: 'Você desistiu da compra. O valor volta pelo mesmo meio de pagamento.',
   refunded: 'O pagamento foi devolvido, e o plano foi encerrado.',
@@ -28,7 +30,8 @@ const CLOSED_TEXT: Record<NonNullable<ServiceContract['closedReason']>, string> 
 };
 
 /** O que o Mercado Pago informou sobre a última tentativa de pagamento. */
-function describeAttempt({ lastAttempt }: ContractView['payment']): string {
+function describeAttempt({ lastAttempt, cardAuthorizedAt }: ContractView['payment']): string {
+  if (cardAuthorizedAt) return describeAuthorizedCharge(lastAttempt?.status);
   if (lastAttempt?.status === 'rejected') return 'O pagamento não foi aprovado e nada foi cobrado. Tente de novo ou escolha outro meio de pagamento.';
   if (lastAttempt?.status === 'cancelled') return 'O Pix ou o boleto anterior venceu. Abra o pagamento de novo para gerar outro.';
   if (lastAttempt?.method === 'ticket') return 'Boleto gerado. A confirmação leva até 3 dias úteis depois que você paga.';

@@ -10,6 +10,10 @@ const DAY_MS = 86_400_000;
 export const CHECKOUT_LINK_DAYS = 3;
 /** Vencimento do Pix e do boleto gerados no link: quem gera no último dia ainda tem 3 dias, como o Mercado Pago recomenda. */
 export const CHECKOUT_DUE_DAYS = 6;
+/** Por quantos dias o Mercado Pago tenta de novo a cobrança automática recusada. */
+export const CARD_RETRY_DAYS = 10;
+/** Depois deste prazo, contado da aprovação, o Mercado Pago não devolve mais o pagamento. */
+export const REFUND_LIMIT_DAYS = 180;
 
 export function getMpSaasConfig() {
   return {
@@ -84,6 +88,9 @@ export async function requestMercadoPago<T>(
   );
 }
 
+/** A documentação do Mercado Pago usa as duas grafias para a recorrência cancelada. */
+export const isCanceledStatus = (status: string | undefined) => status === 'cancelled' || status === 'canceled';
+
 const incompleteAnswer = () => new MercadoPagoError('O Mercado Pago respondeu sem os dados da cobrança. Tente de novo.', false);
 
 /**
@@ -123,6 +130,10 @@ export async function createPixCharge(params: {
   return { mpPaymentId: String(data.id), qrCode, qrCodeBase64: data.point_of_interaction?.transaction_data?.qr_code_base64 };
 }
 
+/**
+ * Cobrança automática (assinatura sem plano). Nasce pendente: o comprador abre o link, escolhe o cartão e autoriza.
+ * A primeira cobrança sai depois da autorização, em até 1 hora.
+ */
 export async function createCardRecurrence(params: {
   amountBrl: number;
   description: string;
@@ -131,7 +142,15 @@ export async function createCardRecurrence(params: {
   months: number;
   returnUrl: string;
   correlationId: string;
-}): Promise<{ mpPreapprovalId: string; checkoutUrl: string }> {
+}): Promise<{ mpPreapprovalId: string; checkoutUrl: string; checkoutExpiresAt: string }> {
+  if (!params.returnUrl.startsWith('https://')) {
+    logStructured('error', 'saas_billing.return_url_not_https', params.correlationId, {});
+    throw new PaymentError(
+      503,
+      'BILLING_RETURN_URL_NOT_HTTPS',
+      'O pagamento do plano anual não está disponível agora. Fale com o CampoPet.',
+    );
+  }
   const { data } = await requestMercadoPago<{ id?: string; init_point?: string }>('POST', '/preapproval', {
     correlationId: params.correlationId,
     idempotencyKey: params.invoiceId,
@@ -140,6 +159,7 @@ export async function createCardRecurrence(params: {
       external_reference: params.invoiceId,
       payer_email: params.payerEmail,
       back_url: params.returnUrl,
+      status: 'pending',
       auto_recurring: {
         frequency: params.months,
         frequency_type: 'months',
@@ -149,7 +169,9 @@ export async function createCardRecurrence(params: {
     },
   });
   if (!data.id || !data.init_point) throw incompleteAnswer();
-  return { mpPreapprovalId: data.id, checkoutUrl: data.init_point };
+  // Este link não aceita validade no Mercado Pago: quem encerra é o sistema, no mesmo prazo do Checkout Pro.
+  const checkoutExpiresAt = new Date(Date.now() + CHECKOUT_LINK_DAYS * DAY_MS).toISOString();
+  return { mpPreapprovalId: data.id, checkoutUrl: data.init_point, checkoutExpiresAt };
 }
 
 /** Data no formato que o Mercado Pago pede, no horário de Brasília. */
@@ -247,11 +269,14 @@ export async function cancelRecurrence(preapprovalId: string, correlationId: str
   const path = `/preapproval/${encodeURIComponent(preapprovalId)}`;
   const failure = 'O Mercado Pago não confirmou o cancelamento da cobrança automática.';
   // 404: a recorrência não existe mais, então não há o que cancelar.
-  const isOver = (answer: { status: number; data: { status?: string } }) => answer.status === 404 || answer.data.status === 'cancelled';
-  const answer = await requestMercadoPago<{ status?: string }>('PUT', path, { correlationId, body: { status: 'cancelled' }, failure }).catch(
-    // Cancelar de novo o que já está cancelado pode ser recusado: vale a situação gravada no Mercado Pago.
-    () => requestMercadoPago<{ status?: string }>('GET', path, { correlationId, failure }),
-  );
+  const isOver = (answer: { status: number; data: { status?: string } }) => answer.status === 404 || isCanceledStatus(answer.data.status);
+  const cancel = (status: string) =>
+    requestMercadoPago<{ status?: string }>('PUT', path, { correlationId, body: { status }, failure }).catch(
+      // Cancelar de novo o que já está cancelado pode ser recusado: vale a situação gravada no Mercado Pago.
+      () => requestMercadoPago<{ status?: string }>('GET', path, { correlationId, failure }),
+    );
+  let answer = await cancel('cancelled');
+  if (!isOver(answer)) answer = await cancel('canceled');
   if (isOver(answer)) return;
   logStructured('error', 'saas_billing.preapproval_not_cancelled', correlationId, { preapprovalId, status: answer.data.status });
   throw new MercadoPagoError(failure, true);

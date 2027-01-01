@@ -1,42 +1,40 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { createSaasCheckoutViaServer, fetchStoreTerms, type AcceptancePayload } from '../../lib/apiClient.ts';
-import { encodeSelection, type PlanPaymentMethod, type PlanSelection } from '../../lib/contracting.ts';
+import { encodeSelection, type PlanSelection } from '../../lib/contracting.ts';
 import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
 import type { BillingInvoice, ContractTerms } from '../../types/domain.ts';
 import { Dialog } from '../Dialog.tsx';
 import { AcceptanceForm } from './AcceptanceForm.tsx';
+import { PayerEmailField } from './PayerEmailField.tsx';
 import { OrderTotal, PlanOrder } from './PlanOrder.tsx';
-import { ALERT, INNER_BOX, INPUT_LABEL, MAIN_BUTTON, SOFT_TEXT } from './styles.ts';
+import { ALERT, INNER_BOX, MAIN_BUTTON } from './styles.ts';
 
 interface PlanCheckoutModalProps {
   storeId: string;
   initialSelection: PlanSelection;
+  /** E-mail de quem entrou, sugerido para a cobrança automática. */
+  accountEmail: string;
   onClose: () => void;
   onOrdered: (invoice: BillingInvoice) => void;
 }
 
-const METHODS: Array<{ id: PlanPaymentMethod; label: string; hint: string }> = [
-  { id: 'checkout_pro', label: 'Pagamento único', hint: 'Pix, cartão, boleto ou saldo, na página do Mercado Pago. Não renova sozinho.' },
-  { id: 'cartao_recorrente', label: 'Cartão com cobrança automática', hint: 'O Mercado Pago cobra a cada período, até você cancelar.' },
-];
-
 /** Contratar, renovar ou trocar o plano de uma loja que já usa o sistema. O termo só aparece quando ainda não foi aceito. */
-export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, initialSelection, onClose, onOrdered }) => {
+export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, initialSelection, accountEmail, onClose, onOrdered }) => {
   const [selection, setSelection] = useState(initialSelection);
-  const [method, setMethod] = useState<PlanPaymentMethod>('checkout_pro');
+  const [payerEmail, setPayerEmail] = useState(accountEmail);
   const [loaded, setLoaded] = useState<{ key: string; terms: ContractTerms | null } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const key = `${encodeSelection(selection)}|${method}|${attempt}`;
+  const key = `${encodeSelection(selection)}|${attempt}`;
   const isReady = loaded?.key === key;
 
   useEffect(() => {
     let isStale = false;
     // Cada clique em + ou − muda o texto: espera a pessoa terminar de escolher.
     const timer = setTimeout(() => {
-      fetchStoreTerms(storeId, selection, method)
+      fetchStoreTerms(storeId, selection)
         .then(({ terms }) => !isStale && setLoaded({ key, terms }))
         .catch((err: unknown) => !isStale && setErrorMsg(classifyError(err).userMessage));
     }, 300);
@@ -44,7 +42,7 @@ export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, i
       isStale = true;
       clearTimeout(timer);
     };
-  }, [storeId, selection, method, key]);
+  }, [storeId, selection, key]);
 
   const change = (apply: () => void) => {
     setErrorMsg('');
@@ -56,7 +54,7 @@ export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, i
     setErrorMsg('');
     try {
       const { planId, billingCycle, addons } = selection;
-      const { invoice } = await createSaasCheckoutViaServer({ storeId, targetPlanId: planId, billingCycle, addons, paymentMethod: method, ...acceptance });
+      const { invoice } = await createSaasCheckoutViaServer({ storeId, targetPlanId: planId, billingCycle, addons, payerEmail, ...acceptance });
       onOrdered(invoice);
     } catch (err) {
       setErrorMsg(classifyError(err).userMessage);
@@ -84,29 +82,10 @@ export const PlanCheckoutModal: React.FC<PlanCheckoutModalProps> = ({ storeId, i
 
         <PlanOrder selection={selection} onChange={(next) => change(() => setSelection(next))} />
 
-        <fieldset>
-          <legend className={INPUT_LABEL}>Forma de pagamento</legend>
-          <div className="mt-1.5 grid gap-2 text-sm sm:grid-cols-2">
-            {METHODS.map((option) => (
-              <label key={option.id} className={`flex items-start gap-2.5 cursor-pointer ${INNER_BOX}`}>
-                <input
-                  type="radio"
-                  name="pagamento"
-                  checked={method === option.id}
-                  onChange={() => change(() => setMethod(option.id))}
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-[#3D4C20]"
-                />
-                <span>
-                  <span className="font-semibold">{option.label}</span>
-                  <span className={`block text-xs ${SOFT_TEXT}`}>{option.hint}</span>
-                </span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
+        <PayerEmailField selection={selection} value={payerEmail} onChange={setPayerEmail} />
 
         <div className={INNER_BOX}>
-          <OrderTotal selection={selection} paymentMethod={method} />
+          <OrderTotal selection={selection} />
         </div>
 
         {isReady && loaded.terms ? (

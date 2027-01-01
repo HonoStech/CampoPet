@@ -66,7 +66,7 @@ import type {
   UserProfile,
   UserRole,
 } from '../types/domain.ts';
-import { encodeSelection, type PlanPaymentMethod, type PlanQuote, type PlanSelection } from './contracting.ts';
+import { encodeSelection, type PlanQuote, type PlanSelection } from './contracting.ts';
 import type { PriceChange } from './pdvCart.ts';
 import type { PaymentProviderSpec } from './paymentProvidersCatalog.ts';
 
@@ -427,7 +427,7 @@ export function fetchPublicTerms(selection: PlanSelection): Promise<{ quote: Pla
 }
 
 export function createContractViaServer(
-  payload: PlanSelection & AcceptancePayload & { company: ContractCompanyInput },
+  payload: PlanSelection & AcceptancePayload & { company: ContractCompanyInput; payerEmail?: string },
 ): Promise<{ contractId: string; checkoutUrl?: string; checkoutMode: CheckoutMode }> {
   return apiFetch('/api/contracts', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { ...payload } });
 }
@@ -464,9 +464,8 @@ export function downloadAddonOrderBlob(storeId: string, invoiceId: string): Prom
 export function fetchStoreTerms(
   storeId: string,
   selection: PlanSelection,
-  method: PlanPaymentMethod,
 ): Promise<{ quote: PlanQuote; terms: ContractTerms | null }> {
-  const params = new URLSearchParams({ storeId, plan: encodeSelection(selection), method });
+  const params = new URLSearchParams({ storeId, plan: encodeSelection(selection) });
   return apiFetch(`/api/billing/terms?${params.toString()}`, { method: 'GET' });
 }
 
@@ -475,7 +474,8 @@ export function createSaasCheckoutViaServer(
     storeId: string;
     targetPlanId: PlanId;
     billingCycle: BillingCycle;
-    paymentMethod: PlanPaymentMethod;
+    /** E-mail da conta do Mercado Pago, usado só na cobrança automática do plano anual. */
+    payerEmail?: string;
     addons: Partial<Record<AddonId, number>>;
   } & Partial<AcceptancePayload>,
 ): Promise<{ invoice: BillingInvoice; checkoutMode: CheckoutMode; contractId?: string }> {
@@ -487,7 +487,8 @@ export function withdrawPurchaseViaServer(storeId: string, invoiceId: string): P
   return apiFetch('/api/billing/withdraw', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId, invoiceId } });
 }
 
-export function stopAutomaticChargeViaServer(storeId: string): Promise<{ ok: boolean }> {
+/** `renewedUntil` vem quando o Mercado Pago já tinha cobrado a renovação. */
+export function stopAutomaticChargeViaServer(storeId: string): Promise<{ ok: boolean; renewedUntil?: string }> {
   return apiFetch('/api/billing/cancel-recurrence', { method: 'POST', timeoutMs: PAYMENT_TIMEOUT_MS, body: { storeId } });
 }
 

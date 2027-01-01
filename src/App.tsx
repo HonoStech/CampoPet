@@ -970,6 +970,7 @@ export default function App({
               <Suspense fallback={null}>
                 <BillingPlanView
                   storeId={activeStoreId}
+                  accountEmail={userProfile.email}
                   overview={orgBilling}
                   loading={loadingBilling}
                   isOwner
@@ -1678,6 +1679,7 @@ export default function App({
                 {section === 'billing' && (
                   <BillingPlanView
                     storeId={activeStoreId}
+                    accountEmail={userProfile.email}
                     overview={orgBilling}
                     loading={loadingBilling}
                     isDemo={Boolean(currentStore?.isDemo)}

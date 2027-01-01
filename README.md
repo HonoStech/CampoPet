@@ -8,7 +8,7 @@ Sistema SaaS web/PWA offline-first para gestão de varejo agropecuário, lojas d
 - **Backend (`server.ts` / `server/`)**: API Express montada com Vite middleware em desenvolvimento (`npm run dev`). Responsável por:
   - Pedidos transacionais com cálculo de preço/estoque no servidor (`POST /api/orders`).
   - Integração **Mercado Pago** (assinaturas SaaS e checkout por loja via Pix/Checkout Pro; segredos exclusivamente no servidor).
-  - Contratação pelo site: escolha do plano, termos de uso e anexo de dados com aceite gravado, pagamento no Checkout Pro e loja criada depois do pagamento. Como abrir em [`docs/contratacao.md`](docs/contratacao.md).
+  - Contratação pelo site: escolha do plano, termos de uso e anexo de dados com aceite gravado, pagamento no Mercado Pago (mensal no Checkout Pro, anual com cobrança automática) e loja criada depois do pagamento. Como abrir em [`docs/contratacao.md`](docs/contratacao.md).
   - Emissão fiscal direta: NF-e (55) e NFC-e (65) na SEFAZ do estado e NFS-e no sistema nacional, com o certificado A1 de cada loja. Manual ou automática com a ciência do proprietário. As NF-e contra o CNPJ da loja são captadas de hora em hora, com ciência manual ou automática e notificação no aparelho. O proprietário confirma a tabela de impostos uma vez, e cada produto recebe os impostos sozinho, na venda e na nota de compra. Um passo a passo no Hub Fiscal mostra o que falta para emitir. Fontes e licenças em [`docs/fiscal-fontes.md`](docs/fiscal-fontes.md); teste antes de produção em [`docs/fiscal-homologacao.md`](docs/fiscal-homologacao.md).
   - Equipe da loja: convites, perfis e o limite de pessoas do plano são conferidos no servidor.
   - Verificação de webhooks com HMAC-SHA256.

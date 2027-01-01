@@ -1,7 +1,7 @@
 /** Contratação pelo site, desistência, cancelamento e a tela do administrador geral que cuida disso. */
 import type { Express, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { decodeSelection, quotePlan, readPlanSelection, type PlanPaymentMethod, type PlanSelection } from '../../src/lib/contracting.ts';
+import { decodeSelection, quotePlan, readPlanSelection, type PlanSelection } from '../../src/lib/contracting.ts';
 import { getSubscriptionPeriodState } from '../../src/lib/entitlements.ts';
 import type { BillingIssue, ContractAcceptance, ServiceContract } from '../../src/types/domain.ts';
 import { clientPort } from '../accessLog.ts';
@@ -35,8 +35,6 @@ import { addonsForPlan, confirmSimulatedInvoice } from '../saasBilling.ts';
 import type { RequestWithCorrelation, RouteContext } from './routeContext.ts';
 
 const HOUR_MS = 3_600_000;
-
-const paymentMethodOf = (raw: unknown): PlanPaymentMethod => (raw === 'cartao_recorrente' ? 'cartao_recorrente' : 'checkout_pro');
 
 export function registerContractRoutes(app: Express, ctx: RouteContext): void {
   // Conta nova é de graça para criar, então o limite dela é menor que o de uma loja que já usa o sistema.
@@ -128,7 +126,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
 
   route('get', '/api/public/contract-terms', async (req) => {
     const selection = requireSelection(decodeSelection(String(req.query.plan || '')));
-    return { selection, quote: quotePlan(selection), terms: buildContractTerms(selection, 'checkout_pro', await requireOpenContracting()) };
+    return { selection, quote: quotePlan(selection), terms: buildContractTerms(selection, await requireOpenContracting()) };
   });
 
   // ---------------------------------------------------------------- Loja nova
@@ -141,6 +139,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
       signer,
       selection: requireSelection(readPlanSelection(body)),
       company: body.company,
+      payerEmail: body.payerEmail,
       acceptance: body as AcceptanceInput,
       returnOrigin: returnOrigin(req),
     });
@@ -196,7 +195,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     return {
       selection,
       quote: quotePlan(selection),
-      terms: await termsToAccept(subscription, store, selection, paymentMethodOf(req.query.method)),
+      terms: await termsToAccept(subscription, store, selection),
     };
   });
 
@@ -216,7 +215,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
       organizationName: organization.name,
       subscription,
       selection: { ...selection, addons: addonsForPlan(selection.planId, body.addons, subscription.addons) },
-      paymentMethod: paymentMethodOf(body.paymentMethod),
+      payerEmail: body.payerEmail,
       acceptance: body as AcceptanceInput,
       returnOrigin: returnOrigin(req),
     });
@@ -263,8 +262,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
 
   route('post', '/api/billing/cancel-recurrence', async (req, correlationId) => {
     const { organization } = await requireOwner(req, correlationId, String(bodyOf(req).storeId || ''));
-    await stopAutomaticCharge(organization.id, correlationId);
-    return {};
+    return stopAutomaticCharge(organization.id, correlationId);
   });
 
   route('post', '/api/billing/end-annual', async (req, correlationId) => {
@@ -283,7 +281,7 @@ export function registerContractRoutes(app: Express, ctx: RouteContext): void {
     return {
       settings,
       checklist: contractingChecklist(settings),
-      terms: buildContractTerms(selection, 'checkout_pro', { ...settings.provider, ...draft }),
+      terms: buildContractTerms(selection, { ...settings.provider, ...draft }),
       issues: await listOpenIssues(),
       webhookUrl: `${getMpSaasConfig().appUrl || ctx.extractRequestOrigin(req)}/api/webhooks/mercadopago`,
     };

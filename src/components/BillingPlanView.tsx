@@ -11,12 +11,12 @@ import {
   withdrawPurchaseViaServer,
   type OrgBillingOverviewResponse,
 } from '../lib/apiClient.ts';
-import { sanitizeAddons, type PlanSelection } from '../lib/contracting.ts';
+import { describeAuthorizedCharge, sanitizeAddons, type PlanSelection } from '../lib/contracting.ts';
 import { getTrialDaysRemaining } from '../lib/entitlements.ts';
 import { classifyError } from '../lib/errorHandling.ts';
-import { describePlanNotice, hasCardRecurrence } from '../lib/planNotice.ts';
+import { canPayAnotherWay, describePlanNotice, hasCardRecurrence, nextChargeDate, payAnotherWayLabel } from '../lib/planNotice.ts';
 import { ADDON_CATALOG, PLAN_CATALOG, TRIAL_DURATION_DAYS } from '../lib/plans.ts';
-import { formatBRL, formatDateBR, redirectToMercadoPagoCheckout } from '../lib/utils.ts';
+import { formatBRL, formatDateBR, redirectToMercadoPagoCheckout, todayIsoDate } from '../lib/utils.ts';
 import type { AddonId, AddonTerms, BillingCycle, BillingInvoice, OrganizationSubscription, PlanId, ServiceContract } from '../types/domain.ts';
 import { AddonOrderDialog } from './contracting/AddonOrderDialog.tsx';
 import { CheckoutLink } from './contracting/CheckoutLink.tsx';
@@ -26,6 +26,7 @@ import { saveBlob } from './fiscal/panel.ts';
 
 interface BillingPlanViewProps {
   storeId: string;
+  accountEmail: string;
   overview: OrgBillingOverviewResponse | null;
   loading?: boolean;
   isDemo?: boolean;
@@ -49,7 +50,7 @@ const INVOICE_STATUS: Record<BillingInvoice['status'], string> = {
 
 const PAYMENT_LABEL: Record<BillingInvoice['paymentMethod'], string> = {
   pix: 'Pix',
-  cartao_recorrente: 'Cartão, cobrança automática',
+  cartao_recorrente: 'Mercado Pago, cobrança automática',
   checkout_pro: 'Mercado Pago, pagamento único',
 };
 
@@ -82,6 +83,7 @@ const GREEN_BUTTON =
 
 export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
   storeId,
+  accountEmail,
   overview,
   loading,
   isDemo,
@@ -226,10 +228,25 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
 
   const handleStopRecurrence = () => {
     const endsOn = formatDateBR(subscription.currentPeriodEnd);
-    if (!window.confirm(`Cancelar a cobrança automática? O cartão não será mais cobrado, e o plano funciona até ${endsOn}.`)) return;
+    if (!window.confirm(`Cancelar a cobrança automática? Nada mais será cobrado sozinho, e o plano funciona até ${endsOn}.`)) return;
     void run('stop', async () => {
-      await stopAutomaticChargeViaServer(storeId);
-      return `Cobrança automática cancelada. O plano funciona até ${endsOn}.`;
+      const { renewedUntil } = await stopAutomaticChargeViaServer(storeId);
+      return `Cobrança automática cancelada. O plano funciona até ${renewedUntil ? formatDateBR(renewedUntil) : endsOn}.`;
+    });
+  };
+
+  /** Cancela a cobrança antiga antes de abrir o pedido: com as duas vivas, a loja poderia pagar duas vezes. */
+  const handlePayAnotherWay = (selection: PlanSelection) => {
+    const question =
+      'Cancelar a cobrança automática antiga e pagar de novo? O Mercado Pago para de tentar a cobrança antiga, e o plano só renova quando o novo pagamento for aprovado.';
+    if (!window.confirm(question)) return;
+    void run('pay_again', async () => {
+      const { renewedUntil } = await stopAutomaticChargeViaServer(storeId);
+      if (renewedUntil) {
+        return `A cobrança antiga tinha acabado de ser aprovada, e o plano vale até ${formatDateBR(renewedUntil)}. Não precisa pagar de novo. A cobrança automática foi cancelada.`;
+      }
+      setCheckout(selection);
+      return undefined;
     });
   };
 
@@ -259,7 +276,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
   return (
     <div className="space-y-6">
       {checkout && (
-        <PlanCheckoutModal storeId={storeId} initialSelection={checkout} onClose={() => setCheckout(null)} onOrdered={handleOrdered} />
+        <PlanCheckoutModal storeId={storeId} initialSelection={checkout} accountEmail={accountEmail} onClose={() => setCheckout(null)} onOrdered={handleOrdered} />
       )}
       <SupportContact className={SOFT} />
       {addonOrder && (
@@ -287,9 +304,11 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
           {subscription.status === 'active' && subscription.expirationEnforced && (
             <p className={`mt-1 ${SOFT}`}>
               {hasCardRecurrence(subscription)
-                ? 'O cartão é cobrado sozinho a cada período.'
+                ? subscription.renewalDeclinedAt
+                  ? `A cobrança da renovação foi recusada em ${formatDateBR(subscription.renewalDeclinedAt)}.`
+                  : `${nextChargeDate(subscription) >= todayIsoDate() ? 'Próxima cobrança automática' : 'Cobrança automática ainda não confirmada'}: ${formatDateBR(nextChargeDate(subscription))}, no cartão ou no meio que você autorizou no Mercado Pago.`
                 : subscription.recurrenceStatus
-                  ? `A cobrança automática no cartão está ${subscription.recurrenceStatus === 'paused' ? 'pausada' : 'cancelada'}. O plano não renova sozinho.`
+                  ? `A cobrança automática está ${subscription.recurrenceStatus === 'paused' ? 'pausada' : 'cancelada'}. O plano não renova sozinho.`
                   : 'Pagamento único: o plano não renova sozinho.'}
             </p>
           )}
@@ -389,12 +408,14 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
             </div>
           )}
           <p className={`mt-2 ${SOFT}`}>
-            {openInvoice.lastAttempt?.status === 'rejected'
+            {openInvoice.cardAuthorizedAt
+              ? describeAuthorizedCharge(openInvoice.lastAttempt?.status)
+              : openInvoice.lastAttempt?.status === 'rejected'
               ? 'A última tentativa não foi aprovada, e nada foi cobrado. Tente de novo ou escolha outro meio de pagamento.'
               : `${openInvoice.kind === 'addon' ? 'O módulo' : 'O plano'} é liberado assim que o Mercado Pago confirmar o pagamento.`}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <CheckoutLink url={openInvoice.checkoutUrl} className={GREEN_BUTTON} />
+            {!openInvoice.cardAuthorizedAt && <CheckoutLink url={openInvoice.checkoutUrl} className={GREEN_BUTTON} />}
             {isSimulated(openInvoice) ? (
               <button
                 type="button"
@@ -471,8 +492,10 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
           const isSamePlan = subscription.status === 'active' && subscription.planId === pid;
           const isSameCycle = subscription.billingCycle === billingCycle;
           // No cartão com cobrança automática o Mercado Pago renova sozinho; nos outros, a renovação é um pagamento novo.
-          const isCurrent = isSamePlan && isSameCycle && (hasCardRecurrence(subscription) || Boolean(isDemo));
+          const isPayingAgain = isSamePlan && isSameCycle && !isDemo && canPayAnotherWay(subscription);
+          const isCurrent = isSamePlan && isSameCycle && !isPayingAgain && (hasCardRecurrence(subscription) || Boolean(isDemo));
           const isAnnual = billingCycle === 'annual';
+          const selection = { planId: pid, billingCycle, addons: sanitizeAddons(subscription.addons, pid) };
           return (
             <div
               key={pid}
@@ -491,7 +514,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                     {formatBRL(isAnnual ? plan.annualTotalBrl : plan.monthlyPriceBrl)}
                     <span className={`font-normal ${SOFT}`}>{isAnnual ? ' por ano' : ' por mês'}</span>
                   </p>
-                  {isAnnual && <p className={`mt-0.5 tabular-nums ${SOFT}`}>Dá {formatBRL(plan.annualMonthlyPriceBrl)} por mês, pago de uma vez.</p>}
+                  {isAnnual && <p className={`mt-0.5 tabular-nums ${SOFT}`}>Dá {formatBRL(plan.annualMonthlyPriceBrl)} por mês, cobrado de 12 em 12 meses.</p>}
                 </div>
                 <ul className="mt-4 space-y-2 text-xs text-[#2C3618] dark:text-[#F4F1E6]">
                   {plan.highlights.map((item) => (
@@ -506,7 +529,7 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                 <button
                   type="button"
                   disabled={isCurrent || busyKey !== null}
-                  onClick={() => setCheckout({ planId: pid, billingCycle, addons: sanitizeAddons(subscription.addons, pid) })}
+                  onClick={() => (isPayingAgain ? handlePayAnotherWay(selection) : setCheckout(selection))}
                   className={`mt-5 w-full rounded-lg py-2.5 text-xs font-bold disabled:opacity-55 cursor-pointer disabled:cursor-default ${
                     isCurrent
                       ? 'border border-[#3D4C20] bg-[#EBF0DB] text-[#2C3618] dark:border-[#A9BD78] dark:bg-[#242C1B] dark:text-[#F4F1E6]'
@@ -515,7 +538,9 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
                 >
                   {isCurrent
                     ? 'Plano atual'
-                    : !isSamePlan
+                    : isPayingAgain
+                      ? payAnotherWayLabel(subscription)
+                      : !isSamePlan
                       ? `Contratar ${plan.name}`
                       : isSameCycle
                         ? `Renovar ${plan.name}`

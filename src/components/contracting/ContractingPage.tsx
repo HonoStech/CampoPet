@@ -17,6 +17,7 @@ import { BrandLogo } from '../BrandLogo.tsx';
 import { CityPicker, EMPTY_CITY, type CityValue } from '../CityPicker.tsx';
 import { AcceptanceForm } from './AcceptanceForm.tsx';
 import { ContractStatus } from './ContractStatus.tsx';
+import { PayerEmailField } from './PayerEmailField.tsx';
 import { OrderTotal, PlanOrder } from './PlanOrder.tsx';
 import { ALERT, BOX, INPUT, INPUT_LABEL, MAIN_BUTTON, NOTE, PAGE_TEXT, SIDE_BUTTON, SOFT_TEXT, TEXT_LINK } from './styles.ts';
 
@@ -50,7 +51,7 @@ interface CompanyForm {
 
 const messageOf = (err: unknown) => classifyError(err).userMessage;
 
-/** Contratação de uma loja nova: plano, conta do Google, empresa, termos e pagamento no Checkout Pro do Mercado Pago. */
+/** Contratação de uma loja nova: plano, conta do Google, empresa, termos e pagamento no Mercado Pago. */
 export const ContractingPage: React.FC<ContractingPageProps> = ({
   initialSelection,
   initialContractId = '',
@@ -64,6 +65,8 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
   const [contractId, setContractId] = useState(initialContractId);
   const [selection, setSelection] = useState(initialSelection);
   const [company, setCompany] = useState<CompanyForm>({ legalName: '', storeName: '', cnpj: '', city: EMPTY_CITY, contactPhone: '' });
+  const [typedPayerEmail, setTypedPayerEmail] = useState<string | null>(null);
+  const payerEmail = typedPayerEmail ?? accountEmail ?? '';
   const [isOpen, setIsOpen] = useState<boolean | null>(null);
   const [openingAttempt, setOpeningAttempt] = useState(0);
   const [openingError, setOpeningError] = useState('');
@@ -129,6 +132,7 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
         const created = await createContractViaServer({
           ...selection,
           ...acceptance,
+          payerEmail,
           company: {
             legalName: company.legalName,
             storeName: company.storeName,
@@ -288,6 +292,7 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
             className={INPUT}
           />
         </label>
+        <PayerEmailField selection={selection} value={payerEmail} onChange={setTypedPayerEmail} />
         {alert}
         <div className="flex flex-wrap gap-2.5">
           <button type="button" disabled={busy} onClick={() => goTo('order')} className={SIDE_BUTTON}>
@@ -380,7 +385,7 @@ export const ContractingPage: React.FC<ContractingPageProps> = ({
             {content}
             <aside className={`lg:sticky lg:top-4 ${BOX}`}>
               <h2 className="mb-3 text-sm font-bold">Resumo do pedido</h2>
-              <OrderTotal selection={selection} paymentMethod="checkout_pro" />
+              <OrderTotal selection={selection} />
             </aside>
           </div>
         )}
