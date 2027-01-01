@@ -11,28 +11,13 @@ import {
 } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
 import { formatDocument, noteIssuerDocument } from '../../lib/fiscalIdentifiers.ts';
-import { formatBRL, formatDateBR, formatQty } from '../../lib/utils.ts';
+import { formatBRL, formatDateBR, formatDateTimeBR, formatQty } from '../../lib/utils.ts';
 import type { FiscalAutomationTerm, InboundDfeDocument, InboundNotices, ProductVariant } from '../../types/domain.ts';
 import { Dialog } from '../Dialog.tsx';
 import { PurchaseEntryPanel } from '../PurchaseEntryPanel.tsx';
 import { LIST_STEP, ShowMore } from '../ShowMore.tsx';
 import { AutomationTermModal } from './AutomationTermModal.tsx';
-import {
-  CARD,
-  countLabel,
-  DANGER,
-  describeEntry,
-  FIELD,
-  type FiscalConfigPanelProps,
-  formatDateTimeBR,
-  LABEL,
-  PRIMARY,
-  saveBlob,
-  SECONDARY,
-  TEXT,
-  TITLE,
-  WARNING,
-} from './panel.ts';
+import { CARD, countLabel, DANGER, describeEntry, FIELD, type FiscalConfigPanelProps, LABEL, PRIMARY, saveBlob, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
 import { PushToggle } from './PushToggle.tsx';
 
 const MANIFEST_LABELS: Record<InboundDfeDocument['manifestStatus'], string> = {

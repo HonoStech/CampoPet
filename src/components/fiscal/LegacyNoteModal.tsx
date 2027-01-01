@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { settleLegacyNoteViaServer } from '../../lib/apiClient.ts';
 import { describeFiscalOutcome } from '../../lib/fiscalAutomation.ts';
-import { formatBRL } from '../../lib/utils.ts';
+import { formatBRL, formatDateTimeBR } from '../../lib/utils.ts';
 import type { FiscalDocument } from '../../types/domain.ts';
-import { CARD, DANGER, FIELD, formatDateTimeBR, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
+import { CARD, DANGER, FIELD, LABEL, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
 
 interface LegacyNoteModalProps extends FiscalPanelProps {
   note: FiscalDocument;

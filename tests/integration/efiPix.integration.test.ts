@@ -12,6 +12,7 @@ import type { TLSSocket } from 'node:tls';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before, beforeEach } from 'node:test';
+import { cancelUnpaidOrders } from '../../server/orderExpiry.ts';
 import { startFiscalIntegrationHarness, SYNTHETIC_STORE_1, SYNTHETIC_TOKENS, type FiscalIntegrationHarness } from './harness.ts';
 
 type Json = Record<string, unknown>;
@@ -237,4 +238,33 @@ test('EFI-07: um Pix pago não quita outro pedido, mesmo com o aviso apontando p
   assert.equal((await h.request('POST', WEBHOOK, { body: forged })).status, 200);
   assert.equal((await readOrder('o8')).paymentStatus, 'pending', 'o endereço do aviso é público: quem envia não escolhe o pedido');
   assert.equal((await readOrder('o7')).paymentStatus, 'paid', 'vale o pedido da cobrança que a Efí confirmou');
+});
+
+test('EFI-08: antes de cancelar por falta de pagamento, o sistema pergunta ao banco', async () => {
+  await configure();
+  const HOUR = 3_600_000;
+  const makeOld = (id: string, hours: number) => h.db.doc(`stores/${SYNTHETIC_STORE_1}/orders/${id}`).update({ createdAt: new Date(Date.now() - hours * HOUR) });
+  const txidOf: Record<string, string> = {};
+  let isBankDown = false;
+  reply = (c) => {
+    if (!c.url.startsWith('/v2/cob/')) return undefined;
+    if (c.method === 'PUT') return { status: 201, body: cob() };
+    if (isBankDown) return { status: 503 };
+    return { body: cob(c.url.endsWith(txidOf.pago) ? { status: 'CONCLUIDA', pix: [{ valor: '100.00' }] } : {}) };
+  };
+  for (const id of ['pago', 'aberto', 'sem_resposta']) txidOf[id] = String((await order(id)).externalChargeId);
+
+  await makeOld('pago', 49);
+  await makeOld('aberto', 49);
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 1 });
+  const paid = await readOrder('pago');
+  assert.deepEqual([paid.status, paid.paymentStatus], ['em_preparo', 'paid'], 'o aviso perdido não derruba o pedido pago');
+  const open = await readOrder('aberto');
+  assert.deepEqual([open.status, open.mpQrCode], ['cancelado', ''], 'o QR Code some do pedido cancelado');
+
+  isBankDown = true;
+  await makeOld('sem_resposta', 71);
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 0 }, 'sem resposta do banco, espera');
+  await makeOld('sem_resposta', 73);
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 1 }, 'mas não espera para sempre');
 });

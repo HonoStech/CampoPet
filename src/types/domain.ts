@@ -1600,6 +1600,10 @@ export interface StoreOrder {
   registerSessionId?: string;
   /** O que o gerente precisa conferir numa venda feita sem internet. */
   reviewNote?: string;
+  /** Cancelado pelo sistema, e não por uma pessoa. */
+  cancelReason?: 'unpaid';
+  /** Até quando o cliente pode pagar. O servidor calcula na resposta; não é gravado. */
+  payUntil?: string;
   orderDate: string;
   createdAt?: unknown;
   updatedAt?: unknown;

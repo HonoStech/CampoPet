@@ -16,6 +16,7 @@ import {
   resolveStoreDiscounts,
   type RequestedOrderItemInput,
   parseOrderLineItems,
+  unpaidOrderDeadline,
 } from '../src/lib/orderDomain.ts';
 import { maskApiKey } from '../src/lib/masking.ts';
 import { clampDiscount } from '../src/lib/pdvCart.ts';
@@ -73,6 +74,7 @@ import {
   settleCanceledOrder,
   triggerForStatus,
 } from './fiscalSales.ts';
+import { restoreOrderStockInTx } from './orderStock.ts';
 import { logHttpRequest, logStructured, newCorrelationId } from './logger.ts';
 import { canWithdraw, withdrawalDeadline } from './planCancellation.ts';
 import { staffRole } from './pushNotifications.ts';
@@ -135,6 +137,7 @@ const contactDestination = () => (process.env.CAMPOPET_CONTACT_EMAIL || '').trim
 
 /** O que o cliente vê do próprio pedido: lote, conferência e dados da nota são da loja. */
 function orderForCustomer(id: string, order: Omit<StoreOrder, 'id'>): StoreOrder {
+  const payUntilMs = unpaidOrderDeadline(order)?.payUntilMs;
   const items = parseOrderLineItems(order.itemsPayload).map(({ variantId, productId, productName, label, qty, unitPrice, isBulk }) => ({
     variantId, productId, productName, label, qty, unitPrice, isBulk,
   }));
@@ -162,6 +165,8 @@ function orderForCustomer(id: string, order: Omit<StoreOrder, 'id'>): StoreOrder
     frequencyDays: order.frequencyDays,
     isDemoShowcase: order.isDemoShowcase,
     orderDate: order.orderDate,
+    ...(order.cancelReason ? { cancelReason: order.cancelReason } : {}),
+    ...(payUntilMs ? { payUntil: new Date(payUntilMs).toISOString() } : {}),
   };
 }
 
@@ -340,86 +345,6 @@ async function resolveStorefrontCustomerAccess(caller: DecodedIdToken, storeId: 
     displayName: displayName || email.split('@')[0] || 'Cliente CampoPet',
     store,
   };
-}
-
-async function restoreOrderStockInTx(
-  tx: FirebaseFirestore.Transaction,
-  storeId: string,
-  orderId: string,
-  order: StoreOrder,
-  actorUid: string,
-  actorName: string,
-  reason: string,
-): Promise<void> {
-  if (order.stockRestored) return;
-  const lineItems = parseOrderLineItems(order.itemsPayload);
-  if (lineItems.length === 0) {
-    if (isCounterSale(order)) {
-      throw new OrderValidationError(
-        'SALE_ITEMS_UNREADABLE',
-        'Não deu para ler os itens desta venda, e o estoque não voltaria. Nada foi desfeito: acerte o saldo em Estoque & Lotes e registre a devolução do dinheiro no caixa.',
-        409,
-      );
-    }
-    // Pedidos antigos com muitos itens foram gravados cortados: o estorno precisa ser manual.
-    logStructured('error', 'orders.stock_restore_failed', newCorrelationId(), { storeId, orderId });
-    return;
-  }
-
-  const variantRefs = lineItems.map((l) =>
-    adminDb.doc(`stores/${storeId}/productVariants/${l.variantId}`),
-  );
-  const lots = lineItems.flatMap((line) => line.lots ?? []);
-  const [variantSnaps, lotSnaps] = await Promise.all([
-    tx.getAll(...variantRefs),
-    lots.length > 0 ? tx.getAll(...lots.map((lot) => adminDb.doc(`stores/${storeId}/batches/${lot.batchId}`))) : [],
-  ]);
-  lotSnaps.forEach((snap, idx) => {
-    if (!snap.exists) return;
-    const lot = snap.data() as ProductBatch;
-    tx.update(snap.ref, {
-      quantity: roundQty3(Number(lot.quantity || 0) + lots[idx].qty),
-      status: lot.status === 'esgotado' ? 'ativo' : lot.status,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-  });
-
-  variantSnaps.forEach((snap, idx) => {
-    if (!snap.exists) return;
-    const line = lineItems[idx];
-    const current = snap.data() as ProductVariant;
-    const previousQty = Number(current.stockQty || 0);
-    const returnedQty = Number(line.stockTaken ?? line.qty ?? 0);
-    const newQty = roundQty3(previousQty + returnedQty);
-    tx.update(snap.ref, {
-      stockQty: newQty,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    const movRef = adminDb.doc(
-      `stores/${storeId}/stockMovements/${makeServerId('mov')}`,
-    );
-    tx.set(movRef, {
-      variantId: line.variantId,
-      productId: line.productId,
-      productName: line.productName,
-      variantLabel: line.label,
-      batchId: '',
-      batchCode: '',
-      movementType: 'estorno_cancelamento',
-      quantityDelta: returnedQty,
-      previousQty,
-      newQty,
-      reason: `${reason} (${order.orderNumber})`.slice(0, 240),
-      nfeKey: '',
-      actorUid,
-      actorName: actorName.slice(0, 120),
-      createdAt: FieldValue.serverTimestamp(),
-    });
-  });
-
-  tx.update(adminDb.doc(`stores/${storeId}/orders/${orderId}`), {
-    stockRestored: true,
-  });
 }
 
 export interface ServerPublicCatalogCache<T> {
@@ -2382,7 +2307,8 @@ export function createApiApp(): express.Express {
 
       res.status(txResult.idempotentReplay ? 200 : 201).json({
         idempotentReplay: txResult.idempotentReplay,
-        order: orderForCustomer(txResult.order.id, txResult.order),
+        // A hora da gravação só existe no banco; no pedido recém-criado vale a de agora.
+        order: orderForCustomer(txResult.order.id, txResult.idempotentReplay ? txResult.order : { ...txResult.order, createdAt: new Date() }),
         subscriptionId: txResult.subscriptionId,
         correlationId,
       });

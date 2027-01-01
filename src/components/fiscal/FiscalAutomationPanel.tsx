@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { fetchFiscalAutomationTerm, setFiscalAutomationViaServer, updateStoreFiscalConfig } from '../../lib/apiClient.ts';
 import type { FiscalAutomationTerm, FiscalIssueTriggers } from '../../types/domain.ts';
 import { AutomationTermModal } from './AutomationTermModal.tsx';
-import { CARD, DANGER, formatDateTimeBR, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalConfigPanelProps } from './panel.ts';
+import { CARD, DANGER, PRIMARY, SECONDARY, TEXT, TITLE, WARNING, type FiscalConfigPanelProps } from './panel.ts';
+import { formatDateTimeBR } from '../../lib/utils.ts';
 
 const TRIGGERS: { key: keyof FiscalIssueTriggers; label: string; hint: string }[] = [
   { key: 'counter', label: 'Venda no caixa', hint: 'Ao concluir a venda.' },

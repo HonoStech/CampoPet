@@ -25,6 +25,7 @@ import { runDueInboundCaptures } from '../inboundCapture.ts';
 import { scheduleCapture } from '../inboundNotices.ts';
 import { logStructured, newCorrelationId } from '../logger.ts';
 import { listMunicipios } from '../municipios.ts';
+import { runOrderExpiryClock } from '../orderExpiry.ts';
 import { readDeliveryAddress } from '../recipientAddress.ts';
 import {
   cancelServiceInvoice,
@@ -333,6 +334,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
         runDueFiscalJobs(correlationId, { limit: 10 }),
         runDueInboundCaptures(correlationId),
         runBillingClock(correlationId),
+        runOrderExpiryClock(correlationId),
       ]);
       res.status(200).json({ ok: true, ...queue, captured: inbound.captured, correlationId });
     } catch (err) {

@@ -293,6 +293,25 @@ export function getAllowedNextStatusesForStaff(
 
 export const isCounterSale = (order: Pick<StoreOrder, 'orderNumber'>) => order.orderNumber.startsWith('PDV-');
 
+const HOUR_MS = 3_600_000;
+const UNPAID_ORDER_HOURS = 48;
+/** O boleto pago no último dia ainda leva até três dias para o banco confirmar. */
+const BOLETO_CLEARANCE_HOURS = 72;
+
+/**
+ * Até quando o pedido do site pode ser pago, e quando ele é cancelado sozinho. `null` quando a regra não vale:
+ * venda do balcão, pagamento na entrega, pedido já pago ou já aceito pela loja.
+ */
+export function unpaidOrderDeadline(order: Omit<StoreOrder, 'id'>): { payUntilMs: number; cancelAtMs: number } | null {
+  if (order.status !== 'aguardando_pagamento' || order.isDemoShowcase || isCounterSale(order)) return null;
+  if (['dinheiro', 'a_prazo'].includes(order.paymentMethod) || ['paid', 'refunded'].includes(order.paymentStatus || '')) return null;
+  const createdAt = order.createdAt as { toMillis?: () => number } | Date | undefined;
+  const createdMs = createdAt instanceof Date ? createdAt.getTime() : createdAt?.toMillis?.();
+  if (!createdMs) return null;
+  const payUntilMs = createdMs + UNPAID_ORDER_HOURS * HOUR_MS;
+  return { payUntilMs, cancelAtMs: payUntilMs + (order.paymentMethod === 'boleto' ? BOLETO_CLEARANCE_HOURS * HOUR_MS : 0) };
+}
+
 export function canTransitionOrderStatus(params: {
   actorRole: UserRole;
   isOrderOwner: boolean;

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { OutboxTransactionRecord } from '../lib/offlineDb.ts';
-import { formatBRL } from '../lib/utils.ts';
-import { countLabel, formatDateTimeBR, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
+import { formatBRL, formatDateTimeBR } from '../lib/utils.ts';
+import { countLabel, PRIMARY, SECONDARY, TEXT, TITLE } from './fiscal/panel.ts';
 
 interface PendingSalesPanelProps {
   sales: OutboxTransactionRecord[];

@@ -14,9 +14,9 @@ import {
 import { pollCheckoutIntentStatusViaServer, updateOrderStatusViaServer } from '../lib/apiClient.ts';
 import { classifyError } from '../lib/errorHandling.ts';
 import { needsRecipientReview, type OrderNoteRecipient } from '../lib/fiscalEmission.ts';
-import { isCounterSale as isCounterOrder } from '../lib/orderDomain.ts';
+import { isCounterSale as isCounterOrder, unpaidOrderDeadline } from '../lib/orderDomain.ts';
 import { refreshProblem } from '../lib/afterSave.ts';
-import { formatBRL, formatDateBR, formatKg, lineTotalBrl, textFilter } from '../lib/utils.ts';
+import { formatBRL, formatDateBR, formatDateTimeBR, formatKg, lineTotalBrl, textFilter } from '../lib/utils.ts';
 import {
   ORDER_STATUS_LABELS,
   type FiscalDocumentStatus,
@@ -332,6 +332,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             const busy = updatingId === ord.id;
             const isConfirmingCancel = cancelConfirmId === ord.id;
             const isCounterSale = isCounterOrder(ord);
+            const deadline = unpaidOrderDeadline(ord);
 
             return (
               <article
@@ -441,6 +442,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 )}
 
                 {ord.reviewNote && <p className={WARNING}>Confira: {ord.reviewNote}</p>}
+                {deadline && (
+                  <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
+                    O cliente pode pagar até {formatDateTimeBR(deadline.payUntilMs)}. Sem pagamento, o pedido é cancelado sozinho e os produtos voltam ao estoque. Se o
+                    dinheiro já caiu na conta da loja, aceite o pedido.
+                  </p>
+                )}
+                {ord.cancelReason === 'unpaid' && <p className={WARNING}>Cancelado pelo sistema: o pagamento não chegou no prazo.</p>}
 
                 {/* Controles de status e fiscal */}
                 {!readOnly &&
