@@ -496,21 +496,24 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     setDetailError(null);
     try {
       const customerRef = doc(db, 'stores', storeId, 'customers', c.id);
-      // O cadastro muda por último: se uma parte falhar, dá para repetir.
-      for (const name of ['animals', 'ruralProperties']) {
-        await eraseAll(
-          async () =>
-            (await trackedGetDocs(query(collection(customerRef, name), limit(MAX_BATCH_DELETES)), { module: 'CustomersView', logicalPath: `stores/{storeId}/customers/{id}/${name}` })).docs,
-          async (docs) => {
-            const batch = writeBatch(db);
-            for (const { ref } of docs) batch.delete(ref);
-            await batch.commit();
-            setAnimals((prev) => withoutErased(prev, docs));
-            setProperties((prev) => withoutErased(prev, docs));
-          },
-        );
-      }
-      await updateDoc(customerRef, { ...anonymizedCustomer(c.id), updatedAt: serverTimestamp() });
+      const readUpTo = async (name: 'animals' | 'ruralProperties', max: number) =>
+        max > 0
+          ? (await trackedGetDocs(query(collection(customerRef, name), limit(max)), { module: 'CustomersView', logicalPath: `stores/{storeId}/customers/{id}/${name}` })).docs
+          : [];
+      await eraseAll(
+        async () => {
+          const pets = await readUpTo('animals', MAX_BATCH_DELETES);
+          return [...pets, ...(await readUpTo('ruralProperties', MAX_BATCH_DELETES - pets.length))];
+        },
+        async (docs, isLast) => {
+          const batch = writeBatch(db);
+          for (const { ref } of docs) batch.delete(ref);
+          if (isLast) batch.update(customerRef, { ...anonymizedCustomer(c.id), updatedAt: serverTimestamp() });
+          await batch.commit();
+          setAnimals((prev) => withoutErased(prev, docs));
+          setProperties((prev) => withoutErased(prev, docs));
+        },
+      );
       setNotice(`Dados pessoais do cliente apagados do cadastro.${await refreshProblem(onRefresh)}`);
     } catch (err) {
       setDetailError(classifyError(err).userMessage);
