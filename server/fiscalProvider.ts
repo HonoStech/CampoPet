@@ -1514,7 +1514,9 @@ export class FiscalService {
         }
       } else {
         // Devolução de compra: o XML do fornecedor já traz <vUnCom> sem IBS/CBS e define se incluiu na base do ICMS.
+        // O processo judicial da loja vale só para as próprias vendas e nunca deve sair em devolução ao fornecedor.
         pricesExcludeIbsCbs = true;
+        icmsBaseProcessNumber = undefined;
         const snap = await adminDb
           .collection(`stores/${input.storeId}/fiscalInbound`)
           .where('accessKey', '==', referenceAccessKey)
@@ -1523,7 +1525,6 @@ export class FiscalService {
         const xml = snap.empty ? '' : String((snap.docs[0].data() as InboundDfeDocument).xmlContent || '');
         if (xml) {
           excludeIbsCbsFromIcmsBase = didSupplierExcludeIbsCbsFromIcmsBase(xml);
-          if (!excludeIbsCbsFromIcmsBase) icmsBaseProcessNumber = undefined;
         }
       }
     }
