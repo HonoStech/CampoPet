@@ -43,6 +43,21 @@ import {
 } from './rejections.ts';
 import { GovConnectionError, sefazTransport } from './transport.ts';
 
+let lastLotMs = 0;
+let lotSeq = 0;
+
+/** Número de lote de até 15 dígitos único mesmo quando duas notas saem no mesmo milissegundo. */
+function nextLotId(): string {
+  const now = Date.now();
+  if (now === lastLotMs) {
+    lotSeq = (lotSeq + 1) % 1000;
+  } else {
+    lastLotMs = now;
+    lotSeq = 0;
+  }
+  return `${String(now).slice(-12)}${String(lotSeq).padStart(3, '0')}`;
+}
+
 /** SEFAZ virtual que atende o estado na contingência da NF-e: 6 = SVC-AN, 7 = SVC-RS. */
 export function contingencyTypeForUf(uf: string): 6 | 7 {
   return UF_SVC[uf] === 'SVC-RS' ? 7 : 6;
@@ -198,7 +213,7 @@ export class SefazGateway implements FiscalGateway {
   async send(note: PreparedNote): Promise<RemoteNote> {
     const { accessKey, signedXml } = note;
     const certificate = this.certificate();
-    const lot = String(Date.now()).slice(-15);
+    const lot = nextLotId();
     const { xml: raw } = await sefazTransport(certificate).send({
       url: this.authorizationUrl(accessKey),
       soapAction: soapAction('NFeAutorizacao4', 'nfeAutorizacaoLote'),

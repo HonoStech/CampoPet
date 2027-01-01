@@ -382,7 +382,7 @@ export function trackedOnSnapshot<T = DocumentData>(
     q,
     (snapshot) => {
       mod.snapshotEvents += 1;
-      const changed = snapshot.docChanges().length || snapshot.size;
+      const changed = firstEventRecorded ? snapshot.docChanges().length : snapshot.docChanges().length || snapshot.size;
       if (!firstEventRecorded) {
         firstEventRecorded = true;
         recordQuerySample({
@@ -405,6 +405,10 @@ export function trackedOnSnapshot<T = DocumentData>(
       onNext(snapshot);
     },
     (error) => {
+      if (!cleaned) {
+        cleaned = true;
+        state.activeListeners = Math.max(0, state.activeListeners - 1);
+      }
       const classified = classifyError(error);
       recordQuerySample({
         operation: 'snapshot',

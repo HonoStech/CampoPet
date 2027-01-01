@@ -285,6 +285,7 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
       const body = (req.body || {}) as { jobId?: unknown; confirmedScope?: unknown };
       const jobId = String(body.jobId || '');
       if (!jobId) {
+        await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
         res.status(200).json({ ok: true, ...(await retryStoreJobs(storeId, correlationId, decoded.uid)), correlationId });
         return;
       }

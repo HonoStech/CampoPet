@@ -4,8 +4,17 @@ import path from 'node:path';
 import type { Express, Response } from 'express';
 import { parseStoreIdFromUrl } from '../src/lib/storeLink.ts';
 
+const resolvedPages = new Map<string, string | null>();
+
 export function sendPage(res: Response, distDir: string, name = 'index.html'): void {
-  const file = [name, 'index.html'].map((page) => path.join(distDir, page)).find((page) => fs.existsSync(page));
+  const key = `${distDir}::${name}`;
+  let file = resolvedPages.get(key);
+  if (file === undefined) {
+    file = [name, 'index.html'].map((page) => path.join(distDir, page)).find((page) => fs.existsSync(page)) ?? null;
+    if (file || process.env.NODE_ENV === 'production') {
+      resolvedPages.set(key, file);
+    }
+  }
   if (!file) {
     res.status(404).send('Build dist/ não encontrado.');
     return;

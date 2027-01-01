@@ -21,6 +21,7 @@ export function findSecretProblems(env: Record<string, string | undefined> = pro
     problems.push({ name: 'APP_ENCRYPTION_KEY', problem: 'Não foi definida: o cofre das lojas não abre em produção.' });
   }
   checkStrength('APP_ENCRYPTION_KEY', 32);
+  checkStrength('APP_ENCRYPTION_KEY_PREVIOUS', 32);
   checkStrength('FISCAL_CERT_ENCRYPTION_KEY', 32);
   checkStrength('FISCAL_TICK_SECRET', 16);
   if (read('MERCADOPAGO_SAAS_ACCESS_TOKEN') && !read('MERCADOPAGO_WEBHOOK_SECRET')) {

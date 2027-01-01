@@ -32,18 +32,30 @@ export function serveImages(app: Express, { distDir, isProduction }: { distDir: 
     res.status(404).end();
   });
 
+  const builtAssetsDir = path.join(distDir, 'assets');
+  const builtAssetNames = isProduction && fs.existsSync(builtAssetsDir)
+    ? new Set(fs.readdirSync(builtAssetsDir))
+    : null;
+  const legacyTargetCache = new Map<string, string | null>();
+
   app.get(['/src/assets/images/:filename', '/assets/:filename'], (req, res, next) => {
     const filename = path.basename(String(req.params.filename || ''));
     // Arquivo da versão publicada: quem serve é o static, com cache longo.
-    if (isProduction && req.path.startsWith('/assets/') && fs.existsSync(path.join(distDir, 'assets', filename))) {
+    if (builtAssetNames && req.path.startsWith('/assets/') && builtAssetNames.has(filename)) {
       return next();
     }
     const legacy = LEGACY_IMAGES.find((entry) => entry.pattern.test(filename));
     if (!legacy) return next();
     const extension = /\.jpe?g$/i.test(filename) ? 'jpg' : 'webp';
-    const target = [extension, 'webp']
-      .map((ext) => path.join(imagesDir, `${legacy.baseName}.${ext}`))
-      .find((file) => fs.existsSync(file));
+    const cacheKey = `${legacy.baseName}.${extension}`;
+    let target = legacyTargetCache.get(cacheKey);
+    if (target === undefined) {
+      target =
+        [extension, 'webp']
+          .map((ext) => path.join(imagesDir, `${legacy.baseName}.${ext}`))
+          .find((file) => fs.existsSync(file)) ?? null;
+      if (isProduction) legacyTargetCache.set(cacheKey, target);
+    }
     if (!target) return next();
     setImageCache(res);
     res.sendFile(target);

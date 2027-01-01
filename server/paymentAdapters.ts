@@ -1452,6 +1452,7 @@ class BankStaticPixAdapter extends BaseAdapter {
 // que o CampoPet não chama.
 // ---------------------------------------------------------------------------
 const EFI_TXID_RE = /^[a-zA-Z0-9]{26,35}$/;
+const EFI_MAX_SESSIONS = 500;
 const efiSessions = new Map<string, { token: string; scope: string; expiresAtMs: number }>();
 
 class EfiPixAdapter extends BankStaticPixAdapter {
@@ -1475,8 +1476,9 @@ class EfiPixAdapter extends BankStaticPixAdapter {
   private async session(cfg: PaymentAdapterRuntimeConfig, renew = false) {
     const basic = Buffer.from(`${cfg.accountMetadata.clientId}:${cfg.secrets.clientSecret}`).toString('base64');
     const cacheKey = crypto.createHash('sha256').update(`${cfg.environment}|${basic}|${cfg.secrets.certificatePem}`).digest('hex');
+    const now = Date.now();
     const cached = efiSessions.get(cacheKey);
-    if (cached && !renew && cached.expiresAtMs > Date.now()) return cached;
+    if (cached && !renew && cached.expiresAtMs > now) return cached;
     const auth = await this.request(cfg, 'POST', '/oauth/token', { Authorization: `Basic ${basic}` }, { grant_type: 'client_credentials' });
     const token = asText(auth.data.access_token);
     if (!auth.ok || !token) throwProviderRejection(this.name, auth.ok ? 401 : auth.status, this.detail(auth.data));
@@ -1485,6 +1487,15 @@ class EfiPixAdapter extends BankStaticPixAdapter {
       scope: asText(auth.data.scope),
       expiresAtMs: Date.now() + (Number(auth.data.expires_in) || 300) * 1000 - 60_000,
     };
+    if (efiSessions.size >= EFI_MAX_SESSIONS) {
+      for (const [k, v] of efiSessions) {
+        if (v.expiresAtMs <= now) efiSessions.delete(k);
+      }
+      if (efiSessions.size >= EFI_MAX_SESSIONS) {
+        const oldest = efiSessions.keys().next().value;
+        if (oldest !== undefined) efiSessions.delete(oldest);
+      }
+    }
     efiSessions.set(cacheKey, session);
     return session;
   }

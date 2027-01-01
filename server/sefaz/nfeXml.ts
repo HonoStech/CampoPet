@@ -149,8 +149,14 @@ export function buildUnsignedNote(props: NFeProps, fixed?: { yearMonth: string; 
       });
   }
   // O fundo de pobreza da própria venda já está no preço; a biblioteca o soma de novo ao total da nota (rejeição 610).
-  const povertyFund = Number(readTag(xml.slice(xml.indexOf('<ICMSTot>')), 'vFCP'));
-  if (povertyFund > 0) xml = xml.replace(/<vNF>([^<]*)<\/vNF>/, (_, total: string) => `<vNF>${(Number(total) - povertyFund).toFixed(2)}</vNF>`);
+  const icmsTotStart = xml.indexOf('<ICMSTot>');
+  const povertyFund = icmsTotStart >= 0 ? Number(readTag(xml.slice(icmsTotStart), 'vFCP')) : 0;
+  if (povertyFund > 0 && icmsTotStart >= 0) {
+    xml = xml.replace(/<ICMSTot>(.*?)<\/ICMSTot>/s, (block, inner: string) => {
+      const updated = inner.replace(/<vNF>([^<]*)<\/vNF>/, (_, total: string) => `<vNF>${(Number(total) - povertyFund).toFixed(2)}</vNF>`);
+      return updated === inner ? block : `<ICMSTot>${updated}</ICMSTot>`;
+    });
+  }
   // Alguns autorizadores de NFC-e recusam acentos.
   if (props.identificacao.modelo === '65') xml = xml.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   return { xml: plainQuotes(xml), accessKey };
