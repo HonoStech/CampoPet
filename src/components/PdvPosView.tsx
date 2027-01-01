@@ -77,7 +77,7 @@ import {
 import { cartTotals, clampDiscount, repriceCart } from '../lib/pdvCart.ts';
 import { MAX_DISCOUNT_PERCENT } from '../lib/permissions.ts';
 import { refreshProblem } from '../lib/afterSave.ts';
-import { closingNote, findUnsentSales } from '../lib/registerClosing.ts';
+import { closingNote, findUnsentSales, joinRun } from '../lib/registerClosing.ts';
 import { describeBatchExpiry, formatBRL, formatKg, formatQty, lineTotalBrl, makeSafeId, parseBrlInput, roundBrl, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
@@ -376,11 +376,9 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     if (problem) setFeedback((shown) => (shown ?? '') + problem);
   }, [onRefresh]);
 
-  const outboxSyncRunningRef = useRef(false);
-  const syncOutboxNow = useCallback(async () => {
+  const outboxSyncRef = useRef<Promise<void> | null>(null);
+  const sendOutbox = useCallback(async () => {
     if (!storeId || readOnly || publicDemo || !navigator.onLine || simulatedOffline) return;
-    if (outboxSyncRunningRef.current) return;
-    outboxSyncRunningRef.current = true;
     let syncedCount = 0;
     const syncWarnings: string[] = [];
     try {
@@ -426,7 +424,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       await clearSyncedOutbox(storeId);
       await loadOutbox();
     } finally {
-      outboxSyncRunningRef.current = false;
       setSyncingOutbox(false);
     }
     if (syncedCount > 0) {
@@ -437,6 +434,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
       await refreshScreen();
     }
   }, [activeSession?.id, loadOutbox, openSessions, publicDemo, readOnly, refreshScreen, simulatedOffline, storeId]);
+  const syncOutboxNow = useCallback(() => joinRun(outboxSyncRef, sendOutbox), [sendOutbox]);
 
   useEffect(() => {
     void loadOutbox();
