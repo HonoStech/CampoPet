@@ -26,8 +26,13 @@ const decode = (raw: string) => {
 export function findBlockedRequest(method: string, url: string): '' | 'method' | 'long_url' | 'control_char' | 'injection' | 'scanner' {
   if (!ALLOWED_METHODS.has(method)) return 'method';
   if (url.length > MAX_URL_LENGTH) return 'long_url';
-  // Duas vezes: "%252e" vira "%2e" e só depois vira ".".
-  const plain = decode(decode(url));
+  // Até 4 rodadas para pegar codificação múltipla (%25252e → %252e → %2e → .).
+  let plain = url;
+  for (let i = 0; i < 4; i += 1) {
+    const next = decode(plain);
+    if (next === plain) break;
+    plain = next;
+  }
   if (/[\u0000-\u001f\u007f]/.test(plain)) return 'control_char';
   if (INJECTION_RE.test(plain)) return 'injection';
   const pathname = plain.split(/[?#]/, 1)[0];

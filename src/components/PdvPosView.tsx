@@ -150,7 +150,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   actorName,
   readOnly,
   isDemoPresenter,
-  maxDiscountPercent = MAX_DISCOUNT_PERCENT,
+  maxDiscountPercent = 5,
   publicDemo = false,
   onEntitlementError,
   onNavigateToBilling,

@@ -193,6 +193,7 @@ service cloud.firestore {
           'nfceSerie', 'nfceNextNumber', 'nfeSerie', 'nfeNextNumber',
           'isDemo', 'suspensionReason', 'createdByUid', 'createdAt', 'updatedAt'
         ])
+        && (!('id' in d) || isValidId(d.id))
         && (!('organizationId' in d) || strRange(d.organizationId, 0, 128))
         && (!('suspensionReason' in d) || strRange(d.suspensionReason, 0, 500))
         && strRange(d.name, 2, 120)
@@ -409,6 +410,7 @@ service cloud.firestore {
         && isValidIsoDate(d.expiresAt)
         && numBounded(d.quantity, 1000000)
         && numBounded(d.initialQty, 1000000)
+        && d.quantity <= d.initialQty
         && numBounded(d.costPrice, 1000000)
         && strRange(d.supplierName, 0, 120)
         && strRange(d.nfeNumber, 0, 30)
@@ -437,7 +439,7 @@ service cloud.firestore {
         && strRange(d.batchId, 0, 128)
         && strRange(d.batchCode, 0, 60)
         && d.movementType in ['entrada_xml', 'entrada_manual', 'conversao_granel_saida', 'conversao_granel_entrada', 'ajuste_inventario', 'perda_vencimento', 'venda_pdv', 'estorno_cancelamento', 'transferencia_saida', 'transferencia_entrada']
-        && (d.quantityDelta is int || d.quantityDelta is float)
+        && (d.quantityDelta is int || d.quantityDelta is float) && d.quantityDelta >= -1000000 && d.quantityDelta <= 1000000
         && numNonNeg(d.previousQty)
         && numNonNeg(d.newQty)
         && strRange(d.reason, 2, 240)
@@ -628,6 +630,8 @@ service cloud.firestore {
         && (!('mpQrCode' in d) || strRange(d.mpQrCode, 0, 1500))
         && (!('mpQrCodeBase64' in d) || strRange(d.mpQrCodeBase64, 0, 12000))
         && (!('mpPaymentStatusDetail' in d) || strRange(d.mpPaymentStatusDetail, 0, 120))
+        && (!('paymentProvider' in d) || strRange(d.paymentProvider, 0, 60))
+        && (!('paymentIntentId' in d) || strRange(d.paymentIntentId, 0, 128))
         && (!('idempotencyKey' in d) || strRange(d.idempotencyKey, 0, 128))
         && (!('stockRestored' in d) || d.stockRestored is bool)
         && (!('fiscalDocId' in d) || strRange(d.fiscalDocId, 0, 128))
@@ -668,11 +672,11 @@ service cloud.firestore {
         && strRange(d.variantLabel, 1, 60)
         && numNonNeg(d.quantity) && d.quantity > 0
         && numNonNeg(d.unitPriceBrl)
-        && numNonNeg(d.discountPercent)
+        && numBounded(d.discountPercent, 30)
         && (d.frequencyDays is int || d.frequencyDays is float) && d.frequencyDays >= 7 && d.frequencyDays <= 180
         && d.status in ['ativa', 'pausada', 'cancelada']
         && d.paymentMethod in ['pix_automatico', 'cartao']
-        && strRange(d.nextDeliveryDate, 10, 10)
+        && isValidIsoDate(d.nextDeliveryDate)
         && d.isDemoShowcase is bool
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -770,10 +774,10 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (
         isOwner(userId) ||
         isSuperAdmin() ||
-        (resource.data.storeId != '' && resource.data.role != 'super_admin' && isStoreManagerOrAdmin(resource.data.storeId))
+        (resource.data.get('storeId', '') != '' && resource.data.get('role', '') != 'super_admin' && isStoreManagerOrAdmin(resource.data.get('storeId', '')))
       );
       allow list: if isSuperAdmin() ||
-        (isVerifiedUser() && resource.data.storeId != '' && resource.data.role != 'super_admin' && isStoreManagerOrAdmin(resource.data.storeId));
+        (isVerifiedUser() && resource.data.get('storeId', '') != '' && resource.data.get('role', '') != 'super_admin' && isStoreManagerOrAdmin(resource.data.get('storeId', '')));
       allow create: if isValidId(userId)
         && isValidUserProfile(incoming())
         && incoming().get('organizationId', '') == ''
@@ -791,7 +795,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (hasSuperAdminClaim() && isOwner(userId) && existing().active == true && incoming().role == 'super_admin' && incoming().storeId == '' && incoming().active == true) ||
-          (isSuperAdmin() && existing().role != 'super_admin' && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
+          (isSuperAdmin() && existing().role != 'super_admin' && incoming().email == existing().email && incoming().role in ['admin', 'manager', 'cashier', 'stockist', 'customer']) ||
           (isOwner(userId) && incoming().role == existing().role && incoming().storeId == existing().storeId && incoming().inviteId == existing().inviteId && incoming().active == existing().active && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );
       allow delete: if false;
@@ -928,6 +932,10 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      match /fiscalJobs/{jobId} {
+        allow read, write: if false;
+      }
+
       // Enderecos dos aparelhos que recebem notificacoes: so o servidor le e grava.
       match /pushDevices/{deviceId} {
         allow read, write: if false;
@@ -978,7 +986,7 @@ service cloud.firestore {
         allow create: if isValidId(storeId) && isValidId(variantId)
           && isStoreManagerOrAdmin(storeId)
           // Saldo inicial e custo são só do dono. O gerente cadastra com zero, e a nota do fornecedor dá os dois.
-          && (isStoreAdmin(storeId) || (incoming().stockQty == 0 && incoming().reservedQty == 0 && incoming().costPrice == 0))
+          && (isStoreAdmin(storeId) || (incoming().stockQty == 0 && incoming().reservedQty == 0 && incoming().costPrice == 0 && incoming().get('manualEntry', false) == false && incoming().get('excludeFromFiscal', false) == false))
           && isValidProductVariant(incoming())
           && (
             exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId)) ||
@@ -1006,8 +1014,10 @@ service cloud.firestore {
           && isStoreAdmin(storeId)
           && isValidBatch(incoming())
           && (
-            exists(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId)) ||
-            existsAfter(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId))
+            (exists(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId))
+              && get(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId)).data.productId == incoming().productId) ||
+            (existsAfter(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId))
+              && getAfter(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId)).data.productId == incoming().productId)
           )
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -1037,10 +1047,12 @@ service cloud.firestore {
         allow create: if isValidId(storeId) && isValidId(customerId)
           && isStoreManagerOrAdmin(storeId)
           && isValidCustomer(incoming())
+          && (isDemoStore(storeId) || (incoming().totalSpent == 0 && incoming().orderCount == 0 && incoming().avgTicket == 0 && incoming().creditBalance == 0))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(storeId) && isValidId(customerId)
           && isValidCustomer(incoming())
+          && !incoming().diff(existing()).affectedKeys().hasAny(['totalSpent', 'orderCount', 'avgTicket', 'creditBalance'])
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && isStoreManagerOrAdmin(storeId);
@@ -1151,6 +1163,11 @@ service cloud.firestore {
           (hasStoreAccess(storeId) && resource.data.customerUid == request.auth.uid);
         allow create: if isValidId(storeId) && isValidId(subId)
           && isValidRecurringSubscription(incoming())
+          && exists(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId))
+          && (isStoreManagerOrAdmin(storeId) || (
+            incoming().discountPercent <= 5
+            && incoming().unitPriceBrl == get(/databases/$(database)/documents/stores/$(storeId)/productVariants/$(incoming().variantId)).data.salePrice
+          ))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
@@ -1160,6 +1177,9 @@ service cloud.firestore {
           );
         allow update: if isValidId(storeId) && isValidId(subId)
           && isValidRecurringSubscription(incoming())
+          && (existing().status != 'cancelada' || incoming().status == 'cancelada')
+          && (isStoreManagerOrAdmin(storeId) || !incoming().diff(existing()).affectedKeys().hasAny(['unitPriceBrl', 'discountPercent']))
+          && incoming().variantId == existing().variantId
           && incoming().customerUid == existing().customerUid
           && incoming().isDemoShowcase == existing().isDemoShowcase
           && incoming().createdAt == existing().createdAt
@@ -1189,7 +1209,8 @@ service cloud.firestore {
     }
 
     match /platformLeads/{leadId} {
-      allow get, list: if isValidId(leadId) && isSuperAdmin();
+      allow get: if isValidId(leadId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
       allow create: if false;
       allow update: if isValidId(leadId)
         && isSuperAdmin()

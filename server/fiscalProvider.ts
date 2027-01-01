@@ -3352,13 +3352,18 @@ export class FiscalService {
       throw err;
     }
 
-    // F23: paginação completa sem truncar em 500 documentos
+    // F23: paginação completa sem truncar em 500 documentos, mas limitada à competência (margem de 1 dia pelo fuso de São Paulo)
+    const [targetYear, targetMonthNum] = availability.targetMonth.split('-').map(Number);
+    const rangeStartIso = new Date(Date.UTC(targetYear, targetMonthNum - 1, 1) - 86_400_000).toISOString();
+    const rangeEndIso = new Date(Date.UTC(targetYear, targetMonthNum, 1) + 86_400_000).toISOString();
     const PAGE_SIZE = 300;
     const allMonthDocs: FiscalDocument[] = [];
     let lastDocSnap: FirebaseFirestore.QueryDocumentSnapshot | null = null;
     while (true) {
       let q = adminDb
         .collection(`stores/${storeId}/fiscalDocuments`)
+        .where('issuedAt', '>=', rangeStartIso)
+        .where('issuedAt', '<', rangeEndIso)
         .orderBy('issuedAt', 'desc')
         .limit(PAGE_SIZE);
       if (lastDocSnap) {

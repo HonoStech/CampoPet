@@ -7,8 +7,8 @@ import { todayIsoDate } from '../src/lib/utils.ts';
 import type { Product, ProductBatch, ProductVariant } from '../src/types/domain.ts';
 import { adminDb } from './firebaseAdmin.ts';
 
-/** Cada loja usa três listas. Além deste número, a loja que ninguém visita há mais tempo é lida de novo. */
-const MAX_LISTS = 100;
+/** Cada loja usa três listas (250 lojas × 3). Além deste número, a loja que ninguém visita há mais tempo é lida de novo. */
+const MAX_LISTS = 750;
 
 type Lot = Pick<ProductBatch, 'id' | 'variantId' | 'quantity' | 'expiresAt' | 'status'>;
 
