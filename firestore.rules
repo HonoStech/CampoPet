@@ -977,8 +977,8 @@ service cloud.firestore {
         allow list: if isValidId(storeId) && (isStoreStaff(storeId) || isDemoPreviewReader(storeId));
         allow create: if isValidId(storeId) && isValidId(variantId)
           && isStoreManagerOrAdmin(storeId)
-          // Saldo inicial é ajuste de estoque: só o dono. O gerente cadastra com zero e a nota do fornecedor dá a entrada.
-          && (isStoreAdmin(storeId) || (incoming().stockQty == 0 && incoming().reservedQty == 0))
+          // Saldo inicial e custo são só do dono. O gerente cadastra com zero, e a nota do fornecedor dá os dois.
+          && (isStoreAdmin(storeId) || (incoming().stockQty == 0 && incoming().reservedQty == 0 && incoming().costPrice == 0))
           && isValidProductVariant(incoming())
           && (
             exists(/databases/$(database)/documents/stores/$(storeId)/products/$(incoming().productId)) ||
@@ -993,8 +993,8 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             isStoreAdmin(storeId) ||
-            // O gerente muda cadastro e preço, e não o saldo.
-            (isStoreManagerOrAdmin(storeId) && !incoming().diff(existing()).affectedKeys().hasAny(['stockQty', 'reservedQty', 'manualEntry', 'excludeFromFiscal']))
+            // O gerente muda cadastro e preço, e não o saldo nem o custo.
+            (isStoreManagerOrAdmin(storeId) && !incoming().diff(existing()).affectedKeys().hasAny(['stockQty', 'reservedQty', 'costPrice', 'manualEntry', 'excludeFromFiscal']))
           );
         allow delete: if isValidId(storeId) && isValidId(variantId) && isStoreAdmin(storeId);
       }

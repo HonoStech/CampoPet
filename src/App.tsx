@@ -54,7 +54,7 @@ import type { Account } from './lib/account.ts';
 import { invalidateStoreCatalogCache } from './lib/catalogCache.ts';
 import { getTrialDaysRemaining } from './lib/entitlements.ts';
 import { formatOfflineSnapshotTimestamp } from './lib/offlineWorkspaceFallback.ts';
-import { can, canOpenSection, homeSection, type StoreSection } from './lib/permissions.ts';
+import { can, canOpenSection, homeSection, maxDiscountPercent, type StoreSection } from './lib/permissions.ts';
 import { describePlanNotice } from './lib/planNotice.ts';
 import { PLAN_CATALOG } from './lib/plans.ts';
 import { isStoreOpen } from './lib/storeStatus.ts';
@@ -1532,6 +1532,7 @@ export default function App({
                     actorName={userProfile.displayName}
                     readOnly={isDemoReadonly}
                     isDemoPresenter={isDemoPresenter}
+                    maxDiscountPercent={maxDiscountPercent(effectiveRole)}
                     onEntitlementError={handleEntitlementError}
                     onNavigateToBilling={openBilling}
                     onRefresh={refreshActiveWorkspace}

@@ -9,12 +9,14 @@ export type Permission =
   | 'sell'
   /** Consultar estoque e validades. */
   | 'viewStock'
-  /** Ajustar saldo, lote e validade à mão, fora da venda e da nota de compra. O preço e o custo do produto ficam em editCatalog. */
+  /** Ajustar saldo, lote e validade à mão, fora da venda e da nota de compra. */
   | 'adjustStock'
   /** Receber notas de compra. */
   | 'receiveNotes'
   /** Cadastrar produto, mudar preço e o imposto do produto. */
   | 'editCatalog'
+  /** Mudar o custo do produto à mão. Para os outros cargos, ele só muda pela nota de compra. */
+  | 'editCost'
   /** Nota avulsa e de serviço; cancelar, corrigir, devolver e inutilizar; XML do mês; enviar certificado e desligar a rotina automática. */
   | 'manageNotes'
   /** Dar baixa no fiado. */
@@ -41,6 +43,7 @@ export const ROLES_WITH: Record<Permission, readonly UserRole[]> = {
   adjustStock: OWNER,
   receiveNotes: RECEIVERS,
   editCatalog: MANAGERS,
+  editCost: OWNER,
   manageNotes: MANAGERS,
   settleCredit: SELLERS,
   finance: MANAGERS,
@@ -52,6 +55,14 @@ export const ROLES_WITH: Record<Permission, readonly UserRole[]> = {
 
 export function can(role: UserRole | null | undefined, permission: Permission): boolean {
   return Boolean(role) && ROLES_WITH[permission].includes(role as UserRole);
+}
+
+export const MAX_DISCOUNT_PERCENT = 30;
+const CASHIER_MAX_DISCOUNT_PERCENT = 5;
+
+/** Maior desconto que o cargo dá na venda do caixa. */
+export function maxDiscountPercent(role: UserRole | null | undefined): number {
+  return can(role, 'editCatalog') || role === 'super_admin' ? MAX_DISCOUNT_PERCENT : CASHIER_MAX_DISCOUNT_PERCENT;
 }
 
 /** Cargos que cada um coloca, muda ou tira da equipe. O gerente não mexe em quem é igual ou acima dele. */

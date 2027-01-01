@@ -772,7 +772,7 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
     await assertFails(updateDoc(lot(adminA), { expiresAt: 'sem data', updatedAt: serverTimestamp() }));
   });
 
-  it('CARGO: o dono ajusta o saldo; o gerente cadastra e muda preço sem mexer no saldo; caixa e estoquista só consultam', async () => {
+  it('CARGO: o dono ajusta o saldo; o gerente cadastra e muda preço sem mexer no saldo nem no custo; caixa e estoquista só consultam', async () => {
     const variant = {
       productId: 'p1', productName: 'Ração', label: 'Saco 15 kg', sku: 'R15', barcode: '', packWeightKg: 15, isBulk: false,
       bulkSourceVariantId: '', costPrice: 100, salePrice: 160, marginPercent: 60, stockQty: 10, reservedQty: 0, minStock: 1, active: true,
@@ -801,11 +801,14 @@ describe('CampoPet Firestore Security Rules — Positivos, Negativos e Cross-Ten
 
     await assertSucceeds(change('admin_a', 'productVariants/v_cargo', { stockQty: 20 }));
     await assertSucceeds(change('admin_a', 'batches/l_cargo', { quantity: 9 }));
-    await assertSucceeds(change('manager_a', 'productVariants/v_cargo', { salePrice: 170, costPrice: 110, marginPercent: 54.5 }));
-    await assertFails(change('manager_a', 'productVariants/v_cargo', { costPrice: -1 }));
+    await assertSucceeds(change('manager_a', 'productVariants/v_cargo', { salePrice: 170, marginPercent: 41.18 }));
+    await assertFails(change('manager_a', 'productVariants/v_cargo', { salePrice: 170, costPrice: 110 }));
+    await assertSucceeds(change('admin_a', 'productVariants/v_cargo', { costPrice: 110 }));
+    await assertFails(change('admin_a', 'productVariants/v_cargo', { costPrice: -1 }));
     await assertFails(change('manager_a', 'productVariants/v_cargo', { salePrice: 170, stockQty: 99 }));
-    await assertSucceeds(create('manager_a', 'productVariants/v_novo', { ...variant, stockQty: 0 }));
-    await assertFails(create('manager_a', 'productVariants/v_saldo', variant));
+    await assertSucceeds(create('manager_a', 'productVariants/v_novo', { ...variant, stockQty: 0, costPrice: 0 }));
+    await assertFails(create('manager_a', 'productVariants/v_custo', { ...variant, stockQty: 0 }));
+    await assertFails(create('manager_a', 'productVariants/v_saldo', { ...variant, costPrice: 0 }));
     await assertSucceeds(create('admin_a', 'productVariants/v_saldo', variant));
     for (const uid of ['manager_a', 'cashier_a', 'stock_a']) await assertFails(change(uid, 'batches/l_cargo', { quantity: 1 }));
     for (const uid of ['cashier_a', 'stock_a']) {

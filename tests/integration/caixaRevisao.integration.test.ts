@@ -27,9 +27,9 @@ beforeEach(async () => {
   await h.db.doc(`${STORE}/customers/cli_cx`).set({ name: 'Cliente', creditLimit: 0, creditBalance: 0, lastPurchaseAt: '' });
 });
 
-const sell = (body: Record<string, unknown>) =>
+const sell = (body: Record<string, unknown>, token: string = SYNTHETIC_TOKENS.cashierS1) =>
   h.request('POST', '/api/pdv/sync-sale', {
-    token: SYNTHETIC_TOKENS.cashierS1,
+    token,
     body: { storeId: SYNTHETIC_STORE_1, registerSessionId: 'reg_cx', clientTransactionId: `caixa-revisao-${++seq}`, paymentMethod: 'dinheiro', ...body },
   });
 const read = async (path: string) => (await h.db.doc(`${STORE}/${path}`).get()).data() as Record<string, unknown>;
@@ -62,7 +62,7 @@ test('CXR-07: venda reenviada depois de um erro do sistema entra pelo preço pag
 
 test('CXR-08: o servidor grava o mesmo total que o cupom mostra', async () => {
   const items = [{ variantId: 'granel_a', qty: 0.335, unitPrice: 10.1 }, { variantId: 'granel_b', qty: 0.335, unitPrice: 10.1 }];
-  for (const discountPercent of [0, 5, 12.5]) {
+  for (const discountPercent of [0, 2.5, 5]) {
     const order = (await sell({ items, discountPercent })).json?.order as Record<string, number>;
     const { subtotalBrl, discountBrl, totalBrl } = order;
     assert.deepEqual({ subtotalBrl, discountBrl, totalBrl }, cartTotals(items, discountPercent));
@@ -102,4 +102,22 @@ test('CXR-11: conta apagada no meio da baixa responde que não existe, sem erro 
   const res = await settle(id);
   assert.equal(res.status, 404);
   assert.equal(res.json?.error, 'ENTRY_NOT_FOUND');
+});
+
+test('CXR-12: o caixa dá até 5% de desconto; o gerente, até 30%', async () => {
+  const sale = { items: [{ variantId: 'racao', qty: 1, unitPrice: 55 }], discountPercent: 5.5 };
+  const refused = await sell(sale);
+  assert.deepEqual([refused.status, refused.json?.error], [422, 'DISCOUNT_ABOVE_LIMIT'], refused.text);
+  assert.equal((await read('productVariants/racao')).stockQty, 20, 'a venda recusada não mexe no estoque');
+  const allowed = await sell({ ...sale, discountPercent: 5 });
+  assert.deepEqual([allowed.status, (allowed.json?.order as { totalBrl: number }).totalBrl], [201, 52.25]);
+  const byManager = await sell({ ...sale, discountPercent: 30 }, SYNTHETIC_TOKENS.managerS1);
+  assert.deepEqual([byManager.status, (byManager.json?.order as { totalBrl: number }).totalBrl], [201, 38.5]);
+});
+
+test('CXR-13: a venda sem internet com desconto acima do limite entra pelo valor pago, com aviso para o gerente', async () => {
+  const res = await sell({ items: [{ variantId: 'racao', qty: 1, unitPrice: 55 }], discountPercent: 20, createdOfflineAt: new Date().toISOString() });
+  const order = res.json?.order as { totalBrl: number; reviewNote: string };
+  assert.deepEqual([res.status, order.totalBrl], [201, 44], res.text);
+  assert.match(order.reviewNote, /Desconto de 20%, acima dos 5% do cargo/);
 });

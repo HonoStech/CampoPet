@@ -121,6 +121,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   const canEdit = can(effectiveRole, 'editCatalog');
   const canAdjustStock = can(effectiveRole, 'adjustStock');
+  const canEditCost = can(effectiveRole, 'editCost');
   const readsTaxes = hasFiscalFeature && canEdit;
 
   useEffect(() => {
@@ -288,7 +289,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
     setSaving(true);
     try {
-      const typedCost = Math.max(0, Number(variantForm.costPrice) || 0);
+      const typedCost = canEditCost ? Math.max(0, Number(variantForm.costPrice) || 0) : 0;
       const sale = Math.max(0, Number(variantForm.salePrice) || 0);
       const existingVariant = variantForm.id
         ? variants.find((v) => v.id === variantForm.id)
@@ -314,7 +315,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         // O caixa vende e as compras entram enquanto a janela está aberta: saldo e reserva ficam de fora, e o custo só
         // muda se a pessoa o mudou aqui.
         const ref = doc(db, 'stores', storeId, 'productVariants', variantForm.id);
-        const isCostChanged = typedCost !== existingVariant?.costPrice;
+        const isCostChanged = canEditCost && typedCost !== existingVariant?.costPrice;
         await trackedRunTransaction(
           db,
           async (tx) => {
@@ -848,6 +849,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     type="number"
                     step="any"
                     min={0}
+                    disabled={!canEditCost}
                     value={variantForm.costPrice}
                     onChange={(e) =>
                       setVariantForm({
@@ -855,8 +857,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         costPrice: Number(e.target.value),
                       })
                     }
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums"
+                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] px-3 py-2 text-sm tabular-nums disabled:bg-[#F1EBDB] disabled:text-[#4E5C2E]"
                   />
+                  {!canEditCost && <p className="mt-1 text-xs text-[#4E5C2E]">Só o proprietário muda. A nota de compra também atualiza.</p>}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#4E5C2E]">

@@ -18,7 +18,8 @@ import {
   parseOrderLineItems,
 } from '../src/lib/orderDomain.ts';
 import { maskApiKey } from '../src/lib/masking.ts';
-import { can } from '../src/lib/permissions.ts';
+import { clampDiscount } from '../src/lib/pdvCart.ts';
+import { can, maxDiscountPercent } from '../src/lib/permissions.ts';
 import { sanitizePublicStoreCatalog } from '../src/lib/storeLink.ts';
 import { addDaysIsoDate, formatBRL, formatDateBR, formatQty, isRealIsoDate, lineTotalBrl, roundBrl, sortNewestOrders, todayIsoDate } from '../src/lib/utils.ts';
 import type {
@@ -1615,7 +1616,9 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'INVALID_DISCOUNT', message: 'Desconto inválido.', correlationId });
         return;
       }
-      const discountPercent = Math.min(30, Math.max(0, requestedDiscount));
+      const discountPercent = clampDiscount(requestedDiscount);
+      const discountLimit = maxDiscountPercent(access.effectiveRole);
+      const isDiscountAboveLimit = discountPercent > discountLimit;
       const customerId = String(body.customerId || '').trim();
       if (paymentMethod === 'crediario') {
         if (!VALID_ID_RE.test(customerId)) {
@@ -1664,6 +1667,14 @@ export function createApiApp(): express.Express {
       // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
       const soldAt = offlineSaleTime(body.createdOfflineAt);
       const isOfflineReplay = soldAt !== null;
+      if (isDiscountAboveLimit && !isOfflineReplay && !isRecorded) {
+        res.status(422).json({
+          error: 'DISCOUNT_ABOVE_LIMIT',
+          message: `Seu cargo dá até ${discountLimit}% de desconto. Diminua o desconto ou chame o gerente.`,
+          correlationId,
+        });
+        return;
+      }
       const today = soldAt ? todayIsoDate(soldAt) : todayIsoDate();
 
       let priceChanges: Array<{ variantId: string; name: string; salePrice: number }> = [];
@@ -1707,6 +1718,7 @@ export function createApiApp(): express.Express {
         const buyerRef = credit?.customerRef ?? (VALID_ID_RE.test(customerId) ? adminDb.doc(`stores/${storeId}/customers/${customerId}`) : null);
         const buyer = credit ? credit.customer : buyerRef && ((await tx.get(buyerRef)).data() as { lastPurchaseAt?: string } | undefined);
         const reviews: string[] = [];
+        if (isDiscountAboveLimit) reviews.push(`Desconto de ${formatQty(discountPercent)}%, acima dos ${discountLimit}% do cargo.`);
         if (credit && !credit.customer && !isOfflineReplay) {
           throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente do crediário não encontrado no cadastro.', 422);
         }
