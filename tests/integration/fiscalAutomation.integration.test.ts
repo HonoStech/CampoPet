@@ -1772,3 +1772,31 @@ test('CAN-07: a nota autorizada, o pedido e o aviso de cancelamento não se sepa
   await runQueue();
   assert.deepEqual([read(`orders/${second}`).fiscalDocStatus, await jobsOf(second)], ['authorized', ['cancel_note']]);
 });
+
+test('RBAC-JOB-01: o caixa não força job de cancelamento nem de devolução via jobs/run', async () => {
+  await h.db.doc(`fiscalJobs/${SYNTHETIC_STORE_1}__ord_cancel__cancel`).set({
+    storeId: SYNTHETIC_STORE_1,
+    orderId: 'ord_cancel',
+    orderNumber: 'PED-901',
+    kind: 'cancel_note',
+    trigger: 'manual',
+    status: 'needs_action',
+    attempts: 0,
+    createdAtMs: Date.now(),
+  });
+  await h.db.doc(`fiscalJobs/${SYNTHETIC_STORE_1}__ord_ret__dev`).set({
+    storeId: SYNTHETIC_STORE_1,
+    orderId: 'ord_ret',
+    orderNumber: 'DEV-901',
+    kind: 'issue',
+    trigger: 'manual',
+    status: 'needs_action',
+    attempts: 0,
+    createdAtMs: Date.now(),
+    request: { storeId: SYNTHETIC_STORE_1, orderOrSaleId: 'ord_ret', isReturn: true, model: '55' },
+  });
+  const cancelRes = await call('POST', `${API}/jobs/run`, { jobId: `${SYNTHETIC_STORE_1}__ord_cancel__cancel` }, 'cashierS1');
+  assert.deepEqual([cancelRes.status, cancelRes.json?.error], [403, 'FISCAL_SALE_REQUIRED'], cancelRes.text);
+  const retRes = await call('POST', `${API}/jobs/run`, { jobId: `${SYNTHETIC_STORE_1}__ord_ret__dev` }, 'cashierS1');
+  assert.deepEqual([retRes.status, retRes.json?.error], [403, 'FISCAL_SALE_REQUIRED'], retRes.text);
+});

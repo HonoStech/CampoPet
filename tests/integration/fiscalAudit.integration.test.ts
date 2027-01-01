@@ -1510,6 +1510,59 @@ test('FIS-68: devolução ao fornecedor em 2027 não remove IBS/CBS duas vezes e
   assert.equal(num('vICMS', readXmlBlock(lineOut, 'ICMS')), 13.79);
   assert.equal(num('vBC', readXmlBlock(lineOut, 'IBSCBS')), 101.16);
   assert.equal(num('vItem', lineOut), 125.57);
+
+  // Mesmo com processo judicial próprio da loja configurado, a devolução ao fornecedor não pode levar o número dele (LC 214/2025).
+  const keyOutProc = makeValidAccessKey({ cnpj14: VALID_CNPJ, model: '55', number: 7203, yymm: '2703' });
+  const xmlOutProc = build2027PurchaseXml({
+    accessKey: keyOutProc,
+    number: 7203,
+    vProd: '114.95',
+    vBC: '114.95',
+    vICMS: '13.79',
+    vIbsBc: '101.16',
+    vIBS: '0.10',
+    vCBS: '10.52',
+    vNFTot: '125.57',
+  });
+  await h.db.doc(`${S}/fiscalInbound/n7203`).set({ id: 'n7203', accessKey: keyOutProc, issuedAt: '2027-03-02', xmlContent: xmlOutProc, manifestStatus: 'confirmacao' });
+  const srcOutProc = (await h.request('GET', `${API}/return-source/${keyOutProc}`, { token: admin })).json?.source as Json;
+  const origOutProc = (srcOutProc.items as Json[])[0];
+  const storeProc = '0009999-11.2027.8.26.0100';
+  await h.db.doc(`${S}/settings/fiscal`).set(
+    {
+      taxSetup: {
+        version: 1,
+        cnpj: SYNTHETIC_STORE_1_CNPJ,
+        uf: 'SP',
+        regime: 'regime_regular',
+        confirmedAt: '2027-03-01T12:00:00.000Z',
+        confirmedByName: 'Dono',
+        reviewBy: '2027-09-01',
+        hash: 'test-hash-proc',
+        profit: 'presumido',
+        icmsPercent: 18,
+        groups: {},
+        ncmRules: [],
+        newProducts: { active: false },
+        excludeIbsCbsFromIcmsBase: true,
+        icmsBaseProcessNumber: storeProc,
+      },
+    },
+    { merge: true },
+  );
+  const retOutWithStoreProc = await nfe({
+    clientTransactionId: 'fis68-out-no-proc',
+    customerName: 'Fornecedor 2027 Ltda',
+    customerDocument: VALID_CNPJ,
+    customerAddress: srcOutProc.partyAddress,
+    customerUf: 'SP',
+    customerStateRegistration: srcOutProc.partyStateRegistration,
+    isReturn: true,
+    referenceAccessKey: keyOutProc,
+    items: [{ ...origOutProc, cfop: '', qty: 1, originalItemNumber: 1 }],
+  });
+  assert.equal(retOutWithStoreProc.status, 201, retOutWithStoreProc.text);
+  assert.ok(!sentTag('infAdFisco').includes(storeProc), `infAdFisco não deve vazar processo da loja: ${sentTag('infAdFisco')}`);
 });
 
 // ----------------------------------------------------------------------------
