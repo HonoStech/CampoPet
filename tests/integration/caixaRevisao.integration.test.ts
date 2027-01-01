@@ -115,9 +115,15 @@ test('CXR-12: o caixa dá até 5% de desconto; o gerente, até 30%', async () =>
   assert.deepEqual([byManager.status, (byManager.json?.order as { totalBrl: number }).totalBrl], [201, 38.5]);
 });
 
-test('CXR-13: a venda sem internet com desconto acima do limite entra pelo valor pago, com aviso para o gerente', async () => {
-  const res = await sell({ items: [{ variantId: 'racao', qty: 1, unitPrice: 55 }], discountPercent: 20, createdOfflineAt: new Date().toISOString() });
-  const order = res.json?.order as { totalBrl: number; reviewNote: string };
-  assert.deepEqual([res.status, order.totalBrl], [201, 44], res.text);
-  assert.match(order.reviewNote, /Desconto de 20%, acima dos 5% do cargo/);
+test('CXR-13: dizer que a venda foi sem internet não libera desconto acima do limite; o gerente envia a venda guardada', async () => {
+  const sale = { clientTransactionId: 'caixa-sem-internet-13', items: [{ variantId: 'racao', qty: 1, unitPrice: 55 }], discountPercent: 20, createdOfflineAt: new Date().toISOString() };
+  const refused = await sell(sale);
+  assert.deepEqual([refused.status, refused.json?.error], [422, 'DISCOUNT_ABOVE_LIMIT'], refused.text);
+  assert.match(String(refused.json?.message), /o gerente precisa entrar neste aparelho/);
+  assert.equal((await read('productVariants/racao')).stockQty, 20, 'a venda recusada não mexe no estoque');
+
+  const sent = await sell(sale, SYNTHETIC_TOKENS.managerS1);
+  assert.deepEqual([sent.status, (sent.json?.order as { totalBrl: number }).totalBrl], [201, 44], sent.text);
+  assert.equal((await sell(sale)).json?.idempotentReplay, true, 'depois de gravada, o reenvio do caixa é só confirmado');
+  assert.equal((await sell({ ...sale, clientTransactionId: 'caixa-sem-internet-14', discountPercent: 5 })).status, 201);
 });

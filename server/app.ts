@@ -1592,10 +1592,13 @@ export function createApiApp(): express.Express {
       // Venda feita sem internet já saiu da loja: é gravada mesmo assim, com aviso para o gerente.
       const soldAt = offlineSaleTime(body.createdOfflineAt);
       const isOfflineReplay = soldAt !== null;
-      if (isDiscountAboveLimit && !isOfflineReplay && !isRecorded) {
+      // Vale também sem internet: a data vem do aparelho e não prova nada. A venda recusada fica guardada nele até o gerente enviar.
+      if (isDiscountAboveLimit && !isRecorded) {
         res.status(422).json({
           error: 'DISCOUNT_ABOVE_LIMIT',
-          message: `Seu cargo dá até ${discountLimit}% de desconto. Diminua o desconto ou chame o gerente.`,
+          message: isOfflineReplay
+            ? `Desconto de ${formatQty(discountPercent)}%, acima dos ${discountLimit}% do cargo. Não tire a venda da lista: o gerente precisa entrar neste aparelho para enviá-la.`
+            : `Seu cargo dá até ${discountLimit}% de desconto. Diminua o desconto ou chame o gerente.`,
           correlationId,
         });
         return;
@@ -1643,7 +1646,6 @@ export function createApiApp(): express.Express {
         const buyerRef = credit?.customerRef ?? (VALID_ID_RE.test(customerId) ? adminDb.doc(`stores/${storeId}/customers/${customerId}`) : null);
         const buyer = credit ? credit.customer : buyerRef && ((await tx.get(buyerRef)).data() as { lastPurchaseAt?: string } | undefined);
         const reviews: string[] = [];
-        if (isDiscountAboveLimit) reviews.push(`Desconto de ${formatQty(discountPercent)}%, acima dos ${discountLimit}% do cargo.`);
         if (credit && !credit.customer && !isOfflineReplay) {
           throw new OrderValidationError('CUSTOMER_NOT_FOUND', 'Cliente do crediário não encontrado no cadastro.', 422);
         }
