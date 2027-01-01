@@ -241,7 +241,10 @@ export const BillingPlanView: React.FC<BillingPlanViewProps> = ({
       'Cancelar a cobrança automática antiga e pagar de novo? O Mercado Pago para de tentar a cobrança antiga, e o plano só renova quando o novo pagamento for aprovado.';
     if (!window.confirm(question)) return;
     void run('pay_again', async () => {
-      const { renewedUntil } = await stopAutomaticChargeViaServer(storeId);
+      const { renewedUntil, isRecurrenceKept } = await stopAutomaticChargeViaServer(storeId, subscription.currentPeriodEnd);
+      if (isRecurrenceKept && renewedUntil) {
+        return `A renovação já foi paga, e o plano vale até ${formatDateBR(renewedUntil)}. Não precisa pagar de novo.`;
+      }
       if (renewedUntil) {
         return `A cobrança antiga tinha acabado de ser aprovada, e o plano vale até ${formatDateBR(renewedUntil)}. Não precisa pagar de novo. A cobrança automática foi cancelada.`;
       }
