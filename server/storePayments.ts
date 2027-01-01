@@ -866,7 +866,7 @@ export class PaymentOrchestrator {
     }
   }
 
-  /** Pergunta à agência se alguma cobrança aberta do pedido foi paga, e dá a baixa. Devolve `false` se ela não respondeu. */
+  /** Pergunta à agência se alguma cobrança aberta do pedido foi paga, e dá a baixa. Devolve `false` se a consulta falhou; sem ninguém a quem perguntar (Pix na chave da loja, InfinitePay), esperar não traria resposta. */
   async checkOpenCharges(storeId: string, orderId: string, correlationId: string): Promise<boolean> {
     const snap = await adminDb.collection(`stores/${storeId}/paymentIntents`).where('orderId', '==', orderId).get();
     let isAnswered = true;
