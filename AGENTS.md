@@ -50,6 +50,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - Pedido do site sem pagamento é cancelado após 2 dias, e o estoque volta (`server/orderExpiry.ts`). O boleto espera mais 3 dias pelo banco. Pagamento na entrega não entra na regra. Antes de cancelar, o servidor consulta a agência.
 - Mudança feita pelo administrador geral grava `platformAuditLogs`: na tela, no mesmo lote (`src/lib/platformAudit.ts`); no servidor, logo depois (`server/platformAudit.ts`).
 - A cópia de segurança semanal fica por 4 semanas, não por 14: o contrato promete apagar os dados em até 60 dias.
+- Fechamento do caixa: o valor contado começa vazio. Com venda deste aparelho sem enviar, a tela tenta enviar e, se sobrar alguma, só fecha com a confirmação de quem está no caixa, que fica anotada no fechamento (`src/lib/registerClosing.ts`).
 
 ## Código
 
