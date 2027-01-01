@@ -493,8 +493,14 @@ export async function listServiceInvoiceXmls(
   db: Firestore,
   storeId: string,
   isInMonth: (issuedAt: string) => boolean,
+  range?: { startIso: string; endIso: string },
 ): Promise<{ name: string; content: string }[]> {
-  const snap = await invoices(db, storeId).get();
+  const baseQuery = invoices(db, storeId);
+  const snap = await (
+    range
+      ? baseQuery.where('issuedAt', '>=', range.startIso).where('issuedAt', '<', range.endIso)
+      : baseQuery
+  ).get();
   return snap.docs
     .map((d) => d.data() as StoredServiceInvoice)
     .filter((n) => n.xmlContent && isInMonth(n.issuedAt))

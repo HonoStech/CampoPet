@@ -113,6 +113,12 @@ import { categoriesRef, toCategories, writeCategories } from './storeCategories.
 import { countSeats, readTeam } from './storeTeam.ts';
 
 function extractRequestOrigin(req: Request): string {
+  if (process.env.NODE_ENV === 'production') {
+    const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (/^https?:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(appUrl)) {
+      return appUrl;
+    }
+  }
   const rawProto = String(req.header('x-forwarded-proto') || req.protocol || 'http')
     .split(',')[0]
     .trim()
@@ -438,13 +444,20 @@ export function createPublicCatalogCache<T>(options?: {
       if (!storeId) {
         entries.clear();
         inFlight.clear();
-        for (const [k, v] of versions.entries()) {
-          versions.set(k, v + 1);
-        }
+        versions.clear();
         return;
       }
       entries.delete(storeId);
-      versions.set(storeId, nextVersion(storeId) + 1);
+      if (inFlight.has(storeId)) {
+        versions.set(storeId, nextVersion(storeId) + 1);
+      } else {
+        versions.delete(storeId);
+      }
+      if (versions.size > maxEntries * 2) {
+        for (const k of versions.keys()) {
+          if (!inFlight.has(k)) versions.delete(k);
+        }
+      }
       inFlight.delete(storeId);
     },
     size() {

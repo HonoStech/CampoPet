@@ -3432,7 +3432,12 @@ export class FiscalService {
       }
     }
 
-    const serviceXmls = await listServiceInvoiceXmls(adminDb, storeId, (issuedAt) => getYearMonthSaoPaulo(issuedAt) === availability.targetMonth);
+    const serviceXmls = await listServiceInvoiceXmls(
+      adminDb,
+      storeId,
+      (issuedAt) => getYearMonthSaoPaulo(issuedAt) === availability.targetMonth,
+      { startIso: rangeStartIso, endIso: rangeEndIso },
+    );
     entries.push(...serviceXmls);
 
     const manifest = {

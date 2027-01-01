@@ -15,7 +15,7 @@ import { adminDb } from '../firebaseAdmin.ts';
 import { buildAutomationTerm, readTriggers, setAutomation, type AutomationKind } from '../fiscalConsent.ts';
 import { fiscalConfigForRole, loadFiscalContext, type StoreFiscalAddress } from '../fiscalContext.ts';
 import { FiscalError } from '../fiscalErrors.ts';
-import { listFiscalJobs } from '../fiscalJobs.ts';
+import { listFiscalJobs, type FiscalJob } from '../fiscalJobs.ts';
 import { assertStoreEntitlement, fiscalService } from '../fiscalProvider.ts';
 import { dismissFiscalJob, retryStoreJobs, runDueFiscalJobs, runFiscalJob } from '../fiscalQueue.ts';
 import { readFiscalSetup } from '../fiscalSetup.ts';
@@ -281,18 +281,29 @@ export function registerFiscalRoutes(app: Express, ctx: RouteContext): void {
     const correlationId = req.correlationId || newCorrelationId();
     try {
       const storeId = String(req.params.storeId || '').trim();
-      const { decoded } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
+      const { decoded, access } = await requireStoreRole(req, storeId, ROLES_WITH.sell);
+      const canManageNotes = can(access.effectiveRole, 'manageNotes');
       const body = (req.body || {}) as { jobId?: unknown; confirmedScope?: unknown };
       const jobId = String(body.jobId || '');
       if (!jobId) {
-        await requireStoreRole(req, storeId, ROLES_WITH.manageNotes);
-        res.status(200).json({ ok: true, ...(await retryStoreJobs(storeId, correlationId, decoded.uid)), correlationId });
+        res.status(200).json({
+          ok: true,
+          ...(await retryStoreJobs(storeId, correlationId, decoded.uid, { onlySaleIssues: !canManageNotes })),
+          correlationId,
+        });
         return;
       }
       if (jobId.includes('/')) throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
       const jobSnap = await adminDb.doc(`fiscalJobs/${jobId}`).get();
-      if (!jobSnap.exists || (jobSnap.data() as { storeId?: unknown } | undefined)?.storeId !== storeId) {
+      const job = jobSnap.data() as FiscalJob | undefined;
+      if (!jobSnap.exists || job?.storeId !== storeId) {
         throw new FiscalError(404, 'FISCAL_JOB_NOT_FOUND', 'Esta pendência já foi resolvida.');
+      }
+      if (!canManageNotes) {
+        if (job.kind !== 'issue') {
+          throw new FiscalError(403, 'FISCAL_SALE_REQUIRED', 'O caixa emite só a nota de uma venda registrada. Peça ao gerente a nota avulsa, de devolução ou o cancelamento.');
+        }
+        await assertCanIssue(access.effectiveRole, storeId, job.orderId, Boolean(job.request?.isReturn));
       }
       const result = await runFiscalJob(jobId, correlationId, {
         isForced: true,

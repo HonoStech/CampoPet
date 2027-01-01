@@ -231,14 +231,16 @@ export async function retryStoreJobs(
   storeId: string,
   correlationId: string,
   actorUid: string,
+  options?: { onlySaleIssues?: boolean },
 ): Promise<{ processed: number; authorized: number; remaining: number }> {
   const [snap, ctx] = await Promise.all([
     adminDb.collection('fiscalJobs').where('storeId', '==', storeId).get(),
     loadFiscalContext(adminDb, storeId),
   ]);
+  const onlySaleIssues = options?.onlySaleIssues === true;
   const queue = snap.docs
     .map((d) => ({ id: d.id, ...(d.data() as FiscalJob) }))
-    .filter((job) => canRetryNow(job, automationScope(ctx)))
+    .filter((job) => canRetryNow(job, automationScope(ctx)) && (!onlySaleIssues || (!job.request?.isReturn && Boolean(job.orderId))))
     .sort((a, b) => a.createdAtMs - b.createdAtMs)
     .map((job) => job.id);
   const deadline = Date.now() + RETRY_ALL_MS;
