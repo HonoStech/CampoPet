@@ -41,6 +41,7 @@ import {
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../lib/fiscalIdentifiers.ts';
 import { needsRecipe } from '../lib/controlledSale.ts';
 import { classifyError } from '../lib/errorHandling.ts';
+import { CloseRegisterForm } from './CloseRegisterForm.tsx';
 import { countLabel, saveBlob } from './fiscal/panel.ts';
 import { PendingSalesPanel } from './PendingSalesPanel.tsx';
 import { SaleReceipt, type SaleReceiptData } from './SaleReceipt.tsx';
@@ -76,6 +77,7 @@ import {
 import { cartTotals, clampDiscount, repriceCart } from '../lib/pdvCart.ts';
 import { MAX_DISCOUNT_PERCENT } from '../lib/permissions.ts';
 import { refreshProblem } from '../lib/afterSave.ts';
+import { closingNote, findUnsentSales } from '../lib/registerClosing.ts';
 import { describeBatchExpiry, formatBRL, formatKg, formatQty, lineTotalBrl, makeSafeId, parseBrlInput, roundBrl, textFilter, todayIsoDate } from '../lib/utils.ts';
 import type {
   Customer,
@@ -232,7 +234,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   const [movementType, setMovementType] = useState<'sangria' | 'suprimento'>('sangria');
   const [movementAmountStr, setMovementAmountStr] = useState('50.00');
   const [movementNote, setMovementNote] = useState('');
-  const [closingCountedStr, setClosingCountedStr] = useState('0.00');
   const [cashBusy, setCashBusy] = useState(false);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -348,9 +349,10 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
   });
 
   const loadOutbox = useCallback(async () => {
-    if (!storeId || publicDemo) return;
-    const list = await listOfflineOutbox(storeId);
-    setOutbox(list.filter((r) => r.status !== 'synced'));
+    if (!storeId || publicDemo) return [];
+    const list = (await listOfflineOutbox(storeId)).filter((r) => r.status !== 'synced');
+    setOutbox(list);
+    return list;
   }, [publicDemo, storeId]);
 
   const lockCart = useCallback((isLocked: boolean) => {
@@ -1334,21 +1336,22 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
     }
   };
 
-  const handleCloseRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const openSessionIds = openSessions.map((s) => s.id);
+  const unsentSales = activeSession ? findUnsentSales(outbox, activeSession.id, openSessionIds) : [];
+
+  const handleCloseRegister = async (counted: number, acceptedSaleIds: string[]) => {
     if (!activeSession) return;
     setCashBusy(true);
     setErrorMsg(null);
     try {
-      const counted = parseBrlInput(closingCountedStr);
-      if (counted === null) {
-        setErrorMsg('Valor contado inválido. Use o formato 1.250,00.');
-        return;
-      }
+      await syncOutboxNow();
+      const unsent = findUnsentSales(await loadOutbox(), activeSession.id, openSessionIds);
+      // A tela passa a mostrar as que sobraram, e quem está no caixa decide.
+      if (unsent.some((sale) => !acceptedSaleIds.includes(sale.clientTransactionId))) return;
       const { session } = await closeRegisterSessionViaServer(activeSession.id, {
         storeId,
         closingCountedBrl: counted,
-        note: `Conferência de fechamento por ${actorName}`,
+        note: closingNote(actorName, unsent),
       });
       setCashModalOpen(false);
       const difference = session.differenceBrl ?? 0;
@@ -1448,7 +1451,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setClosingCountedStr(activeSession.expectedCashBrl.toFixed(2));
                           setCashModalTab('movement');
                           setCashModalOpen(true);
                         }}
@@ -3014,7 +3016,6 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setClosingCountedStr(activeSession.expectedCashBrl.toFixed(2));
                     setCashModalTab('close');
                   }}
                   className={`flex-1 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
@@ -3141,35 +3142,7 @@ export const PdvPosView: React.FC<PdvPosViewProps> = ({
             )}
 
             {cashModalTab === 'close' && activeSession && (
-              <form onSubmit={handleCloseRegister} className="mt-4 space-y-3">
-                <div className="rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] p-3 text-xs dark:border-[#323A27] dark:bg-[#141710]">
-                  <p className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                    Esperado em dinheiro: {formatBRL(activeSession.expectedCashBrl)}
-                  </p>
-                  <p className="mt-1 text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    Total vendido no turno: {formatBRL(activeSession.totalSalesBrl)} ({activeSession.salesCount} vendas)
-                  </p>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#4E5C2E] dark:text-[#B4BEA3]">
-                    Valor contado na gaveta (R$)
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={closingCountedStr}
-                    onChange={(e) => setClosingCountedStr(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#DFD6BE] bg-[#FAF6EC] px-3 py-2 text-xs tabular-nums dark:border-[#323A27] dark:bg-[#141710] dark:text-[#F4F1E6]"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={cashBusy}
-                  className="w-full rounded-lg bg-[#964427] py-2.5 text-xs font-semibold text-[#FFFDF7] hover:bg-[#7D381F] disabled:opacity-60 cursor-pointer"
-                >
-                  {cashBusy ? 'Fechando...' : 'Confirmar fechamento do caixa'}
-                </button>
-              </form>
+              <CloseRegisterForm session={activeSession} unsentSales={unsentSales} isBusy={cashBusy} onClose={(counted, accepted) => void handleCloseRegister(counted, accepted)} />
             )}
           </div>
         </div>
