@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { confirmInboundNoticesViaServer, fetchInboundNoticesViaServer, manifestInboundDfeViaServer } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
-import { formatBRL } from '../../lib/utils.ts';
+import { formatBRL, formatDateTimeBR } from '../../lib/utils.ts';
 import type { InboundNotice, InboundNotices } from '../../types/domain.ts';
-import { DANGER, formatDateTimeBR, PRIMARY, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
+import { DANGER, PRIMARY, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
 import { PushToggle } from './PushToggle.tsx';
 
 const REFRESH_MS = 2 * 60_000;

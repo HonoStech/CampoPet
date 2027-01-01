@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import test, { after, before, beforeEach } from 'node:test';
 import { FieldValue } from 'firebase-admin/firestore';
-import type { ProductVariant, RecurringSubscription } from '../../src/types/domain.ts';
+import type { ProductVariant, RecurringSubscription, StoreOrder } from '../../src/types/domain.ts';
 import { addDaysIsoDate, todayIsoDate } from '../../src/lib/utils.ts';
+import { cancelUnpaidOrders } from '../../server/orderExpiry.ts';
 import { startFiscalIntegrationHarness, SYNTHETIC_STORE_1, SYNTHETIC_TOKENS, type FiscalIntegrationHarness } from './harness.ts';
 
 let h: FiscalIntegrationHarness;
@@ -139,4 +140,79 @@ test('LOJ-14: o cliente vê, pausa, retoma e cancela só as próprias compras re
   assert.equal((await changeSub(sub.id, { status: 'cancelada' })).status, 200);
   assert.equal((await changeSub(sub.id, { status: 'ativa' })).status, 409, 'a cancelada não volta sozinha');
   assert.equal((await h.db.doc(`${STORE}/subscriptions/${sub.id}`).get()).data()?.unitPriceBrl, 100);
+});
+
+const HOUR = 3_600_000;
+const orderDoc = async (id: string) => (await h.db.doc(`${STORE}/orders/${id}`).get()).data() as unknown as StoreOrder;
+/** Faz um pedido de 2 unidades e recua a hora em que ele foi gravado. */
+async function oldOrder(hoursAgo: number, changes: Partial<StoreOrder> = {}) {
+  const res = await order({ items: [{ variantId: 'racao', qty: 2 }] });
+  assert.equal(res.status, 201, res.text);
+  const { id } = res.json?.order as { id: string };
+  await h.db.doc(`${STORE}/orders/${id}`).update({ createdAt: new Date(Date.now() - hoursAgo * HOUR), ...changes });
+  return id;
+}
+
+test('LOJ-25: o pedido sem pagamento há 2 dias é cancelado uma vez só, e os produtos voltam ao estoque', async () => {
+  await seedItem('racao');
+  const late = await oldOrder(48.1);
+  const recent = await oldOrder(47.9);
+  assert.equal(await stockOf('racao'), 16);
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 1 });
+  assert.deepEqual([(await orderDoc(late)).status, (await orderDoc(late)).cancelReason, await stockOf('racao')], ['cancelado', 'unpaid', 18]);
+  assert.equal((await orderDoc(recent)).status, 'aguardando_pagamento');
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 0 });
+  assert.equal(await stockOf('racao'), 18, 'rodar de novo não devolve outra vez');
+
+  const logs = (await h.db.collection(`${STORE}/auditLogs`).get()).docs.map((d) => d.data()).filter((l) => l?.action === 'CANCEL_UNPAID_ORDER');
+  assert.deepEqual(logs.map((l) => [l?.entityId, l?.actorUid]), [[late, 'system']]);
+
+  const mine = (await h.request('GET', `/api/stores/${SYNTHETIC_STORE_1}/my-orders`, { token: SYNTHETIC_TOKENS.customerS1 })).json?.orders as StoreOrder[];
+  assert.equal(mine.find((o) => o.id === late)?.cancelReason, 'unpaid');
+  const payUntil = Date.parse(String(mine.find((o) => o.id === recent)?.payUntil));
+  assert.ok(Math.abs(payUntil - Date.now() - 0.1 * HOUR) < 60_000, 'o cliente vê até quando pode pagar');
+});
+
+test('LOJ-26: o que já foi pago, aceito ou é pago na entrega não é cancelado; o boleto espera o banco', async () => {
+  await seedItem('racao');
+  const kept = [
+    await oldOrder(500, { paymentStatus: 'paid' }),
+    await oldOrder(500, { status: 'em_preparo' }),
+    await oldOrder(500, { paymentMethod: 'dinheiro' }),
+    await oldOrder(500, { paymentMethod: 'a_prazo' }),
+    await oldOrder(500, { orderNumber: 'PDV-1' }),
+    await oldOrder(119, { paymentMethod: 'boleto' }),
+  ];
+  const boleto = await oldOrder(121, { paymentMethod: 'boleto' });
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 1 });
+  assert.equal((await orderDoc(boleto)).status, 'cancelado');
+  for (const id of kept) assert.notEqual((await orderDoc(id)).status, 'cancelado', id);
+});
+
+test('LOJ-27: um pedido com defeito não impede o cancelamento dos outros', async () => {
+  await seedItem('racao');
+  await h.db.doc(`${STORE}/orders/a_quebrado`).set({ status: 'aguardando_pagamento', createdAt: new Date(0) });
+  const late = await oldOrder(50);
+  assert.deepEqual(await cancelUnpaidOrders('teste'), { canceled: 1 });
+  assert.equal((await orderDoc(late)).status, 'cancelado');
+});
+
+test('LOJ-28: depois do prazo o cliente não abre uma cobrança nova', async () => {
+  await seedItem('racao');
+  const late = await oldOrder(49, { paymentMethod: 'boleto' });
+  const res = await h.request('POST', `/api/public/stores/${SYNTHETIC_STORE_1}/checkout/intents`, {
+    token: SYNTHETIC_TOKENS.customerS1,
+    body: { orderId: late, method: 'pix', payerDocument: '52998224725' },
+  });
+  assert.deepEqual([res.status, res.json?.error], [409, 'ORDER_PAYMENT_EXPIRED'], res.text);
+});
+
+test('LOJ-29: o agendador do servidor cancela os pedidos sem ninguém com a tela aberta', async (t) => {
+  await seedItem('racao');
+  const late = await oldOrder(50);
+  process.env.FISCAL_TICK_SECRET = 'senha-longa-do-agendador';
+  t.after(() => delete process.env.FISCAL_TICK_SECRET);
+  const tick = await fetch(`${h.baseUrl}/api/internal/fiscal/tick`, { method: 'POST', headers: { authorization: 'Bearer senha-longa-do-agendador' } });
+  assert.equal(tick.status, 200);
+  assert.equal((await orderDoc(late)).status, 'cancelado');
 });

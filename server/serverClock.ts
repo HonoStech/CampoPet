@@ -3,6 +3,7 @@ import { dropOldAccessLogs } from './accessLog.ts';
 import { runDueFiscalJobs } from './fiscalQueue.ts';
 import { runDueInboundCaptures } from './inboundCapture.ts';
 import { logStructured, newCorrelationId } from './logger.ts';
+import { runOrderExpiryClock } from './orderExpiry.ts';
 import { checkOpenCharges } from './saasBilling.ts';
 
 const CLOCK_MS = 60_000;
@@ -34,8 +35,8 @@ function repeat(everyMs: number, run: (correlationId: string, deadline: number) 
 }
 
 /**
- * As notas pendentes são reenviadas, as de compra são buscadas e os pagamentos do plano são conferidos, com ou sem tela
- * aberta. São tarefas separadas: a demora de uma não atrasa a outra. Uma leva por minuto não daria conta de muitas lojas,
+ * As notas pendentes são reenviadas, as de compra são buscadas, os pagamentos do plano são conferidos e os pedidos do site
+ * sem pagamento são cancelados, com ou sem tela aberta. São tarefas separadas: a demora de uma não atrasa a outra. Uma leva por minuto não daria conta de muitas lojas,
  * por isso a repetição.
  */
 export function startServerClock(everyMs = CLOCK_MS): NodeJS.Timeout[] {
@@ -55,5 +56,6 @@ export function startServerClock(everyMs = CLOCK_MS): NodeJS.Timeout[] {
       do ({ isFull } = await runBillingClock(correlationId));
       while (isFull && Date.now() < deadline);
     }),
+    repeat(everyMs, runOrderExpiryClock),
   ];
 }

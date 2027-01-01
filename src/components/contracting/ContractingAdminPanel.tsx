@@ -8,9 +8,9 @@ import {
 } from '../../lib/apiClient.ts';
 import { classifyError } from '../../lib/errorHandling.ts';
 import { formatCpfOrCnpj } from '../../lib/fiscalIdentifiers.ts';
-import { formatBRL } from '../../lib/utils.ts';
+import { formatBRL, formatDateTimeBR } from '../../lib/utils.ts';
 import type { BillingIssue, ContractingSettings, ContractProvider } from '../../types/domain.ts';
-import { formatDateTimeBR } from '../fiscal/panel.ts';
+
 import { ALERT, BOX, INNER_BOX, INPUT, INPUT_LABEL, MAIN_BUTTON, NOTE, PAGE_TEXT, SIDE_BUTTON, SOFT_TEXT } from './styles.ts';
 import { TermsViewer } from './TermsViewer.tsx';
 

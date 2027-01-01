@@ -12,7 +12,8 @@ import { classifyError } from '../../lib/errorHandling.ts';
 import type { FiscalAutomationTerm, SanitizedFiscalConfigDTO } from '../../types/domain.ts';
 import type { StoreSection } from '../../lib/permissions.ts';
 import { AutomationTermModal } from './AutomationTermModal.tsx';
-import { CARD, countLabel, describeEntry, formatDateTimeBR, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
+import { CARD, countLabel, describeEntry, SECONDARY, TEXT, TITLE, WARNING } from './panel.ts';
+import { formatDateTimeBR } from '../../lib/utils.ts';
 
 const SHOWN = 5;
 

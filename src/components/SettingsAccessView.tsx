@@ -439,7 +439,7 @@ export const SettingsAccessView: React.FC<SettingsAccessViewProps> = ({
       {/* ABA 5: Auditoria */}
       {activeTab === 'audit' && (
         <div className="rounded-xl border border-[#DFD6BE] dark:border-[#323A27] bg-[#FFFDF7] dark:bg-[#1D2218] p-6">
-          <AuditList rows={auditLogs} describeActor={(log) => ROLE_LABELS[(log.actorRole as UserRole) || 'admin']} />
+          <AuditList rows={auditLogs} describeActor={(log) => (log.actorUid === 'system' ? 'Sistema' : ROLE_LABELS[(log.actorRole as UserRole) || 'admin'])} />
         </div>
       )}
     </div>

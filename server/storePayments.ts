@@ -19,13 +19,14 @@ import type {
   UnifiedCheckoutIntentResponse,
 } from '../src/types/domain.ts';
 import { isValidCpfOrCnpj, normalizeCpfOrCnpj } from '../src/lib/fiscalIdentifiers.ts';
-import { resolveOnlineDiscountPercent, resolveStoreDiscounts } from '../src/lib/orderDomain.ts';
+import { resolveOnlineDiscountPercent, resolveStoreDiscounts, unpaidOrderDeadline } from '../src/lib/orderDomain.ts';
 import {
   filterSupportedMethodsForProvider,
   getPaymentProviderSpec,
   isValidPaymentProviderId,
   PAYMENT_PROVIDERS_REGISTRY,
 } from '../src/lib/paymentProvidersCatalog.ts';
+import { daysUntil, todayIsoDate } from '../src/lib/utils.ts';
 import { maskApiKey } from '../src/lib/masking.ts';
 import { adminDb } from './firebaseAdmin.ts';
 import { logStructured } from './logger.ts';
@@ -105,6 +106,15 @@ interface StoredPaymentIntent extends UnifiedCheckoutIntentResponse {
   installments?: number;
   createdAtMs?: number;
 }
+
+/** Cobrança aberta no formato de um aviso, para consultar a agência. */
+const openChargeEvent = (intent: StoredPaymentIntent): NormalizedPaymentWebhookEvent => ({
+  eventId: intent.intentId,
+  provider: intent.provider,
+  reference: intent.intentId,
+  externalChargeId: intent.externalChargeId,
+  status: 'pending',
+});
 
 type StoredOrder = StoreOrder & {
   /** Cobrança em aberto; depois do pagamento, a que quitou o pedido. */
@@ -591,6 +601,12 @@ export class PaymentOrchestrator {
       throw new PaymentError(403, 'FORBIDDEN', 'Você não tem permissão para iniciar o pagamento deste pedido.');
     }
     assertOrderPayable(order);
+    const payUntilMs = unpaidOrderDeadline(order)?.payUntilMs;
+    if (payUntilMs && Date.now() >= payUntilMs) {
+      throw new PaymentError(409, 'ORDER_PAYMENT_EXPIRED', 'O prazo para pagar este pedido terminou. Faça um pedido novo.');
+    }
+    // O boleto não pode vencer depois do dia em que o prazo do pedido termina.
+    if (payUntilMs) runtime.boletoDaysToExpire = Math.min(runtime.boletoDaysToExpire, daysUntil(todayIsoDate(new Date(payUntilMs))));
 
     if (!this.usableMethods(stored, runtime).includes(input.method)) {
       const providerName = getPaymentProviderSpec(runtime.providerId).name;
@@ -833,13 +849,7 @@ export class PaymentOrchestrator {
         storeId,
         runtime,
         true,
-        {
-          eventId: intent.intentId,
-          provider: intent.provider,
-          reference: intent.intentId,
-          externalChargeId: intent.externalChargeId,
-          status: 'pending',
-        },
+        openChargeEvent(intent),
         intent.intentId,
       );
       if (status === 'pending') return intent.status;
@@ -854,6 +864,26 @@ export class PaymentOrchestrator {
       });
       return intent.status;
     }
+  }
+
+  /** Pergunta à agência se alguma cobrança aberta do pedido foi paga, e dá a baixa. Devolve `false` se ela não respondeu. */
+  async checkOpenCharges(storeId: string, orderId: string, correlationId: string): Promise<boolean> {
+    const snap = await adminDb.collection(`stores/${storeId}/paymentIntents`).where('orderId', '==', orderId).get();
+    let isAnswered = true;
+    for (const doc of snap.docs) {
+      const intent = doc.data() as StoredPaymentIntent;
+      // A InfinitePay só responde com o número do pagamento, que chega no aviso.
+      if (intent.status !== 'pending' || intent.environment !== 'production' || intent.provider === 'infinitepay') continue;
+      try {
+        const { runtime } = await this.loadRuntimeConfig(storeId, '', intent.provider);
+        if (!createPaymentAdapter(intent.provider).canLookup(runtime)) continue;
+        await this.processWebhookEvent(storeId, runtime, true, openChargeEvent(intent), correlationId);
+      } catch (err) {
+        isAnswered = false;
+        logStructured('warn', 'payments.expiry_lookup.failed', correlationId, { storeId, orderId, provider: intent.provider, code: err instanceof PaymentError ? err.code : 'UNKNOWN' });
+      }
+    }
+    return isAnswered;
   }
 
   async registerWebhook(storeId: string, originUrl: string, replace: boolean, correlationId: string): Promise<WebhookRegistration> {

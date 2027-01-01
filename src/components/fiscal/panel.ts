@@ -32,9 +32,6 @@ export const WARNING =
 
 export const countLabel = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
-export const formatDateTimeBR = (iso: string) =>
-  iso ? new Date(iso).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' }) : '';
-
 /** O que aconteceu com as compras quando alguém mandou buscar e lançar no estoque. */
 export function describeEntry(res: StockEntryResult): string {
   const parts = [

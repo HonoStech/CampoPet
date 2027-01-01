@@ -10,9 +10,9 @@ import {
 import { AppOperationalError, classifyError } from '../../lib/errorHandling.ts';
 import { formatDocument } from '../../lib/fiscalIdentifiers.ts';
 import { PET_SERVICES } from '../../lib/petServices.ts';
-import { formatBRL, parseBrlInput } from '../../lib/utils.ts';
+import { formatBRL, formatDateTimeBR, parseBrlInput } from '../../lib/utils.ts';
 import type { CityServiceRules, SanitizedFiscalConfigDTO, ServiceInvoice, ServiceInvoiceStatus } from '../../types/domain.ts';
-import { CARD, DANGER, FIELD, formatDateTimeBR, LABEL, PRIMARY, saveBlob, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
+import { CARD, DANGER, FIELD, LABEL, PRIMARY, saveBlob, SECONDARY, TEXT, TITLE, WARNING, type FiscalPanelProps } from './panel.ts';
 
 const STATUS_TEXT: Record<ServiceInvoiceStatus, string> = {
   processing: 'Aguardando resposta',

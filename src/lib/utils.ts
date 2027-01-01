@@ -39,6 +39,10 @@ export function formatKg(value: number): string {
   return `${formatQty(value)} kg`;
 }
 
+/** Dia e hora de Brasília, como "03/01/2027, 14:30". */
+export const formatDateTimeBR = (time: string | number) =>
+  time ? new Date(time).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' }) : '';
+
 export function formatDateBR(isoDate: string): string {
   if (!isoDate) return '—';
   const clean = isoDate.slice(0, 10);

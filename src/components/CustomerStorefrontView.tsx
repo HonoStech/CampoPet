@@ -56,6 +56,7 @@ import {
   addDaysIsoDate,
   formatBRL,
   formatDateBR,
+  formatDateTimeBR,
   formatKg,
   lineTotalBrl,
   makeSafeId,
@@ -1523,6 +1524,12 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
                                 </span>
                               </div>
 
+                              {ord.payUntil && (
+                                <p className="text-xs text-[#2C3618]">
+                                  Pague até <strong>{formatDateTimeBR(ord.payUntil)}</strong>. Depois disso o pedido é cancelado e os produtos voltam para a loja.
+                                </p>
+                              )}
+
                               {qrCode && (
                                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
                                   {qrImage && (
@@ -1623,7 +1630,9 @@ export const CustomerStorefrontView: React.FC<CustomerStorefrontViewProps> = ({
 
                           {ord.status === 'cancelado' ? (
                             <p className="text-xs font-medium text-[#964427]">
-                              Este pedido foi cancelado pela loja ou a seu pedido.
+                              {ord.cancelReason === 'unpaid'
+                                ? 'Este pedido foi cancelado porque o pagamento não chegou no prazo. Se ainda quiser os produtos, faça um pedido novo.'
+                                : 'Este pedido foi cancelado pela loja ou a seu pedido.'}
                             </p>
                           ) : (
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">

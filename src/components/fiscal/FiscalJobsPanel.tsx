@@ -3,7 +3,8 @@ import { RefreshCw } from 'lucide-react';
 import { dismissFiscalJobViaServer, runFiscalJobsViaServer } from '../../lib/apiClient.ts';
 import { describeFiscalOutcome } from '../../lib/fiscalAutomation.ts';
 import type { FiscalJobView } from '../../types/domain.ts';
-import { CARD, formatDateTimeBR, PRIMARY, SECONDARY, TEXT, TITLE, type FiscalPanelProps } from './panel.ts';
+import { CARD, PRIMARY, SECONDARY, TEXT, TITLE, type FiscalPanelProps } from './panel.ts';
+import { formatDateTimeBR } from '../../lib/utils.ts';
 
 const ORIGIN: Record<FiscalJobView['trigger'], string> = {
   counter: 'Venda no caixa',
