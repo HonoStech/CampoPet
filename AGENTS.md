@@ -41,6 +41,7 @@ Só o que depende de fora. O resto está pronto e testado: não refaça.
 - Módulo fiscal avulso: R$ 89,90 por mês (`src/lib/plans.ts`).
 - Emissão e recebimento de notas são manuais por padrão. O modo automático exige a ciência gravada do proprietário.
 - O lojista confirma a tabela de impostos uma vez; os itens seguem a tabela (`src/lib/itemTaxes.ts`, `server/taxSetup.ts`).
+- PIS e COFINS monofásicos: só medicamento, conforme o NCM. Ração, vacina veterinária e higiene de animal não são (`src/lib/itemTaxes.ts`, fontes em `docs/fiscal-fontes.md`). Item de higiene de uso humano é a loja que marca.
 - O contrato aceito no site está em `server/contractTermText.ts`. Se mudar o que o sistema faz, confira se o texto continua verdadeiro.
 - O sistema publicado não abre dentro de outro site (`frameguard` em `server/securityHeaders.ts`). A prévia com `npm run dev` continua abrindo: não desligue por causa dela.
 - A entrada, o link da loja e a contratação ficam prontos em menos de 2 s no celular. Por isso `src/Entrance.tsx` não traz o banco, o login do Google nem o painel (`src/App.tsx`): quem importar um deles ali derruba o teste LOJ-05.

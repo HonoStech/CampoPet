@@ -8,7 +8,7 @@
  */
 import type { PisCofinsKind, TaxGroupKey, TaxRegime } from '../types/domain.ts';
 import { isTaxCollected } from './ibsCbsRates.ts';
-import { digitsOf, lawPisCofins } from './itemTaxes.ts';
+import { digitsOf, isHumanHygieneNcm, lawPisCofins } from './itemTaxes.ts';
 import type { ParsedNfeItem } from './nfeXmlParser.ts';
 import { formatBRL } from './utils.ts';
 
@@ -202,7 +202,9 @@ export function readPurchaseTaxes(item: ParsedNfeItem, route: { supplierUf: stri
   const noted = SUPPLIER_PIS_COFINS[pisCofinsSituation];
   const byLaw = route.group ? lawPisCofins(ncm, route.group) : 'tributado';
   if (noted && noted !== byLaw && noted !== 'tributado') {
-    notices.push('O fornecedor informou um PIS/COFINS diferente do que a lei prevê para este NCM. Confira o NCM com o contador.');
+    notices.push(noted === 'monofasico' && isHumanHygieneNcm(ncm)
+      ? 'O fornecedor informou PIS e COFINS já pagos na indústria. Para a Receita Federal, isso não vale para higiene de animal. Se o produto for de uso humano, confirme com o contador e ajuste.'
+      : 'O fornecedor informou um PIS/COFINS diferente do que a lei prevê para este NCM. Confira o NCM com o contador.');
   }
   return {
     ...(stPaid === undefined ? {} : { stPaid }),

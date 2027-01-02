@@ -72,11 +72,19 @@ assign(['acessorios'], '4201 9503 3924 7323 6307 9404 6911 6912 2508 2512');
 assign(['animal_vivo'], '0101 0102 0103 0104 0105 0106 03011');
 assign(['geral'], '25010020');
 
-/** Medicamento, perfumaria e higiene que a indústria já pagou por toda a cadeia. */
-const SINGLE_PHASE = /^(3001|3003|3004|330[3457]|30051010|300630[12]|30066000|34012010|96032100)/;
+/** Medicamento, de uso humano ou veterinário, que a indústria já pagou por toda a cadeia (Solução de Consulta Cosit 594/2017). */
+const SINGLE_PHASE = /^(3001|3003|3004|30051010|300630[12]|30066000)/;
 const SINGLE_PHASE_EXCEPT = new Set(['30039056', '30049046']);
-/** O código mudou desde a lei ou depende do produto: conta como tributado até o contador dizer. */
-const SINGLE_PHASE_DOUBT = /^(3002|34011190)/;
+/**
+ * Perfumaria e higiene da mesma lei, só de uso humano: para a Receita, xampu e creme dental de animal não entram, mesmo
+ * com o NCM da lista (Soluções de Consulta Cosit 113/2019 e Disit/SRRF01 1004/2022). Conta como tributado até a loja dizer.
+ */
+const HUMAN_HYGIENE = /^(330[3457]|34012010|96032100)/;
+/**
+ * O código mudou desde a lei ou depende do produto: conta como tributado até o contador dizer. A vacina veterinária
+ * (3002.42, antes 3002.30) fica de fora: nunca esteve na Lei 10.147/2000. Ela tem alíquota zero, que não diminui o DAS.
+ */
+const SINGLE_PHASE_DOUBT = /^(3002(?!30|42)|34011190)/;
 
 const ZERO_RATE_BY_GROUP: Partial<Record<TaxGroupKey, RegExp>> = {
   vacina_vet: /^300242/,
@@ -239,6 +247,25 @@ export const cestOptions = (rawNcm: unknown) => byLongestPrefix(CEST_BY_NCM, dig
 
 const isSinglePhaseNcm = (ncm: string) => SINGLE_PHASE.test(ncm) && !SINGLE_PHASE_EXCEPT.has(ncm);
 
+/** A loja pode marcar como monofásico: está na lista, depende do uso ou o código mudou desde a lei. */
+const canBeSinglePhase = (ncm: string) => isSinglePhaseNcm(ncm) || HUMAN_HYGIENE.test(ncm) || SINGLE_PHASE_DOUBT.test(ncm);
+
+/** NCM em que o PIS e a COFINS monofásicos valem para uso humano, e não para animal. */
+export const isHumanHygieneNcm = (ncm: string) => HUMAN_HYGIENE.test(ncm);
+
+const HYGIENE_SINGLE_PHASE_WARNING =
+  'Está como PIS e COFINS monofásicos, mas a Receita Federal entende que isso não vale para higiene de animal. Se o produto é para animal, a loja pode estar pagando menos do que deve. Confirme com o contador.';
+
+/** O que dizer de um produto marcado como monofásico; vazio quando a lei não deixa dúvida ou o NCM está incompleto. */
+export function singlePhaseWarning(rawNcm: unknown): string {
+  const ncm = digitsOf(rawNcm);
+  if (ncm.length !== 8) return '';
+  if (HUMAN_HYGIENE.test(ncm)) return HYGIENE_SINGLE_PHASE_WARNING;
+  return canBeSinglePhase(ncm)
+    ? ''
+    : 'Está como PIS e COFINS monofásicos, mas o NCM não está na lista da Lei 10.147/2000. A loja pode estar pagando menos do que deve.';
+}
+
 export function lawPisCofins(ncm: string, group: TaxGroupKey): PisCofinsKind {
   if (ZERO_RATE.test(ncm) || ZERO_RATE_BY_GROUP[group]?.test(ncm)) return 'aliquota_zero';
   if (group === 'semente_adubo' && SOWING_NCM.has(ncm)) return 'aliquota_zero';
@@ -376,9 +403,23 @@ export function resolveItemTaxes(product: TaxFacts, setup: TaxSetup): ItemTaxes 
   }
 
   const listed = lawPisCofins(ncm, group);
-  result.pisCofins = pick('pisCofins') ?? (rule.ignorePisCofinsList ? 'tributado' : listed);
-  if (!pick('pisCofins') && !rule.ignorePisCofinsList && listed === 'tributado' && SINGLE_PHASE_DOUBT.test(ncm)) {
-    notices.push('PIS e COFINS deste NCM podem já estar pagos na indústria (monofásico). Confirme com o contador.');
+  const picked = pick('pisCofins');
+  // Ajuste gravado quando o sistema ainda aceitava este NCM como monofásico.
+  const isRefused = picked === 'monofasico' && !canBeSinglePhase(ncm);
+  const answer = isRefused ? undefined : picked;
+  result.pisCofins = answer ?? (rule.ignorePisCofinsList ? 'tributado' : listed);
+  if (isRefused) {
+    notices.push('O ajuste dizia PIS e COFINS monofásicos, mas o NCM não está na lista da Lei 10.147/2000 e o ajuste deixou de valer. Confira com o contador as vendas anteriores.');
+  }
+  // No regime regular, o PIS e a COFINS acabam quando a CBS passa a ser cobrada: não há mais o que conferir.
+  if (!(regular && isTaxCollected(getCalendarDateSaoPaulo()))) {
+    if (answer === 'monofasico' && HUMAN_HYGIENE.test(ncm)) {
+      notices.push(HYGIENE_SINGLE_PHASE_WARNING);
+    } else if (!answer && !rule.ignorePisCofinsList && HUMAN_HYGIENE.test(ncm)) {
+      notices.push('PIS e COFINS saem como tributados: a Receita Federal entende que higiene de animal não é monofásica. Se o produto for de uso humano, confirme com o contador e ajuste.');
+    } else if (!answer && !rule.ignorePisCofinsList && listed === 'tributado' && SINGLE_PHASE_DOUBT.test(ncm)) {
+      notices.push('PIS e COFINS deste NCM podem já estar pagos na indústria (monofásico). Confirme com o contador.');
+    }
   }
   if (regular && setup.profit) {
     const rates = result.pisCofins === 'tributado' ? PROFIT_RATES[setup.profit] : { pis: 0, cofins: 0 };
@@ -497,7 +538,7 @@ export function cleanTaxChoice(input: unknown, rawNcm: unknown, regime: TaxRegim
   if (raw.pisCofins !== undefined) {
     if (!isOneOf(raw.pisCofins, ['tributado', 'monofasico', 'aliquota_zero'])) {
       problems.push(`${where}: escolha a situação do PIS e da COFINS.`);
-    } else if (raw.pisCofins === 'monofasico' && !isSinglePhaseNcm(ncm) && !SINGLE_PHASE_DOUBT.test(ncm)) {
+    } else if (raw.pisCofins === 'monofasico' && !canBeSinglePhase(ncm)) {
       problems.push(`${where}: este código não está na lista do PIS e da COFINS monofásicos (Lei 10.147/2000).`);
     } else {
       choice.pisCofins = raw.pisCofins;

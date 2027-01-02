@@ -188,12 +188,14 @@ test('IMP-04: os produtos já cadastrados entram na tabela sem mudar o que a loj
   await addProduct('credito', { ncm: '42010090', csosn: '201', cfop: '5405' });
   await addProduct('fabricado', { ncm: '23091000', csosn: '102', cfop: '5101' });
   await addProduct('compra', { ncm: '42010090', csosn: '102', cfop: '1102' });
-  const sold = ['racao', 'xampu', 'imune', 'fabricado', 'compra'];
+  const sold = ['racao', 'imune', 'fabricado', 'compra'];
   const before = [];
   for (const id of sold) before.push(await sentTaxes(id));
+  assert.equal((await sentTaxes('xampu'))[4], '04');
 
   const { impact } = await preview();
-  assert.deepEqual([impact.byTableTotal, impact.typedTotal, impact.changedTotal], [5, 2, 1]);
+  assert.deepEqual([impact.byTableTotal, impact.typedTotal, impact.changedTotal], [5, 2, 2]);
+  assert.match(impact.review.find((p) => p.id === 'xampu')!.text, /higiene de animal não é monofásica/);
   assert.deepEqual([impact.changes[0].names, impact.changes[0].before, impact.changes[0].after], [
     ['Produto remedio'], 'CSOSN 102 · CFOP 5102 · PIS/COFINS tributado', 'CSOSN 102 · CFOP 5102 · PIS/COFINS já pago na indústria (monofásico)',
   ]);
@@ -208,6 +210,7 @@ test('IMP-04: os produtos já cadastrados entram na tabela sem mudar o que a loj
   for (const id of sold) afterwards.push(await sentTaxes(id));
   assert.deepEqual(afterwards, before, 'a nota destes produtos sai igual');
   assert.equal((await sentTaxes('remedio'))[4], '04', 'o medicamento passa a sair como monofásico');
+  assert.equal((await sentTaxes('xampu'))[4], '49', 'o xampu de animal deixa de sair como monofásico');
 });
 
 test('IMP-05: sem incluir os cadastrados, eles ficam como estão; incluir depois continua de onde parou, mesmo com centenas', async () => {
@@ -246,14 +249,14 @@ test('IMP-06: da nota do fornecedor até a venda, os impostos vão sozinhos, na 
   }, 'cashierS1');
   const taxes = () => [sent('CSOSN'), sent('CFOP'), sent('CEST'), sent('NCM'), sent('CST', 'PIS')];
   assert.equal(orderOf(await buy()).fiscalDocStatus, 'authorized');
-  assert.deepEqual(taxes(), ['500', '5405', '2001700', '33051000', '04']);
+  assert.deepEqual(taxes(), ['500', '5405', '2001700', '33051000', '49']);
 
   skipTime(t, 61 * MINUTE);
   note(2, '<ICMSSN500><orig>0</orig><CSOSN>500</CSOSN></ICMSSN500>');
   await capture.runDueInboundCaptures('corr_teste');
   assert.deepEqual([arrived().stockQty, records('products').length], [19, 1], 'a segunda compra cai no mesmo produto');
   assert.equal(orderOf(await buy()).fiscalDocStatus, 'authorized');
-  assert.deepEqual([...taxes(), (await jobs()).length], ['500', '5405', '2001700', '33051000', '04', 0]);
+  assert.deepEqual([...taxes(), (await jobs()).length], ['500', '5405', '2001700', '33051000', '49', 0]);
 });
 
 test('IMP-07: no regime regular a venda usa a alíquota do estado da loja, não os 12% da compra de outro estado', async (t) => {
@@ -281,12 +284,12 @@ test('IMP-08: ajuste no produto é dele e resiste a tudo; ajuste por NCM vale pa
   await configure();
   assert.equal((await adjust('a', 'produto', { icms: 'st_paga', cest: '2002100' }, 'managerS1')).status, 200);
   for (const role of ['cashierS1', 'stockistS1', 'customerS1'] as const) assert.equal((await adjust('a', 'produto', {}, role)).status, 403, role);
-  assert.equal((await adjust('b', 'ncm', { pisCofins: 'tributado' }, 'managerS1')).json?.error, 'FISCAL_TAX_OWNER_ONLY');
-  assert.equal((await adjust('b', 'ncm', { pisCofins: 'tributado' })).status, 200);
+  assert.equal((await adjust('b', 'ncm', { pisCofins: 'monofasico' }, 'managerS1')).json?.error, 'FISCAL_TAX_OWNER_ONLY');
+  assert.equal((await adjust('b', 'ncm', { pisCofins: 'monofasico' })).status, 200);
   const setup = savedSetup();
-  assert.deepEqual([setup.version, setup.ncmRules, setup.confirmedByName], [2, [{ ncm: '33059000', pisCofins: 'tributado' }], 'Maria da Silva']);
+  assert.deepEqual([setup.version, setup.ncmRules, setup.confirmedByName], [2, [{ ncm: '33059000', pisCofins: 'monofasico' }], 'Maria da Silva']);
   assert.deepEqual([read('taxSetupVersions/2').action, read('taxSetupVersions/2').uid], ['ncm_rule', 'uid_admin_s1']);
-  assert.deepEqual([(await sentTaxes('b'))[4], (await sentTaxes('c'))[4]], ['49', '49']);
+  assert.deepEqual([(await sentTaxes('b'))[4], (await sentTaxes('c'))[4]], ['04', '04']);
   assert.deepEqual((await sentTaxes('a')).slice(0, 3), ['500', '5405', '2002100']);
 
   // Nova tabela dizendo outra coisa para a categoria: o produto ajustado não muda.
@@ -297,9 +300,9 @@ test('IMP-08: ajuste no produto é dele e resiste a tudo; ajuste por NCM vale pa
   // Tirar o ajuste devolve o produto à regra do NCM; tirar a regra devolve todos à tabela.
   assert.equal((await adjust('a', 'produto')).status, 200);
   assert.equal(productOf('a').taxChoice, undefined);
-  assert.deepEqual([(await sentTaxes('a'))[0], (await sentTaxes('a'))[4]], ['102', '49']);
+  assert.deepEqual([(await sentTaxes('a'))[0], (await sentTaxes('a'))[4]], ['102', '04']);
   assert.equal((await adjust('a', 'ncm')).status, 200);
-  assert.deepEqual([savedSetup().ncmRules, (await sentTaxes('c'))[4]], [[], '04']);
+  assert.deepEqual([savedSetup().ncmRules, (await sentTaxes('c'))[4]], [[], '49']);
   const wrong = await adjust('a', 'produto', { icms: 'reduzida' });
   assert.deepEqual([wrong.status, wrong.json?.error], [422, 'FISCAL_TAX_CHOICE_INVALID'], 'redução não existe no Simples');
   assert.equal((await adjust('sumiu', 'produto')).status, 404);

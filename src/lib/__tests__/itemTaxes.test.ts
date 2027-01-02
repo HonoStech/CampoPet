@@ -10,6 +10,7 @@ import {
   lawPisCofins,
   productItemTaxes,
   resolveItemTaxes,
+  singlePhaseWarning,
   suggestTaxSetup,
   taxGroupsForNcm,
   taxSetupProblem,
@@ -49,9 +50,9 @@ test('o NCM leva cada produto do ramo à categoria certa', () => {
 
 test('PIS/COFINS pela lei: medicamento é monofásico, vacina e adubo são alíquota zero, ração é tributada', () => {
   const kind = (ncm: string) => lawPisCofins(ncm, taxGroupsForNcm(ncm)[0]);
-  assert.deepEqual(['30049099', '33051000', '34012010'].map(kind), ['monofasico', 'monofasico', 'monofasico']);
+  assert.deepEqual(['30049099', '30039099'].map(kind), ['monofasico', 'monofasico']);
   assert.deepEqual(['30024200', '31052000', '12099100', '10051000', '01051110'].map(kind), Array(5).fill('aliquota_zero'));
-  assert.deepEqual(['23091000', '38089199', '30049046', '33061000', '42010090'].map(kind), Array(5).fill('tributado'));
+  assert.deepEqual(['23091000', '23099090', '38089199', '30049046', '33061000', '42010090'].map(kind), Array(6).fill('tributado'));
   assert.equal(lawPisCofins('38089329', 'defensivo_agro'), 'aliquota_zero');
 });
 
@@ -122,8 +123,43 @@ test('dúvida que não reduz imposto vira aviso, e a resposta da loja resolve', 
 });
 
 test('a loja pode ignorar a lista da lei em uma categoria', () => {
-  const table = setup('simples_nacional', (d) => { d.groups.higiene_pet.ignorePisCofinsList = true; });
-  assert.equal(resolveItemTaxes(product('33051000'), table).pisCofins, 'tributado');
+  const table = setup('simples_nacional', (d) => { d.groups.medicamento_vet.ignorePisCofinsList = true; });
+  assert.equal(resolveItemTaxes(product('30049099'), table).pisCofins, 'tributado');
+});
+
+test('xampu e higiene de animal não são monofásicos: sai tributado, com aviso, e a loja responde se é de uso humano', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-02-28T15:00:00Z') });
+  const table = setup('simples_nacional');
+  for (const ncm of ['33030020', '33049990', '33051000', '33059000', '33079000', '34012010', '96032100']) {
+    const taxes = resolveItemTaxes(product(ncm), table);
+    assert.equal(taxes.pisCofins, 'tributado', ncm);
+    assert.match(taxes.notices.join(), /higiene de animal não é monofásica/, ncm);
+  }
+  const answer = (pisCofins: 'tributado' | 'monofasico') => resolveItemTaxes(product('33051000', { taxChoice: { ncm: '33051000', pisCofins } }), table);
+  assert.deepEqual([answer('tributado').pisCofins, answer('tributado').notices], ['tributado', []]);
+  assert.equal(answer('monofasico').pisCofins, 'monofasico');
+  assert.match(answer('monofasico').notices.join(), /pagando menos/);
+  // Em 01/03/2027 o PIS e a COFINS acabam no regime regular. No Simples, o aviso continua.
+  const hasNotice = (regime: TaxRegime) => /higiene de animal/.test(resolveItemTaxes(product('33051000'), setup(regime)).notices.join());
+  assert.deepEqual([hasNotice('regime_regular'), hasNotice('simples_nacional')], [true, true]);
+  t.mock.timers.setTime(Date.parse('2027-03-01T15:00:00Z'));
+  assert.deepEqual([hasNotice('regime_regular'), hasNotice('simples_nacional')], [false, true]);
+});
+
+test('a marca de monofásico no cadastro avisa na hora quando o NCM não permite', () => {
+  for (const ncm of ['23091000', '2309.90.90', '30024210', '42010090']) assert.match(singlePhaseWarning(ncm), /não está na lista/, ncm);
+  assert.match(singlePhaseWarning('33051000'), /higiene de animal/);
+  assert.deepEqual(['30049099', '30024129', '2309', ''].map(singlePhaseWarning), ['', '', '', '']);
+});
+
+test('vacina veterinária nunca é monofásica, nem quando o ajuste antigo dizia isso', () => {
+  for (const ncm of ['30024200', '30024210', '30023090']) {
+    assert.match(cleanTaxChoice({ pisCofins: 'monofasico' }, ncm, 'simples_nacional').problems.join(), /não está na lista/, ncm);
+  }
+  assert.deepEqual(cleanTaxChoice({ pisCofins: 'monofasico' }, '30024129', 'simples_nacional').problems, [], 'vacina humana continua em dúvida');
+  const saved = resolveItemTaxes(product('30024210', { taxChoice: { ncm: '30024210', pisCofins: 'monofasico' } }), setup('simples_nacional'));
+  assert.equal(saved.pisCofins, 'aliquota_zero');
+  assert.match(saved.notices.join(), /o ajuste deixou de valer/);
 });
 
 test('o MEI não configura nada: a tabela dele já vem pronta', () => {
