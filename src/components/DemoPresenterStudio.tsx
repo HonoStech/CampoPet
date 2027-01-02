@@ -188,7 +188,7 @@ export const DemoPresenterStudio: React.FC<DemoPresenterStudioProps> = ({
               },
               {
                 id: 'pro_audit',
-                label: '3. Conferência do cadastro fiscal',
+                label: '3. Alerta fiscal do cadastro',
                 detail: 'Veja os produtos para revisar com o contador',
                 action: () => onNavigate('pro'),
               },

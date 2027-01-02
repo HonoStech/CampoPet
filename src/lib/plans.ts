@@ -119,7 +119,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
       'Até 10 lojas na mesma conta, com troca de loja pelo proprietário sem novo login',
       'Transferência de saldo de estoque entre lojas',
       'Até 1.500 notas por mês (NFC-e, NF-e e NFS-e)',
-      'Conferência do cadastro fiscal dos produtos',
+      'Alerta fiscal do cadastro dos produtos',
       'Curva ABC por valor em estoque e perdas por validade',
     ],
   },

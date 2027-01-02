@@ -779,7 +779,7 @@ export interface TaxAuditFinding {
   finding: string;
 }
 
-/** Conferência dos impostos de todo o catálogo. */
+/** Alerta fiscal: os impostos de todo o catálogo contra as listas da lei. */
 export interface TaxAudit {
   auditedProductsCount: number;
   /** Produtos com PIS e COFINS já pagos na indústria. No Simples, essa receita vai separada no PGDAS. */
