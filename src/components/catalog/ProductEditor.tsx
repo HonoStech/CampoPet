@@ -4,7 +4,7 @@ import React, { useState } from 'react';
 import { classifyError } from '../../lib/errorHandling.ts';
 import { db } from '../../lib/firebase.ts';
 import { canonicalizeProductImageUrl, PRODUCT_IMAGE_PRESETS } from '../../lib/imageAssets.ts';
-import { digitsOf, resolveItemTaxes } from '../../lib/itemTaxes.ts';
+import { digitsOf, resolveItemTaxes, singlePhaseWarning } from '../../lib/itemTaxes.ts';
 import { makeSafeId } from '../../lib/utils.ts';
 import type { CatalogCategory, Product, ProductVariant, RestrictionType, TaxRegime, TaxSetup } from '../../types/domain.ts';
 import { Dialog } from '../Dialog.tsx';
@@ -289,6 +289,9 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
                   />
                   PIS e COFINS já pagos na indústria (monofásico)
                 </label>
+              )}
+              {taxes && taxes.regime !== 'mei' && form.monofasicoPisCofins && singlePhaseWarning(form.ncm) && (
+                <p className={WARNING}>{singlePhaseWarning(form.ncm)}</p>
               )}
               {taxes?.problem && <p className={WARNING}>{taxes.problem} Com ela confirmada em Hub Fiscal, aba Impostos, o sistema preenche estes códigos sozinho.</p>}
               {setup && <p className={TEXT}>Este produto usa códigos digitados. Para ele seguir a tabela da loja, use o botão Impostos do produto.</p>}

@@ -146,6 +146,7 @@ test('PRO-06: a conferência passa por todo o catálogo com as listas da lei', a
   await addProduct('racao', { ncm: '23091000', csosn: '102', monofasicoPisCofins: true });
   await addProduct('remedio', { ncm: '30049099', csosn: '102' });
   await addProduct('xampu', { ncm: '33051000', csosn: '500', cest: '', monofasicoPisCofins: true });
+  await addProduct('vacina', { ncm: '30024200', csosn: '102', monofasicoPisCofins: true });
   await addProduct('sem_ncm', { ncm: '' });
   await addProduct('tabela', { taxByTable: true });
   const audit = async (role?: Role) => {
@@ -154,13 +155,15 @@ test('PRO-06: a conferência passa por todo o catálogo com as listas da lei', a
     return res.json as unknown as TaxAudit;
   };
   const found = await audit('managerS1');
-  assert.deepEqual([found.auditedProductsCount, found.monofasicoCount], [155, 2]);
+  assert.deepEqual([found.auditedProductsCount, found.monofasicoCount], [156, 3]);
   assert.deepEqual(
     found.findings.map((f) => [f.productName, f.severity]),
-    [['Produto racao', 'alerta'], ['Produto sem_ncm', 'alerta'], ['Produto xampu', 'alerta'], ['Produto remedio', 'info']],
+    [['Produto racao', 'alerta'], ['Produto sem_ncm', 'alerta'], ['Produto vacina', 'alerta'], ['Produto xampu', 'alerta'], ['Produto xampu', 'alerta'], ['Produto remedio', 'info']],
   );
   assert.match(found.findings[0].finding, /não está na lista/);
-  assert.match(found.findings[2].finding, /CEST/);
+  assert.match(found.findings[2].finding, /não está na lista/);
+  assert.match(found.findings[3].finding, /CEST/);
+  assert.match(found.findings[4].finding, /não vale para higiene de animal/);
   assert.match(found.problem, /tabela/i, 'há produto que depende da tabela, e a loja ainda não a confirmou');
 
   const setup: TaxSetup = { ...suggestTaxSetup(), version: 1, cnpj: SYNTHETIC_STORE_1_CNPJ, uf: 'SP', regime: 'simples_nacional', confirmedAt: '2026-12-01T00:00:00.000Z', confirmedByName: 'Maria', reviewBy: '2027-06-01', hash: 'h' };

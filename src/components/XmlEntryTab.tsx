@@ -44,7 +44,7 @@ const SAMPLE_PURCHASE: PurchasePreview = {
       productName: 'XAMPU NEUTRO PET 500ML',
       unitsPerPackage: 12,
       costBrl: 791.5,
-      taxes: 'CSOSN 102 · CFOP 5102 · PIS/COFINS já pago na indústria (monofásico)',
+      taxes: 'CSOSN 102 · CFOP 5102 · PIS/COFINS tributado',
       question: '1 CX de "XAMPU NEUTRO PET 500ML" são quantas unidades na sua loja?',
       notices: [],
     },

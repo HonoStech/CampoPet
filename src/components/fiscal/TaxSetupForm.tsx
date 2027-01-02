@@ -20,7 +20,6 @@ import { TaxImpactView } from './TaxImpactView.tsx';
 /** Categorias em que a lei tira o PIS e a COFINS da venda de algum produto. */
 const PIS_COFINS_GROUPS: { key: TaxGroupKey; text: string }[] = [
   { key: 'medicamento_vet', text: 'já pago na indústria (Lei 10.147/2000)' },
-  { key: 'higiene_pet', text: 'perfumaria e higiene, já pago na indústria (Lei 10.147/2000)' },
   { key: 'vacina_vet', text: 'alíquota zero (Lei 10.925/2004)' },
   { key: 'defensivo_agro', text: 'alíquota zero (Lei 10.925/2004)' },
   { key: 'semente_adubo', text: 'alíquota zero (Lei 10.925/2004)' },
@@ -314,7 +313,7 @@ export const TaxSetupForm: React.FC<TaxSetupFormProps> = ({ storeId, busy, error
           <section className={`${CARD} space-y-3`}>
             <h2 className={TITLE}>PIS e COFINS</h2>
             <p className={TEXT}>
-              Nestas categorias, a lei tira o PIS e a COFINS da venda de alguns produtos, e o sistema reconhece quais pelo NCM. Desmarque para tratar a categoria toda como tributada.
+              Nestas categorias, a lei tira o PIS e a COFINS da venda de alguns produtos, e o sistema reconhece quais pelo NCM. Desmarque para tratar a categoria toda como tributada. Ração e higiene de animal saem como tributadas; se um item de higiene for de uso humano, ajuste no próprio produto.
               {isRegular
                 ? ' Desde 01/04/2026, a LC 224/2025 cobra 10% da alíquota também do que é alíquota zero: a nota leva esse aviso, e o contador apura a diferença fora dela.'
                 : ' No Simples, só o que já foi pago na indústria diminui o DAS.'}

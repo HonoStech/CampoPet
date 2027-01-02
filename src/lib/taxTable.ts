@@ -1,6 +1,7 @@
 /** Entrada dos produtos já cadastrados na tabela de impostos, e o que muda na nota de cada um. */
 import type { Product, TaxAudit, TaxAuditFinding, TaxChoice, TaxImpact, TaxProductNote, TaxRegime, TaxSetup } from '../types/domain.ts';
-import { ibsCbsReductionPercent } from './ibsCbsRates.ts';
+import { getCalendarDateSaoPaulo } from './fiscalAutomation.ts';
+import { ibsCbsReductionPercent, isTaxCollected } from './ibsCbsRates.ts';
 import {
   benefitDoubts,
   cleanTaxChoice,
@@ -8,11 +9,13 @@ import {
   digitsOf,
   FARM_INPUT_CLASS,
   FULL_TAX_CLASS,
+  isHumanHygieneNcm,
   lawPisCofins,
   percentLabel,
   productItemTaxes,
   resolveItemTaxes,
   SIMPLES_ONLY_CSOSN,
+  singlePhaseWarning,
   SPECIAL_SITUATIONS,
   ST_FROM_OLD_RECORD,
   TAX_GROUPS,
@@ -62,7 +65,8 @@ export function joinTaxTable(product: Product, setup: TaxSetup): { fields: Table
       choice.icmsPercent = typed.icmsPercent;
     }
   }
-  if (typed.pisCofins === 'monofasico' && table.pisCofins === 'tributado') {
+  // Xampu e higiene marcados como monofásicos não levam a marca para a tabela, que avisa e pergunta se é de uso humano.
+  if (typed.pisCofins === 'monofasico' && table.pisCofins !== 'monofasico' && !isHumanHygieneNcm(ncm)) {
     if (cleanTaxChoice({ pisCofins: 'monofasico' }, ncm, regime).problems.length === 0) choice.pisCofins = 'monofasico';
     else notices.push('O cadastro dizia PIS e COFINS monofásicos, mas o NCM não está na lista da lei.');
   }
@@ -164,13 +168,16 @@ function typedDoubts(product: Product, regime: TaxRegime): Doubts {
   if (isStPaid && typed.cest.length === 7) notes.push('Está como ICMS-ST já pago pelo código digitado. Confirme com o contador se o estado ainda cobra ST deste produto.');
   const group = taxGroupsForNcm(ncm)[0];
   const law = lawPisCofins(ncm, group);
+  // No regime regular, o PIS e a COFINS acabam quando a CBS passa a ser cobrada.
+  const hasPisCofins = !(regime === 'regime_regular' && isTaxCollected(getCalendarDateSaoPaulo()));
   // No Simples, alíquota zero não diminui o DAS: não há o que conferir.
   alerts.push(...benefitDoubts(ncm, group, regime === 'regime_regular' ? typed.pisCofins : 'tributado', typed.ibsCbsClass));
-  if (typed.pisCofins === 'monofasico' && cleanTaxChoice({ pisCofins: 'monofasico' }, ncm, regime).problems.length > 0) {
-    alerts.push('Está como PIS e COFINS monofásicos, mas o NCM não está na lista da Lei 10.147/2000. A loja pode estar pagando menos do que deve.');
-  } else if (typed.pisCofins === 'tributado' && law === 'monofasico') {
+  const warning = typed.pisCofins === 'monofasico' ? singlePhaseWarning(ncm) : '';
+  if (warning) {
+    alerts.push(warning);
+  } else if (hasPisCofins && typed.pisCofins === 'tributado' && law === 'monofasico') {
     notes.push('Pela Lei 10.147/2000, a indústria já pagou o PIS e a COFINS deste NCM. Confirme com o contador para não pagar de novo.');
-  } else if (typed.pisCofins === 'tributado' && law === 'aliquota_zero' && regime === 'regime_regular') {
+  } else if (hasPisCofins && typed.pisCofins === 'tributado' && law === 'aliquota_zero' && regime === 'regime_regular') {
     notes.push('A Lei 10.925/2004 dá alíquota zero de PIS e COFINS para este NCM. Confirme com o contador.');
   }
   return { alerts, notes };

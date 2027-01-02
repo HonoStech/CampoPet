@@ -55,6 +55,11 @@ test('PIS/COFINS e IBS/CBS digitados ficam só onde a lei deixa dúvida', () => 
   assert.equal(fieldsOf(collar).taxChoice, undefined);
   assert.match(JSON.stringify(collar), /não está na lista da lei/);
   assert.equal(choice({ ncm: '30049099', monofasicoPisCofins: true }), undefined, 'a tabela já diz que é monofásico');
+  // Xampu de animal não leva a marca antiga, e a vacina veterinária vira alíquota zero.
+  assert.equal(choice({ ncm: '33051000', monofasicoPisCofins: true }), undefined);
+  const vaccine = join({ ncm: '30024210', monofasicoPisCofins: true });
+  assert.equal(fieldsOf(vaccine).taxChoice, undefined);
+  assert.match(JSON.stringify(vaccine), /não está na lista da lei/);
   // Insumo agropecuário: vira "para criação", e nunca em ração de cão e gato.
   assert.deepEqual(choice({ ncm: '30049099', ibsCbsClass: '200038' }), { ncm: '30049099', purpose: 'producao' });
   assert.equal(choice({ ncm: '23091000', ibsCbsClass: '200038' }), undefined);
@@ -141,4 +146,14 @@ test('auditoria no regime regular alerta CST 20 digitado, ICMS ausente e cClassT
   assert.match(alertsBy('sem_class')[0], /IBS\/CBS|classificação/i);
   assert.equal(alertsBy('class_ruim').length, 1);
   assert.match(alertsBy('class_ruim')[0], /IBS\/CBS|classificação/i);
+});
+
+test('cadastro antigo marcado como monofásico: ração, vacina e higiene de animal viram alerta; medicamento, não', () => {
+  const marked = (id: string, ncm: string) => product({ id, name: id, ncm, monofasicoPisCofins: true });
+  const { findings } = auditTaxes(
+    [marked('racao', '23091000'), marked('vacina', '30024210'), marked('xampu', '33051000'), marked('remedio', '30049099')],
+    null, '', 'simples_nacional',
+  );
+  assert.deepEqual(findings.map((f) => [f.productId, f.severity]), [['racao', 'alerta'], ['vacina', 'alerta'], ['xampu', 'alerta']]);
+  for (const f of findings) assert.match(f.finding, /pagando menos do que deve/);
 });
