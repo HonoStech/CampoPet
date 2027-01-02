@@ -85,10 +85,10 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
           <Lock className="h-5 w-5" />
         </div>
         <h1 className="mt-4 text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Várias lojas, conferência fiscal e Curva ABC (plano Pro)
+          Várias lojas, alerta fiscal e Curva ABC (plano Pro)
         </h1>
         <p className="mx-auto mt-2 max-w-lg text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
-          Cuide de mais de uma loja na mesma conta, transfira saldo de estoque entre elas, confira o cadastro fiscal dos produtos e veja a Curva ABC.
+          Cuide de mais de uma loja na mesma conta, transfira saldo de estoque entre elas, veja o alerta fiscal do cadastro dos produtos e a Curva ABC.
         </p>
         <button
           type="button"
@@ -174,7 +174,7 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
     <div className="space-y-6">
       <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 dark:border-[#323A27] dark:bg-[#1D2218]">
         <h1 className="text-lg font-bold text-[#2C3618] dark:text-[#F4F1E6]">
-          Lojas, conferência fiscal e Curva ABC
+          Lojas, alerta fiscal e Curva ABC
         </h1>
         <p className="mt-0.5 text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
           {stores.length} {stores.length === 1 ? 'loja nesta conta' : 'lojas nesta conta'}.
@@ -338,14 +338,14 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* Auditoria Tributaria NCM / Monofasico */}
+      {/* Alerta fiscal: o que impede a nota e o que perguntar ao contador */}
       {hasTaxAudit && (
         <div className="rounded-xl border border-[#DFD6BE] bg-[#FFFDF7] p-5 space-y-3 dark:border-[#323A27] dark:bg-[#1D2218]">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="flex items-center gap-2 text-sm font-bold text-[#2C3618] dark:text-[#F4F1E6]">
                 <ShieldAlert className="h-4 w-4 text-[#964427] dark:text-[#F0997B]" />
-                Conferência dos impostos do catálogo
+                Alerta fiscal do catálogo
               </h2>
               <p className="text-xs text-[#4E5C2E] dark:text-[#B4BEA3]">
                 Mostra o que impede a nota de cada produto e o que vale perguntar ao contador. Não substitui o contador.
@@ -357,15 +357,15 @@ export const ProAnalyticsView: React.FC<ProAnalyticsViewProps> = ({
               onClick={() => void handleRunTaxAudit()}
               className="rounded-lg bg-[#3D4C20] px-4 py-2 text-xs font-semibold text-[#FFFDF7] hover:bg-[#4B5D28] cursor-pointer"
             >
-              {busy ? 'Conferindo...' : 'Conferir impostos'}
+              {busy ? 'Verificando...' : 'Ver alerta fiscal'}
             </button>
           </div>
 
           {auditResult && (
             <div className="space-y-2 border-t border-[#DFD6BE] pt-3 text-xs dark:border-[#323A27]">
               <p className="font-semibold text-[#2C3618] dark:text-[#F4F1E6]">
-                {auditResult.auditedProductsCount} produtos conferidos, {auditResult.monofasicoCount} com PIS e COFINS já pagos na indústria (monofásico).
-                {auditResult.findings.length === 0 && !auditResult.problem && ' Nenhum problema encontrado.'}
+                {auditResult.auditedProductsCount} produtos verificados, {auditResult.monofasicoCount} com PIS e COFINS já pagos na indústria (monofásico).
+                {auditResult.findings.length === 0 && !auditResult.problem && ' Nenhum alerta.'}
               </p>
               {auditResult.problem && (
                 <p role="alert" className="font-semibold text-[#964427] dark:text-[#F0997B]">

@@ -110,7 +110,7 @@ const COMPARISON_ROWS: Array<{
     pro: 'Incluído',
   },
   {
-    label: 'Conferência do cadastro fiscal e Curva ABC',
+    label: 'Alerta fiscal do cadastro e Curva ABC',
     starter: '—',
     essential: '—',
     pro: 'Incluído',

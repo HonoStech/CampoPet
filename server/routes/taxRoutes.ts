@@ -96,7 +96,7 @@ export function registerTaxRoutes(app: Express, ctx: RouteContext): void {
       await assertEntitlementForStore(storeId, { feature: 'tax_audit_intelligence' }, access.store);
       res.status(200).json({ ok: true, ...(await readTaxAudit(adminDb, storeId)), correlationId });
     } catch (err) {
-      ctx.sendErrorResponse(res, err, 'TAX_AUDIT_ERROR', 'Não foi possível conferir os impostos do catálogo.', correlationId);
+      ctx.sendErrorResponse(res, err, 'TAX_AUDIT_ERROR', 'Não foi possível gerar o alerta fiscal do catálogo.', correlationId);
     }
   });
 }
