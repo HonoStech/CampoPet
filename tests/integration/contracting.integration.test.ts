@@ -1755,7 +1755,7 @@ test('CTR-72: o termo diz a verdade sobre as duas formas, e o anual pede a autor
 test('CTR-81: o termo diz quando o aviso aparece e quantos dias úteis a loja tem para pagar', async () => {
   await openContracting();
   const { text, confirmations, version } = await publicTerms(ESSENTIAL);
-  assert.equal(version, '2027-01-v7', 'mudou o texto, muda a versão');
+  assert.equal(version, '2027-01-v8', 'mudou o texto, muda a versão');
   const clause = (number: string) => text.split('\n').find((line) => line.startsWith(`${number}. `)) || '';
   assert.match(clause('5.3'), /10 dias antes.*30 dias antes.*15, 10 e 5 dias/);
   assert.match(clause('5.4'), /5 dias úteis no plano mensal e de 15 dias úteis no plano anual.*bloqueadas/);

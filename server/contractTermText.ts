@@ -4,7 +4,7 @@
  */
 import type { FeatureKey } from '../src/types/domain.ts';
 
-export const TERMS_VERSION = '2027-01-v7';
+export const TERMS_VERSION = '2027-01-v8';
 
 /** O que cada recurso do plano faz e o que ele não faz. É a lista de itens contratados. */
 export const FEATURE_TERMS: Record<FeatureKey, string> = {
@@ -33,7 +33,7 @@ export const FEATURE_TERMS: Record<FeatureKey, string> = {
   multi_store:
     'Mais de uma loja da mesma empresa na mesma conta. O proprietário troca de loja sem novo login. Gerente, caixa e estoquista trabalham em uma loja só. Cada loja tem estoque, caixa, clientes e notas próprios, e os números são mostrados por loja. É possível transferir saldo de estoque entre elas, com o lote, a validade e o custo; a transferência não emite nota.',
   tax_audit_intelligence:
-    'Conferência do cadastro fiscal dos produtos: aponta NCM ausente ou inválido e itens para revisar com o contador. Não substitui o contador.',
+    'Alerta fiscal do cadastro dos produtos: aponta NCM ausente ou inválido e itens para revisar com o contador. Não substitui o contador.',
   advanced_reports: 'Curva ABC dos produtos pelo valor em estoque e valor perdido com lotes vencidos.',
 };
 
